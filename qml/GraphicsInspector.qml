@@ -1,4 +1,5 @@
 import QtQuick
+import ForeverTAS.Viewer 1.0
 import QtQuick.Controls
 import QtQuick.Dialogs
 import QtQuick.Layouts
@@ -17,106 +18,35 @@ Rectangle {
     property string moduleRenderLabel: ""
     // Loading, or why that mode is not showing yet.
     property string moduleRenderStatus: ""
+    // While it loads a map, and for how many seconds so far.
+    property bool moduleRenderLoading: false
+    property int moduleRenderLoadingSeconds: 0
     // Whether that mode draws the selected run's car as the game does.
     property bool moduleGameCar: true
     signal moduleGameCarRequested(bool show)
-    readonly property var carPalette:
-        ["#ff8a3d", "#3d8dff", "#63c77b", "#c57aeb",
-         "#e7c24f", "#54c7c1", "#f56f70", "#7186f1",
-         "#a8ca4d", "#e881bb", "#4eb1e8", "#b7a45b",
-         "#d95f57", "#936ddb", "#43a98b", "#cf6daf"]
     property int currentTab: 1
     property string selectedLayerId: ""
-    property var collapsedGroups: ({})
-    property var rows: []
-    property var windowRows: []
-    property string cuboidRowSignature: ""
-    property string customRowSignature: ""
-    property string poseRowSignature: ""
-    readonly property var rowInputs: !viewer || !controller ? [] : [
-        viewer.runOptions, viewer.trajectoryPaths, viewer.selectedRunId,
-        controller.evaluationTargetId, controller.modifierPasses, controller.simulationHorizonMs,
-        controller.drawTargetsThroughBlocks
-    ]
-    readonly property var visibleRows: {
-        const result = []
-        let collapsed = false
-        for (const row of rows) {
-            if (row.group) {
-                collapsed = collapsedGroups[row.name] ?? false
-                result.push(row)
-            } else if (!collapsed) {
-                result.push(row)
-            }
-        }
-        return result
+    // The layers listed (VisualLayers, C++): rows of the tab shown, the
+    // Overlays tab's time windows (the race view draws them), the layer chosen.
+    VisualLayers {
+        id: layers
+        viewer: root.viewer
+        controller: root.controller
+        tab: root.currentTab
+        selectedLayerId: root.selectedLayerId
     }
-    readonly property var selectedLayer: {
-        const requested = rows.find(row => !row.group
-                                    && row.id === selectedLayerId)
-        return requested ?? rows.find(row => !row.group) ?? null
-    }
-    readonly property var selectedStyle: styleFor(selectedLayer)
+    readonly property var collapsedGroups: layers.collapsedGroups
+    readonly property var rows: layers.rows
+    readonly property var timeWindows: layers.timeWindows
+    readonly property var visibleRows: layers.visibleRows
+    readonly property var selectedLayer: layers.selectedLayer
+    readonly property var selectedStyle: layers.selectedStyle
+    readonly property bool anyThroughBlocks: layers.anyThroughBlocks
 
     signal renderModeRequested(string mode)
 
     objectName: "graphicsInspector"
     color: AppTheme.panel
-
-    // Rebuild once per event-loop turn, not for every intermediate target edit.
-    onRowInputsChanged: Qt.callLater(refreshRows)
-    onCurrentTabChanged: Qt.callLater(refreshRows)
-    Component.onCompleted: Qt.callLater(refreshRows)
-
-    function refreshTargetRows(kind) {
-        const targets = kind === "cuboid" ? controller.cuboidTargets.targets
-            : kind === "custom" ? controller.customVolumeTargets.targets
-            : controller.poseTargets.targets
-        const signature = targets.map(target => target.id + ":" + target.name)
-                                 .join("|")
-        const property = kind + "RowSignature"
-        if (root[property] !== signature) {
-            root[property] = signature
-            Qt.callLater(refreshRows)
-        }
-    }
-
-    Connections {
-        target: root.controller ? root.controller.cuboidTargets : null
-        function onTargetsChanged() { root.refreshTargetRows("cuboid") }
-    }
-    Connections {
-        target: root.controller ? root.controller.customVolumeTargets : null
-        function onTargetsChanged() { root.refreshTargetRows("custom") }
-    }
-    Connections {
-        target: root.controller ? root.controller.poseTargets : null
-        function onTargetsChanged() { root.refreshTargetRows("pose") }
-    }
-
-    function refreshRows() {
-        const nextWindows = buildRows(1)
-        if (!sameRowStructure(windowRows, nextWindows))
-            windowRows = nextWindows
-        const nextRows = currentTab === 1 ? windowRows : buildRows(currentTab)
-        if (!sameRowStructure(rows, nextRows))
-            rows = nextRows
-    }
-
-    function sameRowStructure(left, right) {
-        if (left.length !== right.length)
-            return false
-        for (let index = 0; index < left.length; ++index) {
-            const a = left[index]
-            const b = right[index]
-            if (a.group !== b.group || a.name !== b.name || a.id !== b.id
-                || a.kind !== b.kind || a.color !== b.color
-                || a.width !== b.width || a.opacity !== b.opacity
-                || a.through !== b.through || a.runId !== b.runId)
-                return false
-        }
-        return true
-    }
 
     function syncRenderMode() {
         renderPicker.currentIndex = Math.max(
@@ -125,149 +55,11 @@ Rectangle {
     onRenderModeChanged: syncRenderMode()
 
     function toggleGroup(name) {
-        const next = Object.assign({}, collapsedGroups)
-        next[name] = !(next[name] ?? false)
-        collapsedGroups = next
-    }
-
-    function makeLayer(id, name, kind, color, width, through,
-                       minimum, maximum, runId, defaultOpacity) {
-        return { id: id, name: name, kind: kind, color: color,
-                 width: width ?? 2,
-                 opacity: defaultOpacity
-                     ?? (id === "evaluation:window" ? 0.55 : 1),
-                 through: through ?? false,
-                 minimum: minimum ?? -1, maximum: maximum ?? -1,
-                 runId: runId ?? "" }
-    }
-
-    function makeGroup(name) { return { group: true, name: name } }
-
-    function buildRows(tab) {
-        if (!viewer || !controller)
-            return []
-        const result = []
-        const runOptions = viewer.runOptions
-        const selectedRun = viewer.selectedRunId
-        if (tab === 0) {
-            result.push(makeGroup(qsTr("Cars")))
-            for (let index = 0; index < runOptions.length; ++index) {
-                const run = runOptions[index]
-                result.push(makeLayer("car:" + run.id, run.name + qsTr(" car"),
-                                  "car", carPalette[index % carPalette.length],
-                                  2, false))
-            }
-            if (viewer.improvementCarCount > 0)
-                result.push(makeLayer("car:improvements", qsTr("Improvement cars"),
-                                      "car", "#ffffff", 2, false))
-            result.push(makeGroup(qsTr("Trajectories")))
-            const paths = viewer.trajectoryPaths
-            for (let index = 0; index < paths.length; ++index) {
-                const path = paths[index]
-                const id = path.visualId ?? ("trajectory:" +
-                    (path.runId ?? "improvement:" + index))
-                result.push(makeLayer(id, path.name, "trajectory",
-                                  path.color, 3, false,
-                                  -1, -1, "", path.opacity))
-            }
-        } else if (tab === 1) {
-            result.push(makeGroup(qsTr("Evaluation")))
-            const evaluation = controller.evaluationTargetSettings
-            result.push(makeLayer("evaluation:window", qsTr("Evaluation window"),
-                              "window", "#80e0b4", 4, true,
-                              Number(evaluation.minTimeMs),
-                              evaluation.maxTimeMode === "horizon"
-                                  ? Number(controller.simulationHorizonMs)
-                                  : Number(evaluation.maxTimeMs), selectedRun))
-            const targetId = controller.evaluationTargetId
-            const eventId = targetId === "precise-finish-time"
-                ? "target:finish"
-                : targetId === "stunt-points"
-                  ? "evaluation:stunt-deadline" : "evaluation:event"
-            const eventName = targetId === "precise-finish-time"
-                ? qsTr("Finish event")
-                : targetId === "stunt-points"
-                  ? qsTr("Stunt event") : qsTr("Evaluation event")
-            result.push(makeLayer(eventId, eventName,
-                                  "marker", "#fff276", 2, true))
-            result.push(makeGroup(qsTr("Modifiers")))
-            const passes = controller.modifierPasses
-            const colors = ["#b782df", "#f09d6c", "#69bde7", "#cf7db2",
-                            "#8bc46f", "#e4c15d", "#8e9fe5", "#da7b78",
-                            "#60c6b2", "#c793e6", "#d7ad70", "#9cc96a"]
-            for (let index = 0; index < passes.length; ++index) {
-                const pass = passes[index]
-                if (pass.enabled === false) continue
-                result.push(makeLayer("modifier:" + index,
-                                  qsTr("Pass %1").arg(index + 1), "window",
-                                  colors[index % colors.length], 2, true,
-                                  Number(pass.settings.minTimeMs),
-                                  pass.settings.maxTimeMode === "horizon"
-                                      ? Math.max(0, Number(controller.simulationHorizonMs) - viewer.tickDurationMs)
-                                      : Number(pass.settings.maxTimeMs), selectedRun))
-            }
-            result.push(makeGroup(qsTr("Simulation")))
-            result.push(makeLayer("simulation:horizon",
-                              qsTr("Simulation horizon"), "marker",
-                              "#e8b959", 2, true))
-            result.push(makeLayer("evaluation:stunt-deadline",
-                              qsTr("Stunt deadline"), "marker",
-                              "#fff276", 2, true))
-            result.push(makeGroup(qsTr("Conditions")))
-            result.push(makeLayer("condition:threshold",
-                              qsTr("Condition threshold"), "condition",
-                              "#e47a77", 1.5, true))
-        } else {
-            result.push(makeGroup(qsTr("Volumes")))
-            const cuboids = controller.cuboidTargets.targets
-            for (let index = 0; index < cuboids.length; ++index)
-                result.push(makeLayer("target:cuboid:" + cuboids[index].id,
-                                  cuboids[index].name,
-                                  "target", "#55a7d8", 2,
-                                  controller.drawTargetsThroughBlocks,
-                                  -1, -1, "", 0.13))
-            const customTargets = controller.customVolumeTargets.targets
-            for (let index = 0; index < customTargets.length; ++index)
-                result.push(makeLayer("target:custom:" + customTargets[index].id,
-                                  customTargets[index].name
-                                  ?? qsTr("Custom volume %1").arg(index + 1),
-                                  "target", "#ca7ccc", 2,
-                                  controller.drawTargetsThroughBlocks,
-                                  -1, -1, "", 0.14))
-            result.push(makeGroup(qsTr("Pose cars")))
-            const poses = controller.poseTargets.targets
-            for (let index = 0; index < poses.length; ++index)
-                result.push(makeLayer("target:pose:" + poses[index].id,
-                                  poses[index].name
-                                  ?? qsTr("Pose car %1").arg(index + 1),
-                                  "target", "#65a7d8", 2,
-                                  controller.drawTargetsThroughBlocks,
-                                  -1, -1, "", 0.36))
-            result.push(makeGroup(qsTr("Other targets")))
-            result.push(makeLayer("target:point", qsTr("Point target"),
-                              "target", "#f6a45a", 2, true))
-            result.push(makeLayer("target:velocity", qsTr("Velocity direction"),
-                              "target", "#65d0e2", 3, true))
-            result.push(makeLayer("target:finish", qsTr("Finish event"),
-                              "target", "#fff276", 2, true))
-        }
-        return result
+        layers.toggleGroup(name)
     }
 
     function styleFor(row) {
-        if (!row || row.group || !viewer)
-            return ({ visible: false, throughBlocks: false,
-                      color: "#ffffff", width: 2, opacity: 1,
-                      linePattern: "solid" })
-        const revision = viewer.visualStyleRevision
-        const override = viewer.visualStyle(row.id)
-        return { visible: override.visible ?? true,
-                 throughBlocks: override.throughBlocks ?? row.through,
-                 color: override.color ?? row.color,
-                 width: override.width ?? row.width,
-                 opacity: override.opacity ?? row.opacity,
-                 linePattern: override.linePattern
-                     ?? (row.kind === "condition" ? "dash" : "solid") }
+        return layers.styleFor(row, viewer ? viewer.visualStyleRevision : 0)
     }
 
     function change(id, property, value) {
@@ -284,7 +76,7 @@ Rectangle {
     ColorDialog {
         id: colorDialog
         property string layerId: ""
-        title: qsTr("Layer color")
+        title: qsTr("Layer colour")
         onAccepted: root.change(layerId, "color", selectedColor.toString())
     }
 
@@ -351,7 +143,34 @@ Rectangle {
             Layout.bottomMargin: 10
             visible: root.renderMode === "module"
                      && root.moduleRenderStatus.length > 0
-            text: root.moduleRenderStatus
+            text: root.moduleRenderLoading
+                  ? root.moduleRenderStatus + " "
+                    + Math.floor(root.moduleRenderLoadingSeconds / 60) + ":"
+                    + String(root.moduleRenderLoadingSeconds % 60).padStart(2, "0")
+                  : root.moduleRenderStatus
+            wrapMode: Text.WordWrap
+            color: AppTheme.textMuted
+            font.pixelSize: 11
+        }
+
+        ProgressBar {
+            objectName: "moduleRenderLoading"
+            Layout.fillWidth: true
+            Layout.leftMargin: 12
+            Layout.rightMargin: 12
+            Layout.topMargin: -6
+            Layout.bottomMargin: 4
+            visible: root.renderMode === "module" && root.moduleRenderLoading
+            indeterminate: true
+        }
+
+        Label {
+            Layout.fillWidth: true
+            Layout.leftMargin: 12
+            Layout.rightMargin: 12
+            Layout.bottomMargin: 10
+            visible: root.renderMode === "module" && root.moduleRenderLoading
+            text: qsTr("The first time a map is shown, its lighting is baked: this can take a few minutes.")
             wrapMode: Text.WordWrap
             color: AppTheme.textMuted
             font.pixelSize: 11
@@ -388,6 +207,42 @@ Rectangle {
         }
 
         ThemedCheckBox {
+            objectName: "tabGhostsCheckBox"
+            visible: root.currentTab === 0
+            Layout.fillWidth: true
+            Layout.leftMargin: 12
+            Layout.rightMargin: 12
+            Layout.bottomMargin: 4
+            text: qsTr("Show other tabs on this map as ghosts")
+            checked: Preferences.tabGhosts
+            onToggled: Preferences.tabGhosts = checked
+        }
+
+        ThemedCheckBox {
+            objectName: "togetherCarsCheckBox"
+            visible: root.currentTab === 0
+            Layout.fillWidth: true
+            Layout.leftMargin: 12
+            Layout.rightMargin: 12
+            Layout.bottomMargin: 4
+            text: qsTr("Show the others in TAS together as cars")
+            checked: Preferences.togetherCars
+            onToggled: Preferences.togetherCars = checked
+        }
+
+        ThemedCheckBox {
+            objectName: "checkpointNumbersCheckBox"
+            visible: root.currentTab === 1
+            Layout.fillWidth: true
+            Layout.leftMargin: 12
+            Layout.rightMargin: 12
+            Layout.bottomMargin: 4
+            text: qsTr("Checkpoint numbers over the race view")
+            checked: Preferences.checkpointNumbers
+            onToggled: Preferences.checkpointNumbers = checked
+        }
+
+        ThemedCheckBox {
             objectName: "targetMouseEditingLock"
             visible: root.currentTab === 2
             Layout.fillWidth: true
@@ -395,8 +250,8 @@ Rectangle {
             Layout.rightMargin: 12
             Layout.bottomMargin: 4
             text: qsTr("Lock target dragging")
-            checked: root.controller && root.controller.targetMouseEditingLocked
-            onToggled: root.controller.targetMouseEditingLocked = checked
+            checked: root.controller && Preferences.targetMouseEditingLocked
+            onToggled: Preferences.targetMouseEditingLocked = checked
         }
 
         RowLayout {
@@ -413,7 +268,7 @@ Rectangle {
             }
             Label { text: qsTr("Vis"); color: AppTheme.textMuted;
                     font.pixelSize: 10 }
-            Label { text: qsTr("Color"); color: AppTheme.textMuted;
+            Label { text: qsTr("Colour"); color: AppTheme.textMuted;
                     font.pixelSize: 10 }
             Label { text: qsTr("X-ray"); color: AppTheme.textMuted;
                     font.pixelSize: 10 }
@@ -545,7 +400,7 @@ Rectangle {
                                 height: 26
                                 padding: 5
                                 ToolTip.visible: hovered
-                                ToolTip.text: qsTr("Choose layer color")
+                                ToolTip.text: qsTr("Choose layer colour")
                                 Accessible.name: ToolTip.text
                                 onClicked: root.editColor(
                                     rowItem.modelData.id,
@@ -627,13 +482,13 @@ Rectangle {
             }
             RowLayout {
                 Layout.fillWidth: true
-                Label { text: qsTr("Color"); color: AppTheme.textMuted;
+                Label { text: qsTr("Colour"); color: AppTheme.textMuted;
                         Layout.fillWidth: true }
                 ThemedButton {
                     Layout.preferredWidth: 66
                     Layout.preferredHeight: 28
                     ToolTip.visible: hovered
-                    ToolTip.text: qsTr("Choose layer color")
+                    ToolTip.text: qsTr("Choose layer colour")
                     onClicked: root.editColor(root.selectedLayer.id,
                                               root.selectedStyle.color)
                     background: Rectangle {

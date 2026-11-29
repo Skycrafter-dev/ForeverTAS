@@ -1,10 +1,25 @@
 #include "viewer/race_timeline_item.h"
 
 #include "app/app_settings.h"
+#include "app/app_preferences.h"
+#include "app/dock_defaults.h"
 #include "app/dock_layout.h"
 #include "app/panel_wheel_redirector.h"
+#include "app/condition_browser.h"
+#include "app/edit_history.h"
+#include "app/help_catalog.h"
+#include "app/guided_run.h"
+#include "app/manual_catalog.h"
+#include "app/manual_diagram.h"
+#include "app/result_table.h"
+#include "app/script_editor.h"
+#include "app/unit_display.h"
 #include "viewer/gpu_ray_tracing_view.h"
+#include "viewer/module_run_preview.h"
 #include "viewer/render_module_view.h"
+#include "viewer/race_controls.h"
+#include "viewer/target_readout.h"
+#include "viewer/visual_layers.h"
 #include "viewer/video_export_controller.h"
 #include "viewer/whiteboard_canvas_item.h"
 
@@ -670,6 +685,43 @@ void RegisterRaceViewerQmlTypes() {
     static const int settingsTypeId = qmlRegisterSingletonInstance(
             "ForeverTAS.Viewer", 1, 0, "AppSettings",
             &forevertas::app::AppSettings::Instance());
+    // What holds for every tab (app/app_preferences.h).
+    static const int preferencesTypeId = qmlRegisterSingletonInstance(
+            "ForeverTAS.Viewer", 1, 0, "Preferences",
+            &forevertas::app::AppPreferences::Instance());
+    // How times and steering show (a setting each).
+    static const int durationTypeId = qmlRegisterSingletonInstance(
+            "ForeverTAS.Viewer", 1, 0, "DurationDisplay",
+            &forevertas::app::DurationDisplay::Instance());
+    static const int steeringTypeId = qmlRegisterSingletonInstance(
+            "ForeverTAS.Viewer", 1, 0, "SteeringDisplay",
+            &forevertas::app::SteeringDisplay::Instance());
+    // Search results as History and Current best show them.
+    static const int resultFormatTypeId = qmlRegisterSingletonInstance(
+            "ForeverTAS.Viewer", 1, 0, "ResultFormat",
+            &forevertas::app::ResultFormat::Instance());
+    static const int historyFormatTypeId = qmlRegisterSingletonInstance(
+            "ForeverTAS.Viewer", 1, 0, "HistoryFormat",
+            &forevertas::app::HistoryFormat::Instance());
+    static const int resultTableTypeId =
+            qmlRegisterType<forevertas::app::ResultTableModel>("ForeverTAS.Viewer", 1, 0, "ResultTableData");
+    static const int conditionBrowserTypeId =
+            qmlRegisterType<forevertas::app::ConditionBrowser>("ForeverTAS.Viewer", 1, 0, "ConditionBrowser");
+    static const int editHistoryTypeId =
+            qmlRegisterType<forevertas::app::EditHistory>("ForeverTAS.Viewer", 1, 0, "EditHistory");
+    static const int dockDefaultsTypeId = qmlRegisterSingletonInstance(
+            "ForeverTAS.Viewer", 1, 0, "DockDefaults", &forevertas::app::DockDefaults::Instance());
+    // What each control does (the Help panel).
+    static const int helpTypeId = qmlRegisterSingletonInstance(
+            "ForeverTAS.Viewer", 1, 0, "Help", &forevertas::app::HelpCatalog::Instance());
+    // The manual: its chapters, and its diagrams (drawn in C++).
+    static const int manualTypeId = qmlRegisterSingletonInstance(
+            "ForeverTAS.Viewer", 1, 0, "Manual", &forevertas::app::ManualCatalog::Instance());
+    // The guided first run.
+    static const int guideTypeId = qmlRegisterSingletonInstance(
+            "ForeverTAS.Viewer", 1, 0, "Guide", &forevertas::app::GuidedRun::Instance());
+    static const int manualDiagramTypeId =
+            qmlRegisterType<forevertas::app::ManualDiagram>("ForeverTAS.Viewer", 1, 0, "ManualDiagram");
     static const int timelineTypeId = qmlRegisterType<RaceTimelineItem>(
             "ForeverTAS.Viewer", 1, 0, "RaceTimeline");
     static const int wheelTypeId =
@@ -684,6 +736,16 @@ void RegisterRaceViewerQmlTypes() {
     static const int renderModuleTypeId =
             qmlRegisterType<RenderModuleView>(
                     "ForeverTAS.Viewer", 1, 0, "RenderModuleView");
+    static const int moduleRunPreviewTypeId =
+            qmlRegisterType<ModuleRunPreview>("ForeverTAS.Viewer", 1, 0, "ModuleRunPreview");
+    static const int scriptEditorTypeId =
+            qmlRegisterType<forevertas::app::ScriptEditor>("ForeverTAS.Viewer", 1, 0, "ScriptEditor");
+    static const int targetReadoutTypeId =
+            qmlRegisterType<TargetReadout>("ForeverTAS.Viewer", 1, 0, "TargetReadout");
+    static const int visualLayersTypeId =
+            qmlRegisterType<VisualLayers>("ForeverTAS.Viewer", 1, 0, "VisualLayers");
+    static const int raceControlsTypeId =
+            qmlRegisterType<RaceControls>("ForeverTAS.Viewer", 1, 0, "RaceControls");
     static const int videoExportTypeId =
             qmlRegisterType<VideoExportController>(
                     "ForeverTAS.Viewer", 1, 0, "VideoExport");
@@ -691,11 +753,29 @@ void RegisterRaceViewerQmlTypes() {
             qmlRegisterType<WhiteboardCanvasItem>(
                     "ForeverTAS.Viewer", 1, 0, "WhiteboardCanvasItem");
     Q_UNUSED(settingsTypeId);
+    Q_UNUSED(preferencesTypeId);
+    Q_UNUSED(durationTypeId);
+    Q_UNUSED(steeringTypeId);
+    Q_UNUSED(resultFormatTypeId);
+    Q_UNUSED(resultTableTypeId);
+    Q_UNUSED(historyFormatTypeId);
+    Q_UNUSED(conditionBrowserTypeId);
+    Q_UNUSED(editHistoryTypeId);
+    Q_UNUSED(dockDefaultsTypeId);
+    Q_UNUSED(helpTypeId);
+    Q_UNUSED(manualTypeId);
+    Q_UNUSED(guideTypeId);
+    Q_UNUSED(manualDiagramTypeId);
     Q_UNUSED(timelineTypeId);
     Q_UNUSED(wheelTypeId);
     Q_UNUSED(dockLayoutTypeId);
     Q_UNUSED(rayTracingTypeId);
     Q_UNUSED(renderModuleTypeId);
+    Q_UNUSED(moduleRunPreviewTypeId);
+    Q_UNUSED(scriptEditorTypeId);
+    Q_UNUSED(targetReadoutTypeId);
+    Q_UNUSED(visualLayersTypeId);
+    Q_UNUSED(raceControlsTypeId);
     Q_UNUSED(videoExportTypeId);
     Q_UNUSED(whiteboardCanvasTypeId);
 }

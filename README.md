@@ -94,22 +94,35 @@ Start is pressed. Duration (`HH:MM:SS`) and Attempts modes instead save each
 completed cycle and begin a fresh search from the original input script. An
 attempt is one mutation, including an individual member of a GPU batch; the
 duration threshold is checked after a completed attempt or batch. Seeds change
-between cycles only when seed randomization is enabled. Each search creates a
-session under `Documents/ForeverTAS/Scripts/Autorestarts/<map>/<session>/` with
-atomic input-script and metadata files for every saved cycle. Stop saves the
-current cycle, and save failures stop the search with an error. The session
-selector reloads runs for the selected map; its sortable table shows attempts,
-elapsed time, and the target's numeric metrics. Selecting a row previews its
-inputs, and its Copy control copies that script.
+between cycles only when seed randomization is enabled. **Start the timer at
+the first valid run** makes a Duration count from each cycle's first run that
+meets the target and the conditions (a cycle with none goes on until one is
+found). **Also restart when the best reaches** ends a cycle as soon as a run
+found in it reaches a value of the target's result (as the Results table shows
+it: km/h, seconds or m:ss.cc, metres); the cycle is saved and the next one
+starts. Each search creates a session under
+`Documents/ForeverTAS/Scripts/Autorestarts/<map>/<session>/` (or the folder
+chosen under **Save results to**; **Open** opens the session of the row
+chosen in History) with atomic input-script and metadata files for every saved cycle.
+**File name** names each cycle's input script: `{map}`, `{restart}`, `{date}`,
+`{time}` and `{result}` (the result the target ranks by) are filled in, and an
+empty name gives `restart-000001.txt`. Stop saves the
+current cycle, and save failures stop the search with an error. **Sound on
+improvement** plays a short chime on each search's (and each cycle's) first
+improvement, or on every one; it uses SDL's audio. The History
+panel lists every restart of every TAS on the map, with its result, its gain
+on the base it searched from, its TAS, tab, search and restart (sortable,
+filtered on this TAS first); selecting a row previews its inputs, and Copy
+copies that script (docs/TABS.md, "The History and TASes panels").
 
 Each iteration applies the configured modifier passes in order, preserves the
 script-derived input prefix before the mutation branch exactly, normalizes only
 the mutable suffix, and evaluates it with the selected target. Whenever a new
 global best is found, its copy-ready input script is shown immediately.
-The optional **Promote each best result to baseline** mode turns the search
+The optional **Build on each new best** mode turns the search
 into iterative refinement: after an improvement, later mutations start from
 that best input sequence instead of the original script-derived baseline.
-Iteration count, iterations per second, elapsed time, and time since the last
+Attempts, attempts per second, elapsed time, and time since the last
 improvement continue refreshing while the search runs. Pressing Stop
 finishes the current
 iteration, restores the global best, then performs one fresh canonical
@@ -132,8 +145,8 @@ structural events in that event limit; GPU pipelines also account for events
 added by every modifier. Exceeding a limit reports an error rather than truncating
 controls. Reduce input density or insertion/deformation settings to continue.
 
-Time windows offer an explicit Until horizon
-end mode that follows the configured search end. At time preserves literal
+Time windows offer an explicit Until search end
+mode that follows the configured search end. At time preserves literal
 zero and retains the last fixed end when switching modes. Modifier windows use
 the last input tick that can affect that horizon.
 Time-window editors accept integer milliseconds, explicit `ms`, decimal seconds
@@ -193,11 +206,13 @@ positions and orientations. The selected pose is the weighted pose-error goal
 for every brute-force backend. Users can add a pose from the viewer car,
 duplicate, remove, rename, and edit it in the evaluation panel, or translate
 and rotate it with color-coded handles on its visible car model in either
-viewer renderer. Camera and car placement copy both position and orientation;
-the Focus action frames the selected pose in the camera.
+viewer renderer. **Position from** and **Rotation from** take each from the
+camera or the car on their own; with **Car also sets the time window**, the
+Car buttons also set the time window's start and end to the car's time. The
+Focus action frames the selected pose in the camera.
 Precise finish search ranks the inclusive upper bound of ForeverValidator's
 one-nanosecond transition bracket and displays all nine fractional digits.
-Built-in modifiers cover existing-event perturbation, smooth steering
+Built-in modifiers cover input changes, smooth steering
 deformation, input insertion, input deletion, and random steering.
 
 The multi-threaded CPU backend assigns a disjoint mutation sequence to each
@@ -219,9 +234,21 @@ The Race Viewer stores named search-result runs. A header selector switches the
 active timeline and camera focus between `Best` and future run types, while
 every run remains visible as a separate car in the 3D preview. Car colors are
 baked into separate flat-shaded vertex-color meshes. Its telemetry overlay is
-an editable persisted template. The field picker inserts camera, car position,
-velocity, speed, input, race progress, timeline, tick, and run-name fields;
-numeric fields accept an optional zero-to-six digit precision suffix.
+an editable persisted template: text with values in braces, each an expression
+of the conditions' language ([docs/CONDITIONS.md](docs/CONDITIONS.md),
+"Telemetry") on the shown run at the shown time, with an optional `:N` for N
+decimals, such as `{kmh(car.speed):1}`. The editor shows the same Properties
+and functions browser as the conditions, with the telemetry's own names too
+(the camera, the run's name, the target's readout).
+
+**File > Compare with a replay** plays another replay of the loaded map (a
+world record, say) and shows its run as the comparison car: a car of its own
+(pink) with its trajectory, in time with the other runs. It can be selected and
+watched like a run, but not driven; it stays while its map is reloaded and
+goes with another map. **File > Remove the comparison car** takes it away.
+
+**View > Glass look > Solid panels** fills panels, menus and popups, so the
+race view no longer shows through them.
 
 The race view is one live race, as in the game with TMInterface. **Space**
 plays the selected run (the base inputs by default); pressing a driving key
@@ -281,6 +308,98 @@ that plane for the current map without deleting it, and keeps multiple
 map-specific drawings across application sessions. Complete drawing sets can
 also be exported to, or imported from, a location selected with the native
 file picker.
+
+## Run codes and settings codes
+
+A **run code** is a map and a run as one line of text: about 1,100
+characters for a typical run, so seven in ten fit a 2,000-character chat
+message; longer ones are shared as an attached text file. It holds everything the
+physics reads: every block in map order with its direction, position and
+placement, the map's identifier, name, author, environment, vehicle,
+decoration, size, play mode, laps and stunts time limit, the block stock of a
+puzzle map, the validation seed the race starts from, the input commands, and
+the result the run reaches (its finish time, or its state at the end of the
+search). It leaves out everything the physics does not read: the thumbnail,
+ghosts and other recorded cars, skins, mods, custom music, the map's
+medal times and comments, and the parts of the file only the game's editor
+uses. A rebuilt map is therefore not a file the game opens; ForeverTAS keeps
+it in its data folder as `maps/<map UID>.Challenge.Gbx`, and pasting a code
+of the same map again reuses it.
+
+A **settings code** is a search setup on its own: the search and its
+settings, the passes (with their windows' chains and whether each is on), the
+target with its settings (a volume, gate or pose included) and the name of
+its shape, the condition script and the simulation horizon. It leaves out
+what belongs to the computer: the physics backend, CPU threads, GPU batches
+and cards, approximate physics, and autorestart.
+
+Both start with `FT` and end with a check value. Pasting one, or dropping the
+text file that holds it, only reads it and shows what it holds; nothing
+changes until you confirm. A run code is checked first: the map is rebuilt,
+the inputs are replayed on it, and the code is refused if the run does not
+reach the result it was shared with. Spaces, line breaks, zero-width
+characters and direction marks that chat programs add are ignored; a code
+with a character missing, changed or added is refused with what went wrong.
+A code is held to hard limits: at most 65,536 blocks, 4,096 block stock
+entries and 1,048,576 inputs, names of 4 KiB, condition scripts and setting
+values of 256 KiB, a megabyte of text in all, 4 MiB of characters. A code
+over one is refused, and so is a settings code with a search, pass or
+target this version doesn't have.
+
+**Copying.** Edit > Copy run code (the shown TAS's run) and Copy settings code
+(the shown tab's setup); a tab's right-click menu has both for that tab;
+Results > Run code copies the current best with its map, History > Run code
+(or a row's right-click menu) a History row's inputs, and a TAS's
+right-click menu in the TASes panel its base; the Search panel has Copy
+settings code.
+A run code takes a moment: its run is replayed to its finish. A notice says
+what was copied and how long it is; a code over 2,000 characters does not
+fit a Discord message, so Discord sends it as a file, message.txt, which
+ForeverTAS reads too. A settings code also names the map it was made on.
+
+**Pasting.** Ctrl+V anywhere but in a text field, or Edit > Paste code, reads
+the clipboard; dropping a text file (Discord's message.txt, any .txt) or
+text on the window does the same, and dropping a replay or a map opens it
+like File > Open. Anything that is not a code is refused with the reason. A
+dialog shows what the code holds:
+
+- a run code: its map, its inputs and where the run gets to, then the check
+  (the map built in memory and the run replayed on it, with a progress bar;
+  Cancel stops it; a map of over 16,384 blocks is checked only when you
+  click Check, as building it takes up to a minute and gigabytes of memory). Once the run reaches the result it was shared with, it
+  opens as a new TAS or as the base of one of the map's TASes that starts
+  from the same validation seed (a TAS that starts from another seed would
+  not run it the same), in a new tab or this one. A map is everything the
+  race reads from it: its blocks and surfaces, its checkpoints, its car and
+  its rules (play mode, laps, stunts time limit). The same track as a lap
+  race, or with another car, is another map, with TASes and History of its
+  own. The map is written to
+  ForeverTAS's maps folder only then;
+- a settings code: what it sets and what changes in the shown tab (and a
+  warning when it was made on another map: a target's place and the windows'
+  times are that map's). Apply to this tab changes it; tick Save to TAS too
+  to make it the TAS's default setup as well.
+
+**Built-in setups** (the Search panel, or Edit > Built-in setups) are settings
+codes that come with ForeverTAS, applied the same way. Each one holds only
+what fits any map; set the rest (a point, a box, a window) before starting:
+
+- Start trick: the most speed at 2.1 s from steering inserted, changed and
+  deleted in the first 2 seconds (input insertion, existing-event
+  perturbation, input deletion). Any map.
+- Finish time: the earliest finish, each better run becoming the base. Keeps
+  your passes.
+- Speed into a box: the fastest entry into your box (the trigger).
+- Closer to a checkpoint: the car closest to your checkpoint, measured around
+  walls.
+- Uberbug: aims the car at your point with base improvement off, so the
+  search keeps your setup.
+- Nose down (nosebug): the car's nose pointing down (pitch 85°), wherever it
+  is and whichever way it faces.
+
+A TAS opened from a run code keeps the validation seed its race starts from
+(the map file has none): its searches, on this computer or on room and group
+machines, its race view, the simulation debugger and MCP all start from it.
 
 ## Install and updates
 

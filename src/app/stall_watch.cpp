@@ -431,10 +431,19 @@ void Report(std::int64_t milliseconds, const std::vector<Sample> &gui,
                      Summary(render).c_str());
 }
 
+// Every other sample dropped: a long freeze keeps samples spread over all of
+// it, not only its beginning.
+void Thin(std::vector<Sample> &samples) {
+    std::size_t kept = 0;
+    for (std::size_t index = 0; index < samples.size(); index += 2) samples[kept++] = std::move(samples[index]);
+    samples.resize(kept);
+}
+
 void Watch() {
     std::vector<Sample> samples;
     std::vector<Sample> renderSamples;
     Clock::time_point lastSample;
+    Clock::duration sampleEvery = kSample;
     while (running.load(std::memory_order_relaxed)) {
         const std::int64_t now = Now();
         if (!pending.load(std::memory_order_acquire)) {
@@ -449,6 +458,7 @@ void Watch() {
                     }
                     samples.clear();
                     renderSamples.clear();
+                    sampleEvery = kSample;
                 }
                 pingSent.store(now, std::memory_order_relaxed);
                 pending.store(true, std::memory_order_release);
@@ -458,7 +468,12 @@ void Watch() {
             }
         } else if (now - pingSent.load(std::memory_order_relaxed) >
                            std::chrono::nanoseconds(kStalled).count() &&
-                   Clock::now() - lastSample >= kSample && samples.size() < kMaximumSamples) {
+                   Clock::now() - lastSample >= sampleEvery) {
+            if (samples.size() >= kMaximumSamples) {
+                Thin(samples);
+                Thin(renderSamples);
+                sampleEvery *= 2;
+            }
             lastSample = Clock::now();
             Sample sample = SampleGui();
             if (!sample.empty()) samples.push_back(std::move(sample));

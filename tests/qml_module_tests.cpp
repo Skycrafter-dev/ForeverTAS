@@ -16,12 +16,15 @@
 #include "app/mcp_bridge.h"
 #include "app/remote/remote_search.h"
 #include "app/remote/remote_worker.h"
+#include "app/app_preferences.h"
 #include "app/search_controller.h"
+#include "test_tabs.h"
 #include "viewer/race_timeline_item.h"
 #include "viewer/race_viewer_controller.h"
 #include "viewer/render_module_library.h"
 
 #include <QApplication>
+#include <QClipboard>
 #include <QElapsedTimer>
 #include <QJSValue>
 #include <QUrl>
@@ -233,6 +236,32 @@ std::string PoseCopyProblem(QQuickWindow *window, forevertas::app::SearchControl
     Settle(20);
     if (position() != viewer.carPosition() || !same(rotation(), viewer.carRotation()))
         return "Rotation from Car did not take the car's rotation alone";
+    // "Car also sets the time window": a Car button then sets the window's
+    // start and end to the car's time; off, the window stays.
+    const auto window_ = [&]() {
+        const QVariantMap settings = controller.evaluationTargetSettings();
+        return std::to_string(settings.value(QStringLiteral("minTimeMs")).toLongLong()) + ".." +
+               std::to_string(settings.value(QStringLiteral("maxTimeMs")).toLongLong());
+    };
+    QQuickItem *carTime = nullptr;
+    for (QQuickItem *item : window->findChildren<QQuickItem *>(QStringLiteral("poseTargetCarSetsTimeCheckBox")))
+        if (carTime == nullptr || item->isVisible()) carTime = item;
+    if (carTime == nullptr)
+        return "no \"Car also sets the time window\" box";
+    const std::string windowBefore = window_();
+    if (!button("poseTargetPositionFromCarButton") || window_() != windowBefore)
+        return "a Car button changed the time window with the box off";
+    carTime->setProperty("checked", true);
+    QMetaObject::invokeMethod(carTime, "toggled");
+    viewer.setProperty("timeMs", 2340);
+    Settle(50);
+    const std::string now = std::to_string(viewer.currentTick() * viewer.tickDurationMs());
+    if (!button("poseTargetRotationFromCarButton") || window_() != now + ".." + now)
+        return "Rotation from Car with the box on set the window to " + window_() + ", not the car's time " + now;
+    if (forevertas::app::AppPreferences::Instance().uiSetting(QStringLiteral("poseCarSetsTime"), false).toString() != QStringLiteral("true"))
+        return "the \"Car also sets the time window\" box was not saved";
+    carTime->setProperty("checked", false);
+    QMetaObject::invokeMethod(carTime, "toggled");
     return {};
 }
 
@@ -252,9 +281,10 @@ int main(int argc, char **argv) {
     QCoreApplication::setApplicationName(QStringLiteral("QmlModuleTests"));
     QStandardPaths::setTestModeEnabled(true);
 
-    forevertas::app::SearchController controller;
-    forevertas::viewer::RaceViewerController viewer;
-    forevertas::app::BindInputPreview(controller, viewer);
+    // the window's tabs: one, whose search and viewer the test drives
+    forevertas::tests::TestTabs testTabs;
+    forevertas::app::SearchController &controller = testTabs.controller();
+    forevertas::viewer::RaceViewerController &viewer = testTabs.viewer();
     forevertas::viewer::RegisterRaceViewerQmlTypes();
     // FOREVERTAS_RENDER_MODULE set: the In-game render module, drawing as the app has it
     const bool inGame = qEnvironmentVariableIsSet("FOREVERTAS_RENDER_MODULE");
@@ -271,14 +301,13 @@ int main(int argc, char **argv) {
             std::cerr << warning.toString().toStdString() << '\n';
     });
     engine.addImportPath(QStringLiteral(FOREVERTAS_QML_IMPORT_DIR));
-    forevertas::app::McpBridge mcp(controller, &engine, false);
+    forevertas::app::McpBridge mcp(testTabs.tabs(), &engine, false);
     forevertas::app::remote::RemoteSearch remote;
     controller.setRemoteSearch(&remote);
     engine.setInitialProperties({
             {QStringLiteral("mcp"), QVariant::fromValue(static_cast<QObject *>(&mcp))},
             {QStringLiteral("remote"), QVariant::fromValue(static_cast<QObject *>(&remote))},
-            {QStringLiteral("controller"), QVariant::fromValue(static_cast<QObject *>(&controller))},
-            {QStringLiteral("viewer"), QVariant::fromValue(static_cast<QObject *>(&viewer))}});
+            {QStringLiteral("tabs"), QVariant::fromValue(testTabs.object())}});
     engine.loadFromModule(QStringLiteral("ForeverTAS"), QStringLiteral("Main"));
     auto *const window = qobject_cast<QQuickWindow *>(
             engine.rootObjects().isEmpty() ? nullptr : engine.rootObjects().front());
@@ -288,10 +317,93 @@ int main(int argc, char **argv) {
     }
     window->show();
     Settle(500);
+    // A long run's base script (users froze for seconds at the start and at
+    // every resize: a TextArea lays out every line) shows at once, and edits
+    // as in a TextArea: a selection over lines, the clipboard, typing over
+    // it, undo, select all, Enter; edits come back on commit.
+    {
+        QStringList lines;
+        for (int tick = 0; tick < 300000; ++tick)
+            lines.push_back(QStringLiteral("%1.%2 steer %3").arg(tick / 100).arg(tick % 100, 2, 10, QLatin1Char('0'))
+                                    .arg(tick % 65536));
+        const QString script = lines.join(QLatin1Char('\n')) + QLatin1Char('\n');
+        QElapsedTimer shown;
+        shown.start();
+        controller.setProperty("baseInputScript", script);
+        Settle(50);
+        const qint64 showMs = shown.elapsed();
+        QQuickItem *const editor = window->findChild<QQuickItem *>(QStringLiteral("baseInputScriptTextArea"));
+        if (editor == nullptr) return std::cerr << "no base script editor\n", 1;
+        if (editor->property("text").toString() != script || editor->property("lineCount").toInt() != 300001)
+            return std::cerr << "the base script editor does not hold the 300000-line script\n", 1;
+        QElapsedTimer resized;
+        resized.start();
+        window->resize(window->width() - 60, window->height());
+        Settle(30);
+        const qint64 resizeMs = resized.elapsed();
+        if (showMs > 1500 || resizeMs > 300) {
+            std::cerr << "a base script of 300000 lines took " << showMs << " ms to show, " << resizeMs
+                      << " ms to resize\n";
+            return 1;
+        }
+        const auto key = [editor](int code, Qt::KeyboardModifiers modifiers = Qt::NoModifier,
+                                  const QString &text = {}) {
+            QKeyEvent press(QEvent::KeyPress, code, modifiers, text);
+            QCoreApplication::sendEvent(editor, &press);
+        };
+        const auto selected = [editor] { return editor->property("selectedText").toString(); };
+        window->requestActivate();
+        QMetaObject::invokeMethod(editor, "forceActiveFocus");
+        Settle(30);
+        if (!editor->hasActiveFocus()) return std::cerr << "the base script editor took no focus\n", 1;
+        key(Qt::Key_Home, Qt::ControlModifier);
+        key(Qt::Key_Down);
+        key(Qt::Key_Down);
+        for (int down = 0; down < 3; ++down) key(Qt::Key_Down, Qt::ShiftModifier);
+        const QString threeLines = lines.mid(2, 3).join(QLatin1Char('\n')) + QLatin1Char('\n');
+        if (selected() != threeLines) return std::cerr << "Shift+Down did not select over lines\n", 1;
+        key(Qt::Key_C, Qt::ControlModifier);
+        if (QGuiApplication::clipboard()->text() != threeLines)
+            return std::cerr << "Ctrl+C did not copy the lines selected\n", 1;
+        key(Qt::Key_X, Qt::NoModifier, QStringLiteral("x"));
+        const QStringList typed = editor->property("text").toString().split(QLatin1Char('\n'));
+        if (typed.size() != 300001 - 3 || typed.at(2) != QStringLiteral("x") + lines.at(5))
+            return std::cerr << "typing did not replace the lines selected\n", 1;
+        key(Qt::Key_Z, Qt::ControlModifier);
+        if (editor->property("text").toString() != script) return std::cerr << "Ctrl+Z did not undo the typing\n", 1;
+        key(Qt::Key_A, Qt::ControlModifier);
+        if (selected() != script) return std::cerr << "Ctrl+A did not select all of it\n", 1;
+        key(Qt::Key_Home, Qt::ControlModifier);
+        key(Qt::Key_End);
+        key(Qt::Key_9, Qt::NoModifier, QStringLiteral("9"));
+        key(Qt::Key_Return, Qt::NoModifier, QStringLiteral("\r"));
+        for (const QChar character : QStringLiteral("0.005 press up"))
+            key(0, Qt::NoModifier, QString(character));
+        key(Qt::Key_Down);
+        key(Qt::Key_Home);
+        key(Qt::Key_Backspace, Qt::NoModifier, QStringLiteral("\b"));
+        // the focus elsewhere commits the edits
+        editor->setFocus(false);
+        Settle(30);
+        const QStringList saved = controller.property("baseInputScript").toString().split(QLatin1Char('\n'));
+        if (saved.size() != 300001 || saved.at(0) != lines.at(0) + QStringLiteral("9") ||
+            saved.at(1) != QStringLiteral("0.005 press up") + lines.at(1) || saved.at(2) != lines.at(2)) {
+            std::cerr << "the edits did not come back: " << saved.mid(0, 3).join(QStringLiteral(" | ")).toStdString()
+                      << '\n';
+            return 1;
+        }
+        controller.setProperty("baseInputScript", QStringLiteral("0.00 press up\n"));
+        Settle(30);
+        if (editor->property("text").toString() != QStringLiteral("0.00 press up\n"))
+            return std::cerr << "a short base script is not in the editor\n", 1;
+        window->resize(window->width() + 60, window->height());
+        std::cout << "a base script of 300000 lines shows in " << showMs << " ms, resizes in " << resizeMs
+                  << " ms, and edits as a TextArea does\n";
+    }
     // With PACKS REPLAY: the replay loaded, as a user has it (the target
     // overlays then judge its run on every change).
     if (argc == 3) {
-        controller.setPacksDirectory(QString::fromLocal8Bit(argv[1]));
+        forevertas::app::AppPreferences::Instance().setPacksDirectory(QString::fromLocal8Bit(argv[1]));
         controller.setReplayPath(QString::fromLocal8Bit(argv[2]));
         viewer.loadMap(QString::fromLocal8Bit(argv[1]), QString::fromLocal8Bit(argv[2]));
         QElapsedTimer loading;
@@ -320,8 +432,61 @@ int main(int argc, char **argv) {
         for (std::uint64_t number = 1; number <= 40; ++number)
             viewer.addSearchImprovement(packs, replay, frames(0.05f * static_cast<float>(number)),
                                         QStringLiteral("optimized-cpu"), 7u, number, number / 6u);
-        viewer.addSearchRun(packs, replay, frames(3.0f));
+        // the best run turned: yaw 30, pitch 10, roll -20 degrees (the
+        // conditions' convention, Qt's Euler angles)
+        std::vector<forevertas::SearchTimelineFrame> best = frames(3.0f);
+        const QQuaternion turned = QQuaternion::fromEulerAngles(10.0f, 30.0f, -20.0f);
+        for (forevertas::SearchTimelineFrame &frame : best) {
+            frame.rotationX = turned.x();
+            frame.rotationY = turned.y();
+            frame.rotationZ = turned.z();
+            frame.rotationW = turned.scalar();
+        }
+        viewer.addSearchRun(packs, replay, best);
         Settle(500);
+        // the car's rotation in scripted telemetry, in degrees
+        viewer.setSelectedRunId(QStringLiteral("best"));
+        viewer.setTimeMs(1000);
+        const QString angles = viewer.renderTelemetry(
+                QStringLiteral("{deg(car.yaw):1} {deg(car.pitch):1} {deg(car.roll):1}"), QVector3D());
+        if (angles != QStringLiteral("30.0 10.0 -20.0")) {
+            std::cerr << "telemetry car.yaw/pitch/roll read " << angles.toStdString()
+                      << ", not 30.0 10.0 -20.0\n";
+            return 1;
+        }
+        std::cout << "telemetry reads the car's yaw, pitch and roll\n";
+        // A run of 300000 frames selected (users froze for minutes: the
+        // target overlay looked along every frame in JavaScript at each mouse
+        // move): switching to it and hovering stay quick.
+        std::vector<forevertas::SearchTimelineFrame> longRun(300000);
+        for (std::size_t index = 0; index < longRun.size(); ++index) {
+            longRun[index].timeMs = static_cast<std::int64_t>(index) * 10;
+            longRun[index].positionX = 500.0f + 0.001f * static_cast<float>(index);
+            longRun[index].positionY = 10.0f;
+            longRun[index].positionZ = 500.0f + 0.0005f * static_cast<float>(index);
+            longRun[index].linearSpeedX = 30.0f;
+            longRun[index].checkpointsTotal = 1u;
+        }
+        viewer.addSearchRun(packs, replay, longRun);
+        QElapsedTimer switched;
+        switched.start();
+        viewer.setSelectedRunId(QStringLiteral("best"));
+        for (int pass = 0; pass < 5; ++pass) QCoreApplication::processEvents();
+        const qint64 switchMs = switched.elapsed();
+        QObject *const overlay = window->findChild<QObject *>(QStringLiteral("evaluationRaceOverlay"));
+        if (overlay == nullptr) return std::cerr << "no evaluation overlay\n", 1;
+        Settle(300);
+        QQmlExpression hover(qmlContext(overlay), overlay, QStringLiteral(
+                "(function() { const started = Date.now();"
+                " for (let i = 0; i < 20; ++i) dragHit(Qt.point(100 + 10 * i, 120));"
+                " return Date.now() - started })()"));
+        const int hoverMs = hover.evaluate().toInt();
+        if (hover.hasError() || switchMs > 1500 || hoverMs > 400) {
+            std::cerr << "a run of 300000 frames: selected in " << switchMs << " ms, 20 hovers in " << hoverMs
+                      << " ms " << hover.error().toString().toStdString() << '\n';
+            return 1;
+        }
+        std::cout << "a run of 300000 frames: selected in " << switchMs << " ms, 20 hovers in " << hoverMs << " ms\n";
     }
 
     if (inGame) {
@@ -458,7 +623,8 @@ int main(int argc, char **argv) {
             std::cerr << problem << '\n';
             return 1;
         }
-        std::cout << "pose position and rotation copy on their own; from the camera it faces its way\n";
+        std::cout << "pose position and rotation copy on their own; from the camera it faces its way;"
+                     " the Car buttons set the time when asked\n";
     }
     // the settings live in these panels, a tab each: one shown at a time
     QQuickItem *const space = window->findChild<QQuickItem *>(QStringLiteral("dockSpace"));
@@ -565,21 +731,21 @@ int main(int argc, char **argv) {
     // box opens over the race view (needs the replay loaded).
     if (argc == 3 && !drawn) {
         QObject *const controls = window->findChild<QObject *>(QStringLiteral("raceControls"));
-        QVariant error;
-        QMetaObject::invokeMethod(controls, "goTo", Q_RETURN_ARG(QVariant, error),
-                                  Q_ARG(QVariant, QStringLiteral("0:01.5")));
+        QString error;
+        QMetaObject::invokeMethod(controls, "goTo", Q_RETURN_ARG(QString, error),
+                                  Q_ARG(QString, QStringLiteral("0:01.5")));
         Settle(50);
-        if (!error.toString().isEmpty() || viewer.timeMs() != 1500) {
-            std::cerr << "go to 0:01.5 landed at " << viewer.timeMs() << " ms: " << error.toString().toStdString()
+        if (!error.isEmpty() || viewer.timeMs() != 1500) {
+            std::cerr << "go to 0:01.5 landed at " << viewer.timeMs() << " ms: " << error.toStdString()
                       << '\n';
             return 1;
         }
-        QMetaObject::invokeMethod(controls, "goTo", Q_RETURN_ARG(QVariant, error),
-                                  Q_ARG(QVariant, QStringLiteral("+0.5")));
-        QVariant wrong;
-        QMetaObject::invokeMethod(controls, "goTo", Q_RETURN_ARG(QVariant, wrong),
-                                  Q_ARG(QVariant, QStringLiteral("banana")));
-        if (viewer.timeMs() != 2000 || wrong.toString().isEmpty()) {
+        QMetaObject::invokeMethod(controls, "goTo", Q_RETURN_ARG(QString, error),
+                                  Q_ARG(QString, QStringLiteral("+0.5")));
+        QString wrong;
+        QMetaObject::invokeMethod(controls, "goTo", Q_RETURN_ARG(QString, wrong),
+                                  Q_ARG(QString, QStringLiteral("banana")));
+        if (viewer.timeMs() != 2000 || wrong.isEmpty()) {
             std::cerr << "go to +0.5 or a wrong place failed\n";
             return 1;
         }
@@ -633,6 +799,60 @@ int main(int argc, char **argv) {
             }
         }
         std::cout << "typed numbers are stored as the field shows them\n";
+    }
+
+    // Current best: a live update changes the line's values in place (the
+    // line and its copy button are the same objects), a new row adds a line.
+    if (!drawn) {
+        QQmlComponent component(&engine);
+        component.setData("import QtQuick\nimport \"" +
+                                  QUrl::fromLocalFile(QStringLiteral(FOREVERTAS_QML_IMPORT_DIR) +
+                                                      QStringLiteral("/ForeverTAS/qml")).toString().toUtf8() +
+                                  "\"\nResultTable { sortable: false }",
+                          QUrl());
+        auto *const table = qobject_cast<QQuickItem *>(component.create());
+        if (table == nullptr) {
+            std::cerr << "no result table: " << component.errorString().toStdString() << '\n';
+            return 1;
+        }
+        table->setParentItem(window->contentItem());
+        const auto live = [](int attempts) {
+            return QVariantMap{
+                    {QStringLiteral("columns"),
+                     QVariantList{QVariantMap{{QStringLiteral("label"), QStringLiteral("Speed")},
+                                              {QStringLiteral("kind"), QStringLiteral("speed")},
+                                              {QStringLiteral("better"), QStringLiteral("higher")}}}},
+                    {QStringLiteral("metrics"), QVariantList{50.0 + attempts}},
+                    {QStringLiteral("attempts"), attempts},
+                    {QStringLiteral("attemptsText"), QString::number(attempts)},
+                    {QStringLiteral("elapsedMs"), attempts * 10},
+                    {QStringLiteral("restart"), 0},
+                    {QStringLiteral("running"), true}};
+        };
+        table->setProperty("liveRow", live(1));
+        Settle(20);
+        auto *const lines = table->findChild<QQuickItem *>(QStringLiteral("resultLines"));
+        QQuickItem *first = nullptr;
+        if (lines != nullptr) QMetaObject::invokeMethod(lines, "itemAt", Q_RETURN_ARG(QQuickItem *, first), Q_ARG(int, 0));
+        bool kept = first != nullptr;
+        for (int attempts = 2; kept && attempts < 30; ++attempts) {
+            table->setProperty("liveRow", live(attempts));
+            Settle(5);
+            QQuickItem *now = nullptr;
+            QMetaObject::invokeMethod(lines, "itemAt", Q_RETURN_ARG(QQuickItem *, now), Q_ARG(int, 0));
+            kept = now == first && first->property("entry").toMap().value(QStringLiteral("cells")).toList()
+                                                   .value(2).toString() == QString::number(attempts);
+        }
+        table->setProperty("rows", QVariantList{live(5)});
+        Settle(20);
+        QQuickItem *still = nullptr;
+        QMetaObject::invokeMethod(lines, "itemAt", Q_RETURN_ARG(QQuickItem *, still), Q_ARG(int, 0));
+        if (!kept || lines->property("count").toInt() != 2 || still != first) {
+            std::cerr << "the result table rebuilt its lines on a live update\n";
+            return 1;
+        }
+        delete table;
+        std::cout << "result lines update in place\n";
     }
     return 0;
 }

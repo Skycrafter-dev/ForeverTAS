@@ -7,6 +7,8 @@ RowLayout {
     id: root
 
     property string label
+    // Its explanation in the Help panel (help/controls.json)
+    property string helpId: ""
     property bool checked: false
     property bool running: false
     signal toggled(bool checked)
@@ -14,10 +16,21 @@ RowLayout {
     Layout.fillWidth: true
     spacing: 12
 
-    Label {
+    RowLayout {
         Layout.fillWidth: true
-        text: root.label
-        wrapMode: Text.WordWrap
+        spacing: 4
+
+        Label {
+            Layout.fillWidth: true
+            Layout.maximumWidth: implicitWidth
+            text: root.label
+            wrapMode: Text.WordWrap
+        }
+
+
+        Item {
+            Layout.fillWidth: true
+        }
     }
 
     ThemeControls.ThemedSwitch {

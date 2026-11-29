@@ -21,7 +21,10 @@ Turn on **Let machines join with a code**: ForeverTAS opens a room on the
 relay and shows its pairing code, with the command to run on the other
 machine. Each machine that joins is listed with what it lends (each GPU, its
 CPU threads); every ticked part searches for every search started here,
-beside this computer's devices.
+beside this computer's devices. With several tabs (see [TABS.md](TABS.md)),
+the machines search for one tab at a time: the tab shown when its search
+starts, until that search stops; a tab that starts searching meanwhile
+searches on this computer alone.
 
 - **Google Colab:** **Open in Colab** opens the notebook of this version.
   It asks for the code (`CODES`) and the Packs folder in your Google Drive
@@ -45,11 +48,14 @@ default (all threads but two for each GPU it feeds; a machine with no GPU
 lends its CPU).
 
 A machine in your room is a device of the search like a local GPU: it takes
-its candidates from the search's one sequence, adopts the search's shared
-best when promoting, and a custom target ranks every attempt in order across
-all devices. Results do not depend on where the attempts ran: a search on a
-remote CPU gives the result of the same search here, on Linux and Windows
-alike.
+its candidates from the search's one sequence and adopts the search's shared
+best when promoting. A search on a remote CPU alone gives the result of the
+same search here, on Linux and Windows alike, except with a custom target:
+each device, and each thread of another machine, ranks its own attempts and
+the search keeps the best of their bests, so a custom target whose runs can
+each be better at something can end on a different one of them from run to
+run. On this computer's CPU alone, every attempt is ranked in order and the
+result is always the same.
 
 ## Groups and the public pool
 
@@ -114,6 +120,107 @@ Attempt counts and credit are the machines' own word.
   Each release splits the public pool until lenders update; the window and
   the worker kit update themselves.
 
+## TAS together
+
+People TASing the same map can do it together, live, in a **session** on the
+relay. Everyone owns their TASes: nobody edits someone else's (an edit
+upstream wrecks the work downstream), but you can branch someone's TAS into
+one of your own.
+
+Everything is in the **TAS together** panel (View > TAS together; it opens as a tab
+beside Base, Target, Passes, Search and Code, clear of the race view).
+
+- **Your name:** the others see you by the name at the top of the panel
+  (kept with your settings, the name your ForeverTAS@home groups see too).
+  Starting and joining need one; in a session the **...** menu changes it,
+  for everyone at once.
+- **Starting:** **Start** makes a session on the shown tab's map (a name is
+  optional; with ForeverTAS@home groups, **Show to** a group lists it for its
+  members). The panel shows its invite, the group it is shown to (or "invite
+  only"): **Copy invite** puts it on the clipboard (a notice says so).
+- **Joining:** paste an invite and **Join**, or **Join** one of your groups'
+  sessions (listed in the panel; **Refresh** lists them again). The session's
+  map is rebuilt from its run code and checked (as a pasted run code is).
+  When a tab already shows one of your TASes of that map, that tab is shown
+  and nothing new is made; otherwise ForeverTAS asks where it opens: one of
+  your TASes of that map as it is (the newest one is chosen first), or a new
+  TAS from the start of the map; in a new tab or this one.
+  **Open the session's map** asks again. A session that ends while this is
+  asked closes the question.
+- **What the others see of you:** every TAS of yours on the session's map
+  (those in tabs and the others), each with its best (the latest best of a
+  search in one of its tabs, else its base inputs), whether its tabs search
+  and their attempts, its setup as a settings code (from a tab on it), your
+  History rows on the map as they are saved, and where you are (the TAS the
+  shown tab is on, its time on the timeline and your camera).
+- **What you see of each person:** their TASes with their live bests and
+  searches (rest the pointer on one for its card: its run seen from above,
+  its best, its attempts, what its settings code holds), where they are, and
+  everyone's History rows, newest first (result, gain on the TAS's row before,
+  person, TAS, tab and restart, the base revision it searched from, when).
+  Each person's **...** menu: **Go where NAME is** (your timeline and camera
+  where theirs are), **Follow NAME** (keeps doing it; "Following NAME" shows
+  over the race view with **Stop**), **Lend my computer to NAME**. Each TAS's
+  **...** menu: **Branch into a TAS of yours**, **Use these settings in this
+  tab** (its settings code read as a pasted one: the settings code window shows
+  what changes and applies it once confirmed), **Copy settings code**.
+- **Away:** someone whose connection dropped shows as away: grey, "Away:
+  connection lost", where they were last seen, their TASes as last heard
+  (searches no longer counted on), and nothing that needs them live (going
+  where they are, following them) offered. Your own connection lost shows in
+  full under the session's name while it connects again.
+- **Branch:** on someone's TAS (their best) or on one of their History rows
+  (its inputs are asked of them then): their inputs on the session's map, as
+  a new TAS of yours or as the new base of one of yours (the same choice as
+  opening a replay); their seed comes along. A new TAS is named for where it
+  comes from: Alice's TAS "Nosebug" becomes your "Nosebug from Alice".
+- **Their cars:** Graphics > Runs > **Show the others in TAS together as
+  cars** (on by default) shows each person's run in the race view, simulated
+  here: the best of the TAS they look at.
+- **Lending:** **Lend my computer to NAME**, per person (in their **...**
+  menu): your computer becomes one of their machines for their searches on the
+  session's map (see below) until you turn it off or leave. Nobody lends
+  without turning it on, and what a lent computer gets is what the session
+  shares: the borrower's searches on other maps never reach it. The panel
+  says what lending does now, on both sides, from the machines actually in
+  the borrower's room: the lender sees "waiting for NAME's window to open a
+  room", "your computer is joining NAME's room", "connected" with whether
+  NAME's running search uses it, "waits" with why (this computer searching on
+  its GPU, nothing set to lend, no Packs folder) or that NAME is away; the
+  borrower sees how many of NAME's machines are connected and whether the
+  running search uses them. A search uses the machines there when it starts:
+  one already running keeps the machines it started with (stop and start it
+  to use a machine lent since).
+- **People.** Up to 16 in a session. Someone whose connection drops shows as
+  away and connects again by itself (after 1, 2, 4 and 8 s, then every 15 s)
+  as the same person; not back within a minute, they have left. A window the
+  relay closes for sending too much connects again 15 s later. The person
+  who started the session can end it for everyone (**...** > **End for
+  everyone**, asked first: it can't be undone); otherwise it goes on while
+  anyone is in, and ends two minutes after the last person goes (ten minutes
+  if nobody ever joins). The same member joining from another window takes
+  over from the first (which says so). **...** > **Leave** leaves; the panel
+  then offers **Rejoin** while the session may go on, as the same person (the
+  one who started it too). Ending says why: its host ended it, or everyone
+  had left.
+- **Invites:** `SESSIONID-KEY`, 8 and 16 letters, the last one a check of the
+  others (about 74 random bits, never guessed). A mistyped invite (a letter
+  wrong, missing or two swapped) is told at once, apart from one whose
+  session has ended. A group's session shows its name, map, who is in and its
+  invite to the group's members only (not in the public pool).
+- **Nothing is kept.** The relay passes on what people send as it comes and
+  keeps none of it: a newcomer gets each person's state from that person's
+  window. While a session lives the relay holds only its invite's hash, the
+  map's run code, who is who (a hash of each member's id and secret, and
+  their number) and who dropped out when; a session shown to a group is also
+  listed in the group with its invite (what the group's members join with)
+  until it ends. When it ends, all of it is deleted.
+- **Nobody acts for someone else.** What a person sends reaches the others
+  as theirs, never as the relay's word (nobody can end the session, rename,
+  add or remove people); a window bounds what it takes from the others (see
+  Limits) and answers what they ask of it within a budget of its own, so
+  nobody can make it send more than the relay takes.
+
 ## How it works
 
 ### Pieces
@@ -124,6 +231,11 @@ Attempt counts and credit are the machines' own word.
 - **Hub:** the window's side (`src/app/remote/remote_hub.*`): the workers
   that joined, and a search device run on one of them or on a group.
   `RemoteSearch` (`remote_search.*`) is what the Remote tab drives.
+- **Together:** `TogetherSession` (`src/app/remote/together_session.*`), a
+  window's side of a TAS together session: it sends what the window shares
+  and keeps what the others share as list models (people, their TASes, their
+  history). `TogetherLink` (`src/app/together_link.*`) ties it to the tabs
+  and TASes; the TAS together panel (`qml/LiveTasPanel.qml`) shows it.
 - **Relay** (`relay/`, a Cloudflare Worker at `forevertas.tmtas.exchange`;
   `FOREVERTAS_RELAY` names another): both sides connect out to it, since
   notebooks and home computers accept no incoming connections. Rooms pass
@@ -150,7 +262,6 @@ a room never joined by its window is forgotten after ten minutes.
 | window | `claimed` | the first id of that block |
 | window | `baseline` | a better shared best to start from, pushed |
 | worker | `live`, `statistics`, `progress` | the device's best (inputs, score, iteration), its counts, its stages |
-| worker | `attempt` | a custom target's attempt, for the search to rank in order |
 | window | `stop`, `cancel` | the search ends |
 | worker | `result` | the device's final best and counts |
 | worker | `error` | why the job failed or was cancelled |
@@ -243,6 +354,125 @@ A machine sends `hello`, `speed {search, perSecond}`, `best {search, live}`,
 best, job}`, `overall {search, best}`, `cooldown {search, cooldownMs}` and
 `stop {search, moved?}`.
 
+### TAS together sessions
+
+A session is a Durable Object of its own (`relay/src/together.ts`). The
+window's side is `TogetherSession` (`src/app/remote/together_session.*`: the
+protocol, throttling, list models of the others' people, TASes and History
+rows) under `TogetherLink` (`src/app/together_link.*`: the session tied to
+the tabs and TASes, see [TABS.md](TABS.md)).
+
+| Request | What |
+| --- | --- |
+| `POST /together` `{member, secret, memberName, name, map: {uid, name}, runCode, group?}` | a new session: `{id, invite, name}` (shown to `group` if the member is one of it) |
+| `WS /together/ID?key&member&secret&name[&known=1]` | joining (`known`: the window has the map, which is not sent again) |
+| `GET /groups/ID/sessions?member&secret` | the sessions a group shows: `[{id, invite, name, map, since, people: [{name, host?, away?}]}]` |
+
+The map is a run code of the starting tab's map with no inputs (the map, its
+seed, the state a second in, which the joining window checks), and `map.uid`
+the map's key as TASes have it (the hash of everything the race reads from it).
+
+| From | Message | What |
+| --- | --- | --- |
+| relay | `welcome` | your person (`p1`, `p2`...), whether you started it, the session (id, invite, name, map, its run code unless `known`), the people in and away |
+| relay | `joined`, `away`, `left`, `renamed` | someone came in (`back`: again), dropped out, left (or did not come back in time), goes by a new name |
+| relay | `closed`, `refused`, `error` | the session ended (`reason`: `host`, `empty`); a connection refused (`reason`: `ended`, `key`: not its invite, `member`, `full`); a message refused (too large, too many, unknown) |
+| window | `update` | what changed, everything due in one: `tases` (the list: id, name), `bests` `[{tas, result, inputs, seed}]`, `settings` `[{tas, code}]`, `searches` `[{tas, searching, attempts, perSecond}]`, `history` (rows: `{id, tas, result, gain, source, at, rev}`), `position` `{tas, time, camera}` |
+| window | `state` | everything: to a newcomer (`to`), or to everyone on connecting (again) |
+| window | `ask`, `inputs` | `{to, row}`: a History row's inputs asked of its owner; `{to, row, inputs, seed}` or `{to, row, error}`: the answer |
+| window | `lend`, `room`, `lent` | `{to, on}`: lending to someone starts or stops; `{to, code, secret}`: the answer, the room for its lenders (passed on as `{code}` only if `secret` is that room's); `{to, machines, used}`: the borrower telling a lender how many of their machines are in its room and whether a search uses them (when that changes) |
+| window | `name`, `leave`, `close` | `{name}`: the name you go by from now on; leaving; ending the session for everyone (who started it) |
+
+A window's message goes to everyone else in the session, or with `to` to that
+person alone, marked with `from` (the relay's word, not the sender's) and
+without any `event` it held: a message with `from` is a person's, one with
+`event` the relay's. When someone joins (or comes back), every window answers
+with its `state` to them.
+
+A best carries its inputs only (zlib then base64 of the input script, about
+1 KB for a typical run), never the map: the map is the session's, and `seed`
+is the validation seed the run starts from (a TAS made from a replay has the
+replay's). A History row carries no inputs: whoever branches it asks its
+owner, who answers from its History folder. Branching rebuilds nothing: the
+inputs open on the session's map file (rebuilt when joining, or by the
+starting window from its own run code).
+
+**Cost.** Cloudflare bills a Durable Object for the messages it receives
+(20 are one request; 1 M requests a month are included, then $0.15 a
+million), not for those it sends, and, with hibernation, for its time only
+while it handles a message. So a window sends only what changed, at most 3
+updates a second whatever changes: its position at most 3 times a second
+while it changes (the last one always), a TAS's best every 2 s at most (the
+latest), its settings every second, the TAS list every half second, History
+rows every 2 s, a search's state when it starts or stops, when its speed
+changes by a quarter, and every 30 s otherwise (the others count on at its
+speed in between). Asks and their answers are one message each, only when
+someone branches a row; however much the others ask, a window answers at most
+one a second after a burst of 16. The relay keeps no timers (only alarms for those away
+and for an empty session): it passes each message on at once and sleeps in
+between. Measured (`forevertas-together-tests throttle`, a window as the app
+drives it): scrubbing the timeline sends 3.0 messages a second, sitting
+still none, two TASes searching and improving every 20 ms 0.5, typing a
+TAS's name 2; the busiest realistic window (scrubbing with the camera moving
+while two TASes search and improve) 3.0, and with a History row every 100 ms
+and someone asking it for a row's inputs every 2 s as well, 3.3 (measured
+again with the limits above: the same). For 100
+people 4 hours a day, a month at 3.0 all the time is 131 M messages, 6.5 M
+requests: $0.83 over the included million; at 3.3 all the time, 145 M
+messages, 7.3 M requests: $0.94 ($1.09 if rooms and groups used the included
+million up); half scrubbing and half searching, $0.43. The time billed
+(5 ms a message at 128 MB) is under 0.1 M GB-s, within the 0.4 M included.
+
+**Limits.** 16 people a session; per person a burst of 60 messages, then 10
+a second, whatever they are (more are dropped and the window told; after 300
+dropped the connection is closed, 4008; only leaving, and closing by its
+host, are never dropped); an update at most 512 KB, a state 1 MB, an answer
+with a row's inputs 512 KB, the map's run code 512 KB; per address, 20 new
+sessions a minute (as groups) and the connections' limit; 50 sessions shown
+by a group.
+
+A window keeps within the relay's limit whatever the others do. It sends at
+most 50 messages at once, then 8 a second, its updates first; what answers
+the others (a state to someone who joined, a row's inputs, its room's code,
+lending said again) waits in a queue and goes at most 16 at once, then one a
+second (the same answer to the same person waits once; a person's asks wait
+4 at most, more are dropped). It sends a best's inputs only up to 250 KB
+packed, 2 MB unpacked and 32 times their packed size (64 KB at least): above,
+the best goes with its result only; a camera over 1.5 KB not at all. What it
+takes from the others is bounded the same way: inputs unpack to no more than
+that (the rest of a stream is never unpacked) and to 4 M characters for all
+of a person's TASes together (a best beyond goes without its inputs); 64
+TASes a person, 100 History rows a message (500 kept a person); ids (TASes,
+rows) of more than 64 characters are dropped, names cut to 100 characters,
+results and gains to 40, sources and errors to 200, settings codes over 16 K
+characters dropped.
+
+**Lending in a session** goes through rooms. When Ann lends to Bob, her
+window says so to his; his window opens a room for the people lending to him
+(a room of its own, not the one of **Let machines join with a code**) if it
+is not open and sends its code to Ann's window alone, with the room's secret:
+the relay checks that the room is his and passes the code on without it, so
+nobody can point Ann's computer at a room that is not theirs. Ann's computer
+lends to that room as it lends to groups (the same worker process,
+sandboxed, waiting while Ann searches on her own GPU), before her groups; its
+machines say whose they are (Ann's person in the session, in their `hello`),
+so that Bob's window counts each lender's machines and tells them. In
+Bob's room it is one of his machines for his searches on the session's map
+alone (the searches of the TASes the session shares: their map, inputs and
+settings), its bests checked as his own machines' are; his searches on other
+maps never use it. When anyone stops lending to Bob (or leaves), his room
+closes, its machines leave it, and while others still lend a new room opens
+(at most every 5 s) whose code goes to them: a code someone knew stops
+working when they stop. The room closes once nobody lends to him. Lending
+carries on by itself:
+
+- Bob's room ends (its connection to the relay drops): his window opens a new
+  one (at most every 5 s while it fails) and sends its code; Ann's computer
+  lends to it.
+- Ann's computer stops lending to Bob's room (its connection to it dropped,
+  the room ended): her window asks Bob's for its room again (at most every
+  15 s), and lends to the code it is given, the same one too.
+
 ### The worker kit
 
 `worker/forevertas_worker.py` (standard library only) fetches a release of
@@ -270,6 +500,36 @@ instead of a published release, and `--app` runs a given ForeverTAS.
   `FTAS_REMOTE_LENDING` (the window's side, through a dropped connection),
   `FTAS_REMOTE_MULTI` (one machine in a group and the public pool) and, on
   Windows, `FTAS_REMOTE_SANDBOX_PROBE`.
+- `forevertas-together-tests RELAY_DIR MODE [PACKS APP]`: windows in TAS
+  together sessions on a relay started for the test (`wrangler dev` in
+  `relay/`, with short waits) or on `FOREVERTAS_RELAY`. Modes: `fanout`
+  (creating, joining by invite and from a group's list, what each shares
+  reaching the others, renames, leaving, closing), `throttle` (the messages a
+  window sends while it scrubs, sits still, searches, renames, and all at
+  once with History rows and asks, and the monthly cost they come to),
+  `reconnect` (a dropped connection, a second window of the same member),
+  `limits` (bad invites, a full session, sizes, a flood, a window the relay
+  closed for too many messages coming back, an empty session ending), `rows`
+  (a best's inputs and seed, a History row's inputs asked of its owner),
+  `lending` (the room for lenders, separate from the window's own; its
+  machines on the session's map only; a new code when someone stops; a room
+  that is not the borrower's refused) and `resume` (lending carrying on after
+  the borrower's room ends and after the lender's connection drops; with
+  PACKS and APP the lent machine joins the room), `untrusted` (someone in the
+  session passing messages off as the relay's, sending inputs that unpack to
+  128 MB and texts and lists without end, flooding someone with asks from two
+  windows). `FTAS_TOGETHER_LOG`: the log on the console.
+- `forevertas-together-tests RELAY_DIR link PACKS REPLAY`: the window's side
+  with its tabs, on the game: one window starts a session on its tab's map
+  and searches; another ForeverTAS (the same program, its own settings and
+  results) joins by invite, gets the map rebuilt and opens it as a TAS, sees
+  the first window's TAS and live best, branches the best and a History row
+  into TASes of its own (the row's inputs checked against the first window's
+  file), sees its car, lends it its computer and leaves.
+- `relay/together_check.mjs [BASE] [--short]`: TAS together on the relay
+  itself, events forged in a person's message, rooms' codes checked, floods
+  of closing and of binary messages included (`--short`: `wrangler dev` run with `--var TOGETHER_AWAY_MS:1500
+  --var TOGETHER_EMPTY_MS:2500 --var TOGETHER_MAX_PEOPLE:4`).
 - `relay/check.mjs` (rooms) and `relay/group_check.mjs [BASE]` (groups:
   membership and invites, a search's events, moved machines, a window back
   within its grace, the public pool's caps, credit), on the live relay or on

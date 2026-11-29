@@ -18,6 +18,8 @@ ColumnLayout {
     // controller holding the chains; no chain button without them.
     property var chainController: null
     property string chainKey: ""
+    // Its explanation in the Help panel: a pass's window, or the target's.
+    property string helpId: "evaluation.window"
 
     Layout.fillWidth: true
     spacing: 6
@@ -42,8 +44,10 @@ ColumnLayout {
     SettingCombo {
         comboObjectName: "timeWindowEndMode"
         label: qsTr("End")
+
+        helpId: "time-window.maxTimeMode"
         options: [ { label: qsTr("At time"), value: "fixed" },
-                   { label: qsTr("Until horizon"), value: "horizon" } ]
+                   { label: qsTr("Until search end"), value: "horizon" } ]
         value: root.settings.maxTimeMode ?? "fixed"
         running: root.running
         onSelected: value => root.updateSetting("maxTimeMode", value)

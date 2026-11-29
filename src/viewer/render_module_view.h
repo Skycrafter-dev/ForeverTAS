@@ -3,8 +3,10 @@
 
 #include "viewer/render_module_api.h"
 
+#include <QElapsedTimer>
 #include <QPointer>
 #include <QQuickItem>
+#include <QTimer>
 #include <QString>
 #include <QImage>
 #include <QRect>
@@ -67,6 +69,9 @@ class RenderModuleView : public QQuickItem {
     // What is happening instead, when not ready ("Loading the map…", or
     // why it failed).
     Q_PROPERTY(QString status READ status NOTIFY statusChanged)
+    // While a map loads (status says which step), and for how long so far.
+    Q_PROPERTY(bool loading READ loading NOTIFY loadingChanged)
+    Q_PROPERTY(int loadingSeconds READ loadingSeconds NOTIFY loadingChanged)
     // The frames' size in pixels, for the 3D view's sampling.
     Q_PROPERTY(QSize frameSize READ frameSize NOTIFY readyChanged)
     // The part of the view the camera frames, in item coordinates, its
@@ -96,16 +101,6 @@ public:
     void setRaceTimeMs(double timeMs);
     bool showCar() const;
     void setShowCar(bool show);
-    // The car of the module's last frame, for the diagnostics: available,
-    // raceTimeMs, tick, position (the module's own simulation), shown,
-    // controls, frames, and the camera it was drawn from.
-    Q_INVOKABLE QVariantMap carState() const;
-    // The In-game picture for the diagnostics (grabbing the item does not
-    // see the module's texture): asks for the part of the view in rect
-    // (item coordinates) to be read on the next frame; picture() then gives
-    // {serial, image} once read (serial counts the pictures read).
-    Q_INVOKABLE int requestPicture(const QRectF &rect);
-    Q_INVOKABLE QVariantMap picture() const;
     QVector3D cameraPosition() const;
     void setCameraPosition(const QVector3D &position);
     QVector3D cameraTarget() const;
@@ -120,6 +115,8 @@ public:
     void setClipFar(float distance);
     bool ready() const;
     QString status() const;
+    bool loading() const;
+    int loadingSeconds() const;
     QSize frameSize() const;
     QRectF framing() const;
     void setFraming(const QRectF &framing);
@@ -136,6 +133,7 @@ signals:
     void frameChanged();
     void readyChanged();
     void statusChanged();
+    void loadingChanged();
 
 protected:
     QSGNode *updatePaintNode(QSGNode *node, UpdatePaintNodeData *) override;
@@ -147,7 +145,7 @@ private:
     void startLoad();
     void loadPrepared(FtrmModule *module, const QString &error,
                       quint64 source);
-    void uploadFinished(quint64 source, const QString &error);
+    void uploadFinished(quint64 source, const QString &error, const QString &notice);
     void frameDrawn(quint64 source);
     void frameFailed(quint64 source, const QString &error);
     void refreshControls();
@@ -156,6 +154,7 @@ private:
     void setFrameValue(bool changed);
     void setStatus(const QString &status);
     void setReady(bool ready);
+    void setLoading(bool loading);
     QSize pixelSize() const;
     // The module's image and where the view's top left falls in it, and the
     // field of view that image needs.
@@ -176,6 +175,11 @@ private:
     float clipFar_ = 50000.0f;
     bool ready_ = false;
     QString status_;
+    // The module's note on how it draws the map (shown once it draws).
+    QString notice_;
+    bool loading_ = false;
+    QElapsedTimer loadingClock_;
+    QTimer loadingTick_;
     QSize frameSize_;
     QRectF framing_;
 
@@ -193,21 +197,6 @@ private:
 
     // Lives on the render thread.
     mutable RenderModuleRenderer *renderer_ = nullptr;
-public:
-    // The last frame's car, written on the render thread.
-    struct CarSnapshot {
-        std::mutex mutex;
-        bool available = false;
-        FtrmCarState car{};
-        FtrmCamera camera{};
-        // requestPicture / picture
-        bool pictureRequested = false;
-        QRect pictureRect;
-        int pictureSerial = 0;
-        QImage picture;
-    };
-private:
-    std::shared_ptr<CarSnapshot> carSnapshot_ = std::make_shared<CarSnapshot>();
 };
 
 }  // namespace forevertas::viewer

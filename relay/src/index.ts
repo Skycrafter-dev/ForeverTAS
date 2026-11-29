@@ -1,6 +1,7 @@
 // The remote-searching relay (docs/REMOTE.md). Rooms (below) pair one client
 // with its own machines; groups (class Group) pool lent machines for their
-// members' searches (ForeverTAS@home).
+// members' searches (ForeverTAS@home); TAS together sessions (class Together)
+// pass what people TASing one map together share.
 //
 // Rooms: a ForeverTAS client opens a room
 // (POST /rooms: a pairing code and a secret only it knows) and connects to it;
@@ -11,10 +12,13 @@
 // is relayed). The room ends when its client leaves; one never joined is
 // forgotten after ten minutes.
 
+import { inviteCheck, randomCode as randomTogetherCode } from "./together";
+
 export interface Env {
   ROOMS: DurableObjectNamespace;
   GROUPS: DurableObjectNamespace;
   SHARDS: DurableObjectNamespace;
+  TOGETHER: DurableObjectNamespace;
   // per address: new groups and memberships, connections
   LIMIT_NEW: RateLimit;
   LIMIT_CONNECT: RateLimit;
@@ -76,7 +80,30 @@ export default {
       }
       return json({ error: "no free group id" }, 503);
     }
-    const group = url.pathname.match(/^\/groups\/(public|[A-Z2-9]{8})\/(join|invite|leave|status|worker|client)$/);
+    if (url.pathname === "/together" && request.method === "POST") {
+      if (await limited(env.LIMIT_NEW, request)) return json({ error: "too many new sessions from here: wait a minute" }, 429);
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+      if (body.group !== undefined && (typeof body.group !== "string" || !/^[A-Z2-9]{8}$/.test(body.group)))
+        return json({ error: "a session is shown to a group by its id" }, 400);
+      for (let attempt = 0; attempt < 5; ++attempt) {
+        // the invite: the session's id and a key of 16 letters, 15 random (about 74 bits: never guessed) and a check
+        // of the rest (a mistyped invite is told apart from one whose session has ended)
+        const id = randomTogetherCode(8), random = randomTogetherCode(15);
+        const key = random + inviteCheck(id + random);
+        const session = env.TOGETHER.get(env.TOGETHER.idFromName(id));
+        const created = await session.fetch("https://together/create", { method: "POST", body: JSON.stringify({ ...body, id, key }) });
+        if (created.status !== 409) return created;
+      }
+      return json({ error: "no free session id" }, 503);
+    }
+    const together = url.pathname.match(/^\/together\/([A-Z2-9]{8})$/);
+    if (together) {
+      if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket")
+        return json({ error: "a session is joined with a WebSocket" }, 426);
+      if (await limited(env.LIMIT_CONNECT, request)) return json({ error: "too many connections from here" }, 429);
+      return env.TOGETHER.get(env.TOGETHER.idFromName(together[1])).fetch(request);
+    }
+    const group = url.pathname.match(/^\/groups\/(public|[A-Z2-9]{8})\/(join|invite|leave|status|sessions|worker|client)$/);
     if (group) {
       const [, id, action] = group;
       const coordinator = env.GROUPS.get(env.GROUPS.idFromName(id));
@@ -128,6 +155,11 @@ export class Room implements DurableObject {
     }
     const secret = (await this.state.storage.get<string>("secret")) ?? "";
     if (!secret) return json({ error: "no such room" }, 404);
+    if (url.pathname === "/owner" && request.method === "POST") {
+      // (from a TAS together session: whether a room's code given by someone is a room of theirs)
+      const body = (await request.json().catch(() => ({}))) as { secret?: unknown };
+      return body.secret === secret ? json({}) : json({ error: "not this room's client" }, 403);
+    }
     const role = url.pathname.endsWith("/client") ? "client" : "worker";
     const pair = new WebSocketPair();
     const [outside, inside] = [pair[0], pair[1]];
@@ -206,3 +238,4 @@ export class Room implements DurableObject {
 }
 
 export { Group, Shard } from "./group";
+export { Together } from "./together";

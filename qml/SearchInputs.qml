@@ -1,41 +1,44 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
-import "ResultFormat.js" as ResultFormat
+import ForeverTAS.Viewer 1.0
 
-// Results panel: the Current best / History tabs switch everything below
-// them. History-only content (sessions and restarts) is placed by the user
-// of this component and shown only on the History tab.
+// Results panel: the search's current best (its result as a History row,
+// how it got there, its inputs), Keep and Copy all. Earlier restarts are in
+// the History panel (HistoryPanel.qml).
 ColumnLayout {
     id: root
     objectName: "searchInputs"
     required property var controller
-    default property alias historyContent: historyColumn.data
-    property alias selectedSource: sourceTabs.currentIndex
-    readonly property bool showingHistory: selectedSource === 1
+    // Copy run code: the best with its map (ShareCodes)
+    property var shareCodes: null
+    property int tabIndex: -1
     readonly property var liveRow: controller.liveRow ?? ({})
-    readonly property string script: showingHistory
-        ? controller.selectedInputsText : controller.bestInputsText
+    readonly property string script: controller.bestInputsText
     spacing: 6
-
-    Connections {
-        target: root.controller
-        function onRunningChanged() {
-            if (root.controller.running) root.selectedSource = 0
-        }
-    }
 
     RowLayout {
         Layout.fillWidth: true
-        TabBar {
-            // On glass: no band behind the tabs.
-            background: Item {}
-            id: sourceTabs
-            objectName: "bestInputsSourceTabs"
+        Label {
+            objectName: "currentBestTitle"
             Layout.fillWidth: true
-            currentIndex: 1
-            ThemedTabButton { text: qsTr("Current best") }
-            ThemedTabButton { text: qsTr("History") }
+            text: qsTr("Current best")
+            font.weight: Font.Medium
+            color: AppTheme.text
+        }
+        ThemedButton {
+            objectName: "keepInputsButton"
+            text: qsTr("Keep")
+            enabled: root.script.length > 0 && root.script !== root.controller.baseInputScript
+            onClicked: root.controller.keepInputs(root.script, { search: "best" })
+        }
+        ThemedButton {
+            objectName: "copyRunCodeButton"
+            visible: root.shareCodes !== null
+            text: qsTr("Share run")
+            icon.source: "qrc:/icons/link.svg"
+            enabled: root.script.length > 0
+            onClicked: root.shareCodes.copyRunCodeOfBest(root.tabIndex)
         }
         ThemedButton {
             objectName: "copyBestInputsButton"
@@ -53,7 +56,7 @@ ColumnLayout {
     ColumnLayout {
         objectName: "currentBestRow"
         Layout.fillWidth: true
-        visible: !root.showingHistory && root.liveRow.columns !== undefined
+        visible: root.liveRow.columns !== undefined
         spacing: 4
         ScrollView {
             Layout.fillWidth: true
@@ -65,6 +68,7 @@ ColumnLayout {
             ResultTable {
                 id: currentBest
                 sortable: false
+                fitWidth: root.width
                 liveRow: root.liveRow.columns !== undefined ? root.liveRow : null
                 onCopyRequested: {
                     bestInputsArea.selectAll()
@@ -88,22 +92,11 @@ ColumnLayout {
         }
     }
 
-    ColumnLayout {
-        id: historyColumn
-        objectName: "historyContent"
-        Layout.fillWidth: true
-        visible: root.showingHistory
-        spacing: 6
-    }
-
     Label {
         objectName: "inputsEmptyHint"
         Layout.fillWidth: true
         visible: root.script.length === 0
-                 && (!root.showingHistory || (root.controller.cycleRows ?? []).length > 0)
-        text: root.showingHistory
-              ? qsTr("Select a restart in the table to see its inputs.")
-              : qsTr("No best inputs yet. Start a search to find some.")
+        text: qsTr("No best inputs yet. Start a search to find some. Earlier results are in History.")
         color: AppTheme.textMuted
         wrapMode: Text.WordWrap
     }

@@ -1,7 +1,9 @@
 #include "app/app_settings.h"
 #include "viewer/race_timeline_item.h"
 #include "viewer/race_viewer_controller.h"
+#include "app/app_preferences.h"
 #include "app/search_controller.h"
+#include "app/tas.h"
 #include "app/input_preview_binding.h"
 
 #include <QElapsedTimer>
@@ -121,7 +123,7 @@ bool WaitUntil(Predicate predicate, int timeoutMs = 60000) {
 bool TestBasePreviewReturn(const QString &packs, const QString &replay) {
     forevertas::app::SearchController controller;
     RaceViewerController viewer;
-    controller.setPacksDirectory(packs);
+    forevertas::app::AppPreferences::Instance().setPacksDirectory(packs);
     controller.setReplayPath(replay);
     controller.setSimulationHorizonMs("1000");
     controller.setPreviewExtentMs("1000");
@@ -132,6 +134,9 @@ bool TestBasePreviewReturn(const QString &packs, const QString &replay) {
     const QString base = QStringLiteral("0.00 press up\n0.11 rel up");
     controller.setBaseInputScript(base);
     forevertas::app::BindInputPreview(controller, viewer);
+    // The map is identified in the background, then History is read for it
+    // (a session reset): History rows exist only from then on.
+    if (!WaitUntil([&]() { return !controller.tas()->mapKey().isEmpty(); })) return false;
     QTemporaryDir history;
     const QString otherReplay = history.filePath("history.Replay.Gbx");
     if (!QFile::copy(replay, otherReplay)) return false;
@@ -347,16 +352,14 @@ int main(int argc, char **argv) {
                     QVector3D(1.25f, -0.001f, 3.5f)) !=
                     QStringLiteral(
                             "Camera pos: X 1.25   Y 0.00   Z 3.50") ||
-            settingsProbe.telemetryScriptError(
-                    QStringLiteral("{missing.field}")) !=
-                    QStringLiteral(
-                            "Unknown telemetry field {missing.field}") ||
+            !settingsProbe.telemetryScriptError(
+                    QStringLiteral("{missing.field}")).startsWith(
+                    QStringLiteral("{missing.field}: unknown condition variable")) ||
             settingsProbe.renderTelemetry(
                     QStringLiteral("{(car.x - camera.x) * 2:1} "
-                                   "{max(abs(-3), sqrt(16)):0} "
-                                   "{stunt.score:0}"),
+                                   "{race.stunts:0}"),
                     QVector3D(1.25f, 0.0f, 0.0f)) !=
-                    QStringLiteral("-2.5 4 --") ||
+                    QStringLiteral("-2.5 --") ||
             settingsProbe.telemetryScriptError(
                     QStringLiteral("{car.speed / :2}")).isEmpty() ||
             !settingsProbe.telemetryScriptError(
@@ -380,13 +383,13 @@ int main(int argc, char **argv) {
         }
         settingsProbe.setCameraPreset(2);
         settingsProbe.setTelemetryScript(
-                QStringLiteral("Time {time.ms:0} ms"));
+                QStringLiteral("Time {race.time:2} s"));
     }
     {
         RaceViewerController settingsProbe;
         if (settingsProbe.cameraPreset() != 2 ||
             settingsProbe.telemetryScript() !=
-                    QStringLiteral("Time {time.ms:0} ms")) {
+                    QStringLiteral("Time {race.time:2} s")) {
             std::cerr << "viewer settings were not persisted\n";
             return 1;
         }
@@ -1522,7 +1525,7 @@ int main(int argc, char **argv) {
                     telemetrySpeedValid =
                             viewer.renderTelemetry(
                                     QStringLiteral(
-                                            "{car.speed:2} {car.speedKph:2}"),
+                                            "{car.speed:2} {kmh(car.speed):2}"),
                                     {}) == QStringLiteral("13.00 46.80");
                     viewer.setSelectedRunId(telemetryRun);
                     viewer.setCurrentTick(telemetryTick);
@@ -1630,6 +1633,10 @@ int main(int argc, char **argv) {
                                     &RaceViewerController::poseChanged,
                                     &application,
                                     [&]() { ++scrubPoseSignals; });
+                    // Pressed beside the arrow (the middle of the
+                    // timeline, which grabs the arrow instead), so the
+                    // timeline scrubs.
+                    constexpr qreal kScrubPressY = 340.0;
                     QElapsedTimer scrubClock;
                     scrubClock.start();
                     SendTimelineMouseEvent(
@@ -1637,7 +1644,7 @@ int main(int argc, char **argv) {
                             QEvent::MouseButtonPress,
                             Qt::LeftButton,
                             Qt::LeftButton,
-                            QPointF(126.0, 300.0));
+                            QPointF(126.0, kScrubPressY));
                     constexpr int kSyntheticMoveCount = 4701;
                     for (int move = 0; move < kSyntheticMoveCount; ++move) {
                         SendTimelineMouseEvent(
@@ -1663,7 +1670,7 @@ int main(int argc, char **argv) {
                     const qint64 exactScrubTime = std::clamp<qint64>(
                             static_cast<qint64>(std::llround(
                                     5000.0 -
-                                    (finalScrubY - 300.0) / 3.0 *
+                                    (finalScrubY - kScrubPressY) / 3.0 *
                                             viewer.tickDurationMs())),
                             0,
                             viewer.timelineSeekLimitMs());
@@ -1847,7 +1854,7 @@ int main(int argc, char **argv) {
                         }
                     }
                     const QVariantList overlaySamples =
-                            viewer.selectedRunSamples();
+                            viewer.selectedRunSamples(-1.0e15, 1.0e15);
                     // The map's checkpoint and finish triggers reach the
                     // race view (the Distance target labels them).
                     const bool distanceTargetValid =
@@ -1855,7 +1862,7 @@ int main(int argc, char **argv) {
                     const QVariantMap supportedCondition =
                             viewer.conditionPreview(QStringLiteral(
                                     "car.x >= -10000000"));
-                    const QVariantMap unsupportedCondition =
+                    const QVariantMap rpmCondition =
                             viewer.conditionPreview(QStringLiteral(
                                     "car.rpm >= 0"));
                     const QVariantMap booleanCondition = viewer.conditionPreview(
@@ -1877,14 +1884,15 @@ int main(int argc, char **argv) {
                             supportedCondition.value(
                                     QStringLiteral("thresholdAxis")).toInt()
                                     == 1 &&
-                            !unsupportedCondition.value(
+                            // every name of the language, from the run's frames
+                            rpmCondition.value(
                                     QStringLiteral("available")).toBool();
                     const bool sceneValid = mapOnlyStateObserved &&
                             manualDriveValid &&
                             cameraPresetsValid &&
                             viewer.whiteboard()->mapKey().startsWith(
-                                    QStringLiteral("collision-sha256:")) &&
-                            viewer.whiteboard()->mapKey().size() == 81 &&
+                                    QStringLiteral("map-sha256:")) &&
+                            viewer.whiteboard()->mapKey().size() == 75 &&
                             !viewer.whiteboard()->mapName().isEmpty() &&
                             viewer.whiteboard()->mapName() !=
                                     QFileInfo(replayPath)

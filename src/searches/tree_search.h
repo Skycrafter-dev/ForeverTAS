@@ -40,7 +40,7 @@ struct TreeSearchSettings {
     // Unbranched active segments keep the tree's base inputs instead, so
     // every leaf changes only its branched segments.
     bool keepUnbranchedSegments = false;
-    // Multi-threaded CPU workers that run basic bruteforce attempts instead
+    // CPU Multi-threaded workers that run basic bruteforce attempts instead
     // of trees while sharing the promoted best (a portfolio). Other backends
     // ignore it.
     std::uint32_t flatWorkerCount = 0u;

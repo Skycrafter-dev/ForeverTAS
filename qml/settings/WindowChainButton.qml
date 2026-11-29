@@ -63,8 +63,8 @@ Item {
         ToolTip.visible: hovered
         ToolTip.delay: 500
         ToolTip.text: root.linked
-            ? qsTr("%1 chain: every window on it changes together. Click to unlink, right-click for another color.").arg(root.color.label)
-            : qsTr("Not chained: this window changes alone. Click to chain it, right-click to pick its chain color.")
+            ? qsTr("%1 chain: every window on it changes together. Click to unlink, right-click for another colour.").arg(root.color.label)
+            : qsTr("Not chained: this window changes alone. Click to chain it, right-click to pick its chain colour.")
         Accessible.name: root.label + ": " + (root.linked ? root.color.label + " chain" : qsTr("not chained"))
         onClicked: root.controller.setWindowChain(root.chainKey, root.chain.color, !root.linked)
         background: Rectangle {

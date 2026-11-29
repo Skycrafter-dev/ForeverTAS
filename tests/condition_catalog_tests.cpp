@@ -1,12 +1,17 @@
 #include "conditions/condition_catalog.h"
 #include "conditions/condition_program.h"
 #include "evaluators/scripted_target_evaluator.h"
+#include "numeric_locale_guard.h"
 
+#include <cmath>
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <optional>
 #include <sstream>
+#include <string>
 #include <unordered_set>
+#include <utility>
 
 namespace {
 std::string Reference() {
@@ -62,6 +67,14 @@ std::string Reference() {
            "dot opens that branch and the rest filters it. Ctrl+Space moves focus to the "
            "results for keyboard selection. Selecting an entry replaces the word at the "
            "caret with the canonical spelling. Aliases remain valid.\n\n"
+           "## Telemetry\n\n"
+           "The race view's Scripted telemetry is text with values in braces, each "
+           "an expression of this language (or a comparison: 1 when it holds, else 0) "
+           "on the shown run at the shown time, with an optional `:N` for N decimals "
+           "(2 by default): `Speed {kmh(car.speed):1} km/h`. Names marked "
+           "telemetry only come from the race view (the camera, the target's readout); "
+           "a text name is written alone in its braces. Search values (conditions only) "
+           "are not the run's and are refused there. `{{` and `}}` write braces.\n\n"
            "## Symbols\n\n"
            "| Name | Aliases | Type | Units | Context | Meaning |\n"
            "| --- | --- | --- | --- | --- | --- |\n";
@@ -70,7 +83,8 @@ std::string Reference() {
         for (std::size_t i = 0; i < entry.aliases.size(); ++i)
             out << (i ? ", " : "") << '`' << entry.aliases[i] << '`';
         out << " | " << entry.type << " | " << entry.units << " | "
-            << (entry.conditionsOnly ? "conditions only" : "conditions and custom targets")
+            << (entry.telemetryOnly ? "telemetry only"
+                : entry.conditionsOnly ? "conditions only" : "conditions, custom targets and telemetry")
             << " | " << entry.description << " |\n";
     }
     out << "\n## Functions\n\n| Function | Aliases | Result | Units | Context | Meaning | Example |\n"
@@ -79,7 +93,7 @@ std::string Reference() {
         out << "| `" << entry.name << "` | ";
         for (const auto &alias : entry.aliases) out << '`' << alias << '`';
         out << " | " << entry.type << " | " << entry.units << " | "
-            << (entry.needsPointTarget ? "point-target conditions" : entry.conditionsOnly ? "conditions only" : "conditions and custom targets")
+            << (entry.needsPointTarget ? "point-target conditions" : entry.conditionsOnly ? "conditions only" : "conditions, custom targets and telemetry")
             << " | " << entry.description << " | `" << entry.example << "` |\n";
     }
     out << "\n`variable`/`var` resolve constants supplied by the caller. The application "
@@ -102,6 +116,18 @@ int main(int argc, char **argv) {
         spellings.push_back(entry.name);
         for (const auto &name : spellings) {
             check(names.insert(name).second, name + " is duplicated");
+            if (entry.telemetryOnly) {
+                // the telemetry's alone: refused elsewhere, a value there (text: alone in its braces)
+                const std::string expression = entry.type == "vector" ? "distance(" + name + ", (0,0,0))" : name;
+                check(!CompileScalarExpression(expression).program, name + " outside the telemetry");
+                check(!CompileConditionScript(expression + " >= 0").program, name + " in conditions");
+                check(CompileTelemetryExpression(expression, {}).program.has_value() == (entry.type != "text"),
+                      name + " in the telemetry");
+                continue;
+            }
+            check(CompileTelemetryExpression(entry.type == "vector" ? "distance(" + name + ", (0,0,0))" : name, {})
+                                  .program.has_value() == !entry.conditionsOnly,
+                  name + " in the telemetry");
             const std::string expression = entry.type == "vector"
                     ? "distance(" + name + ", (0,0,0))" : name;
             const auto scalar = CompileScalarExpression(expression);
@@ -133,6 +159,28 @@ int main(int argc, char **argv) {
     }
     check(!CompileScalarExpression("distance(var(\"bf_target_point\"),(0,0,0))").program,
           "point target must not exist outside its context");
+    // Numbers read the same under a decimal-comma locale (French, German), as
+    // on a lent machine whose environment sets one.
+    {
+        NumericLocaleGuard locale;
+        check(locale.ActivateCommaDecimalLocale(), "no comma-decimal locale is installed for testing");
+        const forevervalidator::experimental::PhysicsSandboxStateView state{};
+        const std::pair<const char *, double> cases[] = {
+                {"distance((264,9.8,26),(264,0,26))", 9.8},
+                {"distance((264, 10, 26),(264,0,26))", 10.0},
+                {"distance((3 ,0 ,4),(0,0,0))", 5.0},
+                {"2.5 * 2", 5.0},
+                {"-1.5e1", -15.0},
+                {"+0x10 + .5", 16.5}};
+        for (const auto &[expression, expected] : cases) {
+            const auto compiled = CompileScalarExpression(expression);
+            const auto value = compiled.program ? compiled.program->Evaluate(state, state, {}) : std::nullopt;
+            check(value && std::abs(*value - expected) < 1e-12,
+                  std::string(expression) + (compiled.error ? ": " + *compiled.error : std::string(" read wrong")));
+        }
+        check(CompileConditionScript("distance(car.position, (264,9.8,26)) < 1").program.has_value(),
+              "a condition's vector literal under a decimal-comma locale");
+    }
     if (!okay) return 1;
     const std::string document = Reference();
     if (argc == 3 && std::string(argv[1]) == "--write-doc") {

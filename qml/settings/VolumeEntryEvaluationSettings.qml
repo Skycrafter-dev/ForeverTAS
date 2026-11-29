@@ -148,8 +148,10 @@ ColumnLayout {
     }
 
     SettingCombo {
+
+        helpId: "volume-entry.measure"
         comboObjectName: "shapeMeasureCombo"
-        label: qsTr("Best run")
+        label: qsTr("Measure")
         options: [
             { label: qsTr("Earliest entry"), value: "time" },
             { label: qsTr("Fastest entry"), value: "speed" }

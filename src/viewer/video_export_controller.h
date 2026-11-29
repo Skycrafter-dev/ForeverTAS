@@ -1,22 +1,23 @@
 #ifndef FOREVERTAS_VIEWER_VIDEO_EXPORT_CONTROLLER_H
 #define FOREVERTAS_VIEWER_VIDEO_EXPORT_CONTROLLER_H
 
+#include <QJsonObject>
 #include <QObject>
 #include <QPointer>
+#include <QProcess>
 #include <QString>
+#include <QTemporaryDir>
 #include <QTimer>
 
-#include <atomic>
-
-class QThread;
+#include <memory>
 
 namespace forevertas::viewer {
 
 class RaceViewerController;
 
 // Renders the race view's selected run to an MP4 file as the game shows a
-// replay, with a render module that can (render_module_api.h), on a worker
-// thread.
+// replay, with a render module that can (render_module_api.h), in a process
+// of its own (video_export_process.h).
 class VideoExportController : public QObject {
     Q_OBJECT
     // Whether this build can export video.
@@ -67,6 +68,9 @@ public:
     Q_INVOKABLE bool start();
     Q_INVOKABLE void abort();
     Q_INVOKABLE void showFinished() const;
+    // Starts the exporter on a request as start() writes it (tests call it
+    // with a request of their own).
+    bool launch(const QJsonObject &request);
 
 signals:
     void viewerChanged();
@@ -77,6 +81,8 @@ signals:
 private:
     void finish(bool succeeded, const QString &error);
     void pollProgress();
+    QJsonObject exporterStatus() const;
+    void exporterFinished(int exitCode, QProcess::ExitStatus exitStatus);
     void saveSettings() const;
     QString defaultOutputPath() const;
 
@@ -92,12 +98,14 @@ private:
     QString finishedPath_;
     QString runningPath_;
 
-    QThread *worker_ = nullptr;
+    QProcess *process_ = nullptr;
+    // The files shared with the exporter.
+    std::unique_ptr<QTemporaryDir> exchange_;
+    QString exporterLog_;
     QTimer progressTimer_;
-    // Shared with the worker.
-    std::atomic<int> framesDone_{0};
-    std::atomic<int> frameCount_{0};
-    volatile int cancel_ = 0;
+    int framesDone_ = 0;
+    int frameCount_ = 0;
+    bool stopping_ = false;
 };
 
 }  // namespace forevertas::viewer

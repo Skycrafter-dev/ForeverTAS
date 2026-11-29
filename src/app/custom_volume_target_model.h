@@ -17,6 +17,8 @@ class CustomVolumeGeometry;
 
 namespace forevertas::app {
 
+class SetupStore;
+
 class CustomVolumeTargetModel final : public QObject {
     Q_OBJECT
 
@@ -33,9 +35,14 @@ class CustomVolumeTargetModel final : public QObject {
 
 public:
     explicit CustomVolumeTargetModel(
+            SetupStore &store,
             const QVariantMap &legacySettings = {},
             QObject *parent = nullptr);
     ~CustomVolumeTargetModel() override;
+    // The shapes again from the setup (after it was replaced); legacySettings
+    // as for the constructor.
+    void reload(const QVariantMap &legacySettings);
+
 
     QVariantList targets() const;
     int count() const;
@@ -113,6 +120,7 @@ private:
     QString nextDefaultName() const;
     void rebuildGeometry(Target *target);
     void load(const QVariantMap &legacySettings);
+    SetupStore &store_;
     void persist() const;
     void notifyTargetChanged(int index);
 

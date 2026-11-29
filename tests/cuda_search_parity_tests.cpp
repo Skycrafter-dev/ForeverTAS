@@ -93,9 +93,13 @@ SearchResult Run(const char *packs,
                  std::uint32_t simulationHorizonMs =
                          forevertas::kDefaultSimulationHorizonMs,
                  const std::string &conditionScript = {},
-                 std::uint64_t *winnerResolutionCount = nullptr) {
+                 std::uint64_t *winnerResolutionCount = nullptr,
+                 const std::vector<forevertas::ParsedInputCommand>
+                         *baseInputCommands = nullptr) {
     SearchRequest request{packs, replay};
-    request.baseInputCommands = ReplayInputCommands(packs, replay);
+    request.baseInputCommands = baseInputCommands != nullptr
+            ? *baseInputCommands
+            : ReplayInputCommands(packs, replay);
     request.backend = backend;
     request.parallelSampleCount = batchSize;
     request.calibrateCudaParallelSampleCount = calibrate;
@@ -501,36 +505,57 @@ bool CheckCalibration(const char *packs, const char *replay) {
     velocity.settings["minTimeMs"] = "1010";
     velocity.settings["maxTimeMs"] = "1010";
 
+    // Calibration starts from the device's resident threads (a power of two
+    // from 1024 to 65536), whatever batch size the search was configured with,
+    // then doubles from there.
+    const auto calibrate = [&](std::uint32_t configuredBatchSize,
+                               std::vector<std::uint32_t> &updates,
+                               bool &completed) {
+        return Run(packs,
+                   replay,
+                   forevertas::PhysicsBackend::Cuda,
+                   configuredBatchSize,
+                   3000000u,
+                   {insertion},
+                   velocity,
+                   true,
+                   &updates,
+                   false,
+                   std::nullopt,
+                   &completed,
+                   true);
+    };
     std::vector<std::uint32_t> updates;
     bool calibrationCompleted = false;
-    const SearchResult calibrated = Run(
-            packs,
-            replay,
-            forevertas::PhysicsBackend::Cuda,
-            64u,
-            3000000u,
-            {insertion},
-            velocity,
-            true,
-            &updates,
-            false,
-            std::nullopt,
-            &calibrationCompleted,
-            true);
-    const bool grew = std::any_of(
-            updates.begin(),
-            updates.end(),
-            [](std::uint32_t value) {
-                return value > 1u;
-            });
-    if (updates.size() < 3u || updates.front() != 1u || !grew ||
-        !calibrationCompleted) {
+    const SearchResult calibrated =
+            calibrate(64u, updates, calibrationCompleted);
+    std::vector<std::uint32_t> otherUpdates;
+    bool otherCompleted = false;
+    static_cast<void>(calibrate(16384u, otherUpdates, otherCompleted));
+    const auto residentStart = [](std::uint32_t value) {
+        return value >= 1024u && value <= 65536u &&
+                (value & (value - 1u)) == 0u;
+    };
+    const bool grew = !updates.empty() &&
+            std::any_of(updates.begin(), updates.end(),
+                        [&updates](std::uint32_t value) {
+                            return value > updates.front();
+                        });
+    if (updates.size() < 3u || !residentStart(updates.front()) ||
+        otherUpdates.empty() || otherUpdates.front() != updates.front() ||
+        !grew || !calibrationCompleted || !otherCompleted) {
         std::cerr
                 << "real CUDA calibration depended on the configured "
-                   "batch size, did not grow, or did not complete; "
+                   "batch size, did not start at the device's resident "
+                   "threads, did not grow, or did not complete; "
                    "completed="
-                << calibrationCompleted << " updates=";
+                << calibrationCompleted << ',' << otherCompleted
+                << " updates=";
         for (std::uint32_t update : updates) {
+            std::cerr << update << ',';
+        }
+        std::cerr << " with 16384 configured=";
+        for (std::uint32_t update : otherUpdates) {
             std::cerr << update << ',';
         }
         std::cerr << '\n';
@@ -542,10 +567,10 @@ bool CheckCalibration(const char *packs, const char *replay) {
 
 // One search on two GPUs (here twice this one): each takes its own candidates,
 // both search, and what they report adds up.
-bool CheckGpuPool(const char *packs, const char *replay) {
-    OptionConfiguration velocity = DefaultEvaluator(forevertas::kVelocityEvaluationId);
-    velocity.settings["minTimeMs"] = "2500";
-    velocity.settings["maxTimeMs"] = "2500";
+// Two GPUs searching one target, sharing out the candidates: both search,
+// none twice, and the pool finds improvements (a custom target's pool once
+// waited for attempts GPUs never report, and never ranked one).
+bool CheckGpuPool(const char *packs, const char *replay, const OptionConfiguration &target, const char *name) {
     OptionConfiguration steering = DefaultModifier(forevertas::kRandomSteeringModifierId);
     steering.settings["minTimeMs"] = "500";
     steering.settings["maxTimeMs"] = "2000";
@@ -556,7 +581,7 @@ bool CheckGpuPool(const char *packs, const char *replay) {
     request.parallelSampleCount = 2048u;
     request.searchAlgorithm.settings["autoPromoteBest"] = "true";
     request.modifiers = {steering};
-    request.evaluationTarget = velocity;
+    request.evaluationTarget = target;
     const std::vector<forevertas::SearchDevice> devices{
             {forevertas::PhysicsBackend::Cuda, 2048u, false, {}},
             {forevertas::PhysicsBackend::Cuda, 1024u, false, {}}};
@@ -612,7 +637,7 @@ bool CheckGpuPool(const char *packs, const char *replay) {
     }
     std::uint64_t total = 0u;
     for (const std::uint64_t iterations : workerIterations) total += iterations;
-    std::cout << "gpu pool: " << result.iterations << " attempts (" << workerIterations.size()
+    std::cout << "gpu pool (" << name << "): " << result.iterations << " attempts (" << workerIterations.size()
               << " workers), " << claimed.size() << " batches, " << result.mutationImprovementCount
               << " improvements, " << sharedBests << " shared bests offered, score " << result.bestScore
               << ", " << std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count()
@@ -623,7 +648,7 @@ bool CheckGpuPool(const char *packs, const char *replay) {
             result.winnerSource == forevertas::SearchWinnerSource::Mutation &&
             result.mutationImprovementCount != 0u;
     if (!okay) {
-        std::cerr << "GPU pool: workers " << workerIterations.size() << ", total " << total << " vs "
+        std::cerr << "GPU pool (" << name << "): workers " << workerIterations.size() << ", total " << total << " vs "
                   << result.iterations << ", disjoint " << disjoint << ", worker stack " << smallestStack
                   << " bytes\n";
     }
@@ -640,6 +665,10 @@ bool MeasureThroughput(const char *packs, const char *replay, bool approximate, 
     request.baseInputCommands = ReplayInputCommands(packs, replay);
     request.backend = cpu ? forevertas::PhysicsBackend::MultiThreadedCpu : forevertas::PhysicsBackend::Cuda;
     request.parallelSampleCount = cpu ? forevertas::DefaultCpuWorkerCount() : 12000u;
+    // FTAS_BATCH=n: GPU batches of n (32768: what an automatic batch size gives approximate searches)
+    if (const char *batch = std::getenv("FTAS_BATCH"); batch != nullptr && !cpu) {
+        request.parallelSampleCount = static_cast<std::uint32_t>(std::strtoul(batch, nullptr, 10));
+    }
     request.approximatePhysics = approximate;
     request.simulationHorizonMs = 5000u;
     const char *promote = std::getenv("FTAS_PROMOTE");
@@ -677,13 +706,19 @@ bool MeasureThroughput(const char *packs, const char *replay, bool approximate, 
     control.statisticsChanged = [&](const forevertas::SearchStatisticsUpdate &statistics) {
         attemptsSoFar = statistics.iterations;
     };
-    control.liveChanged = [&](const forevertas::SearchLiveUpdate &live) { attemptsSoFar = live.iterations; };
+    std::uint64_t improvementsSoFar = 0u;
+    std::uint64_t improvementsAtStop = 0u;
+    control.liveChanged = [&](const forevertas::SearchLiveUpdate &live) {
+        attemptsSoFar = live.iterations;
+        improvementsSoFar = live.mutationImprovementCount;
+    };
     control.stopRequested = [&]() {
         const bool stop = searching != std::chrono::steady_clock::time_point{} &&
                 std::chrono::steady_clock::now() - searching > std::chrono::duration<double>(seconds);
         if (stop && stoppedAt == std::chrono::steady_clock::time_point{}) {
             stoppedAt = std::chrono::steady_clock::now();
             attemptsAtStop = attemptsSoFar;
+            improvementsAtStop = improvementsSoFar;
         }
         return stop;
     };
@@ -714,6 +749,21 @@ bool MeasureThroughput(const char *packs, const char *replay, bool approximate, 
     if (const char *attempts = std::getenv("FTAS_ATTEMPTS"); attempts != nullptr) {
         control.stopRequested = {};
         control.iterationLimit = std::strtoull(attempts, nullptr, 10);
+    }
+    // FTAS_END_AT_STOP=1 (seconds mode): the search is cancelled once the time is up, so the process ends without the
+    // work after the search (the exact rebuild of the last best); only the rate while searching is printed
+    if (const char *end = std::getenv("FTAS_END_AT_STOP");
+        end != nullptr && std::string(end) == "1" && std::getenv("FTAS_ATTEMPTS") == nullptr) {
+        control.cancellationRequested = [&]() { return stoppedAt != std::chrono::steady_clock::time_point{}; };
+        try {
+            forevertas::RunSearch(request, &control);
+        } catch (const forevertas::SearchCancelled &) {
+        }
+        std::cout << (cpu ? "cpu " : "gpu ") << (approximate ? "approximate" : "exact") << ": " << attemptsAtStop
+                  << " attempts in " << std::chrono::duration<double>(stoppedAt - searching).count()
+                  << " s searching, " << improvementsAtStop << " improvements; while searching: "
+                  << attemptsAtStop / std::chrono::duration<double>(stoppedAt - searching).count() << " per second" << std::endl;
+        return attemptsAtStop != 0u;
     }
     const SearchResult result = forevertas::RunSearch(request, &control);
     if (std::getenv("FTAS_ATTEMPTS") != nullptr) {
@@ -777,6 +827,16 @@ bool CheckPreciseFinishParity(const char *packs, const char *replay) {
             nullptr, false, true, 30000u);
     const SearchResult reference = referenceFuture.get();
     const SearchResult optimized = optimizedFuture.get();
+    // The probe's first batch has to find a faster finish whatever the
+    // replay: its base run brakes from 4.20 s to 5.00 s, and toggling that
+    // brake press off gives back the replay's own (faster) finish.
+    forevertas::InputScriptParseResult brakedReplay =
+            forevertas::ParseInputScript(
+                    forevertas::ExtractReplayInputScript(packs, replay) +
+                    "\n4.20 press down\n5.00 rel down\n");
+    if (!brakedReplay) {
+        throw std::runtime_error(*brakedReplay.error);
+    }
     OptionConfiguration promotionModifier = DefaultModifier(
             forevertas::kExistingEventPerturbationModifierId);
     promotionModifier.settings["minTimeMs"] = "4000";
@@ -792,7 +852,8 @@ bool CheckPreciseFinishParity(const char *packs, const char *replay) {
             {promotionModifier},
             evaluator,
             false, nullptr, false, std::nullopt,
-            nullptr, false, true, 30000u);
+            nullptr, false, true, 30000u, {}, nullptr,
+            &brakedReplay.commands);
     if (promotionProbe.iterations != 40001u ||
         promotionProbe.mutationImprovementCount == 0u ||
         !promotionProbe.winningIterationIndex) {
@@ -966,7 +1027,13 @@ bool CheckLocalVelocityConditionParity(const char *packs, const char *replay) {
                    condition);
     };
     bool okay = true;
-    for (const std::string condition : {"car.localvel.z > 1", "car.localvel.x > 0"}) {
+    // and the tick's inputs, race time and map counts (race.time = 1: the
+    // evaluated tick, the same on every backend)
+    for (const std::string condition : {"car.localvel.z > 1", "car.localvel.x > 0",
+                                        "race.time = 1 AND map.laps = 1 AND map.cps > 0",
+                                        "input.accelerate = 1 AND input.brake = 0", "input.steer > 0",
+                                        "abs(car.vel.x) < 50 AND round(kmh(car.speed)) > 10",
+                                        "max(car.y, 0) - min(car.y, 0) >= 0 AND sqrt(car.speed * car.speed) > 1"}) {
         const SearchResult reference = run(forevertas::PhysicsBackend::Reference, condition);
         const SearchResult optimized = run(forevertas::PhysicsBackend::OptimizedCpu, condition);
         const SearchResult cuda = run(forevertas::PhysicsBackend::Cuda, condition);
@@ -974,6 +1041,23 @@ bool CheckLocalVelocityConditionParity(const char *packs, const char *replay) {
                   << reference.bestEvaluationDescription << ")\n";
         okay &= SameAuthoritativeResult(reference, optimized, "local velocity optimized CPU: " + condition) &&
                 SameAuthoritativeResult(reference, cuda, "local velocity CUDA: " + condition);
+    }
+    // the tick's race time and inputs, as the Time target's earliest moment
+    OptionConfiguration time = DefaultEvaluator(forevertas::kTimeEvaluationId);
+    time.settings["minTimeMs"] = "0";
+    time.settings["maxTimeMs"] = "2000";
+    for (const std::string condition : {"race.time >= 0.5 AND input.accelerate = 1", "input.steer < -1000",
+                                        "round(sqrt(race.time) * 10) >= 7 AND abs(min(input.steer, 0)) > 1000"}) {
+        const auto timed = [&](forevertas::PhysicsBackend backend) {
+            return Run(packs, replay, backend, backend == forevertas::PhysicsBackend::Cuda ? 32u : 1u, 32u,
+                       {random}, time, false, nullptr, false, std::nullopt, nullptr, false, false, 2010u, condition);
+        };
+        const SearchResult reference = timed(forevertas::PhysicsBackend::Reference);
+        const SearchResult optimized = timed(forevertas::PhysicsBackend::OptimizedCpu);
+        const SearchResult cuda = timed(forevertas::PhysicsBackend::Cuda);
+        std::cout << "time condition \"" << condition << "\": " << reference.bestEvaluationDescription << "\n";
+        okay &= SameAuthoritativeResult(reference, optimized, "time optimized CPU: " + condition) &&
+                SameAuthoritativeResult(reference, cuda, "time CUDA: " + condition);
     }
     return okay;
 }
@@ -1030,9 +1114,13 @@ std::vector<RawFrame> SimulateFixedScript(
     auto bytes = forevertas::ReadReplayFileUtf8(scenario, identity);
     if (!bytes) throw std::runtime_error("could not read raw scenario");
     AssetBytes scenarioBytes = std::move(bytes).Value();
-    if (!sandbox.LoadScenario(
-                {scenarioBytes.data(), scenarioBytes.size()}, identity)) {
-        throw std::runtime_error("could not load raw scenario");
+    if (auto loaded = sandbox.LoadScenario(
+                {scenarioBytes.data(), scenarioBytes.size()}, identity);
+        !loaded) {
+        throw std::runtime_error(
+                "could not load raw scenario: " +
+                loaded.Error().diagnostic + " " +
+                loaded.Error().validationError.diagnostic);
     }
     if (!sandbox.ReplaceInputs(inputs)) {
         throw std::runtime_error("could not install raw sandbox inputs");
@@ -1053,7 +1141,14 @@ std::vector<RawFrame> SimulateFixedScript(
     append();
     while (state.timeMs < horizonMs && !state.raceCompleted) {
         auto advanced = sandbox.AdvanceTicks(1u);
-        if (!advanced) throw std::runtime_error("raw simulation failed");
+        if (!advanced) {
+            const PhysicsSandboxError &error = advanced.Error();
+            throw std::runtime_error(
+                    "raw simulation failed at " +
+                    std::to_string(state.timeMs) + " ms: " +
+                    error.diagnostic + " " +
+                    error.validationError.diagnostic);
+        }
         state = advanced.Value();
         append();
     }
@@ -1260,9 +1355,253 @@ bool DiagnoseMismatchMutation(const char *packs,
     return okay;
 }
 
+// The replay's own inputs on the reference and on CUDA, tick by tick: the
+// first diverging tick, or the CUDA failure with its diagnostic.
+bool TraceReplay(const char *packs, const char *replay,
+                 std::uint32_t horizonMs) {
+    const SearchResult base = Run(
+            packs, replay, forevertas::PhysicsBackend::OptimizedCpu, 1u, 0u,
+            {DefaultModifier(forevertas::kRandomSteeringModifierId)},
+            DefaultEvaluator(forevertas::kVelocityEvaluationId));
+    // FTAS_TRACE_STORE=directory: the reference frames are kept there and
+    // read back by later traces of the same replay and horizon
+    std::vector<RawFrame> reference;
+    std::string stored;
+    if (const char *store = std::getenv("FTAS_TRACE_STORE")) {
+        std::string name = replay;
+        name = name.substr(name.find_last_of('/') + 1u);
+        stored = std::string(store) + "/" + name + "." +
+                std::to_string(horizonMs) + ".frames";
+        std::ifstream file(stored, std::ios::binary);
+        RawFrame frame;
+        std::uint32_t finish = 0u;
+        std::uint8_t flags = 0u;
+        while (file.read(reinterpret_cast<char *>(&frame.timeMs),
+                         sizeof frame.timeMs) &&
+               file.read(reinterpret_cast<char *>(&frame.x), sizeof frame.x) &&
+               file.read(reinterpret_cast<char *>(&frame.y), sizeof frame.y) &&
+               file.read(reinterpret_cast<char *>(&frame.z), sizeof frame.z) &&
+               file.read(reinterpret_cast<char *>(&finish), sizeof finish) &&
+               file.read(reinterpret_cast<char *>(&flags), sizeof flags)) {
+            frame.completed = (flags & 1u) != 0u;
+            frame.finishTimeMs = (flags & 2u) != 0u
+                    ? std::optional<std::uint32_t>(finish)
+                    : std::nullopt;
+            reference.push_back(frame);
+        }
+    }
+    if (reference.empty()) {
+        reference = SimulateFixedScript(
+                packs, replay, base.bestInputs,
+                forevertas::PhysicsBackend::Reference, horizonMs);
+        if (!stored.empty()) {
+            std::ofstream file(stored, std::ios::binary | std::ios::trunc);
+            for (const RawFrame &frame : reference) {
+                const std::uint32_t finish = frame.finishTimeMs.value_or(0u);
+                const std::uint8_t flags = static_cast<std::uint8_t>(
+                        (frame.completed ? 1u : 0u) |
+                        (frame.finishTimeMs ? 2u : 0u));
+                file.write(reinterpret_cast<const char *>(&frame.timeMs),
+                           sizeof frame.timeMs);
+                file.write(reinterpret_cast<const char *>(&frame.x),
+                           sizeof frame.x);
+                file.write(reinterpret_cast<const char *>(&frame.y),
+                           sizeof frame.y);
+                file.write(reinterpret_cast<const char *>(&frame.z),
+                           sizeof frame.z);
+                file.write(reinterpret_cast<const char *>(&finish),
+                           sizeof finish);
+                file.write(reinterpret_cast<const char *>(&flags),
+                           sizeof flags);
+            }
+        }
+    }
+    std::vector<RawFrame> cuda;
+    try {
+        cuda = SimulateFixedScript(packs, replay, base.bestInputs,
+                                   forevertas::PhysicsBackend::Cuda,
+                                   horizonMs);
+    } catch (const std::exception &error) {
+        std::cout << "TRACE " << replay << " cuda error: " << error.what()
+                  << std::endl;
+        return false;
+    }
+    const std::size_t common = std::min(reference.size(), cuda.size());
+    for (std::size_t index = 0u; index < common; ++index) {
+        const RawFrame &left = reference[index];
+        const RawFrame &right = cuda[index];
+        if (left.x != right.x || left.y != right.y || left.z != right.z ||
+            left.completed != right.completed ||
+            left.finishTimeMs != right.finishTimeMs) {
+            std::cout << std::setprecision(9) << "TRACE " << replay
+                      << " diverges at " << left.timeMs << " ms: reference "
+                      << left.x << "," << left.y << "," << left.z
+                      << " cuda " << right.x << "," << right.y << ","
+                      << right.z << std::endl;
+            return false;
+        }
+    }
+    std::cout << "TRACE " << replay << " equal for " << common
+              << " ticks (reference " << reference.size() << ", cuda "
+              << cuda.size() << ")" << std::endl;
+    return reference.size() == cuda.size();
+}
+
+// Short searches per replay, CUDA against the reference: every modifier at
+// one moment, random steering (also under a condition) and existing events
+// over the second before it, half of the GPU targets there (the other half
+// on the next shard), and a precise finish at the run's end.
+// FTAS_SAMPLE_MS moves the evaluated moment (default 5000).
+bool CheckEnvironmentSample(const char *packs, const char *replay,
+                            std::uint32_t shard) {
+    const auto started = std::chrono::steady_clock::now();
+    const long sampleMs = std::getenv("FTAS_SAMPLE_MS") != nullptr
+            ? std::max(1500L, std::atol(std::getenv("FTAS_SAMPLE_MS")))
+            : 5000L;
+    std::cout << "sample " << replay << std::endl;
+    OptionConfiguration velocity =
+            DefaultEvaluator(forevertas::kVelocityEvaluationId);
+    velocity.settings["minTimeMs"] = std::to_string(sampleMs + 10);
+    velocity.settings["maxTimeMs"] = std::to_string(sampleMs + 10);
+    std::vector<OptionConfiguration> everyModifier;
+    for (const auto &registration : forevertas::ModifierRegistry()) {
+        OptionConfiguration modifier{registration.id,
+                                     registration.defaultSettings};
+        modifier.settings["minTimeMs"] = std::to_string(sampleMs);
+        modifier.settings["maxTimeMs"] = std::to_string(sampleMs);
+        everyModifier.push_back(std::move(modifier));
+    }
+    bool okay = CheckParity(packs, replay, "every modifier", 2u, 3u,
+                            everyModifier, velocity, false, nullptr,
+                            sampleMs + 20);
+    OptionConfiguration random =
+            DefaultModifier(forevertas::kRandomSteeringModifierId);
+    random.settings["minTimeMs"] = std::to_string(sampleMs - 1000);
+    random.settings["maxTimeMs"] = std::to_string(sampleMs);
+    okay &= CheckParity(packs, replay, "random steering", 32u, 64u,
+                        {random}, velocity, false, nullptr,
+                        sampleMs + 20);
+    okay &= CheckParity(packs, replay, "condition", 32u, 32u, {random},
+                        velocity, false, nullptr, sampleMs + 20,
+                        "car.localvel.x > 0");
+    OptionConfiguration existing = DefaultModifier(
+            forevertas::kExistingEventPerturbationModifierId);
+    existing.settings["minTimeMs"] = std::to_string(sampleMs - 1000);
+    existing.settings["maxTimeMs"] = std::to_string(sampleMs);
+    okay &= CheckParity(packs, replay, "existing events", 32u, 64u,
+                        {existing}, velocity, false, nullptr,
+                        sampleMs + 20);
+    std::uint32_t targetIndex = 0u;
+    for (const auto &registration :
+         forevertas::EvaluationTargetRegistry()) {
+        if (registration.id == forevertas::kCustomVolumeEntryEvaluationId ||
+            registration.id == forevertas::kCheckpointTimeEvaluationId ||
+            registration.id ==
+                    forevertas::kPreciseFinishTimeEvaluationId) {
+            continue;
+        }
+        OptionConfiguration configured{registration.id,
+                                       registration.defaultSettings};
+        const auto minimum = configured.settings.find("minTimeMs");
+        const auto maximum = configured.settings.find("maxTimeMs");
+        if (minimum != configured.settings.end() &&
+            maximum != configured.settings.end()) {
+            minimum->second = std::to_string(sampleMs + 10);
+            maximum->second = std::to_string(sampleMs + 10);
+        }
+        if (registration.id == forevertas::kStuntPointsEvaluationId) {
+            configured.settings["targetTimeMs"] =
+                    std::to_string(sampleMs + 10);
+        }
+        if (registration.id == forevertas::kScriptedTargetEvaluationId) {
+            configured.settings["script"] =
+                    "max car.speed\nmin car.y\ntarget 0 car.x";
+        }
+        if (registration.id == forevertas::kVolumeEntryEvaluationId ||
+            registration.id == forevertas::kGateEntryEvaluationId ||
+            (targetIndex++ + shard) % 2u != 0u) {
+            continue;
+        }
+        if (registration.id == forevertas::kDistanceTargetEvaluationId) {
+            configured.settings["eventType"] = "finish";
+            configured.settings["route"] = "around";
+        }
+        okay &= CheckParity(packs, replay, "evaluator " + registration.id,
+                            2u, 2u, {random}, configured, false, nullptr,
+                            sampleMs + 20);
+    }
+    // a precise finish search over the run's last second (FTAS_NO_FINISH=1
+    // skips it)
+    if (std::getenv("FTAS_NO_FINISH") == nullptr) {
+        const OptionConfiguration finishEvaluator = DefaultEvaluator(
+                forevertas::kPreciseFinishTimeEvaluationId);
+        const SearchResult base = Run(
+                packs, replay, forevertas::PhysicsBackend::OptimizedCpu, 1u,
+                0u, {random}, finishEvaluator, false, nullptr, false,
+                std::nullopt, nullptr, false, false, 300000u);
+        if (!base.bestState.raceCompleted) {
+            throw std::runtime_error("the replay's inputs do not finish");
+        }
+        const long finishMs =
+                static_cast<long>(base.bestEvaluationTimeMs) / 10L * 10L;
+        OptionConfiguration late = random;
+        late.settings["minTimeMs"] = std::to_string(finishMs - 1200);
+        late.settings["maxTimeMs"] = std::to_string(finishMs - 200);
+        okay &= CheckParity(
+                packs, replay, "precise finish", 16u, 16u, {late},
+                finishEvaluator, false, nullptr, std::nullopt, {},
+                static_cast<std::uint32_t>(finishMs + 3000));
+    }
+    std::cout << (okay ? "PASS " : "FAIL ") << replay << " seconds="
+              << std::chrono::duration<double>(
+                         std::chrono::steady_clock::now() - started)
+                         .count()
+              << std::endl;
+    return okay;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
+    // --trace HORIZON_MS PACKS REPLAY...: the replay's inputs, reference
+    // against CUDA tick by tick
+    if (argc >= 5 && std::string(argv[1]) == "--trace") {
+        bool okay = true;
+        for (int index = 4; index < argc; ++index) {
+            try {
+                okay &= TraceReplay(
+                        argv[3], argv[index],
+                        static_cast<std::uint32_t>(std::stoul(argv[2])));
+            } catch (const std::exception &error) {
+                std::cout << "TRACE " << argv[index] << " error: "
+                          << error.what() << std::endl;
+                okay = false;
+            }
+        }
+        return okay ? 0 : 1;
+    }
+    // --env-sample PACKS REPLAY...: one short CUDA parity sample per replay;
+    // FTAS_SHARD is the first replay's shard (which targets it checks)
+    if (argc >= 4 && std::string(argv[1]) == "--env-sample") {
+        bool okay = true;
+        const std::uint32_t firstShard =
+                std::getenv("FTAS_SHARD") != nullptr
+                ? static_cast<std::uint32_t>(
+                          std::strtoul(std::getenv("FTAS_SHARD"), nullptr, 10))
+                : 0u;
+        for (int index = 3; index < argc; ++index) {
+            try {
+                okay &= CheckEnvironmentSample(
+                        argv[2], argv[index],
+                        firstShard + static_cast<std::uint32_t>(index - 3));
+            } catch (const std::exception &error) {
+                std::cout << "FAIL " << argv[index] << ": " << error.what()
+                          << std::endl;
+                okay = false;
+            }
+        }
+        return okay ? 0 : 1;
+    }
     const bool scriptParity = argc == 6 &&
             std::string(argv[1]) == "--script-parity";
     const bool mutationParity = argc == 5 &&
@@ -1338,7 +1677,19 @@ int main(int argc, char **argv) {
             return CheckPreciseFinishParity(packs, replay) ? 0 : 1;
         }
         if (gpuPoolOnly) {
-            return CheckGpuPool(packs, replay) ? 0 : 1;
+            OptionConfiguration velocity = DefaultEvaluator(forevertas::kVelocityEvaluationId);
+            velocity.settings["minTimeMs"] = "2500";
+            velocity.settings["maxTimeMs"] = "2500";
+            OptionConfiguration custom = DefaultEvaluator(forevertas::kScriptedTargetEvaluationId);
+            custom.settings["minTimeMs"] = "2500";
+            custom.settings["maxTimeMs"] = "2500";
+            custom.settings["script"] = "max car.speed";
+            OptionConfiguration paretoCustom = custom;
+            paretoCustom.settings["script"] = "max car.speed\nmin car.y";
+            bool okay = CheckGpuPool(packs, replay, velocity, "speed");
+            okay &= CheckGpuPool(packs, replay, custom, "custom target");
+            okay &= CheckGpuPool(packs, replay, paretoCustom, "custom target, two objectives");
+            return okay ? 0 : 1;
         }
         bool okay = CheckEquivalentDeletionPrefersFewerInputs(packs, replay);
         if (ordinaryParity && argc == 4) {
@@ -1504,7 +1855,8 @@ int main(int argc, char **argv) {
                         forevertas::kCustomVolumeEntryEvaluationId ||
                 registration.id == forevertas::kCheckpointTimeEvaluationId ||
                 registration.id ==
-                        forevertas::kPreciseFinishTimeEvaluationId) {
+                        forevertas::kPreciseFinishTimeEvaluationId ||
+                registration.id == forevertas::kGateEntryEvaluationId) {
                 continue;
             }
             OptionConfiguration configured{
@@ -1522,6 +1874,10 @@ int main(int argc, char **argv) {
             if (registration.id ==
                 forevertas::kStuntPointsEvaluationId) {
                 configured.settings["targetTimeMs"] = "1010";
+            }
+            if (registration.id ==
+                forevertas::kDistanceTargetEvaluationId) {
+                configured.settings["eventType"] = "finish";
             }
             if (registration.id ==
                 forevertas::kScriptedTargetEvaluationId) {

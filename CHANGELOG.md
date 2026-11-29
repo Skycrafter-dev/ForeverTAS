@@ -1,5 +1,113 @@
 # Changelog
 
+## 0.4.0
+
+### New and improved
+
+- **Tabs and TASes:** several TASes open at once, each in a tab under the
+  menu bar, on the same map or on others. A TAS is a named strategy on a map:
+  its run, every result kept from it, and a default setup; each tab has its
+  own setup. Two tabs on the same TAS share its base. Tabs reopen as they
+  were. Results > Keep makes the best the TAS's base. See docs/TABS.md.
+- **Several searches at once:** tabs keep searching in the background and
+  share the CPU's threads and each graphics card equally. Graphics > Runs
+  shows the other tabs on the map as ghost cars.
+- **History panel:** View > History, every restart of every TAS on the map:
+  its result and gain, TAS, tab, search, target, attempts, time and when.
+  Filter, sort, keep a row, or start a new TAS from it. The row chosen shows
+  its figures as cards and its setup as fields.
+- **TASes panel:** View > TASes, the map's TASes with their best and each tab
+  on them, live: new, branch at a race time, open, rename, delete, lineage.
+  Cards of tabs, TASes and History rows play their run in a loop.
+- **TAS together:** View > TAS together. Start a session on a map and share
+  its invite, or join one. Everyone sees everyone's TASes, live bests,
+  searches and History rows; go where someone is or follow them, branch
+  their best, use their settings, or lend your computer to their searches.
+  See docs/REMOTE.md, "TAS together".
+- **Run codes and settings codes:** a map and a run, or a search setup, as one
+  line of text to paste in a chat (or a text file when longer). Share run in
+  Results and History, Copy settings code in Search; paste with Ctrl+V or drop
+  the file on the window. A run code rebuilds the map exactly and is checked
+  before it opens. Nothing changes before you confirm.
+- **Built-in setups:** Search > Built-in setups: start trick, finish time,
+  speed into a box, closer to a checkpoint, Uberbug and nose down (nosebug).
+- **A map is everything the race reads from it:** the same track with other
+  laps, another car or another play mode is another map, with its own TASes,
+  History and drawings.
+- **Help panel:** View > Help explains whatever you point at or edit, in
+  plain words. Ctrl+M opens the manual where it says more.
+- **Manual:** Help > Manual, from Getting started, with diagrams that run
+  ForeverTAS's own passes and searches step by step.
+- **Guided first run:** Help > Guided first run (offered on a first launch)
+  opens A12-Speed from your game and walks through two searches on it, one on
+  the finish and one on the start.
+- **In-game, closer to the game:** a new renderer (it needs a graphics card
+  with Vulkan 1.2): real-time shadows at every distance, water reflections,
+  car headlights on sunset and night maps, night maps lit as night, lamp
+  reflections on glossy ground, the game's bloom and clouds, turning
+  windmills. The Graphics panel shows each loading step.
+- **GPU search on every environment:** exact searches run on the graphics
+  card on Snow, Desert, Rally, Island, Coast and Bay as well as Stadium, with
+  the same results as the CPU. Approximate searches stay Stadium-only.
+- **Faster approximate searches after an improvement:** a search keeps about
+  the speed it had before its first improvement (it used to drop to half on
+  some maps).
+- **Telemetry in the conditions' language:** a value in braces is any
+  expression the conditions understand (`{kmh(car.speed):1}`); saved scripts
+  are converted once. New names everywhere: car.yaw, car.pitch, car.roll in
+  telemetry, input.steer, input.accelerate, input.brake, race.time, map.cps,
+  map.laps; new functions abs, sqrt, round, min and max.
+- **Autorestart:** choose where results are saved and how each restart's
+  file is named ({map}, {restart}, {date}, {time}, {result}); restart as soon
+  as the best reaches a value; a Duration can count from each restart's first
+  valid run.
+- **Comparison car:** File > Compare with a replay plays another replay of the
+  map (a world record, say) as a pink car beside your runs.
+- **Panels:** the View menu has a menu per panel (Shown, Header, Floating,
+  Collapsed); View > Glass look > Solid panels; glass stays readable over a
+  bright race view.
+- **Clearer names:** Build on each new best, Share the best every, Input
+  changes, Change by and Set to, Driven runs, Race view, Use shown run as
+  base, Share run, Until search end, Randomize pass seeds on Start.
+- Search > Sound on improvement (off by default), Graphics > Overlays >
+  Checkpoint numbers, an (i) beside each pass type and search algorithm,
+  deleting a pass asks first, drop a replay or a map on the window to open
+  it, MCP tools work on any tab (list_tabs).
+
+### Fixes
+
+- Custom (script) targets on a search with a graphics card among several
+  devices never found an improvement. (From a contribution by thirkle.)
+- Decimal-comma languages (French, German...) on Linux: numbers in
+  conditions and custom targets were misread ((264,9.8,26) failed, 2.5 read
+  as 2). Numbers in text always use a decimal point now.
+- Windows: the first start could freeze for minutes loading every Vulkan
+  driver installed.
+- Export to MP4 runs in a process of its own: a crash there no longer closes
+  ForeverTAS.
+- In-game on Windows displays not on the graphics card (virtual displays):
+  it said the view needs OpenGL 3.3; it now shows.
+- Autorestart restarts much faster (CPU about 1.6 s to under 0.1 s, CUDA
+  2.4 s to 0.5 s) and goes on when no attempt meets the target with Tree
+  search and Adaptive escalation too.
+- Tree search and Adaptive escalation ran without attempts when no pass could
+  change the base inputs: they stop and say so.
+- Distance around walls: CPU and GPU searches judge a run the same.
+- A failed GPU batch says what failed instead of "unexpected twin search
+  failure".
+- A long preview extent shows the run while it is simulated.
+- Confirm buttons of Extract replay inputs and Scripted telemetry acted
+  twice; the settings code window's list ran off its side; a panel group hid
+  its last tabs; custom targets had no **At**; the Current best copy button
+  moved during a search; lending started without a Packs folder.
+
+### Removed
+
+- **Help > Check the car** and the car watch behind it: the vanishing car was
+  fixed in 0.3.0.
+- Tooltips that explained controls: the Help panel explains them (icon
+  buttons keep their names).
+
 ## 0.3.1
 
 ### New and improved

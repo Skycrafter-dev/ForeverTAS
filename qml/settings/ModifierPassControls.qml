@@ -43,6 +43,53 @@ ColumnLayout {
         onActivated: index => root.composition.selectPass(index)
     }
 
+    // Deleting a pass asks first (Edit > Undo also brings it back).
+    ThemeControls.GlassDialog {
+        id: deletePassDialog
+
+        readonly property string passName:
+            root.composition.activePassIndex >= 0
+            && root.composition.activePassIndex < root.composition.passCount
+            ? passSelector.textAt(root.composition.activePassIndex) : ""
+
+        objectName: "deletePassDialog"
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(380, parent ? parent.width - 32 : 380)
+        modal: true
+        title: qsTr("Delete this pass?")
+        onAccepted: root.composition.removePass()
+
+        contentItem: ColumnLayout {
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("%1 and its settings will be deleted. Edit > Undo brings it back.")
+                      .arg(deletePassDialog.passName)
+                color: ThemeControls.AppTheme.text
+                wrapMode: Text.WordWrap
+            }
+        }
+
+        footer: DialogButtonBox {
+            spacing: 8
+
+            ThemeControls.ThemedButton {
+                objectName: "confirmDeletePassButton"
+                text: qsTr("Delete")
+                highlighted: true
+                DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
+            }
+
+            ThemeControls.ThemedButton {
+                objectName: "cancelDeletePassButton"
+                text: qsTr("Cancel")
+                DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
+            }
+
+            background: Item {}
+        }
+    }
+
     RowLayout {
         id: passActions
 
@@ -119,7 +166,7 @@ ColumnLayout {
             Accessible.name: qsTr("Delete selected pass")
             ToolTip.visible: hovered
             ToolTip.text: Accessible.name
-            onClicked: root.composition.removePass()
+            onClicked: deletePassDialog.open()
         }
 
         Item {

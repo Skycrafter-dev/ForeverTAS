@@ -67,13 +67,31 @@ const RenderModuleLibrary &LoadedRenderModule() {
                     resolve("ftrm_export_video"));
             result.carState = reinterpret_cast<FtrmCarStateFunction>(
                     resolve("ftrm_car_state"));
-            if (version == nullptr || label == nullptr ||
-                version() != FTRM_API_VERSION || result.create == nullptr ||
+            result.openDevice = reinterpret_cast<FtrmOpenDeviceFunction>(
+                    resolve("ftrm_open_device"));
+            result.selectDevice = reinterpret_cast<FtrmSelectDeviceFunction>(
+                    resolve("ftrm_select_device"));
+            result.shareFrames = reinterpret_cast<FtrmShareFramesFunction>(
+                    resolve("ftrm_share_frames"));
+            result.drawShared = reinterpret_cast<FtrmDrawSharedFunction>(
+                    resolve("ftrm_draw_shared"));
+            result.frameReleased = reinterpret_cast<FtrmFrameReleasedFunction>(
+                    resolve("ftrm_frame_released"));
+            result.deviceNotice = reinterpret_cast<FtrmDeviceNoticeFunction>(
+                    resolve("ftrm_device_notice"));
+            result.drawPixels = reinterpret_cast<FtrmDrawPixelsFunction>(resolve("ftrm_draw_pixels"));
+            result.version = version != nullptr ? version() : -1;
+            const bool draws =
+                    (result.version == 2 && result.render != nullptr) ||
+                    (result.version == 3 && result.shareFrames != nullptr &&
+                     result.drawShared != nullptr &&
+                     result.frameReleased != nullptr);
+            if (label == nullptr || !draws || result.create == nullptr ||
                 result.prepare == nullptr || result.upload == nullptr ||
-                result.setControls == nullptr || result.render == nullptr ||
+                result.setControls == nullptr ||
                 result.release == nullptr || result.destroy == nullptr) {
                 diagnostics::Log("render module %s: wrong version (%d)", qUtf8Printable(candidate),
-                                 version != nullptr ? version() : -1);
+                                 result.version);
                 if (candidate == overridePath) {
                     qWarning() << "render module not loaded: wrong version";
                 }
@@ -84,8 +102,9 @@ const RenderModuleLibrary &LoadedRenderModule() {
             }
             result.label = QString::fromUtf8(label());
             result.loaded = true;
-            diagnostics::Log("render module %s: loaded (%s)%s",
+            diagnostics::Log("render module %s: loaded (%s, version %d)%s",
                              qUtf8Printable(module->fileName()), qUtf8Printable(result.label),
+                             result.version,
                              result.exportVideo != nullptr ? ", video export" : "");
             break;
         }
@@ -94,12 +113,64 @@ const RenderModuleLibrary &LoadedRenderModule() {
     return library;
 }
 
+namespace {
+
+RenderModuleOpenGlDevice &OpenGlDeviceIds() {
+    static RenderModuleOpenGlDevice ids;
+    return ids;
+}
+
+// Whether the current context imports memory and semaphores from other
+// APIs, and which device it runs on.
+bool ImportsSharedFrames(RenderModuleOpenGlDevice *ids) {
+    QOpenGLContext *const context = QOpenGLContext::currentContext();
+#if defined(Q_OS_WIN)
+    const char *const handles[] = {"GL_EXT_memory_object_win32", "GL_EXT_semaphore_win32"};
+#else
+    const char *const handles[] = {"GL_EXT_memory_object_fd", "GL_EXT_semaphore_fd"};
+#endif
+    for (const char *extension : {"GL_EXT_memory_object", "GL_EXT_semaphore", handles[0], handles[1]}) {
+        if (!context->hasExtension(extension)) {
+            diagnostics::Log("render module: OpenGL lacks %s", extension);
+            return false;
+        }
+    }
+    using GetUnsignedBytev = void(QOPENGLF_APIENTRYP)(GLenum, GLubyte *);
+    using GetUnsignedBytei = void(QOPENGLF_APIENTRYP)(GLenum, GLuint, GLubyte *);
+    const auto getBytes = reinterpret_cast<GetUnsignedBytev>(
+            context->getProcAddress("glGetUnsignedBytevEXT"));
+    const auto getBytesIndexed = reinterpret_cast<GetUnsignedBytei>(
+            context->getProcAddress("glGetUnsignedBytei_vEXT"));
+    if (getBytes == nullptr || getBytesIndexed == nullptr) return false;
+    constexpr GLenum kDeviceUuid = 0x9597;
+    constexpr GLenum kDriverUuid = 0x9598;
+    getBytes(kDriverUuid, ids->driver);
+    getBytesIndexed(kDeviceUuid, 0, ids->device);
+    ids->valid = true;
+    return true;
+}
+
+}  // namespace
+
 bool RenderModuleOpenGlUsable() {
     RenderModuleWorkerContext context;
-    const bool usable = context.makeCurrent();
+    const RenderModuleLibrary &library = LoadedRenderModule();
+    bool usable = context.makeCurrent();
+    if (usable && library.sharesFrames()) {
+        usable = ImportsSharedFrames(&OpenGlDeviceIds());
+    }
     context.release();
-    diagnostics::Log("render module: OpenGL 3.3 context %s", usable ? "available" : "NOT available");
+    if (usable && library.openDevice != nullptr) {
+        const RenderModuleOpenGlDevice &ids = OpenGlDeviceIds();
+        const bool opened = library.openDevice(ids.device, ids.driver) != 0;
+        diagnostics::Log("render module: device %s", opened ? "open" : "NOT open");
+    }
+    diagnostics::Log("render module: OpenGL context %s", usable ? "available" : "NOT available");
     return usable;
+}
+
+const RenderModuleOpenGlDevice &RenderModuleOpenGlDeviceIds() {
+    return OpenGlDeviceIds();
 }
 
 QString RenderModuleCacheDirectory() {

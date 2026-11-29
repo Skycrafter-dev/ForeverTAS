@@ -24,9 +24,14 @@ struct SearchConfigurationValidation {
     QString error;
 };
 
+class SetupStore;
+
+// The search, passes and target of a tab, read from and saved to its setup.
 class SearchConfigurationModel final {
 public:
-    SearchConfigurationModel();
+    explicit SearchConfigurationModel(SetupStore &store);
+    // Reads everything again from the setup (after it was replaced).
+    void reload();
 
     QVariantList searchAlgorithmOptions() const;
     QVariantList modifierOptions() const;
@@ -73,6 +78,7 @@ private:
                               const QString &key,
                               const QString &value) const;
 
+    SetupStore &store_;
     QString searchAlgorithmId_;
     QString evaluationTargetId_;
     QVariantMap searchAlgorithmSettings_;

@@ -48,16 +48,29 @@ foreach(required_file IN ITEMS "${executable}" "${debug_worker}" "${license}")
     endif()
 endforeach()
 
+set(runtime_environment)
 if(WIN32)
     set(qpa_platform windows)
 else()
     set(qpa_platform offscreen)
+    # A Linux install has no Qt of its own: the system's, or the one the
+    # build used when that is not the system's.
+    if(NOT DEFINED FOREVERTAS_QT_LIBRARY_DIR
+            OR NOT IS_DIRECTORY "${FOREVERTAS_QT_LIBRARY_DIR}")
+        message(FATAL_ERROR "FOREVERTAS_QT_LIBRARY_DIR must be Qt's library directory")
+    endif()
+    set(library_path "${FOREVERTAS_QT_LIBRARY_DIR}")
+    if(DEFINED ENV{LD_LIBRARY_PATH} AND NOT "$ENV{LD_LIBRARY_PATH}" STREQUAL "")
+        string(APPEND library_path ":$ENV{LD_LIBRARY_PATH}")
+    endif()
+    list(APPEND runtime_environment "LD_LIBRARY_PATH=${library_path}")
 endif()
 
 execute_process(
     COMMAND "${CMAKE_COMMAND}" -E env
         QT_QPA_PLATFORM=${qpa_platform}
         QSG_RHI_BACKEND=software
+        ${runtime_environment}
         "${executable}" --qml-smoke-test
     RESULT_VARIABLE smoke_result
     TIMEOUT 60)

@@ -7,6 +7,8 @@ RowLayout {
     id: root
 
     property string label
+    // Its explanation in the Help panel (help/controls.json)
+    property string helpId: ""
     property string value
     property bool running: false
     property string sliderObjectName: ""
@@ -39,10 +41,21 @@ RowLayout {
         return formatted === "-0" ? "0" : formatted
     }
 
-    Label {
+    RowLayout {
         Layout.fillWidth: true
-        text: root.label
-        wrapMode: Text.WordWrap
+        spacing: 4
+
+        Label {
+            Layout.fillWidth: true
+            Layout.maximumWidth: implicitWidth
+            text: root.label
+            wrapMode: Text.WordWrap
+        }
+
+
+        Item {
+            Layout.fillWidth: true
+        }
     }
 
     ThemeControls.ThemedSlider {

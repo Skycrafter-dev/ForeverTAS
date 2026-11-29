@@ -30,7 +30,7 @@ MenuItem {
             id: label
             anchors.left: parent.left
             anchors.right: shortcut.left
-            anchors.rightMargin: 12
+            anchors.rightMargin: shortcut.text.length > 0 ? 12 : 0
             anchors.verticalCenter: parent.verticalCenter
             text: control.text
             font: control.font

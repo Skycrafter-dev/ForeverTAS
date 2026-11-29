@@ -5,6 +5,7 @@
 #include "app/remote/group_search.h"
 #include "app/remote/remote_groups.h"
 #include "app/remote/remote_hub.h"
+#include "app/numeric_locale.h"
 #include "app/search_worker.h"
 #include "diagnostics/diagnostics_log.h"
 
@@ -24,6 +25,7 @@
 #include <QTimer>
 #include <QMetaObject>
 #include <QTemporaryDir>
+#include <QUrlQuery>
 #include <QWebSocket>
 
 #if defined(_WIN32)
@@ -121,6 +123,7 @@ QJsonObject RemoteWorker::PackHashes(const QString &packDirectory) {
 }
 
 void RemoteWorker::connectTo(const QUrl &url) {
+    address_ = url;
     if (socket_ != nullptr) socket_->deleteLater();
     QWebSocket *const socket = new QWebSocket(QString(), QWebSocketProtocol::VersionLatest, this);
     socket_ = socket;
@@ -129,12 +132,16 @@ void RemoteWorker::connectTo(const QUrl &url) {
         *opened = true;
         if (!joined_) std::cout << "ForeverTAS worker: connected" << std::endl;
         joined_ = true;
-        send(QJsonObject{{"type", "hello"},
-                         {"version", QCoreApplication::applicationVersion()},
-                         {"gpus", lends_.value("gpus")},
-                         {"cpu", lends_.value("cpu")},
-                         {"machine", lends_.value("machine")},
-                         {"packs", packs_}});
+        QJsonObject hello{{"type", "hello"},
+                          {"version", QCoreApplication::applicationVersion()},
+                          {"gpus", lends_.value("gpus")},
+                          {"cpu", lends_.value("cpu")},
+                          {"machine", lends_.value("machine")},
+                          {"packs", packs_}};
+        // (lent in TAS together: whose machine it is, as the room's address says)
+        if (const QString lender = QUrlQuery(address_).queryItemValue(QStringLiteral("lender")); !lender.isEmpty())
+            hello.insert(QStringLiteral("lender"), lender.left(64));
+        send(hello);
         if (group_ && busy_) send(QJsonObject{{"type", "busy"}});
     });
     connect(socket, &QWebSocket::textMessageReceived, this, &RemoteWorker::received);
@@ -410,15 +417,6 @@ void RemoteWorker::start(const QJsonObject &message) {
                          {"elapsed", QString::number(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                                              statistics.elapsed).count())}});
     };
-    if (message.value("share").toObject().value("attempts").toBool()) {
-        control.attemptCompleted = [this, id](std::optional<std::uint64_t> index,
-                                              std::optional<SearchLiveUpdate> attempt) {
-            QJsonObject message{{"type", "attempt"}, {"job", id}};
-            if (index) message.insert("index", QString::number(*index));
-            if (attempt) message.insert("live", EncodeLive(*attempt));
-            send(message);
-        };
-    }
     {
         std::lock_guard<std::mutex> guard(lock_);
         jobs_[id] = job;
@@ -507,6 +505,7 @@ int RunRemoteWorker(int argc, char **argv, const QString &version) {
     }
 #endif
     QCoreApplication application(argc, argv);
+    app::UseDecimalPointNumbers();
     QCoreApplication::setApplicationVersion(version);
     // a sandboxed lender cannot ask Windows for its proxy (the question never comes back): it connects directly
     if (!qEnvironmentVariable("FOREVERTAS_LEND_NO_PROXY").isEmpty()) {
@@ -588,8 +587,12 @@ int RunRemoteWorker(int argc, char **argv, const QString &version) {
         const QString group = lent.isEmpty() ? GroupOfInvite(target) : QString();
         if (!lent.isEmpty()) {
             connection.address = QUrl(target);
-            connection.lending = true;
-            connection.label = QStringLiteral("a group, lent from the window");
+            // a room (someone's in TAS together) is joined as its own machines join it; a group connects again
+            // after a drop
+            const bool room = connection.address.path().startsWith(QLatin1String("/rooms/"));
+            connection.lending = !room;
+            connection.label = room ? QStringLiteral("a room, lent from the window")
+                                    : QStringLiteral("a group, lent from the window");
         } else if (!group.isEmpty()) {
             Member member = CurrentMember();
             if (member.name.isEmpty()) member.name = QSysInfo::machineHostName();

@@ -13,7 +13,9 @@ ColumnLayout {
 
     SettingSwitch {
         objectName: "autoPromoteBestSwitch"
-        label: qsTr("Promote each best result to baseline")
+        label: qsTr("Build on each new best")
+
+        helpId: "basic-brute-force.autoPromoteBest"
         checked: root.settings["autoPromoteBest"] === "true"
         running: root.controller.running
         onToggled: checked =>

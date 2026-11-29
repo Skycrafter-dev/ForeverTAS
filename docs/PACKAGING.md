@@ -36,7 +36,9 @@ Linux desktop/AppStream metadata, licenses, and the QML deployment entry point.
 Do not copy build-tree files manually into release artifacts.
 
 The CTest target `forevertas-install-smoke` creates a clean staged install and
-launches that installed application using the QML smoke mode.
+launches that installed application using the QML smoke mode. A Linux install
+tree has no Qt of its own (the AppImage step bundles it), so the test runs it
+on the Qt libraries the build used.
 
 ## Application icon
 

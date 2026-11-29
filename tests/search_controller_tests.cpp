@@ -5,6 +5,7 @@
 #include "app/pose_target_model.h"
 #include "app/packs_directory_finder.h"
 #include "app/search_configuration_model.h"
+#include "app/app_preferences.h"
 #include "app/search_controller.h"
 #include "app/search_worker.h"
 #include "app/search_diagnostic.h"
@@ -35,11 +36,46 @@
 #include <QThread>
 #include <QVariantMap>
 
+#include "numeric_locale_guard.h"
+
 #include <clocale>
 #include <functional>
 #include <iostream>
 #include <limits>
 #include <string>
+
+namespace {
+
+forevertas::app::AppPreferences &Prefs() {
+    return forevertas::app::AppPreferences::Instance();
+}
+
+// The tab the controllers of a test are: its setup and TAS, as saved (a
+// controller made again on them is the tab reopened).
+forevertas::app::SetupStore &Setup() {
+    static forevertas::app::SetupStore store;
+    return store;
+}
+
+std::unique_ptr<forevertas::app::Tas> &TestTasHolder() {
+    static std::unique_ptr<forevertas::app::Tas> tas =
+            std::make_unique<forevertas::app::Tas>(forevertas::app::Tas::NewId());
+    return tas;
+}
+
+forevertas::app::Tas &TestTas() {
+    return *TestTasHolder();
+}
+
+// The app's settings and the tab emptied (a first start).
+void ClearSettings() {
+    forevertas::app::AppSettings::Instance().clear();
+    Prefs().reload();
+    Setup().replace({});
+    TestTasHolder() = std::make_unique<forevertas::app::Tas>(forevertas::app::Tas::NewId());
+}
+
+}  // namespace
 
 namespace {
 
@@ -90,7 +126,9 @@ bool TestSearchDiagnostics() {
         {"loading scenario failed: sandbox map could not be loaded", "map"},
         {"reading replay for session: could not open replay file", "input"},
         {"loading replay for session: sandbox scenario could not be decoded", "input"},
-        {"unknown evaluation target: removed-target", "configuration"}};
+        {"unknown evaluation target: removed-target", "configuration"},
+        {"tree search has nothing to change: no pass changes the base inputs inside the search window",
+         "nothing-to-change"}};
     for (const auto &[raw, category] : cases) {
         const auto diagnostic = forevertas::app::SearchDiagnostic("Loading scene", raw);
         const auto formatted = forevertas::app::FormatSearchDiagnostic(diagnostic);
@@ -166,38 +204,6 @@ bool WaitUntil(const std::function<bool()> &condition, int timeoutMs) {
     return condition();
 }
 
-class NumericLocaleGuard final {
-public:
-    NumericLocaleGuard() {
-        if (const char *const current = std::setlocale(LC_NUMERIC, nullptr)) {
-            original_ = current;
-        }
-    }
-
-    ~NumericLocaleGuard() {
-        if (!original_.empty()) {
-            std::setlocale(LC_NUMERIC, original_.c_str());
-        }
-    }
-
-    bool ActivateCommaDecimalLocale() {
-        constexpr const char *localeNames[] = {
-                "fr_FR.utf8", "fr_FR.UTF-8", "de_DE.utf8", "de_DE.UTF-8"};
-        for (const char *const localeName : localeNames) {
-            if (std::setlocale(LC_NUMERIC, localeName) == nullptr) continue;
-            const lconv *const details = std::localeconv();
-            if (details != nullptr && details->decimal_point != nullptr &&
-                std::string(details->decimal_point) == ",") {
-                return true;
-            }
-        }
-        return false;
-    }
-
-private:
-    std::string original_;
-};
-
 bool HasOption(const QVariantList &options,
                const QString &id,
                const QString &component) {
@@ -272,29 +278,25 @@ bool TestCompactNumberFormatting() {
 }
 
 bool TestAutomaticSeedRandomization() {
-    forevertas::app::AppSettings::Instance().clear();
+    ClearSettings();
     {
-        SearchController controller;
-        if (!Check(controller.randomizeSeedsOnStart() &&
-                           forevertas::app::AppSettings::Instance()
-                                   .value(QStringLiteral(
-                                           "search/randomizeSeedsOnStart"))
-                                   .toBool(),
+        SearchController controller(&Setup(), &TestTas());
+        if (!Check(controller.randomizeSeedsOnStart(),
                    "automatic seed randomization was not default-on")) {
             return false;
         }
         controller.setRandomizeSeedsOnStart(false);
     }
     {
-        SearchController restored;
+        SearchController restored(&Setup(), &TestTas());
         if (!Check(!restored.randomizeSeedsOnStart(),
                    "automatic seed randomization was not persisted")) {
             return false;
         }
     }
 
-    forevertas::app::AppSettings::Instance().clear();
-    forevertas::app::SearchConfigurationModel configuration;
+    ClearSettings();
+    forevertas::app::SearchConfigurationModel configuration(Setup());
     configuration.addModifierPass(
             QStringLiteral("existing-event-perturbation"));
     const QVariantList before = configuration.modifierPasses();
@@ -319,25 +321,25 @@ bool TestAutomaticSeedRandomization() {
                                               QStringLiteral("seed")),
                       "a modifier seed did not change");
     }
-    forevertas::app::SearchConfigurationModel restored;
+    forevertas::app::SearchConfigurationModel restored(Setup());
     okay &= Check(restored.modifierPasses() == after,
                   "randomized modifier seeds were not persisted");
     return okay;
 }
 
 bool TestTargetVisibilityPersistence() {
-    forevertas::app::AppSettings::Instance().clear();
+    ClearSettings();
     {
-        SearchController controller;
-        if (!Check(!controller.drawTargetsThroughBlocks(),
+        SearchController controller(&Setup(), &TestTas());
+        if (!Check(!Prefs().drawTargetsThroughBlocks(),
                    "targets did not default to block-occluded rendering")) {
             return false;
         }
-        controller.setDrawTargetsThroughBlocks(true);
-        controller.setTargetMouseEditingLocked(true);
+        Prefs().setDrawTargetsThroughBlocks(true);
+        Prefs().setTargetMouseEditingLocked(true);
     }
-    SearchController restored;
-    return Check(restored.drawTargetsThroughBlocks() && restored.targetMouseEditingLocked(),
+    SearchController restored(&Setup(), &TestTas());
+    return Check(Prefs().drawTargetsThroughBlocks() && Prefs().targetMouseEditingLocked(),
                  "draw-through target rendering was not persisted");
 }
 
@@ -345,8 +347,8 @@ bool TestTargetVisibilityPersistence() {
 // joins takes the chain's window; Search end and Preview extent share only
 // the end; another color or an unlinked window stays as it is.
 bool TestWindowChains() {
-    forevertas::app::AppSettings::Instance().clear();
-    forevertas::app::SearchController controller;
+    ClearSettings();
+    forevertas::app::SearchController controller(&Setup(), &TestTas());
     controller.setEvaluationTargetId(QStringLiteral("velocity"));
     controller.addModifierPass(QStringLiteral("input-deletion"));
     const auto pass = [&](int index, const char *key) {
@@ -397,7 +399,7 @@ bool TestWindowChains() {
                                   QStringLiteral("orange"),
                   "an unlinked window followed its old chain or lost its color");
     // Chains survive a restart.
-    forevertas::app::SearchController reloaded;
+    forevertas::app::SearchController reloaded(&Setup(), &TestTas());
     okay &= Check(reloaded.windowChain(QStringLiteral("pass:1"))
                           .value(QStringLiteral("color")) == QStringLiteral("lime") &&
                           reloaded.windowChain(QStringLiteral("target"))
@@ -407,8 +409,8 @@ bool TestWindowChains() {
 }
 
 bool TestUntilHorizonMode() {
-    forevertas::app::AppSettings::Instance().clear();
-    forevertas::app::SearchConfigurationModel configuration;
+    ClearSettings();
+    forevertas::app::SearchConfigurationModel configuration(Setup());
     configuration.setModifierPassSetting(0, "minTimeMs", "0");
     configuration.setModifierPassSetting(0, "maxTimeMs", "invalid retained draft");
     configuration.setModifierPassSetting(0, "maxTimeMode", "horizon");
@@ -442,7 +444,7 @@ bool TestUntilHorizonMode() {
                               checked.configuration->modifiers.front().settings.at("maxTimeMs") == "1990",
                       "modifier horizon mode was not bounded in user input time");
     }
-    forevertas::app::SearchConfigurationModel restored;
+    forevertas::app::SearchConfigurationModel restored(Setup());
     okay &= Check(restored.modifierPasses() == configuration.modifierPasses() &&
                           restored.evaluationTargetSettings() == configuration.evaluationTargetSettings(),
                   "horizon mode did not persist");
@@ -455,8 +457,8 @@ bool TestUntilHorizonMode() {
 }
 
 bool TestDisabledModifierPasses() {
-    forevertas::app::AppSettings::Instance().clear();
-    forevertas::app::SearchConfigurationModel configuration;
+    ClearSettings();
+    forevertas::app::SearchConfigurationModel configuration(Setup());
     configuration.setModifierPassSetting(0, "minTimeMs", "0");
     configuration.setModifierPassSetting(0, "maxTimeMs", "20");
     configuration.setEvaluationTargetSetting("minTimeMs", "0");
@@ -487,13 +489,13 @@ bool TestDisabledModifierPasses() {
     configuration.setModifierPassEnabled(1, false);
     okay &= Check(configuration.validate(10, 1000).error.contains("Turn on at least one"),
                   "all-disabled composition lacked an actionable error");
-    forevertas::app::SearchConfigurationModel restored;
+    forevertas::app::SearchConfigurationModel restored(Setup());
     okay &= Check(restored.modifierPasses() == configuration.modifierPasses(),
                   "disabled pass state or settings did not persist");
     restored.setModifierPassEnabled(1, true);
     okay &= Check(restored.validate(10, 1000).configuration.has_value(),
                   "re-enabling a pass failed");
-    SearchController controller;
+    SearchController controller(&Setup(), &TestTas());
     controller.setModifierPassSetting(0, "maxTimeMs", "900000");
     okay &= Check(controller.requiredSimulationHorizonMs() < 900000,
                   "disabled pass extended the required horizon");
@@ -501,8 +503,8 @@ bool TestDisabledModifierPasses() {
 }
 
 bool TestExplicitHorizonExtension() {
-    forevertas::app::AppSettings::Instance().clear();
-    SearchController controller;
+    ClearSettings();
+    SearchController controller(&Setup(), &TestTas());
     controller.setModifierPassSetting(0, "minTimeMs", "0");
     controller.setModifierPassSetting(0, "maxTimeMs", "2340");
     controller.setEvaluationTargetSetting("minTimeMs", "0");
@@ -528,10 +530,10 @@ bool TestExplicitHorizonExtension() {
 }
 
 bool TestAbsoluteTargetPlacement() {
-    forevertas::app::AppSettings::Instance().clear();
-    CuboidTargetModel cuboid;
-    CustomVolumeTargetModel customVolume;
-    PoseTargetModel pose;
+    ClearSettings();
+    CuboidTargetModel cuboid(Setup());
+    CustomVolumeTargetModel customVolume(Setup());
+    PoseTargetModel pose(Setup());
     QSignalSpy cuboidChanged(&cuboid,
                              &CuboidTargetModel::selectedTargetChanged);
     QSignalSpy customChanged(
@@ -601,7 +603,7 @@ bool TestAbsoluteTargetPlacement() {
 }
 
 bool TestCuboidTargetModel() {
-    forevertas::app::AppSettings::Instance().clear();
+    ClearSettings();
     const QVariantMap legacy{
             {QStringLiteral("centerX"), QStringLiteral("1.5")},
             {QStringLiteral("centerY"), QStringLiteral("-2")},
@@ -609,7 +611,7 @@ bool TestCuboidTargetModel() {
             {QStringLiteral("sizeX"), QStringLiteral("4")},
             {QStringLiteral("sizeY"), QStringLiteral("5")},
             {QStringLiteral("sizeZ"), QStringLiteral("6")}};
-    CuboidTargetModel model(legacy);
+    CuboidTargetModel model(Setup(), legacy);
     bool okay = Check(model.count() == 1 && model.selectedIndex() == 0,
                       "cuboid model did not create its legacy target");
     QVariantMap selected = model.selectedTarget();
@@ -683,7 +685,7 @@ bool TestCuboidTargetModel() {
                               [&]() {
                                   const QJsonDocument persisted =
                                           QJsonDocument::fromJson(
-                                                  forevertas::app::AppSettings::Instance()
+                                                  Setup()
                                                           .value(QStringLiteral(
                                                                   "targets/cuboids"))
                                                           .toByteArray());
@@ -717,7 +719,7 @@ bool TestCuboidTargetModel() {
 
     const QString selectedId =
             model.selectedTarget().value(QStringLiteral("id")).toString();
-    CuboidTargetModel restored;
+    CuboidTargetModel restored(Setup());
     okay &= Check(restored.count() == 2 &&
                           restored.selectedTarget()
                                           .value(QStringLiteral("id"))
@@ -734,12 +736,12 @@ bool TestCuboidTargetModel() {
                           !restored.translateSelected(1.0, 0.0, 0.0),
                   "cuboid edits were not frozen for a running search");
 
-    forevertas::app::AppSettings::Instance().setValue(
+    Setup().setValue(
             QStringLiteral("targets/cuboids"),
             QByteArrayLiteral("{\"version\":1,\"targets\":["
                               "{\"id\":\"bad\",\"name\":\"Bad\","
                               "\"center\":[0,0,0],\"size\":[1,0,1]}]}"));
-    CuboidTargetModel recovered(legacy);
+    CuboidTargetModel recovered(Setup(), legacy);
     okay &= Check(recovered.count() == 1 &&
                           recovered.selectedTarget()
                                           .value(QStringLiteral("sizeY"))
@@ -750,8 +752,8 @@ bool TestCuboidTargetModel() {
 }
 
 bool TestCuboidControllerSynchronization() {
-    forevertas::app::AppSettings::Instance().clear();
-    SearchController controller;
+    ClearSettings();
+    SearchController controller(&Setup(), &TestTas());
     controller.setEvaluationTargetId(QStringLiteral("volume-entry-time"));
     CuboidTargetModel *const cuboids = controller.cuboidTargets();
     bool okay = Check(cuboids != nullptr && cuboids->count() == 1,
@@ -791,8 +793,8 @@ bool TestCuboidControllerSynchronization() {
 }
 
 bool TestCustomVolumeTargets() {
-    forevertas::app::AppSettings::Instance().clear();
-    CustomVolumeTargetModel model;
+    ClearSettings();
+    CustomVolumeTargetModel model(Setup());
     QObject *const initialGeometry =
             model.selectedTarget()
                     .value(QStringLiteral("geometry"))
@@ -905,23 +907,23 @@ bool TestCustomVolumeTargets() {
                                     .z()) <= 10000000.0F,
             "custom volume duplication exceeded coordinate limits");
     model.selectTarget(0);
-    CustomVolumeTargetModel restored;
+    CustomVolumeTargetModel restored(Setup());
     okay &= Check(restored.selectedTarget()
                                   .value(QStringLiteral("polygon"))
                                   .toString() == drawnPolygon,
                   "custom volume did not persist");
-    forevertas::app::AppSettings::Instance().setValue(
+    Setup().setValue(
             QStringLiteral("targets/customVolumes"),
             QByteArrayLiteral("{not valid json"));
-    CustomVolumeTargetModel recovered;
+    CustomVolumeTargetModel recovered(Setup());
     okay &= Check(recovered.count() == 1 &&
                           recovered.selectedTarget()
                                   .value(QStringLiteral("valid"))
                                   .toBool(),
                   "custom volume did not recover from corrupt persistence");
 
-    forevertas::app::AppSettings::Instance().clear();
-    SearchController controller;
+    ClearSettings();
+    SearchController controller(&Setup(), &TestTas());
     controller.setEvaluationTargetId(
             QStringLiteral("custom-volume-entry-time"));
     CustomVolumeTargetModel *const targets =
@@ -935,8 +937,8 @@ bool TestCustomVolumeTargets() {
 }
 
 bool TestPoseTargets() {
-    forevertas::app::AppSettings::Instance().clear();
-    PoseTargetModel model;
+    ClearSettings();
+    PoseTargetModel model(Setup());
     bool okay = Check(
             model.count() == 1 &&
                     model.selectedTarget()
@@ -988,7 +990,7 @@ bool TestPoseTargets() {
                             QStringLiteral("Car pose 2") &&
                     model.selectTarget(0),
             "pose target list operations failed");
-    PoseTargetModel restored;
+    PoseTargetModel restored(Setup());
     okay &= Check(
             restored.selectedTarget()
                             .value(QStringLiteral("position"))
@@ -1056,7 +1058,7 @@ bool TestPoseTargets() {
                     !model.removeTarget(0),
             "pose target removal did not preserve a usable final target");
 
-    forevertas::app::AppSettings::Instance().setValue(
+    Setup().setValue(
             QStringLiteral("targets/poses"),
             QByteArrayLiteral(
                     "{\"version\":2,\"selectedId\":\"missing\","
@@ -1066,7 +1068,7 @@ bool TestPoseTargets() {
                     "\"position\":[1,2,3],\"rotation\":[450,-540,720]},"
                     "{\"id\":\"valid\",\"name\":\"Duplicate\","
                     "\"position\":[4,5,6],\"rotation\":[0,0,0]}]}"));
-    PoseTargetModel recovered;
+    PoseTargetModel recovered(Setup());
     okay &= Check(
             recovered.count() == 1 &&
                     recovered.selectedIndex() == 0 &&
@@ -1088,8 +1090,8 @@ bool TestPoseTargets() {
                             QStringLiteral("0"),
             "pose target persistence did not reject or normalize bad data");
 
-    forevertas::app::AppSettings::Instance().clear();
-    SearchController controller;
+    ClearSettings();
+    SearchController controller(&Setup(), &TestTas());
     controller.setEvaluationTargetId(QStringLiteral("pose-target"));
     PoseTargetModel *const targets = controller.poseTargets();
     targets->setPositionComponent(
@@ -1160,7 +1162,7 @@ QVariantMap PassSettings(const SearchController &controller, int index) {
 void SetValidPaths(SearchController &controller,
                    const QString &packsDirectory,
                    const QString &replayPath) {
-    controller.setPacksDirectory(packsDirectory);
+    Prefs().setPacksDirectory(packsDirectory);
     controller.setReplayPath(replayPath);
 }
 
@@ -1176,8 +1178,8 @@ bool TestScenarioInputExtractionAvailability(
     challenge.write("test");
     challenge.close();
 
-    forevertas::app::AppSettings::Instance().clear();
-    SearchController controller;
+    ClearSettings();
+    SearchController controller(&Setup(), &TestTas());
     SetValidPaths(controller, packsDirectory, replayPath);
     bool okay = Check(controller.canExtractReplayInputs(),
                       "replay did not offer explicit input extraction");
@@ -1188,8 +1190,8 @@ bool TestScenarioInputExtractionAvailability(
 }
 
 bool TestUserTimelineConfigurationBoundary() {
-    forevertas::app::AppSettings::Instance().clear();
-    forevertas::app::SearchConfigurationModel configuration;
+    ClearSettings();
+    forevertas::app::SearchConfigurationModel configuration(Setup());
     bool okay = Check(
             configuration.setModifierPassId(
                     0, QStringLiteral("smooth-steering")),
@@ -1280,8 +1282,8 @@ bool TestUserTimelineConfigurationBoundary() {
 
 bool TestRegistryAndValidation(const QString &packsDirectory,
                                const QString &replayPath) {
-    forevertas::app::AppSettings::Instance().clear();
-    SearchController controller;
+    ClearSettings();
+    SearchController controller(&Setup(), &TestTas());
     SetValidPaths(controller, packsDirectory, replayPath);
 
     bool okay = Check(controller.canStart(),
@@ -1325,7 +1327,7 @@ bool TestRegistryAndValidation(const QString &packsDirectory,
                   "Preview extent did not start at the search end");
     controller.setPreviewExtentMs(QStringLiteral("2500"));
     {
-        SearchController restored;
+        SearchController restored(&Setup(), &TestTas());
         okay &= Check(restored.previewExtentMs() == QStringLiteral("2500") &&
                               restored.simulationHorizonMs() == QStringLiteral("6000"),
                       "Preview extent was not saved independently of the search end");
@@ -1358,7 +1360,7 @@ bool TestRegistryAndValidation(const QString &packsDirectory,
     controller.setSimulationHorizonMs(QStringLiteral("6000"));
     controller.setConditionScript(QStringLiteral("iterations > 0"));
     okay &= Check(controller.canStart() &&
-                          forevertas::app::AppSettings::Instance().value(QStringLiteral(
+                          Setup().value(QStringLiteral(
                                   "search/conditionScript")) ==
                                   QStringLiteral("iterations > 0"),
                   "valid condition script was not accepted and persisted");
@@ -1394,7 +1396,7 @@ bool TestRegistryAndValidation(const QString &packsDirectory,
                                           "worker threads")),
                   "physics backend metadata was not exposed");
     okay &= Check(
-            controller.cpuWorkerCount() ==
+            Prefs().cpuWorkerCount() ==
                     QString::number(forevertas::DefaultCpuWorkerCount()),
             "unexpected default CPU worker count");
 #if FOREVERVALIDATOR_HAS_CUDA
@@ -1403,13 +1405,12 @@ bool TestRegistryAndValidation(const QString &packsDirectory,
                           QStringLiteral("cuda"),
                           QStringLiteral("CUDA"),
                           QStringLiteral(
-                                  "NVIDIA CUDA for Stadium; compute "
-                                  "capability 5.0+")),
+                                  "NVIDIA CUDA; compute capability 5.0+")),
                   "CUDA metadata was not exposed");
     const forevervalidator::CudaBackendDiagnostics cudaDiagnostics =
             forevervalidator::QueryCudaBackendDiagnostics();
-    okay &= Check(controller.cudaAvailable() == cudaDiagnostics.IsReady() &&
-                          !controller.cudaStatusText().isEmpty(),
+    okay &= Check(Prefs().cudaAvailable() == cudaDiagnostics.IsReady() &&
+                          !Prefs().cudaStatusText().isEmpty(),
                   "CUDA compatibility status did not match runtime diagnostics");
 #endif
 #if FOREVERVALIDATOR_HAS_HIP
@@ -1418,21 +1419,21 @@ bool TestRegistryAndValidation(const QString &packsDirectory,
                           controller.simulationBackendOptions(),
                           QStringLiteral("hip"), QStringLiteral("HIP"),
                           QStringLiteral(
-                                  "HIP Compute for Stadium on compatible GPUs")),
+                                  "HIP Compute on compatible GPUs")),
                   "HIP option was not exposed alongside existing backends");
-    okay &= Check(controller.hipAvailable() == hipDiagnostics.IsReady() &&
-                          !controller.hipStatusText().isEmpty(),
+    okay &= Check(Prefs().hipAvailable() == hipDiagnostics.IsReady() &&
+                          !Prefs().hipStatusText().isEmpty(),
                   "HIP status did not match its own runtime diagnostics");
-    okay &= Check(controller.hipParallelSampleCount() ==
+    okay &= Check(Prefs().hipParallelSampleCount() ==
                           QString::number(forevertas::kDefaultCudaParallelSampleCount) &&
-                          !controller.hipCalibrationEnabled(),
+                          !Prefs().hipCalibrationEnabled(),
                   "unexpected default HIP batching settings");
 #endif
-    okay &= Check(controller.cudaParallelSampleCount() ==
+    okay &= Check(Prefs().cudaParallelSampleCount() ==
                           QString::number(
                                   forevertas::kDefaultCudaParallelSampleCount),
                   "unexpected default CUDA parallel sample count");
-    okay &= Check(!controller.cudaCalibrationEnabled(),
+    okay &= Check(!Prefs().cudaCalibrationEnabled(),
                   "CUDA calibration was unexpectedly enabled by default");
     okay &= Check(controller.searchAlgorithmOptions().size() == 3,
                   "unexpected search algorithm count");
@@ -1541,13 +1542,13 @@ bool TestRegistryAndValidation(const QString &packsDirectory,
                           QStringLiteral("multi-threaded-cpu") &&
                           controller.canStart(),
                   "CPU Multi-threaded backend was not selectable");
-    controller.setCpuWorkerCount(QStringLiteral("0"));
+    Prefs().setCpuWorkerCount(QStringLiteral("0"));
     okay &= Check(!controller.canStart(),
                   "zero CPU workers enabled Start");
-    controller.setCpuWorkerCount(QStringLiteral("257"));
+    Prefs().setCpuWorkerCount(QStringLiteral("257"));
     okay &= Check(!controller.canStart(),
                   "excessive CPU workers enabled Start");
-    controller.setCpuWorkerCount(QStringLiteral("2"));
+    Prefs().setCpuWorkerCount(QStringLiteral("2"));
     okay &= Check(controller.canStart(),
                   "valid CPU worker count did not enable Start");
     controller.setSimulationBackendId(QStringLiteral("optimized-cpu"));
@@ -1555,63 +1556,63 @@ bool TestRegistryAndValidation(const QString &packsDirectory,
     controller.setSimulationBackendId(QStringLiteral("cuda"));
     okay &= Check(controller.simulationBackendId() == QStringLiteral("cuda"),
                   "CUDA backend was not selectable");
-    if (controller.cudaAvailable()) {
+    if (Prefs().cudaAvailable()) {
         okay &= Check(controller.canStart(),
                       "available CUDA backend did not enable Start");
-        controller.setCudaParallelSampleCount(QStringLiteral("0"));
+        Prefs().setCudaParallelSampleCount(QStringLiteral("0"));
         okay &= Check(!controller.canStart(),
                       "zero CUDA parallel samples enabled Start");
-        controller.setCudaParallelSampleCount(QStringLiteral("8192"));
+        Prefs().setCudaParallelSampleCount(QStringLiteral("8192"));
         okay &= Check(controller.canStart(),
                       "CUDA batch size above 4096 did not enable Start");
-        controller.setCudaParallelSampleCount(QStringLiteral("4294967296"));
+        Prefs().setCudaParallelSampleCount(QStringLiteral("4294967296"));
         okay &= Check(!controller.canStart(),
                       "unrepresentable CUDA parallel sample count enabled Start");
-        controller.setCudaCalibrationEnabled(true);
-        okay &= Check(controller.cudaCalibrationEnabled() &&
+        Prefs().setCudaCalibrationEnabled(true);
+        okay &= Check(Prefs().cudaCalibrationEnabled() &&
                               controller.canStart(),
                       "CUDA calibration depended on the manual sample count");
-        controller.setCudaCalibrationEnabled(false);
+        Prefs().setCudaCalibrationEnabled(false);
         okay &= Check(!controller.canStart(),
                       "manual CUDA mode ignored its invalid sample count");
-        controller.setCudaParallelSampleCount(QStringLiteral("512"));
+        Prefs().setCudaParallelSampleCount(QStringLiteral("512"));
         okay &= Check(controller.canStart(), "a valid manual CUDA count disabled Start");
     } else {
         okay &= Check(!controller.canStart() &&
                               controller.validationMessage() ==
-                                      controller.cudaStatusText(),
+                                      Prefs().cudaStatusText(),
                       "unavailable CUDA backend did not expose its incompatibility");
     }
     controller.setSimulationBackendId(QStringLiteral("optimized-cpu"));
 #endif
 #if FOREVERVALIDATOR_HAS_HIP
-    const QString savedCudaBatchForHip = controller.cudaParallelSampleCount();
-    const bool savedCudaCalibrationForHip = controller.cudaCalibrationEnabled();
+    const QString savedCudaBatchForHip = Prefs().cudaParallelSampleCount();
+    const bool savedCudaCalibrationForHip = Prefs().cudaCalibrationEnabled();
     controller.setSimulationBackendId(QStringLiteral("hip"));
     okay &= Check(controller.simulationBackendId() == QStringLiteral("hip"),
                   "HIP backend was not selectable");
-    if (controller.hipAvailable()) {
+    if (Prefs().hipAvailable()) {
         okay &= Check(controller.canStart(),
                       "available HIP backend did not enable Start");
-        controller.setHipParallelSampleCount(QStringLiteral("0"));
+        Prefs().setHipParallelSampleCount(QStringLiteral("0"));
         okay &= Check(!controller.canStart(), "zero HIP batch enabled Start");
-        controller.setHipParallelSampleCount(QStringLiteral("8192"));
+        Prefs().setHipParallelSampleCount(QStringLiteral("8192"));
         okay &= Check(controller.canStart(), "valid HIP batch disabled Start");
-        controller.setHipParallelSampleCount(QStringLiteral("4294967296"));
+        Prefs().setHipParallelSampleCount(QStringLiteral("4294967296"));
         okay &= Check(!controller.canStart(), "overflow HIP batch enabled Start");
-        controller.setHipCalibrationEnabled(true);
+        Prefs().setHipCalibrationEnabled(true);
         okay &= Check(controller.canStart(),
                       "HIP calibration depended on the manual batch size");
-        controller.setHipCalibrationEnabled(false);
+        Prefs().setHipCalibrationEnabled(false);
         okay &= Check(!controller.canStart(), "invalid manual HIP batch accepted");
-        controller.setHipParallelSampleCount(QStringLiteral("128"));
+        Prefs().setHipParallelSampleCount(QStringLiteral("128"));
     } else {
         okay &= Check(!controller.canStart() &&
-                              controller.validationMessage() == controller.hipStatusText(),
+                              controller.validationMessage() == Prefs().hipStatusText(),
                       "unavailable HIP backend did not expose its diagnostic");
     }
-    okay &= Check(controller.cudaParallelSampleCount() == savedCudaBatchForHip &&
-                          controller.cudaCalibrationEnabled() == savedCudaCalibrationForHip,
+    okay &= Check(Prefs().cudaParallelSampleCount() == savedCudaBatchForHip &&
+                          Prefs().cudaCalibrationEnabled() == savedCudaCalibrationForHip,
                   "HIP configuration overwrote CUDA preferences");
     controller.setSimulationBackendId(QStringLiteral("optimized-cpu"));
 #endif
@@ -1687,8 +1688,8 @@ bool TestRegistryAndValidation(const QString &packsDirectory,
 
 bool TestCompositionEditing(const QString &packsDirectory,
                             const QString &replayPath) {
-    forevertas::app::AppSettings::Instance().clear();
-    SearchController controller;
+    ClearSettings();
+    SearchController controller(&Setup(), &TestTas());
     SetValidPaths(controller, packsDirectory, replayPath);
 
     controller.addModifierPass(QStringLiteral("input-deletion"));
@@ -1729,9 +1730,14 @@ bool TestCompositionEditing(const QString &packsDirectory,
 
 bool TestPersistence(const QString &packsDirectory,
                      const QString &replayPath) {
-    forevertas::app::AppSettings::Instance().clear();
+    ClearSettings();
+    // a worker count other than this computer's default (one equal to it
+    // is no change, so nothing to store)
+    QString workers;
     {
-        SearchController controller;
+        SearchController controller(&Setup(), &TestTas());
+        workers = Prefs().cpuWorkerCount() == QStringLiteral("6") ? QStringLiteral("5")
+                                                                     : QStringLiteral("6");
         SetValidPaths(controller, packsDirectory, replayPath);
         controller.setModifierPassSetting(
                 0, QStringLiteral("seed"), QStringLiteral("321"));
@@ -1740,11 +1746,11 @@ bool TestPersistence(const QString &packsDirectory,
                 1, QStringLiteral("steerMaxCount"), QStringLiteral("4"));
         controller.moveModifierPass(1, 0);
         controller.setSimulationBackendId(QStringLiteral("optimized-cpu"));
-        controller.setCpuWorkerCount(QStringLiteral("6"));
-        controller.setCudaParallelSampleCount(QStringLiteral("384"));
-        controller.setCudaCalibrationEnabled(true);
-        controller.setUiSetting(QStringLiteral("zoom"), 1.25);
-        controller.setViewerVisible(false);
+        Prefs().setCpuWorkerCount(workers);
+        Prefs().setCudaParallelSampleCount(QStringLiteral("384"));
+        Prefs().setCudaCalibrationEnabled(true);
+        Prefs().setUiSetting(QStringLiteral("zoom"), 1.25);
+        Prefs().setViewerVisible(false);
         controller.setSearchAlgorithmSetting(
                 QStringLiteral("autoPromoteBest"),
                 QStringLiteral("true"));
@@ -1759,13 +1765,13 @@ bool TestPersistence(const QString &packsDirectory,
         forevertas::app::AppSettings::Instance().sync();
     }
 
-    SearchController restored;
+    SearchController restored(&Setup(), &TestTas());
     bool okay = Check(
             restored.searchAlgorithmSettings()
                             .value(QStringLiteral("autoPromoteBest"))
                             .toString() == QStringLiteral("true"),
             "auto-promote search mode was not persisted");
-    okay &= Check(!restored.viewerVisible(), "viewer visibility did not persist");
+    okay &= Check(!Prefs().viewerVisible(), "viewer visibility did not persist");
     okay &= Check(
             restored.baseInputScript() ==
                     QStringLiteral("0.00 press up\n0.50 steer -16384") &&
@@ -1774,15 +1780,15 @@ bool TestPersistence(const QString &packsDirectory,
     okay &= Check(restored.simulationBackendId() ==
                           QStringLiteral("optimized-cpu"),
                   "physics backend selection was not persisted");
-    okay &= Check(restored.cudaParallelSampleCount() ==
+    okay &= Check(Prefs().cudaParallelSampleCount() ==
                           QStringLiteral("384"),
                   "CUDA parallel sample count was not persisted");
-    okay &= Check(restored.cpuWorkerCount() == QStringLiteral("6"),
+    okay &= Check(Prefs().cpuWorkerCount() == workers,
                   "CPU worker count was not persisted");
-    okay &= Check(restored.cudaCalibrationEnabled(),
+    okay &= Check(Prefs().cudaCalibrationEnabled(),
                   "CUDA calibration mode was not persisted");
-    okay &= Check(restored.uiSetting(QStringLiteral("zoom"), 1.0).toDouble() == 1.25 &&
-                          restored.uiSetting(QStringLiteral("missing"), 7).toInt() == 7,
+    okay &= Check(Prefs().uiSetting(QStringLiteral("zoom"), 1.0).toDouble() == 1.25 &&
+                          Prefs().uiSetting(QStringLiteral("missing"), 7).toInt() == 7,
                   "UI settings were not persisted");
     okay &= Check(restored.modifierPasses().size() == 2,
                   "modifier pass count was not persisted");
@@ -1803,12 +1809,12 @@ bool TestPersistence(const QString &packsDirectory,
                                           .value(QStringLiteral("targetTimeMs"))
                                           .toString() == QStringLiteral("4320"),
                   "evaluation target configuration was not persisted");
-    okay &= Check(forevertas::app::AppSettings::Instance().contains(
+    okay &= Check(Setup().contains(
                           QStringLiteral("composition/modifiers")),
                   "modifier composition JSON was not persisted");
-    okay &= Check(forevertas::app::AppSettings::Instance().value(
+    okay &= Check(Setup().value(
                                   QStringLiteral(
-                                          "selection/simulationBackend"))
+                                          "physics/backend"))
                                   .toString() ==
                           QStringLiteral("optimized-cpu"),
                   "physics backend setting was not stored canonically");
@@ -1818,7 +1824,7 @@ bool TestPersistence(const QString &packsDirectory,
                   "CUDA parallel sample count was not stored canonically");
     okay &= Check(forevertas::app::AppSettings::Instance().value(QStringLiteral(
                                   "backends/cpu/workerCount"))
-                                  .toString() == QStringLiteral("6"),
+                                  .toString() == workers,
                   "CPU worker count was not stored canonically");
     okay &= Check(forevertas::app::AppSettings::Instance().value(QStringLiteral(
                                   "backends/cuda/calibrationEnabled"))
@@ -1829,8 +1835,8 @@ bool TestPersistence(const QString &packsDirectory,
 
 bool TestExtractionFailurePreservesDraft(const QString &packsDirectory,
                                          const QString &replayPath) {
-    forevertas::app::AppSettings::Instance().clear();
-    SearchController controller;
+    ClearSettings();
+    SearchController controller(&Setup(), &TestTas());
     SetValidPaths(controller, packsDirectory, replayPath);
     const QString draft =
             QStringLiteral("0.00 press up\n0.50 steer -16384");
@@ -1871,7 +1877,7 @@ bool TestExtractionWorkerShutdown(const QString &packsDirectory,
     QElapsedTimer elapsed;
     elapsed.start();
     {
-        SearchController controller;
+        SearchController controller(&Setup(), &TestTas());
         SetValidPaths(controller, packsDirectory, replayPath);
         controller.extractReplayInputs();
     }
@@ -1881,8 +1887,8 @@ bool TestExtractionWorkerShutdown(const QString &packsDirectory,
 
 bool TestAutorestartSettings(const QString &packsDirectory,
                              const QString &replayPath) {
-    forevertas::app::AppSettings::Instance().clear();
-    SearchController controller;
+    ClearSettings();
+    SearchController controller(&Setup(), &TestTas());
     SetValidPaths(controller, packsDirectory, replayPath);
     controller.setAutoRestartMode(QStringLiteral("duration"));
     controller.setAutoRestartDuration(QStringLiteral("00:00:00"));
@@ -1904,7 +1910,7 @@ bool TestAutorestartSettings(const QString &packsDirectory,
     okay &= Check(!controller.validationMessage().contains(
                           QStringLiteral("positive whole number")),
                   "valid autorestart attempt limit was rejected");
-    SearchController restored;
+    SearchController restored(&Setup(), &TestTas());
     okay &= Check(restored.autoRestartMode() ==
                           QStringLiteral("attempts") &&
                           restored.autoRestartAttempts() ==
@@ -2016,8 +2022,8 @@ bool TestIterationBoundaryArbitration() {
 
 bool TestStopAbortsBeforeFirstIteration(const QString &packsDirectory,
                                         const QString &replayPath) {
-    forevertas::app::AppSettings::Instance().clear();
-    SearchController controller;
+    ClearSettings();
+    SearchController controller(&Setup(), &TestTas());
     SetValidPaths(controller, packsDirectory, replayPath);
     QSignalSpy completionSpy(
             &controller, &SearchController::searchCompleted);
@@ -2051,9 +2057,9 @@ bool TestLocaleIndependentPersistedDecimals(const QString &packsDirectory,
         return Check(false, "no comma-decimal locale is installed for testing");
     }
 
-    forevertas::app::AppSettings::Instance().clear();
+    ClearSettings();
     {
-        SearchController controller;
+        SearchController controller(&Setup(), &TestTas());
         SetValidPaths(controller, packsDirectory, replayPath);
         controller.setEvaluationTargetId(QStringLiteral("point-target"));
         controller.setEvaluationTargetSetting(
@@ -2082,7 +2088,7 @@ bool TestLocaleIndependentPersistedDecimals(const QString &packsDirectory,
         forevertas::app::AppSettings::Instance().sync();
     }
 
-    SearchController restored;
+    SearchController restored(&Setup(), &TestTas());
     SetValidPaths(restored, packsDirectory, replayPath);
     bool okay = Check(
             restored.canStart(),
@@ -2109,62 +2115,10 @@ bool TestLocaleIndependentPersistedDecimals(const QString &packsDirectory,
     return okay;
 }
 
-bool TestLegacyMigration() {
-    forevertas::app::AppSettings::Instance().clear();
-    const QString retiredBudgetKey = QString::fromLatin1(
-            QByteArray::fromHex("617474656d7074436f756e74"));
-    forevertas::app::AppSettings::Instance().setValue(
-            QStringLiteral("search/") + retiredBudgetKey,
-            QStringLiteral("1000"));
-    forevertas::app::AppSettings::Instance().setValue(QStringLiteral("selection/mutationAlgorithm"),
-                         QStringLiteral("random-steering"));
-    forevertas::app::AppSettings::Instance().setValue(QStringLiteral("search/minMutateMs"),
-                         QStringLiteral("1200"));
-    forevertas::app::AppSettings::Instance().setValue(QStringLiteral("search/maxMutateMs"),
-                         QStringLiteral("2400"));
-    forevertas::app::AppSettings::Instance().setValue(QStringLiteral("search/mutationSeed"),
-                         QStringLiteral("987"));
-    forevertas::app::AppSettings::Instance().setValue(QStringLiteral("selection/evaluationTarget"),
-                         QStringLiteral("maximum-speed"));
-
-    SearchController controller;
-    bool okay = Check(
-            !forevertas::app::AppSettings::Instance().contains(
-                    QStringLiteral("search/") + retiredBudgetKey),
-            "retired search budget was not removed");
-    okay &= Check(controller.modifierPasses().size() == 1 &&
-                              PassId(controller, 0) ==
-                                      QStringLiteral("random-steering"),
-                      "legacy mutation selection was not migrated");
-    okay &= Check(PassSettings(controller, 0)
-                                  .value(QStringLiteral("minTimeMs"))
-                                  .toString() == QStringLiteral("1200") &&
-                          PassSettings(controller, 0)
-                                  .value(QStringLiteral("maxTimeMs"))
-                                  .toString() == QStringLiteral("2400") &&
-                          PassSettings(controller, 0)
-                                  .value(QStringLiteral("seed"))
-                                  .toString() == QStringLiteral("987"),
-                  "legacy modifier settings were not migrated");
-    okay &= Check(controller.evaluationTargetId() ==
-                          QStringLiteral("velocity") &&
-                          forevertas::app::AppSettings::Instance()
-                                          .value(QStringLiteral(
-                                                  "selection/evaluationTarget"))
-                                          .toString() ==
-                                  QStringLiteral("velocity"),
-                  "legacy evaluation target was not canonicalized");
-    okay &= Check(forevertas::app::AppSettings::Instance().contains(
-                          QStringLiteral("composition/modifiers")),
-                  "migrated modifier composition was not persisted");
-    return okay;
-}
-
-
 bool TestIndefiniteSearchLifecycle(const QString &packsDirectory,
                                    const QString &replayPath) {
-    forevertas::app::AppSettings::Instance().clear();
-    SearchController controller;
+    ClearSettings();
+    SearchController controller(&Setup(), &TestTas());
     SetValidPaths(controller, packsDirectory, replayPath);
     controller.setSimulationBackendId(QStringLiteral("optimized-cpu"));
     controller.setModifierPassSetting(
@@ -2348,9 +2302,12 @@ bool TestIndefiniteSearchLifecycle(const QString &packsDirectory,
                               completion->bestTimeline.back().timeMs > 0,
                       "final sampling did not cover the replay timeline");
     }
+    // Stop ends the search at once; the best found so far is its result.
     okay &= Check(!controller.stopping() &&
                           controller.statusText() ==
-                                  QStringLiteral("Search complete") &&
+                                  QStringLiteral("Search stopped") &&
+                          controller.resultText().startsWith(
+                                  QStringLiteral("Search stopped. Best: ")) &&
                           controller.liveMetricsVisible() &&
                           !controller.iterationCountText().isEmpty() &&
                           !controller.throughputText().isEmpty() &&
@@ -2363,7 +2320,7 @@ bool TestIndefiniteSearchLifecycle(const QString &packsDirectory,
 
 bool TestBaseEvaluation(const QString &packsDirectory, const QString &replayPath) {
     using namespace forevertas;
-    forevertas::app::AppSettings::Instance().clear();
+    ClearSettings();
     SearchRequest request{packsDirectory.toStdString(), replayPath.toStdString()};
     request.backend = PhysicsBackend::OptimizedCpu;
     request.simulationHorizonMs = 100;
@@ -2397,7 +2354,7 @@ bool TestBaseEvaluation(const QString &packsDirectory, const QString &replayPath
     catch (const SearchCancelled &) { cancelled = true; }
     okay &= Check(cancelled, "base evaluation did not honor cancellation");
 
-    SearchController controller;
+    SearchController controller(&Setup(), &TestTas());
     SetValidPaths(controller, packsDirectory, replayPath);
     controller.setSimulationHorizonMs("100");
     controller.setEvaluationTargetId(QString::fromLatin1(kTimeEvaluationId));
@@ -2439,8 +2396,8 @@ bool TestBaseEvaluation(const QString &packsDirectory, const QString &replayPath
 }
 
 bool TestStopRetainsBest(const QString &packsDirectory, const QString &replayPath) {
-    forevertas::app::AppSettings::Instance().clear();
-    SearchController controller;
+    ClearSettings();
+    SearchController controller(&Setup(), &TestTas());
     SetValidPaths(controller, packsDirectory, replayPath);
     controller.setSimulationBackendId("optimized-cpu");
     controller.setBaseInputScript("0.00 press up");
@@ -2455,11 +2412,11 @@ bool TestStopRetainsBest(const QString &packsDirectory, const QString &replayPat
                 !controller.bestInputsText().isEmpty();
     }, 30000), "abort test did not reach a completed candidate");
     const auto attemptsBeforeHide = controller.iterationCountRawText().toULongLong();
-    controller.setViewerVisible(false);
+    Prefs().setViewerVisible(false);
     okay &= Check(WaitUntil([&]() {
         return controller.iterationCountRawText().toULongLong() > attemptsBeforeHide;
     }, 10000), "hiding the viewer interrupted the search worker");
-    controller.setViewerVisible(true);
+    Prefs().setViewerVisible(true);
     controller.stopSearch();
     okay &= Check(controller.stopping(), "Stop did not begin stopping");
     okay &= Check(WaitUntil([&]() { return !controller.running(); }, 10000),
@@ -2478,7 +2435,6 @@ bool TestStopRetainsBest(const QString &packsDirectory, const QString &replayPat
                       "aborted best inputs changed between UI and durable history");
     }
     controller.startSearch();
-    controller.flushSettings();
     controller.requestShutdown();
     controller.requestShutdown();
     okay &= Check(!controller.canStart() && !controller.canEvaluateBase() &&
@@ -2584,20 +2540,95 @@ bool TestDistanceHistoryDisplay() {
     return okay;
 }
 
+// A script target's row: one column per objective, then when it was judged.
+bool TestScriptedHistoryDisplay() {
+    using forevertas::app::SearchSessionStore;
+    QTemporaryDir directory;
+    forevertas::SearchRequest request{"", ""};
+    request.evaluationTarget.id = forevertas::kScriptedTargetEvaluationId;
+    request.evaluationTarget.settings["script"] = "# objectives\ncar.speed\n\n-car.y";
+    forevertas::SearchLiveUpdate result;
+    result.bestScore = 55.0;
+    result.bestEvaluationTimeMs = 4210.0;
+    result.metricValues = {55.02921677, -12.5};
+    result.objectiveScores = {55.02921677, -12.5};
+    SearchSessionStore::SaveAbortedCycle({{}, {}, directory.path()}, request, 0, result);
+    const auto row = SearchSessionStore::Cycle(directory.path(), 0);
+    const QVariantList columns = row.value("columns").toList();
+    const QVariantList metrics = row.value("metrics").toList();
+    bool okay = Check(columns.size() == 3 && metrics.size() == 3 &&
+                              columns.at(0).toMap().value("label").toString() == QStringLiteral("Objective 1") &&
+                              columns.at(1).toMap().value("label").toString() == QStringLiteral("Objective 2") &&
+                              columns.at(2).toMap().value("label").toString() == QStringLiteral("At") &&
+                              metrics.at(0).toDouble() == 55.02921677 && metrics.at(1).toDouble() == -12.5 &&
+                              metrics.at(2).toDouble() == 4210.0,
+                      "a script target's row has no At column or its values moved");
+    // before a best: empty cells, not a time in an objective's column
+    const QVariantMap live = SearchSessionStore::LiveRow(request, 0, forevertas::SearchLiveUpdate{});
+    const QVariantList empty = live.value("metrics").toList();
+    okay &= Check(empty.size() == 3 && empty.at(0).isNull() && empty.at(1).isNull() && empty.at(2).isNull(),
+                  "a script target's live row before a best is not empty");
+    return okay;
+}
+
+// Tree search whose passes have nothing to change (random steering with no
+// steering in the base) stops and says so instead of running no attempts.
+bool TestTreeSearchWithNothingToChange(const QString &packsDirectory, const QString &replayPath) {
+    ClearSettings();
+    SearchController controller(&Setup(), &TestTas());
+    SetValidPaths(controller, packsDirectory, replayPath);
+    controller.setBaseInputScript(QStringLiteral("0.00 press up"));
+    controller.setSimulationBackendId(QStringLiteral("optimized-cpu"));
+    controller.setSearchAlgorithmId(QString::fromLatin1(forevertas::kTreeSearchId));
+    controller.setModifierPassSetting(0, QStringLiteral("minTimeMs"), QStringLiteral("0"));
+    controller.setModifierPassSetting(0, QStringLiteral("maxTimeMs"), QStringLiteral("500"));
+    controller.setEvaluationTargetSetting(QStringLiteral("minTimeMs"), QStringLiteral("0"));
+    controller.setEvaluationTargetSetting(QStringLiteral("maxTimeMs"), QStringLiteral("500"));
+    controller.setAutoRestartMode(QStringLiteral("attempts"));
+    controller.setAutoRestartAttempts(QStringLiteral("3"));
+    if (!Check(controller.canStart(), "tree fixture with nothing to change was invalid")) return false;
+    controller.startSearch();
+    const bool stopped = WaitUntil([&]() { return !controller.running(); }, 20000);
+    if (!stopped) {
+        controller.stopSearch();
+        WaitUntil([&]() { return !controller.running(); }, 20000);
+    }
+    return Check(stopped && controller.failureDiagnostic().value("category") ==
+                                    QStringLiteral("nothing-to-change"),
+                 ("a tree search with nothing to change did not stop and say so: " +
+                  controller.statusText().toStdString()).c_str());
+}
+
 bool TestAutorestartWithoutEligibleResult(const QString &packsDirectory,
                                          const QString &replayPath) {
     bool okay = true;
-    for (const QString &mode : {QStringLiteral("attempts"), QStringLiteral("duration")}) {
+    // every search kind keeps restarting (Tree search and Adaptive escalation too)
+    const std::pair<QString, QString> cases[] = {
+            {QStringLiteral("attempts"), QString::fromLatin1(forevertas::kBasicBruteForceSearchId)},
+            {QStringLiteral("duration"), QString::fromLatin1(forevertas::kBasicBruteForceSearchId)},
+            {QStringLiteral("attempts"), QString::fromLatin1(forevertas::kTreeSearchId)},
+            {QStringLiteral("attempts"), QString::fromLatin1(forevertas::kAdaptiveEscalationSearchId)}};
+    for (const auto &[mode, algorithm] : cases) {
         {
-            forevertas::app::AppSettings::Instance().clear();
-            SearchController controller;
+            ClearSettings();
+            SearchController controller(&Setup(), &TestTas());
             SetValidPaths(controller, packsDirectory, replayPath);
-            controller.setBaseInputScript(QStringLiteral("0.00 press up"));
             controller.setSimulationBackendId(QStringLiteral("optimized-cpu"));
-            controller.setModifierPassSetting(0, QStringLiteral("minTimeMs"), QStringLiteral("0"));
-            controller.setModifierPassSetting(0, QStringLiteral("maxTimeMs"), QStringLiteral("20"));
-            controller.setEvaluationTargetSetting(QStringLiteral("minTimeMs"), QStringLiteral("0"));
-            controller.setEvaluationTargetSetting(QStringLiteral("maxTimeMs"), QStringLiteral("20"));
+            controller.setSearchAlgorithmId(algorithm);
+            if (algorithm == QString::fromLatin1(forevertas::kBasicBruteForceSearchId)) {
+                controller.setBaseInputScript(QStringLiteral("0.00 press up"));
+                controller.setModifierPassSetting(0, QStringLiteral("minTimeMs"), QStringLiteral("0"));
+                controller.setModifierPassSetting(0, QStringLiteral("maxTimeMs"), QStringLiteral("20"));
+                controller.setEvaluationTargetSetting(QStringLiteral("minTimeMs"), QStringLiteral("0"));
+                controller.setEvaluationTargetSetting(QStringLiteral("maxTimeMs"), QStringLiteral("20"));
+            } else {
+                // a tree grows from the replay's own run, with the default windows
+                controller.extractReplayInputs();
+                if (!Check(WaitUntil([&]() { return !controller.baseInputScript().isEmpty(); }, 20000),
+                           "the replay's inputs did not load")) {
+                    return false;
+                }
+            }
             controller.setConditionScript(QStringLiteral("iterations > 1000000000000"));
             controller.setAutoRestartMode(mode);
             controller.setAutoRestartAttempts(QStringLiteral("3"));
@@ -2620,7 +2651,11 @@ bool TestAutorestartWithoutEligibleResult(const QString &packsDirectory,
             }
             okay &= Check(stopped && restarts >= 2 && controller.cycleRows().isEmpty() &&
                           completions.isEmpty() && controller.statusText() != QStringLiteral("Search failed"),
-                          "empty cycles failed to restart, ignored Stop, or saved a fake result");
+                          ("empty cycles failed to restart, ignored Stop, or saved a fake result: " +
+                           algorithm.toStdString() + ", " + mode.toStdString() + " (stopped " +
+                           (stopped ? "yes" : "no") + ", restarts " + std::to_string(restarts) + ", rows " +
+                           std::to_string(controller.cycleRows().size()) + ", status " +
+                           controller.statusText().toStdString() + ")").c_str());
         }
     }
     return okay;
@@ -2628,8 +2663,8 @@ bool TestAutorestartWithoutEligibleResult(const QString &packsDirectory,
 
 bool TestAutorestartHistory(const QString &packsDirectory,
                             const QString &replayPath) {
-    forevertas::app::AppSettings::Instance().clear();
-    SearchController controller;
+    ClearSettings();
+    SearchController controller(&Setup(), &TestTas());
     SetValidPaths(controller, packsDirectory, replayPath);
     controller.setBaseInputScript(QStringLiteral("0.00 press up"));
     controller.setSimulationBackendId(QStringLiteral("optimized-cpu"));
@@ -2719,7 +2754,7 @@ bool TestAutorestartHistory(const QString &packsDirectory,
             QStringLiteral("/restart-000000.json");
     okay &= Check(QFileInfo::exists(metadataPath),
                   "cycle metadata was not saved atomically");
-    SearchController restored;
+    SearchController restored(&Setup(), &TestTas());
     SetValidPaths(restored, packsDirectory, replayPath);
     okay &= Check(restored.cycleRows().size() >= 2 &&
                           !restored.sessionOptions().isEmpty(),
@@ -2777,8 +2812,8 @@ bool TestAutorestartHistory(const QString &packsDirectory,
 
 bool TestDurationAutorestartAndSaveFailure(
         const QString &packsDirectory, const QString &replayPath) {
-    forevertas::app::AppSettings::Instance().clear();
-    SearchController controller;
+    ClearSettings();
+    SearchController controller(&Setup(), &TestTas());
     SetValidPaths(controller, packsDirectory, replayPath);
     controller.setSimulationBackendId(QStringLiteral("optimized-cpu"));
     controller.setRandomizeSeedsOnStart(true);
@@ -2866,8 +2901,8 @@ bool TestDurationAutorestartAndSaveFailure(
 bool TestMetricsWhenConditionExcludesBaseline(
         const QString &packsDirectory,
         const QString &replayPath) {
-    forevertas::app::AppSettings::Instance().clear();
-    SearchController controller;
+    ClearSettings();
+    SearchController controller(&Setup(), &TestTas());
     SetValidPaths(controller, packsDirectory, replayPath);
     controller.setSimulationBackendId(QStringLiteral("optimized-cpu"));
     controller.setModifierPassSetting(
@@ -2920,7 +2955,7 @@ bool TestMetricsWhenConditionExcludesBaseline(
 }
 
 bool TestAutomaticPacksDetection() {
-    forevertas::app::AppSettings::Instance().clear();
+    ClearSettings();
     QTemporaryDir root;
     if (!root.isValid()) return Check(false, "failed to create search root");
     const QString packs = root.filePath(QStringLiteral(
@@ -2939,31 +2974,220 @@ bool TestAutomaticPacksDetection() {
             "Games/*/drive_c/Program Files (x86)/TmUnitedForever/Packs"));
     const QString canonical = QFileInfo(packs).canonicalFilePath();
 
-    SearchController controller(QStringList{pattern});
-    QSignalSpy spy(&controller,
-                   &SearchController::autoDetectedPacksDirectoryChanged);
+    SearchController controller(&Setup(), &TestTas());
+    QSignalSpy spy(&Prefs(),
+                   &forevertas::app::AppPreferences::autoDetectedPacksDirectoryChanged);
     QThread *publicationThread = nullptr;
     QObject::connect(
-            &controller,
-            &SearchController::autoDetectedPacksDirectoryChanged,
+            &Prefs(),
+            &forevertas::app::AppPreferences::autoDetectedPacksDirectoryChanged,
             &controller,
             [&]() { publicationThread = QThread::currentThread(); });
-    bool okay = Check(controller.autoDetectedPacksDirectory().isEmpty(),
+    const QStringList patterns{pattern};
+    Prefs().detectPacksDirectory(&patterns);
+    bool okay = Check(Prefs().autoDetectedPacksDirectory().isEmpty(),
                       "automatic detection blocked construction");
     okay &= Check(spy.wait(2000),
                   "automatic detection did not publish asynchronously");
-    okay &= Check(controller.autoDetectedPacksDirectory() == canonical,
+    okay &= Check(Prefs().autoDetectedPacksDirectory() == canonical,
                   "automatic detection proposed the wrong path");
     okay &= Check(publicationThread == controller.thread(),
                   "automatic detection published off the controller thread");
-    controller.applyAutoDetectedPacksDirectory();
-    okay &= Check(controller.packsDirectory() == canonical &&
-                          controller.autoDetectedPacksDirectory().isEmpty(),
+    Prefs().applyAutoDetectedPacksDirectory();
+    okay &= Check(Prefs().packsDirectory() == canonical &&
+                          Prefs().autoDetectedPacksDirectory().isEmpty(),
                   "Apply did not activate and hide the detected path");
     return okay;
 }
 
 }  // namespace
+
+
+// Saving results: the file name pattern and the restart goal's values.
+bool TestResultNamesAndGoals() {
+    using forevertas::app::ParseRestartGoal;
+    using forevertas::app::ResultFileStem;
+    using forevertas::app::RestartGoal;
+    using forevertas::app::RestartGoalReached;
+    bool okay = true;
+    const QDateTime when(QDate(2026, 11, 16), QTime(18, 5, 9));
+    const QJsonArray columns{QJsonObject{{"label", "Finish time"}, {"kind", "finishTime"}, {"better", "lower"}}};
+    const QJsonArray metrics{23450000000.0};
+    okay &= Check(ResultFileStem({}, QStringLiteral("A01"), 7, when, columns, metrics) ==
+                          QStringLiteral("restart-000007"),
+                  "an empty file name pattern does not give restart-000007");
+    const QString named = ResultFileStem(QStringLiteral("{map} r{restart} {result} {date} {time}"),
+                                         QStringLiteral("$o$fffA01:Race"), 12, when, columns, metrics);
+    okay &= Check(named == QStringLiteral("A01_Race r000012 23.450 2026-11-16 18-05-09"),
+                  "the file name pattern was not filled in as expected");
+    if (named != QStringLiteral("A01_Race r000012 23.450 2026-11-16 18-05-09"))
+        std::cerr << "  got " << named.toStdString() << '\n';
+    okay &= Check(ResultFileStem(QStringLiteral(" ... "), QStringLiteral("A01"), 3, when, columns, metrics) ==
+                          QStringLiteral("restart-000003"),
+                  "a pattern that leaves no name did not fall back to restart-000003");
+    okay &= Check(ResultFileStem(QStringLiteral("{result}"), QStringLiteral("A01"), 3, when,
+                                 QJsonArray{QJsonObject{{"label", "Speed"}, {"kind", "speed"}, {"better", "higher"}}},
+                                 QJsonArray{25.0}) == QStringLiteral("90.00"),
+                  "{result} of a speed is not its km/h");
+    // goals typed as the table shows them
+    okay &= Check(ParseRestartGoal(QStringLiteral("speed"), QStringLiteral("90")).value_or(0) == 25.0 &&
+                          ParseRestartGoal(QStringLiteral("time"), QStringLiteral("1:02.5")).value_or(0) == 62500.0 &&
+                          ParseRestartGoal(QStringLiteral("finishTime"), QStringLiteral("23.45")).value_or(0) ==
+                                  23.45e9 &&
+                          ParseRestartGoal(QStringLiteral("distance"), QStringLiteral("1.5")).value_or(0) == 1.5 &&
+                          !ParseRestartGoal(QStringLiteral("distance"), QStringLiteral("far")),
+                  "restart goals were not read in the table's units");
+    const RestartGoal fast{0, 25.0, true};
+    const RestartGoal near{1, 2.0, false};
+    const QVariantMap row{{"metrics", QVariantList{30.0, 2.5}}};
+    const QVariantMap unreached{{"metrics", QVariantList{QVariant::fromValue(nullptr), 1.0}}};
+    okay &= Check(RestartGoalReached(fast, row) && !RestartGoalReached(near, row) &&
+                          RestartGoalReached(near, unreached) &&
+                          !RestartGoalReached(RestartGoal{0, 1.0, false}, unreached),
+                  "a restart goal was judged reached or not wrongly");
+    return okay;
+}
+
+// A search on a point target that improves often (steering inserted, the
+// point far from the car), short attempts.
+void SetImprovingSearch(SearchController &controller, const QString &packsDirectory,
+                        const QString &replayPath) {
+    SetValidPaths(controller, packsDirectory, replayPath);
+    controller.setBaseInputScript(QStringLiteral("0.00 press up"));
+    controller.setSimulationBackendId(QStringLiteral("optimized-cpu"));
+    controller.setSimulationHorizonMs(QStringLiteral("1100"));
+    controller.setModifierPassId(0, QStringLiteral("input-insertion"));
+    for (const auto &[key, value] : std::vector<std::pair<const char *, const char *>>{
+                 {"minTimeMs", "0"}, {"maxTimeMs", "500"}, {"steerEnabled", "true"},
+                 {"steerMode", "absolute"}, {"steerMinCount", "1"}, {"steerMaxCount", "2"},
+                 {"steerMaxHoldMs", "500"}})
+        controller.setModifierPassSetting(0, QString::fromLatin1(key), QString::fromLatin1(value));
+    controller.setEvaluationTargetId(QStringLiteral("point-target"));
+    controller.setEvaluationTargetSetting(QStringLiteral("minTimeMs"), QStringLiteral("500"));
+    controller.setEvaluationTargetSetting(QStringLiteral("maxTimeMs"), QStringLiteral("1000"));
+}
+
+// "Also restart when the best reaches": each restart ends at its first
+// improvement past the goal, long before its hour is up.
+bool TestRestartGoal(const QString &packsDirectory, const QString &replayPath) {
+    ClearSettings();
+    SearchController controller(&Setup(), &TestTas());
+    SetImprovingSearch(controller, packsDirectory, replayPath);
+    controller.setAutoRestartMode(QStringLiteral("duration"));
+    controller.setAutoRestartDuration(QStringLiteral("01:00:00"));
+    controller.setAutoRestartGoalEnabled(true);
+    const QVariantList goalColumns = controller.restartGoalColumns();
+    bool okay = Check(goalColumns.size() == 1 &&
+                              goalColumns[0].toMap().value(QStringLiteral("label")) == QStringLiteral("Distance") &&
+                              goalColumns[0].toMap().value(QStringLiteral("unit")) == QStringLiteral("m"),
+                      "the point target's goal column is not its distance in m");
+    controller.setAutoRestartGoal(QStringLiteral("far"));
+    okay &= Check(!controller.canStart() &&
+                          controller.validationMessage().contains(QStringLiteral("not a number")),
+                  "a restart goal that is not a number was accepted");
+    controller.setAutoRestartGoal(QStringLiteral("1000000000"));
+    if (!Check(controller.canStart(), "the restart goal search could not start")) {
+        std::cerr << "  " << controller.validationMessage().toStdString() << '\n';
+        return false;
+    }
+    QElapsedTimer clock;
+    clock.start();
+    controller.startSearch();
+    okay &= Check(WaitUntil([&]() { return controller.cycleRows().size() >= 3; }, 20000),
+                  "restarts did not end when their best reached the goal");
+    const qint64 elapsed = clock.elapsed();
+    controller.stopSearch();
+    okay &= Check(WaitUntil([&]() { return !controller.running(); }, 20000), "the goal search did not stop");
+    const QVariantList rows = controller.cycleRows();
+    for (int index = 0; index + 1 < rows.size(); ++index) {
+        const QVariantMap row = rows[index].toMap();
+        okay &= Check(!row.value(QStringLiteral("aborted")).toBool() &&
+                              row.value(QStringLiteral("metrics")).toList().value(0).toDouble() <= 1e9,
+                      "a restart ended by the goal was not saved with a reached best");
+    }
+    std::cout << "restart goal: " << rows.size() << " restarts in " << elapsed << " ms\n";
+    return okay;
+}
+
+// "Start the timer at the first valid run": with no valid run the restart
+// never ends; with a valid base it ends after its duration.
+bool TestDurationFromFirstValid(const QString &packsDirectory, const QString &replayPath) {
+    bool okay = true;
+    for (const bool valid : {false, true}) {
+        ClearSettings();
+        SearchController controller(&Setup(), &TestTas());
+        SetImprovingSearch(controller, packsDirectory, replayPath);
+        if (!valid) controller.setConditionScript(QStringLiteral("iterations > 1000000000000"));
+        controller.setAutoRestartMode(QStringLiteral("duration"));
+        controller.setAutoRestartDuration(QStringLiteral("00:00:01"));
+        controller.setAutoRestartFromFirstValid(true);
+        bool restarted = false;
+        QObject::connect(&controller, &SearchController::statusChanged, &controller, [&]() {
+            if (controller.statusText().startsWith(QStringLiteral("Starting restart"))) restarted = true;
+        });
+        if (!Check(controller.canStart(), "the first-valid timer search could not start")) return false;
+        controller.startSearch();
+        WaitUntil([&]() { return restarted; }, 3500);
+        controller.stopSearch();
+        okay &= Check(WaitUntil([&]() { return !controller.running(); }, 20000),
+                      "the first-valid timer search did not stop");
+        okay &= Check(restarted == valid, valid ? "with a valid run the timed restart never came"
+                                                : "with no valid run the timer still ran out");
+    }
+    return okay;
+}
+
+// The chosen folder and file names: every restart's inputs land there under
+// the pattern, and History reads them back.
+bool TestChosenResultsFolder(const QString &packsDirectory, const QString &replayPath) {
+    const QByteArray environmentRoot = qgetenv("FOREVERTAS_AUTORESTARTS_ROOT");
+    qunsetenv("FOREVERTAS_AUTORESTARTS_ROOT");
+    QTemporaryDir folder;
+    ClearSettings();
+    bool okay = true;
+    {
+        SearchController controller(&Setup(), &TestTas());
+        SetImprovingSearch(controller, packsDirectory, replayPath);
+        okay &= Check(!Prefs().resultsFolderChosen() &&
+                              Prefs().resultsFolder() ==
+                                      QDir::toNativeSeparators(forevertas::app::SearchSessionStore::DefaultRoot()),
+                      "results are not saved to the default folder");
+        Prefs().setResultsFolder(folder.path());
+        Prefs().setResultFileName(QStringLiteral("{map} r{restart} {result}"));
+        controller.setAutoRestartMode(QStringLiteral("attempts"));
+        controller.setAutoRestartAttempts(QStringLiteral("3"));
+        okay &= Check(Prefs().resultsFolderChosen() &&
+                              Prefs().resultsFolder() == QDir::toNativeSeparators(folder.path()),
+                      "the chosen results folder is not the one in use");
+        controller.startSearch();
+        okay &= Check(WaitUntil([&]() { return controller.cycleRows().size() >= 2; }, 20000),
+                      "no restarts were saved to the chosen folder");
+        controller.stopSearch();
+        WaitUntil([&]() { return !controller.running(); }, 20000);
+        const QString session = controller.selectedSessionDirectory();
+        okay &= Check(session.startsWith(folder.path()), "the session was not saved in the chosen folder");
+        const QStringList inputs = QDir(session).entryList({QStringLiteral("*.txt")}, QDir::Files, QDir::Name);
+        okay &= Check(!inputs.isEmpty() &&
+                              QRegularExpression(QStringLiteral("^.+ r000000 [0-9.]+\\.txt$"))
+                                      .match(inputs.front()).hasMatch(),
+                      "the restart's inputs were not named by the pattern");
+        if (!inputs.isEmpty()) std::cout << "saved as " << inputs.front().toStdString() << '\n';
+        controller.selectCycle(0);
+        okay &= Check(!controller.selectedInputsText().isEmpty(), "History did not read a named restart's inputs");
+    }
+    {
+        // History lists the sessions of the chosen folder
+        SearchController restored(&Setup(), &TestTas());
+        SetValidPaths(restored, packsDirectory, replayPath);
+        okay &= Check(!restored.sessionOptions().isEmpty() && restored.cycleRows().size() >= 2,
+                      "History did not list the sessions in the chosen folder");
+        Prefs().setResultsFolder(QString());
+        okay &= Check(!Prefs().resultsFolderChosen(), "Default did not go back to the default folder");
+    }
+    ClearSettings();
+    qputenv("FOREVERTAS_AUTORESTARTS_ROOT", environmentRoot);
+    return okay;
+}
 
 int main(int argc, char **argv) {
     QCoreApplication application(argc, argv);
@@ -2985,14 +3209,25 @@ int main(int argc, char **argv) {
         std::cout << (okay ? "PASS" : "FAIL") << '\n';
         return okay ? 0 : 1;
     }
+    if (argc == 4 && QString::fromLocal8Bit(argv[1]) == QStringLiteral("--autorestart-options")) {
+        // the restart goal, the first-valid timer, the chosen folder and names
+        const QString packs = QString::fromLocal8Bit(argv[2]);
+        const QString replay = QString::fromLocal8Bit(argv[3]);
+        const bool okay = TestResultNamesAndGoals() && TestRestartGoal(packs, replay) &&
+                TestDurationFromFirstValid(packs, replay) && TestChosenResultsFolder(packs, replay);
+        ClearSettings();
+        std::cout << (okay ? "PASS" : "FAIL") << '\n';
+        return okay ? 0 : 1;
+    }
     if (argc == 4 && QString::fromLocal8Bit(argv[1]) == QStringLiteral("--session-fixes")) {
         const QString packs = QString::fromLocal8Bit(argv[2]);
         const QString replay = QString::fromLocal8Bit(argv[3]);
         const bool okay = TestFinishTimeHistoryDisplay() && TestDistanceHistoryDisplay() &&
-                TestAutorestartWithoutEligibleResult(packs, replay) &&
+                TestScriptedHistoryDisplay() && TestAutorestartWithoutEligibleResult(packs, replay) &&
+                TestTreeSearchWithNothingToChange(packs, replay) &&
                 TestAutorestartHistory(packs, replay) &&
                 TestDurationAutorestartAndSaveFailure(packs, replay);
-        forevertas::app::AppSettings::Instance().clear();
+        ClearSettings();
         return okay ? 0 : 1;
     }
 
@@ -3011,7 +3246,7 @@ int main(int argc, char **argv) {
     replay.write("test");
     replay.close();
 
-    bool okay = TestFinishTimeHistoryDisplay() && TestSearchDiagnostics() && TestCompactNumberFormatting() &&
+    bool okay = TestFinishTimeHistoryDisplay() && TestScriptedHistoryDisplay() && TestSearchDiagnostics() && TestCompactNumberFormatting() &&
             TestAutomaticSeedRandomization() &&
             TestTargetVisibilityPersistence() &&
             TestUntilHorizonMode() &&
@@ -3040,8 +3275,7 @@ int main(int argc, char **argv) {
             TestExtractionWorkerShutdown(
                     packsDirectory.path(), replayPath) &&
             TestLocaleIndependentPersistedDecimals(
-                    packsDirectory.path(), replayPath) &&
-            TestLegacyMigration();
+                    packsDirectory.path(), replayPath);
     if (okay && argc == 4 &&
         QString::fromLocal8Bit(argv[1]) == QStringLiteral("--lifecycle")) {
         const QString packs = QString::fromLocal8Bit(argv[2]);
@@ -3054,6 +3288,6 @@ int main(int argc, char **argv) {
                 TestMetricsWhenConditionExcludesBaseline(packs, replay) &&
                 TestIndefiniteSearchLifecycle(packs, replay);
     }
-    forevertas::app::AppSettings::Instance().clear();
+    ClearSettings();
     return okay ? 0 : 1;
 }

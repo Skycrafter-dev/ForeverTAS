@@ -57,6 +57,9 @@ struct SearchRequest {
     bool approximatePhysics = false;
     std::uint32_t simulationHorizonMs = kDefaultSimulationHorizonMs;
     std::optional<ConditionProgram> condition;
+    // The race's validation seed when the scenario does not carry the run's
+    // (a map rebuilt from a run code); unset: the scenario's own.
+    std::optional<std::uint32_t> validationSeed;
     // A device of a search on several devices that runs on another computer
     // (its remote worker's id); empty: this computer.
     std::string remoteDevice;
@@ -89,7 +92,7 @@ SearchResult RunSearchOnDevices(
         const SearchRunControl *control = nullptr);
 
 // Uses the search evaluator and condition, without mutation, promotion, or sampling.
-// Auxiliary evaluation is always Optimized CPU, independently of the search device.
+// Auxiliary evaluation is always CPU Optimized, independently of the search device.
 // Whether a best beats another, as a search on `request` ranks them (from its
 // target's settings alone: no map needed).
 std::function<bool(const SearchLiveUpdate &, const SearchLiveUpdate &)> LiveImproves(const SearchRequest &request);

@@ -9,31 +9,19 @@ import ForeverTAS.Viewer 1.0
 Item {
     id: space
 
-    // The default arrangement for a given area size, in DockLayout's JSON
-    // form; used on first run and by View > Reset layout.
-    property var defaultLayout: function(width, height) { return null }
+    // The default arrangement for a given area size: DockLayout's state
+    // (JSON); used on first run and by View > Reset layout.
+    property var defaultLayout: function(width, height) { return "" }
     property string savedState
     signal stateSaved(string state)
 
     property alias layout: dockLayout
     property alias hideAll: dockLayout.hideAll
     // Panel headers (tabs, float, close) show or hide panel by panel: a click
-    // on a panel's top edge, or View > Panel headers for all of them.
-    // Hidden, the panel's content takes the header's place.
-    property var hiddenHeaders: []
-    readonly property bool allHeadersShown: hiddenHeaders.length === 0
-    function headerShown(panelId) { return hiddenHeaders.indexOf(panelId) < 0 }
-    function setHeaderShown(panelId, shown) {
-        if (headerShown(panelId) === shown)
-            return
-        hiddenHeaders = shown ? hiddenHeaders.filter(id => id !== panelId)
-                              : hiddenHeaders.concat([panelId])
-    }
-    function setAllHeadersShown(shown) {
-        hiddenHeaders = shown ? [] : panels().map(p => p.panelId)
-    }
-    // JSON: QSettings turns a one-item list into a plain string
-    onHiddenHeadersChanged: AppSettings.setValue("dock/hiddenHeaders", JSON.stringify(hiddenHeaders))
+    // on a panel's top edge, or View > (the panel) > Header. Hidden, the
+    // panel's content takes the header's place (DockLayout keeps the list).
+    function headerShown(panelId) { return dockLayout.headerShown(panelId) }
+    function setHeaderShown(panelId, shown) { dockLayout.setHeaderShown(panelId, shown) }
     // The panel filling the whole area (Code's expand button); set by the
     // window. Moving or closing panels asks for it to end.
     property string maximizedPanel: ""
@@ -70,10 +58,9 @@ Item {
     property Item dragFrame: null
     property point grabOffset: Qt.point(0, 0)
     property rect dragRect: Qt.rect(0, 0, 0, 0)
-    property var dropTargets: []
-    property string hoverTarget: "-"
-    property string hoverSide: ""
-    property string hitKey: ""
+    // The drop targets a drag offers, and the one under the pointer
+    readonly property var dropTargets: dockLayout.dropTargets
+    readonly property string hitKey: dockLayout.hitKey
     readonly property real edgeReach: 14
 
     function panels() {
@@ -115,7 +102,7 @@ Item {
     function resetLayout() {
         if (maximizedPanel !== "")
             maximizeEnded()
-        dockLayout.defaultState = JSON.stringify(defaultLayout(area.width, area.height))
+        dockLayout.defaultState = defaultLayout(area.width, area.height)
         animateLayoutChange()
         dockLayout.resetLayout()
     }
@@ -125,6 +112,7 @@ Item {
         area: space.area
         gap: AppTheme.gap
         headerHeight: AppTheme.headerHeight
+        headersKey: "dock/headersHidden"
         onGeometryChanged: space.syncFrames()
         onStateChanged: {
             if (space.ready)
@@ -232,14 +220,13 @@ Item {
         const singleTab = tabPanel !== "" && frame.tabs.length > 1
         const tabs = singleTab ? [tabPanel] : frame.tabs.slice()
         const current = singleTab ? tabPanel : frame.currentPanel
-        // A docked panel keeps its size when floated, within reason.
-        const w = frame.floating && !singleTab ? r.width : Math.min(r.width, area.width * 0.55)
-        const h = frame.floating && !singleTab ? r.height : Math.min(r.height, area.height * 0.7)
-        grabOffset = Qt.point(Math.max(16, Math.min(pressPoint.x - r.x, w - 60)),
-                              Math.max(8, Math.min(pressPoint.y - r.y, AppTheme.headerHeight - 8)))
-        dragRect = Qt.rect(pressPoint.x - grabOffset.x, pressPoint.y - grabOffset.y, w, h)
+        const grip = dockLayout.dragGrip(r, frame.floating, singleTab, pressPoint)
+        grabOffset = grip.grabOffset
+        dragRect = Qt.rect(pressPoint.x - grabOffset.x, pressPoint.y - grabOffset.y,
+                           grip.size.width, grip.size.height)
 
-        const id = dockLayout.beginDrag(frame.groupId, singleTab ? tabPanel : "", Qt.rect(0, 0, w, h))
+        const id = dockLayout.beginDrag(frame.groupId, singleTab ? tabPanel : "",
+                                        Qt.rect(0, 0, grip.size.width, grip.size.height))
         let drag = frames[id]
         if (!drag)
             drag = createFrame(id, r)
@@ -264,32 +251,8 @@ Item {
     function moveDrag(p) {
         if (!dragFrame)
             return
-        const r = Qt.rect(p.x - grabOffset.x, p.y - grabOffset.y, dragRect.width, dragRect.height)
-        updateTargets(p)
-        let hit = null
-        for (const t of dropTargets)
-            if (Math.abs(p.x - t.x) <= t.size / 2 + 6 && Math.abs(p.y - t.y) <= t.size / 2 + 6)
-                hit = t
-        // Pushing the pointer against a window edge docks there too: the
-        // edge targets can be hard to reach past a large panel.
-        if (!hit) {
-            const side = p.x <= edgeReach ? "left"
-                       : p.x >= width - edgeReach ? "right"
-                       : p.y <= edgeReach ? "top"
-                       : p.y >= height - edgeReach ? "bottom" : ""
-            for (const t of dropTargets)
-                if (side !== "" && t.edge === true && t.side === side)
-                    hit = t
-        }
-        hoverSide = hit ? hit.side : ""
-        hitKey = hit ? hit.target + "|" + hit.side : ""
-        dockLayout.previewDrop(hit ? hit.target : "", hit ? hit.side : "")
-        // Never outside the window.
-        const a = area
-        const clamped = Qt.rect(Math.max(a.x, Math.min(a.x + a.width - r.width, r.x)),
-                                Math.max(a.y, Math.min(a.y + a.height - r.height, r.y)),
-                                r.width, r.height)
-        dragRect = hit ? clamped : dockLayout.snapDrag(clamped)
+        dragRect = dockLayout.dragTo(p, grabOffset, Qt.size(dragRect.width, dragRect.height),
+                                     Qt.size(width, height), edgeReach)
         dragFrame.place(dragRect.x, dragRect.y, dragRect.width, dragRect.height)
     }
 
@@ -302,68 +265,13 @@ Item {
         const frame = dragFrame
         frame.dragging = false
         dragFrame = null
-        dropTargets = []
-        hoverTarget = "-"
-        hoverSide = ""
-        hitKey = ""
         animateLayoutChange()
         dockLayout.endDrag(dragRect)
         syncFrames()
     }
 
-    // Which group the pointer is over and the targets it offers: the four
-    // sides (split) and the middle (tabs); the race view offers the sides;
-    // the window edges are always there.
-    function updateTargets(p) {
-        let over = null
-        const groups = dockLayout.groups
-        for (let i = groups.length - 1; i >= 0; --i) {
-            const g = groups[i]
-            if (p.x >= g.x && p.x <= g.x + g.width && p.y >= g.y && p.y <= g.y + g.height) {
-                over = g
-                break
-            }
-        }
-        const c = dockLayout.center
-        const key = over ? over.id : (p.x >= c.x && p.x <= c.x + c.width
-                                      && p.y >= c.y && p.y <= c.y + c.height ? "center" : "")
-        if (key === hoverTarget && dropTargets.length > 0)
-            return
-        hoverTarget = key
-        const size = 38, step = 44
-        const targets = []
-        if (over || key === "center") {
-            const r = over ? over : c
-            const cx = r.x + r.width / 2, cy = r.y + r.height / 2
-            if (!over || !over.floating) {
-                targets.push({ target: key, side: "left", x: cx - step, y: cy, size: size })
-                targets.push({ target: key, side: "right", x: cx + step, y: cy, size: size })
-                targets.push({ target: key, side: "top", x: cx, y: cy - step, size: size })
-                targets.push({ target: key, side: "bottom", x: cx, y: cy + step, size: size })
-            }
-            if (over)
-                targets.push({ target: key, side: "center", x: cx, y: cy, size: size })
-        }
-        const a = area
-        targets.push({ target: "", side: "left", x: a.x + 26, y: a.y + a.height / 2, size: size, edge: true })
-        targets.push({ target: "", side: "right", x: a.x + a.width - 26, y: a.y + a.height / 2, size: size, edge: true })
-        targets.push({ target: "", side: "top", x: a.x + a.width / 2, y: a.y + 26, size: size, edge: true })
-        targets.push({ target: "", side: "bottom", x: a.x + a.width / 2, y: a.y + a.height - 26, size: size, edge: true })
-        dropTargets = targets
-    }
-
     Component.onCompleted: {
-        try {
-            const saved = JSON.parse(AppSettings.value("dock/hiddenHeaders", "[]"))
-            if (Array.isArray(saved))
-                hiddenHeaders = saved.filter(id => typeof id === "string")
-        } catch (error) {}
-        // before headers were per panel: all hidden or all shown
-        if (String(AppSettings.value("dock/headersVisible", true)) === "false") {
-            setAllHeadersShown(false)
-            AppSettings.remove("dock/headersVisible")
-        }
-        dockLayout.defaultState = JSON.stringify(defaultLayout(area.width, area.height))
+        dockLayout.defaultState = defaultLayout(area.width, area.height)
         for (const p of panels()) {
             const update = function() {
                 dockLayout.setPanel(p.panelId, p.available,

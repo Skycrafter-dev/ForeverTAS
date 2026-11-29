@@ -878,11 +878,24 @@ bool TestRayTracingShaders() {
                     !rayTracingSource.contains("pathTrace("),
             "ray tracing shader did not use the real-time game lighting "
             "path");
+    // Pixels map to the view's -1..1 range without a Y flip, then into the
+    // framed part of the view; the framed centre is given with Y up, the
+    // same way as the screen coordinate.
+    QFile rayTracingView(QStringLiteral(
+            FOREVERTAS_SOURCE_DIR "/src/viewer/gpu_ray_tracing_view.cpp"));
+    okay &= Check(rayTracingView.open(QIODevice::ReadOnly),
+                  "ray tracing view source was not available");
+    const QByteArray rayTracingViewSource = rayTracingView.readAll();
     okay &= Check(
             rayTracingSource.contains(
-                    "vec2 screen = pixelPosition / "
-                    "camera.viewportFrame.xy * 2.0 - 1.0;") &&
-                    !rayTracingSource.contains("screen.y = -screen.y"),
+                    "vec2 screen = (pixelPosition / "
+                    "camera.viewportFrame.xy * 2.0 - 1.0 -\n"
+                    "                   camera.framing.xy) / "
+                    "camera.framing.zw;") &&
+                    !rayTracingSource.contains("screen.y = -screen.y") &&
+                    rayTracingViewSource.contains(
+                            "1.0 - 2.0 * framed.center().y() / "
+                            "item->height()"),
             "ray tracing camera inverted the viewport Y coordinate");
     okay &= Check(
             rayTracingSource.contains(

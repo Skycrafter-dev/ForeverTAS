@@ -54,10 +54,6 @@ ColumnLayout {
             font.weight: Font.Medium
             wrapMode: Text.WordWrap
         }
-
-        InfoTip {
-            info: qsTr("One gate per line: x=, y=, z= and dir= (its heading in degrees: 0 = +Z, 90 = +X), and optionally hw= or lmin=/lmax= (metres across, + = left), ymin=/ymax= (metres up), vmin=/vmax= (km/h), yawmin=/yawmax= (degrees) and wheels= (0 to 4). The car must cross each earlier gate in order and within its limits; the time it crosses the last one is what the search lowers. Runs on the CPU backends.")
-        }
     }
 
     ScrollView {
@@ -71,6 +67,7 @@ ColumnLayout {
         TextArea {
             id: gatesArea
             objectName: "gateEntryTextArea"
+            property string helpId: "gate-entry.gates"
             width: Math.max(gatesScroll.availableWidth,
                             contentWidth + leftPadding + rightPadding)
             enabled: !root.controller.running
@@ -102,6 +99,8 @@ ColumnLayout {
     }
 
     SettingSwitch {
+
+        helpId: "gate-entry.soft"
         label: qsTr("Rank misses by how close they came")
         checked: (root.settings["soft"] ?? "true") === "true"
         running: root.controller.running
@@ -110,6 +109,8 @@ ColumnLayout {
     }
 
     SettingTextField {
+
+        helpId: "gate-entry.yawWeight"
         fieldObjectName: "gateYawWeightField"
         label: qsTr("Miss penalty per degree (m)")
         value: root.settings["yawWeight"] ?? "0.5"
@@ -122,6 +123,8 @@ ColumnLayout {
     }
 
     SettingTextField {
+
+        helpId: "gate-entry.speedWeight"
         fieldObjectName: "gateSpeedWeightField"
         label: qsTr("Miss penalty per km/h (m)")
         value: root.settings["speedWeight"] ?? "0.5"

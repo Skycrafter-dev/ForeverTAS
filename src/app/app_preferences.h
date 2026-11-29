@@ -1,0 +1,210 @@
+#ifndef FOREVERTAS_APP_APP_PREFERENCES_H
+#define FOREVERTAS_APP_APP_PREFERENCES_H
+
+#include "app/improvement_sound.h"
+
+#include <QObject>
+#include <QString>
+#include <QStringList>
+#include <QVariant>
+
+#include <optional>
+
+class QThread;
+
+namespace forevertas::app {
+
+// What holds for every tab (docs/TABS.md): where the game is, this
+// computer's processor threads and graphics cards and how they batch, the
+// sounds, the look and the panels, where results are saved. Kept in the
+// app's settings. Each tab's own setup (passes, target, search, physics) is
+// in its SetupStore; each TAS's run in its Tas.
+class AppPreferences final : public QObject {
+    Q_OBJECT
+
+    Q_PROPERTY(QString packsDirectory READ packsDirectory WRITE setPacksDirectory NOTIFY
+                       packsDirectoryChanged)
+    Q_PROPERTY(QString autoDetectedPacksDirectory READ autoDetectedPacksDirectory NOTIFY
+                       autoDetectedPacksDirectoryChanged)
+    // Threads every CPU search shares (the tabs searching on the CPU split
+    // them equally).
+    Q_PROPERTY(QString cpuWorkerCount READ cpuWorkerCount WRITE setCpuWorkerCount NOTIFY
+                       cpuWorkerCountChanged)
+    Q_PROPERTY(QString cudaParallelSampleCount READ cudaParallelSampleCount WRITE
+                       setCudaParallelSampleCount NOTIFY cudaParallelSampleCountChanged)
+    Q_PROPERTY(bool cudaCalibrationEnabled READ cudaCalibrationEnabled WRITE
+                       setCudaCalibrationEnabled NOTIFY cudaCalibrationEnabledChanged)
+    Q_PROPERTY(QString hipParallelSampleCount READ hipParallelSampleCount WRITE
+                       setHipParallelSampleCount NOTIFY hipParallelSampleCountChanged)
+    Q_PROPERTY(bool hipCalibrationEnabled READ hipCalibrationEnabled WRITE
+                       setHipCalibrationEnabled NOTIFY hipCalibrationEnabledChanged)
+    Q_PROPERTY(bool cudaAvailable READ cudaAvailable NOTIFY computeBackendsChanged)
+    Q_PROPERTY(QString cudaStatusText READ cudaStatusText NOTIFY computeBackendsChanged)
+    Q_PROPERTY(bool hipAvailable READ hipAvailable NOTIFY computeBackendsChanged)
+    Q_PROPERTY(QString hipStatusText READ hipStatusText NOTIFY computeBackendsChanged)
+    // An NVIDIA and an AMD graphics card: the "GPU" backend, a box per card.
+    Q_PROPERTY(bool multipleGpus READ multipleGpus NOTIFY computeBackendsChanged)
+    Q_PROPERTY(QString cudaCardName READ cudaCardName NOTIFY computeBackendsChanged)
+    Q_PROPERTY(QString hipCardName READ hipCardName NOTIFY computeBackendsChanged)
+    Q_PROPERTY(bool approximatePhysicsAvailable READ approximatePhysicsAvailable NOTIFY
+                       computeBackendsChanged)
+    // The twin on CPU threads (the multi-threaded CPU backend, two workers or more).
+    Q_PROPERTY(bool approximatePhysicsCpuAvailable READ approximatePhysicsCpuAvailable CONSTANT)
+    // When a sound plays: "off", "first" (each restart's first improvement)
+    // or "every" improvement.
+    Q_PROPERTY(QString improvementSound READ improvementSound WRITE setImprovementSound NOTIFY
+                       improvementSoundChanged)
+    Q_PROPERTY(bool drawTargetsThroughBlocks READ drawTargetsThroughBlocks WRITE
+                       setDrawTargetsThroughBlocks NOTIFY drawTargetsThroughBlocksChanged)
+    // Graphics: the runs of the other tabs on the same map, as ghost cars.
+    Q_PROPERTY(bool tabGhosts READ tabGhosts WRITE setTabGhosts NOTIFY tabGhostsChanged)
+    // The checkpoints' numbers over the race view (while a target picks one).
+    Q_PROPERTY(bool checkpointNumbers READ checkpointNumbers WRITE setCheckpointNumbers NOTIFY checkpointNumbersChanged)
+    // TAS together: the others' runs as cars in the race view.
+    Q_PROPERTY(bool togetherCars READ togetherCars WRITE setTogetherCars NOTIFY togetherCarsChanged)
+    Q_PROPERTY(bool viewerVisible READ viewerVisible WRITE setViewerVisible NOTIFY viewerVisibleChanged)
+    Q_PROPERTY(bool targetMouseEditingLocked READ targetMouseEditingLocked WRITE
+                       setTargetMouseEditingLocked NOTIFY targetMouseEditingLockedChanged)
+    // Where each restart's result is saved (the folder in use) and how its
+    // inputs file is named (ResultFileStem's pattern; empty: restart-000001).
+    Q_PROPERTY(QString resultsFolder READ resultsFolder NOTIFY resultsSavingChanged)
+    Q_PROPERTY(bool resultsFolderChosen READ resultsFolderChosen NOTIFY resultsSavingChanged)
+    Q_PROPERTY(QString resultFileName READ resultFileName WRITE setResultFileName NOTIFY
+                       resultsSavingChanged)
+
+public:
+    static AppPreferences &Instance();
+    ~AppPreferences() override;
+
+    QString packsDirectory() const { return packsDirectory_; }
+    QString autoDetectedPacksDirectory() const { return autoDetectedPacksDirectory_; }
+    QString cpuWorkerCount() const { return cpuWorkerCount_; }
+    // The thread count, or nullopt when the field is not a valid one.
+    std::optional<std::uint32_t> cpuThreads() const;
+    QString cudaParallelSampleCount() const { return cudaParallelSampleCount_; }
+    QString hipParallelSampleCount() const { return hipParallelSampleCount_; }
+    bool cudaCalibrationEnabled() const { return cudaCalibrationEnabled_; }
+    bool hipCalibrationEnabled() const { return hipCalibrationEnabled_; }
+    bool cudaAvailable() const { return cudaAvailable_; }
+    bool hipAvailable() const { return hipAvailable_; }
+    // The twin (Approximate physics) runs on that card.
+    bool cudaApproximate() const { return cudaApproximate_; }
+    bool hipApproximate() const { return hipApproximate_; }
+    QString cudaStatusText() const { return cudaStatusText_; }
+    QString hipStatusText() const { return hipStatusText_; }
+    bool multipleGpus() const;
+    QString cudaCardName() const { return cudaCardName_; }
+    QString hipCardName() const { return hipCardName_; }
+    bool approximatePhysicsAvailable() const { return cudaApproximate_ || hipApproximate_; }
+    bool approximatePhysicsCpuAvailable() const;
+    QString improvementSound() const { return improvementSound_; }
+    bool drawTargetsThroughBlocks() const { return drawTargetsThroughBlocks_; }
+    bool tabGhosts() const { return tabGhosts_; }
+    bool checkpointNumbers() const { return checkpointNumbers_; }
+    bool togetherCars() const { return togetherCars_; }
+    bool viewerVisible() const { return viewerVisible_; }
+    bool targetMouseEditingLocked() const { return targetMouseEditingLocked_; }
+    QString resultsFolder() const;
+    bool resultsFolderChosen() const;
+    QString resultFileName() const;
+
+    // Everything read again from the app's settings (they were replaced).
+    void reload();
+    // Looks for the game's Packs folder once (none set yet); patterns: where
+    // to look instead of the usual places (tests).
+    void detectPacksDirectory(const QStringList *patterns = nullptr);
+    void requestShutdown();
+    bool shutdownReady() const;
+
+public slots:
+    void setPacksDirectory(const QString &value);
+    void setCpuWorkerCount(const QString &value);
+    void setCudaParallelSampleCount(const QString &value);
+    void setHipParallelSampleCount(const QString &value);
+    void setCudaCalibrationEnabled(bool value);
+    void setHipCalibrationEnabled(bool value);
+    void setImprovementSound(const QString &value);
+    void setDrawTargetsThroughBlocks(bool value);
+    void setTabGhosts(bool value);
+    void setCheckpointNumbers(bool value);
+    void setTogetherCars(bool value);
+    void setViewerVisible(bool value);
+    void setTargetMouseEditingLocked(bool value);
+    // "" goes back to the default folder.
+    void setResultsFolder(const QString &value);
+    void setResultFileName(const QString &value);
+
+    // Both return whether a path was picked.
+    Q_INVOKABLE bool browseForPacksDirectory();
+    Q_INVOKABLE void applyAutoDetectedPacksDirectory();
+    Q_INVOKABLE bool browseForResultsFolder();
+    // GPU backends again (after a GPU module was installed)
+    Q_INVOKABLE void refreshComputeBackends();
+    // The improvement sound, now (to hear it).
+    Q_INVOKABLE void playImprovementSound();
+    // Saved window and panel preferences (panel layout, zoom, glass look).
+    Q_INVOKABLE QVariant uiSetting(const QString &key, const QVariant &fallback) const;
+    Q_INVOKABLE void setUiSetting(const QString &key, const QVariant &value);
+    // Whether the keyboard's letters sit like AZERTY's (for default keys).
+    Q_INVOKABLE bool keyboardIsAzerty() const;
+    Q_INVOKABLE QString formatCompactNumber(double value) const;
+    Q_INVOKABLE QString formatSpeed(double metersPerSecond) const;
+
+signals:
+    void packsDirectoryChanged();
+    void autoDetectedPacksDirectoryChanged();
+    void cpuWorkerCountChanged();
+    void cudaParallelSampleCountChanged();
+    void hipParallelSampleCountChanged();
+    void cudaCalibrationEnabledChanged();
+    void hipCalibrationEnabledChanged();
+    // a GPU backend came or went (a GPU module was installed)
+    void computeBackendsChanged();
+    void improvementSoundChanged();
+    void drawTargetsThroughBlocksChanged();
+    void tabGhostsChanged();
+    void checkpointNumbersChanged();
+    void togetherCarsChanged();
+    void viewerVisibleChanged();
+    void targetMouseEditingLockedChanged();
+    void resultsSavingChanged();
+    // Anything a search's validity depends on changed.
+    void searchPreferencesChanged();
+
+private:
+    AppPreferences();
+    void readComputeBackends();
+    void publishAutoDetectedPacksDirectory(const QString &detected);
+    void clearAutoDetectedPacksDirectory();
+
+    QString packsDirectory_;
+    QString autoDetectedPacksDirectory_;
+    bool autoDetectionScheduled_ = false;
+    QThread *autoDetectionThread_ = nullptr;
+    bool shuttingDown_ = false;
+    QString cpuWorkerCount_;
+    QString cudaParallelSampleCount_;
+    QString hipParallelSampleCount_;
+    bool cudaCalibrationEnabled_ = false;
+    bool hipCalibrationEnabled_ = false;
+    bool cudaAvailable_ = false;
+    bool hipAvailable_ = false;
+    bool cudaApproximate_ = false;
+    bool hipApproximate_ = false;
+    QString cudaStatusText_;
+    QString hipStatusText_;
+    QString cudaCardName_;
+    QString hipCardName_;
+    QString improvementSound_ = QStringLiteral("off");
+    ImprovementSound chime_;
+    bool drawTargetsThroughBlocks_ = false;
+    bool tabGhosts_ = false;
+    bool checkpointNumbers_ = true;
+    bool togetherCars_ = true;
+    bool viewerVisible_ = true;
+    bool targetMouseEditingLocked_ = false;
+};
+
+}  // namespace forevertas::app
+
+#endif

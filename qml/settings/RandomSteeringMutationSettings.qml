@@ -22,10 +22,13 @@ ColumnLayout {
         settings: root.settings
         updateSetting: root.updateSetting
         running: root.running
+        helpId: "pass.window"
     }
 
     SettingTextField {
         label: qsTr("Seed")
+
+        helpId: "random-steering.seed"
         value: root.settings["seed"] ?? ""
         running: root.running
         minimum: 0

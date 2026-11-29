@@ -23,9 +23,11 @@ ColumnLayout {
         settings: root.settings
         updateSetting: root.updateSetting
         running: root.running
+        helpId: "pass.window"
     }
     SettingTextField {
         label: qsTr("Seed")
+        helpId: "input-deletion.seed"
         value: root.settings["seed"] ?? ""
         running: root.running
         minimum: 0
@@ -33,6 +35,8 @@ ColumnLayout {
     }
 
     SettingSwitch {
+
+        helpId: "input-deletion.steerEnabled"
         label: qsTr("Delete steering events")
         checked: (root.settings["steerEnabled"] ?? "false") === "true"
         running: root.running
@@ -41,12 +45,14 @@ ColumnLayout {
     }
     SettingTextField {
         label: qsTr("Maximum steering deletions")
+        helpId: "input-deletion.steerMaxCount"
         value: root.settings["steerMaxCount"] ?? ""
         running: root.running
         minimum: 0
         onEdited: value => root.updateSetting("steerMaxCount", value)
     }
     SettingSwitch {
+        helpId: "input-deletion.accelerateEnabled"
         label: qsTr("Delete accelerate events")
         checked: (root.settings["accelerateEnabled"] ?? "false") === "true"
         running: root.running
@@ -55,12 +61,14 @@ ColumnLayout {
     }
     SettingTextField {
         label: qsTr("Maximum accelerate deletions")
+        helpId: "input-deletion.accelerateMaxCount"
         value: root.settings["accelerateMaxCount"] ?? ""
         running: root.running
         minimum: 0
         onEdited: value => root.updateSetting("accelerateMaxCount", value)
     }
     SettingSwitch {
+        helpId: "input-deletion.brakeEnabled"
         label: qsTr("Delete brake events")
         checked: (root.settings["brakeEnabled"] ?? "false") === "true"
         running: root.running
@@ -69,6 +77,7 @@ ColumnLayout {
     }
     SettingTextField {
         label: qsTr("Maximum brake deletions")
+        helpId: "input-deletion.brakeMaxCount"
         value: root.settings["brakeMaxCount"] ?? ""
         running: root.running
         minimum: 0

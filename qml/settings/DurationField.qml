@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import ".." as ThemeControls
+import ForeverTAS.Viewer 1.0
 
 ColumnLayout {
     id: root
@@ -18,8 +19,8 @@ ColumnLayout {
     property alias minimum: editor.minimum
     property alias maximum: editor.maximum
     property alias liveScrub: editor.liveScrub
-    property alias info: editor.info
-    readonly property var parsed: ThemeControls.DurationDisplay.parse(value)
+    property alias helpId: editor.helpId
+    readonly property var parsed: DurationDisplay.parse(value)
     readonly property string errorText: /^\d+$/.test(value) && parsed.valid
         ? "" : parsed.error || qsTr("Invalid millisecond value.")
     signal edited(string value)
@@ -28,18 +29,18 @@ ColumnLayout {
 
     SettingTextField {
         id: editor
-        value: ThemeControls.DurationDisplay.format(root.value)
+        value: DurationDisplay.format(root.value, DurationDisplay.unit)
         dragStep: 10
         minimum: 0
         valueParser: function(text) {
-            const parsed = ThemeControls.DurationDisplay.parse(text)
+            const parsed = DurationDisplay.parse(text)
             return parsed.valid ? Number(parsed.milliseconds) : NaN
         }
         valueFormatter: function(value) {
-            return ThemeControls.DurationDisplay.format(String(Math.round(value / 10) * 10))
+            return DurationDisplay.format(String(Math.round(value / 10) * 10), DurationDisplay.unit)
         }
         onEdited: value => {
-            const result = ThemeControls.DurationDisplay.parse(value)
+            const result = DurationDisplay.parse(value)
             root.edited(result.valid ? result.milliseconds : value)
         }
     }

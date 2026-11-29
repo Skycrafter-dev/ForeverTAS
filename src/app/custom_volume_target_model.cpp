@@ -1,5 +1,5 @@
 #include "app/custom_volume_target_model.h"
-#include "app/app_settings.h"
+#include "app/setup_store.h"
 
 #include "viewer/custom_volume_geometry.h"
 
@@ -81,9 +81,10 @@ std::unique_ptr<viewer::CustomVolumeGeometry> NewGeometry() {
 }  // namespace
 
 CustomVolumeTargetModel::CustomVolumeTargetModel(
+        SetupStore &store,
         const QVariantMap &legacySettings,
         QObject *parent)
-    : QObject(parent) {
+    : QObject(parent), store_(store) {
     load(legacySettings);
 }
 
@@ -820,7 +821,7 @@ void CustomVolumeTargetModel::rebuildGeometry(Target *target) {
 
 void CustomVolumeTargetModel::load(const QVariantMap &legacySettings) {
     const QJsonDocument document = QJsonDocument::fromJson(
-            AppSettings::Instance().value(QLatin1String(kCustomVolumesKey)).toByteArray());
+            store_.value(QLatin1String(kCustomVolumesKey)).toByteArray());
     QString selectedId;
     QSet<QString> loadedIds;
     if (document.isObject()) {
@@ -979,7 +980,7 @@ void CustomVolumeTargetModel::persist() const {
                 {QStringLiteral("depth"), target.depth},
                 {QStringLiteral("vertices"), vertices}});
     }
-    AppSettings::Instance().setValue(
+    store_.setValue(
             QLatin1String(kCustomVolumesKey),
             QJsonDocument(QJsonObject{
                     {QStringLiteral("version"), kVersion},
@@ -992,6 +993,14 @@ void CustomVolumeTargetModel::persist() const {
 void CustomVolumeTargetModel::notifyTargetChanged(int index) {
     emit targetsChanged();
     if (index == selectedIndex_) emit selectedTargetChanged();
+}
+
+void CustomVolumeTargetModel::reload(const QVariantMap &legacySettings) {
+    if (drawing_) cancelDrawing();
+    targets_.clear();
+    load(legacySettings);
+    emit targetsChanged();
+    emit selectedTargetChanged();
 }
 
 }  // namespace forevertas::app

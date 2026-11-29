@@ -9,7 +9,9 @@
 #include <QTemporaryDir>
 #include <QThread>
 
+#include <algorithm>
 #include <iostream>
+#include <set>
 
 namespace {
 template <typename Predicate>
@@ -115,5 +117,29 @@ int main(int argc, char **argv) {
     if (!check(viewer.selectedRunId() == QLatin1String("preview") && bestX() == 510,
                "a completion during a history preview took the selection")) return 1;
     viewer.setPreviewingHistory(false);
+
+    // A long preview extent: the run grows in the view while it is
+    // simulated (several lengths before the last), and the window's events
+    // go on meanwhile.
+    viewer.setSelectedRunId(QStringLiteral("preview"));
+    const int shortTicks = viewer.tickCount();
+    constexpr qint64 longExtentMs = 1800000;
+    viewer.setSimulationHorizonMs(longExtentMs);
+    std::set<int> lengths;
+    QElapsedTimer sinceEvents;
+    sinceEvents.start();
+    qint64 longestBlockMs = 0;
+    const bool grown = WaitUntil([&] {
+        longestBlockMs = std::max(longestBlockMs, sinceEvents.restart());
+        if (viewer.selectedRunId() == QLatin1String("preview")) lengths.insert(viewer.tickCount());
+        return viewer.tickCount() > longExtentMs / 10;
+    }, 60000);
+    const auto between = std::count_if(lengths.begin(), lengths.end(), [&](int ticks) {
+        return ticks > shortTicks && ticks <= static_cast<int>(longExtentMs / 10);
+    });
+    std::cout << "long preview: " << lengths.size() << " lengths seen, " << between
+              << " while it grew, the window's events at most " << longestBlockMs << " ms apart\n";
+    if (!check(grown && between >= 2, "the long preview did not grow in the view while it was simulated")) return 1;
+    if (!check(longestBlockMs < 500, "the window's events waited on the long preview")) return 1;
     return 0;
 }

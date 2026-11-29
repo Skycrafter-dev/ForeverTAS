@@ -9,11 +9,13 @@
 #include "app/mcp_protocol.h"
 #include "app/mcp_relay.h"
 #include "app/search_controller.h"
+#include "test_tabs.h"
 
 #include <QApplication>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QLocalSocket>
@@ -123,12 +125,14 @@ int main(int argc, char **argv) {
     forevertas::app::AppSettings::Instance().clear();
     const bool withMap = argc == 3;
     try {
-        forevertas::app::SearchController controller;
+        // the window's tabs: the tools work on the shown one
+        forevertas::tests::TestTabs testTabs;
+        forevertas::app::SearchController &controller = testTabs.controller();
         QQmlApplicationEngine engine;
 
         // Off by default: nothing listens.
         {
-            McpBridge bridge(controller, &engine, false);
+            McpBridge bridge(testTabs.tabs(), &engine, false);
             Check(!bridge.enabled() && !bridge.listening(), "MCP was on by default");
             Client client;
             Check(!client.connect(), "a client reached MCP while it was off");
@@ -143,7 +147,7 @@ int main(int argc, char **argv) {
             stale.close();
         }
 #endif
-        McpBridge bridge(controller, &engine, true);
+        McpBridge bridge(testTabs.tabs(), &engine, true);
         Check(bridge.listening(), "MCP did not listen once on (a stale socket in the way?)");
         Client client;
         Check(client.connect(), "a client could not connect");
@@ -156,7 +160,7 @@ int main(int argc, char **argv) {
               "initialize did not agree on the protocol version");
         const QJsonArray tools =
                 client.call(Request(QStringLiteral("tools/list"))).value(QStringLiteral("result")).toObject().value(QStringLiteral("tools")).toArray();
-        Check(tools.size() == 18, "tools/list has " + std::to_string(tools.size()) + " tools");
+        Check(tools.size() == 19, "tools/list has " + std::to_string(tools.size()) + " tools");
         client.sendRaw("{this is not json");
         Check(client.readAny().value(QStringLiteral("error")).toObject().value(QStringLiteral("code")).toInt() == -32700,
               "a malformed line got no parse error");
@@ -191,11 +195,24 @@ int main(int argc, char **argv) {
                              : docs.value(QStringLiteral("markdown")).toString().contains(QStringLiteral("MCP")),
                   "get_documentation gave neither the page nor a clear refusal");
         }
+        // tabs: listed; a tool works on the one named, an unknown one is refused
+        {
+            const auto [listed, listFailed] = Payload(client.call(Tool(QStringLiteral("list_tabs"))));
+            const QJsonArray tabs = listed.value(QStringLiteral("tabs")).toArray();
+            Check(!listFailed && tabs.size() == 1 && tabs.at(0).toObject().value(QStringLiteral("shown")).toBool(),
+                  "list_tabs did not list the one tab shown");
+            const QString id = tabs.at(0).toObject().value(QStringLiteral("id")).toString();
+            Check(!Payload(client.call(Tool(QStringLiteral("get_status"), {{QStringLiteral("tab"), id}}))).second,
+                  "a tool refused the tab named by its id");
+            Check(Payload(client.call(Tool(QStringLiteral("get_status"), {{QStringLiteral("tab"), QStringLiteral("no such tab")}})))
+                          .second,
+                  "a tool took a tab that is not there");
+        }
         std::cout << "protocol, tools and argument checks hold\n";
 
         // A second window of the same user never takes the socket.
         {
-            McpBridge second(controller, &engine, true);
+            McpBridge second(testTabs.tabs(), &engine, true);
             Check(!second.listening() && second.status().contains(QStringLiteral("Another")),
                   "a second window took the socket");
             Check(Payload(client.call(Tool(QStringLiteral("get_status")))).first.contains(QStringLiteral("version")),
@@ -255,6 +272,33 @@ int main(int argc, char **argv) {
             Check(anyCancelled, "a cancelled batch ran to its end");
             std::cout << "simulate, batches and cancelling work on the map (cancelled in "
                       << cancelling.elapsed() << " ms)\n";
+
+            // load_scenario on a tab named, while the tab shown searches: the
+            // named tab takes the file, the shown tab stays shown and as it was
+            forevertas::app::TabManager &tabs = testTabs.tabs();
+            const QString namedId = tabs.current()->id();
+            const QString original = tabs.current()->controller()->replayPath();
+            const int shown = tabs.duplicateTab(tabs.currentIndex());
+            forevertas::app::SearchController *const searching = tabs.tabAt(shown)->controller();
+            searching->setSimulationBackendId(QStringLiteral("optimized-cpu"));
+            Check(searching->canStart(), "the shown tab cannot search: " + searching->validationMessage().toStdString());
+            searching->startSearch();
+            Check(WaitFor([&] { return searching->running(); }, 5000), "the shown tab did not search");
+            QTemporaryDir copies;
+            const QString copy = copies.filePath(QFileInfo(original).fileName());
+            Check(QFile::copy(original, copy), "could not copy the replay");
+            const auto [named, namedFailed] = Payload(client.call(
+                    Tool(QStringLiteral("load_scenario"), {{QStringLiteral("path"), copy}, {QStringLiteral("tab"), namedId}}),
+                    60000));
+            const forevertas::app::TabSession *const namedTab = tabs.tabAt(tabs.indexOf(namedId));
+            Check(!namedFailed, "load_scenario on a tab named failed: " + QJsonDocument(named).toJson().toStdString());
+            Check(tabs.currentIndex() == shown && QFileInfo(searching->replayPath()) == QFileInfo(original) &&
+                          namedTab != nullptr && QFileInfo(namedTab->controller()->replayPath()) == QFileInfo(copy) &&
+                          QFileInfo(named.value(QStringLiteral("scenario_path")).toString()) == QFileInfo(copy),
+                  "load_scenario on a tab named did not open the file in that tab (and only there)");
+            searching->stopSearch();
+            Check(WaitFor([&] { return !searching->running(); }, 20000), "the shown tab's search did not stop");
+            std::cout << "load_scenario opens a file in the tab named, not in the one shown\n";
         }
 
         // The Gates target is refused with a GPU backend or approximate physics.
@@ -306,7 +350,7 @@ int main(int argc, char **argv) {
         options.appRunning = [] { return true; };
         // tools/list without a window at all
         Check(relayCall(options, Request(QStringLiteral("tools/list")), 1000).value(QStringLiteral("result")).toObject()
-                              .value(QStringLiteral("tools")).toArray().size() == 18,
+                              .value(QStringLiteral("tools")).toArray().size() == 19,
               "the relay did not list the tools itself");
         Check(Payload(relayCall(options, Tool(QStringLiteral("get_status")), 5000)).first.contains(QStringLiteral("version")),
               "the relay did not reach the window");

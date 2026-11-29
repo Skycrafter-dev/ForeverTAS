@@ -15,6 +15,13 @@ const std::vector<ConditionSymbol> &ConditionSymbols() {
             result.push_back({std::move(name), std::move(aliases), std::move(type),
                               std::move(units), std::move(description), value, component, conditionsOnly});
         };
+        const auto telemetry = [&](std::string name, std::string type, std::string units,
+                                   std::string description, int component = 0) {
+            ConditionSymbol symbol{std::move(name), {}, std::move(type), std::move(units),
+                                   std::move(description), Value::Speed, component};
+            symbol.telemetryOnly = true;
+            result.push_back(std::move(symbol));
+        };
         for (bool previous : {false, true}) {
             const std::string p = previous ? "car.prev." : "car.";
             const std::string at = previous ? "Previous tick: " : "Current tick: ";
@@ -50,6 +57,12 @@ const std::vector<ConditionSymbol> &ConditionSymbols() {
         add("car.turbo_boost_factor", {"car.tbf"}, "scalar", "factor", "Turbo boost multiplier", Value::TurboBoostFactor);
         add("car.cps", {}, "integer", "checkpoints", "Cumulative accepted ordinary checkpoints across laps; excludes finish passages", Value::CheckpointCount);
         add("car.completed_laps", {"car.laps"}, "integer", "laps", "Completed laps, including the final finish passage; separate from car.cps", Value::CompletedLaps);
+        add("input.steer", {}, "scalar", "-65536..65536", "The tick's steering as the car takes it, in script units (left negative)", Value::InputSteer);
+        add("input.accelerate", {}, "scalar", "0..1", "The tick's acceleration as the car takes it", Value::InputAccelerate);
+        add("input.brake", {}, "scalar", "0..1", "The tick's braking as the car takes it", Value::InputBrake);
+        add("race.time", {}, "scalar", "s", "Race time of the tick (0.01 is the first tick)", Value::RaceTime);
+        add("map.cps", {}, "integer", "checkpoints", "Checkpoints in one lap of the map, not counting the finish", Value::MapCheckpoints);
+        add("map.laps", {}, "integer", "laps", "Laps the race needs to finish", Value::MapLaps);
         add("iterations", {}, "integer", "attempts", "Search iteration counter", Value::Iterations, 0, true);
         add("last_improvement.time", {}, "scalar", "wall-clock s", "Search clock at last improvement; use time_since for elapsed time", Value::LastImprovementTime, 0, true);
         add("last_restart.time", {}, "scalar", "wall-clock s", "Search clock at last restart; not simulation time", Value::LastRestartTime, 0, true);
@@ -61,6 +74,19 @@ const std::vector<ConditionSymbol> &ConditionSymbols() {
             add(p + ".is_sliding", {p + ".is"}, "boolean", "0 or 1", "Wheel sliding flag", static_cast<Value>(static_cast<unsigned int>(Value::WheelSliding0) + offset));
             add(p + ".surface", {}, "integer", "engine enum", "Wheel contact surface ID", static_cast<Value>(static_cast<unsigned int>(Value::WheelSurface0) + offset));
         }
+        telemetry("camera.position", "vector", "m", "The race view's camera position");
+        const std::array<std::string, 3> cameraAxes{"x", "y", "z"};
+        for (std::size_t i = 0; i < cameraAxes.size(); ++i)
+            telemetry("camera." + cameraAxes[i], "scalar", "m", "The race view's camera position component", static_cast<int>(i + 1));
+        telemetry("race.stunts", "integer", "points", "Stunt points so far (maps that count stunts)");
+        telemetry("target.score", "scalar", "the target's unit", "The target's score of the shown run, as the target ranks it");
+        telemetry("target.deadline", "scalar", "s", "The Stunts target's deadline");
+        telemetry("run.name", "text", "", "The shown run's name");
+        telemetry("target.name", "text", "", "The target's name");
+        telemetry("target.summary", "text", "", "The target's result for the shown run");
+        telemetry("target.now", "text", "", "How the target scores the shown run at this time");
+        telemetry("target.readout", "text", "", "Target name, result and the score now, one per line");
+        telemetry("conditions.acceptance", "text", "", "Whether the Conditions hold at this time, in colour");
         return result;
     }();
     return symbols;
@@ -71,6 +97,11 @@ const std::vector<ConditionFunction> &ConditionFunctions() {
         {"kmh", {}, "scalar", "km/h", "Convert m/s to km/h", "kmh(car.speed)"},
         {"deg", {}, "scalar", "degrees", "Convert radians to degrees", "deg(car.yaw)"},
         {"distance", {}, "scalar", "input vector units", "Euclidean distance between two vectors", "distance(car.position, (0,0,0))"},
+        {"abs", {}, "scalar", "its argument's", "Absolute value", "abs(car.vel.x)"},
+        {"sqrt", {}, "scalar", "", "Square root (a negative gives no value)", "sqrt(car.vel.x * car.vel.x + car.vel.z * car.vel.z)"},
+        {"round", {}, "scalar", "its argument's", "Nearest whole number, halves away from zero", "round(kmh(car.speed))"},
+        {"min", {}, "scalar", "its arguments'", "The smaller of two values", "min(car.y, 100)"},
+        {"max", {}, "scalar", "its arguments'", "The larger of two values", "max(car.y, 100)"},
         {"time_since", {}, "scalar", "wall-clock s", "Elapsed search time since a search timestamp; not simulation time", "time_since(last_improvement.time)", true},
         {"variable", {"var"}, "vector", "m", "Active point-target position; unavailable for other targets", "variable(\"bf_target_point\")", true, true}
     };

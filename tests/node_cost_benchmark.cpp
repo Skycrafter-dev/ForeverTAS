@@ -5,6 +5,8 @@
 // directory: SearchConfigurationModel may migrate and persist settings.
 
 #include "app/search_configuration_model.h"
+#include "app/setup_store.h"
+#include "app/tab_manager.h"
 #include "conditions/condition_program.h"
 #include "mutations/composite_input_mutator.h"
 #include "mutations/input_event_formatter.h"
@@ -152,8 +154,19 @@ public:
     std::uint64_t observed_ = 0u;
 };
 
-QString Stored(const QSettings &settings, const char *key) {
-    return settings.value(QString::fromLatin1(key)).toString();
+// What the window searches with: its active tab as saved (setup, TAS) and
+// the app's settings (the packs folder).
+struct SavedConfiguration {
+    app::TabManager::SavedTab tab = app::TabManager::ReadSavedActiveTab();
+    QSettings settings;
+};
+
+QString Stored(const SavedConfiguration &saved, const char *key) {
+    const QString name = QString::fromLatin1(key);
+    if (name == QLatin1String("paths/replayPath")) return saved.tab.scenarioPath;
+    if (name == QLatin1String("inputs/baseScript")) return saved.tab.baseScript;
+    if (saved.tab.setup.contains(name)) return saved.tab.setup.value(name).toString();
+    return saved.settings.value(name).toString();
 }
 
 }  // namespace
@@ -176,7 +189,7 @@ int main(int argc, char **argv) {
 
     try {
         constexpr std::uint32_t tickMs = kSearchTickDurationMs;
-        QSettings settings;
+        SavedConfiguration settings;
         const std::string packs =
                 Stored(settings, "paths/packsDirectory").toStdString();
         const std::string replayPath =
@@ -184,12 +197,13 @@ int main(int argc, char **argv) {
         const std::string baseScript =
                 Stored(settings, "inputs/baseScript").toStdString();
         const std::uint32_t horizonMs =
-                settings.value(QStringLiteral("search/simulationHorizonMs"),
+                settings.tab.setup.value(QStringLiteral("search/simulationHorizonMs"),
                                kDefaultSimulationHorizonMs).toUInt();
         const std::string conditionScript =
                 Stored(settings, "search/conditionScript").toStdString();
 
-        const app::SearchConfigurationModel model;
+        app::SetupStore store(settings.tab.setup);
+        const app::SearchConfigurationModel model(store);
         const app::SearchConfigurationValidation validation =
                 model.validate(tickMs, horizonMs);
         if (!validation.configuration) {

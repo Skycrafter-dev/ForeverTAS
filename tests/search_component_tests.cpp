@@ -27,6 +27,8 @@
 
 #include <algorithm>
 #include <array>
+#include "numeric_locale_guard.h"
+
 #include <clocale>
 #include <chrono>
 #include <cmath>
@@ -39,6 +41,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <random>
 #include <string>
 #include <utility>
 #include <vector>
@@ -61,38 +64,6 @@ bool Check(bool condition, const char *message) {
     if (!condition) std::cerr << message << '\n';
     return condition;
 }
-
-class NumericLocaleGuard final {
-public:
-    NumericLocaleGuard() {
-        if (const char *const current = std::setlocale(LC_NUMERIC, nullptr)) {
-            original_ = current;
-        }
-    }
-
-    ~NumericLocaleGuard() {
-        if (!original_.empty()) {
-            std::setlocale(LC_NUMERIC, original_.c_str());
-        }
-    }
-
-    bool ActivateCommaDecimalLocale() {
-        constexpr const char *localeNames[] = {
-                "fr_FR.utf8", "fr_FR.UTF-8", "de_DE.utf8", "de_DE.UTF-8"};
-        for (const char *const localeName : localeNames) {
-            if (std::setlocale(LC_NUMERIC, localeName) == nullptr) continue;
-            const lconv *const details = std::localeconv();
-            if (details != nullptr && details->decimal_point != nullptr &&
-                std::string(details->decimal_point) == ",") {
-                return true;
-            }
-        }
-        return false;
-    }
-
-private:
-    std::string original_;
-};
 
 void ApplyOverrides(
         OptionSettings *settings,
@@ -1716,6 +1687,62 @@ bool TestAnalogInputRepresentation() {
     return okay;
 }
 
+// MergeInputEvents gives what the quadratic merge it replaced gave (the
+// viewer's run inputs), and stays linear on a run of half a million events.
+bool TestInputEventMerge() {
+    const auto reference = [](const std::vector<SandboxInputEvent> &fixed,
+                              const std::vector<SandboxInputEvent> &others) {
+        std::vector<SandboxInputEvent> result = fixed;
+        for (const SandboxInputEvent &event : others) {
+            if (std::none_of(result.begin(), result.end(), [&event](const SandboxInputEvent &existing) {
+                    return forevertas::SameInputEvent(existing, event);
+                })) {
+                result.push_back(event);
+            }
+        }
+        std::stable_sort(result.begin(), result.end(), [](const SandboxInputEvent &left,
+                                                          const SandboxInputEvent &right) {
+            return left.timeMs < right.timeMs;
+        });
+        return result;
+    };
+    std::mt19937 random(7u);
+    const auto randomEvents = [&random](int count) {
+        std::vector<SandboxInputEvent> events;
+        for (int index = 0; index < count; ++index) {
+            const std::int32_t time = static_cast<std::int32_t>(random() % 40u) * 10;
+            switch (random() % 3u) {
+            case 0: events.push_back(Steering(time, static_cast<std::int32_t>(random() % 3u) * 1000 - 1000)); break;
+            case 1: events.push_back(Switch(time, SandboxInputAction::Accelerate, random() % 2u == 0u)); break;
+            default: events.push_back(Switch(time, SandboxInputAction::Brake, random() % 2u == 0u)); break;
+            }
+        }
+        return events;
+    };
+    bool okay = true;
+    for (int round = 0; round < 200 && okay; ++round) {
+        const std::vector<SandboxInputEvent> fixed = randomEvents(static_cast<int>(random() % 12u));
+        const std::vector<SandboxInputEvent> others = randomEvents(static_cast<int>(random() % 60u));
+        const std::vector<SandboxInputEvent> merged = forevertas::MergeInputEvents(fixed, others);
+        const std::vector<SandboxInputEvent> expected = reference(fixed, others);
+        okay &= Check(merged.size() == expected.size() &&
+                              std::equal(merged.begin(), merged.end(), expected.begin(),
+                                         [](const SandboxInputEvent &left, const SandboxInputEvent &right) {
+                                             return forevertas::SameInputEvent(left, right);
+                                         }),
+                      "merged run inputs match the quadratic merge's");
+    }
+    std::vector<SandboxInputEvent> longRun;
+    for (std::int32_t tick = 0; tick < 550000; ++tick) longRun.push_back(Steering(tick * 10, tick % 65536));
+    const auto started = std::chrono::steady_clock::now();
+    const std::vector<SandboxInputEvent> merged = forevertas::MergeInputEvents(longRun, longRun);
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - started);
+    okay &= Check(merged.size() == longRun.size(), "a run merged with itself keeps each event once");
+    okay &= Check(elapsed < std::chrono::milliseconds(2000), "half a million events merge at once");
+    return okay;
+}
+
 bool TestKeyboardSteeringConversion() {
     std::vector<SandboxInputEvent> events{
             Switch(0, SandboxInputAction::SteerLeft, true),
@@ -1869,8 +1896,25 @@ bool TestRegistries() {
                           tree->settingsComponent ==
                                   "TreeSearchSettings.qml",
                   "tree search registration is incomplete");
-    okay &= Check(forevertas::EvaluationTargetRegistry().size() == 11u &&
-                          forevertas::FindEvaluationTarget(forevertas::kTimeEvaluationId) != nullptr,
+    const char *const requiredTargets[] = {
+            forevertas::kVelocityEvaluationId,
+            forevertas::kStuntPointsEvaluationId,
+            forevertas::kPreciseFinishTimeEvaluationId,
+            forevertas::kVolumeEntryEvaluationId,
+            forevertas::kCustomVolumeEntryEvaluationId,
+            forevertas::kGateEntryEvaluationId,
+            forevertas::kPointTargetEvaluationId,
+            forevertas::kPoseTargetEvaluationId,
+            forevertas::kScriptedTargetEvaluationId,
+            forevertas::kDistanceTargetEvaluationId,
+            forevertas::kCheckpointTimeEvaluationId,
+            forevertas::kTimeEvaluationId};
+    bool allTargets = forevertas::EvaluationTargetRegistry().size() ==
+            std::size(requiredTargets);
+    for (const char *const id : requiredTargets) {
+        allTargets &= forevertas::FindEvaluationTarget(id) != nullptr;
+    }
+    okay &= Check(allTargets,
                   "not all required evaluation targets are registered");
     return okay;
 }
@@ -2287,6 +2331,17 @@ bool TestCudaConfigurationCoverage() {
     }
     for (const auto &registration :
          forevertas::EvaluationTargetRegistry()) {
+        // Gates run on the CPU backends only: CUDA refuses them.
+        if (registration.id == forevertas::kGateEntryEvaluationId) {
+            try {
+                static_cast<void>(forevertas::BuildCudaEvaluator(
+                        {registration.id, registration.defaultSettings},
+                        10u));
+                okay &= Check(false, "CUDA accepted the CPU-only Gates target");
+            } catch (const std::invalid_argument &) {
+            }
+            continue;
+        }
         try {
             const auto evaluator = forevertas::BuildCudaEvaluator(
                     {registration.id,
@@ -3277,6 +3332,7 @@ int main(int argc, char **argv) {
             TestInputScriptParsingAndBaseline() &&
             TestAnalogInputRepresentation() &&
             TestKeyboardSteeringConversion() &&
+            TestInputEventMerge() &&
             TestAllModifierAnalogInvariants() &&
             TestRegistries() &&
             TestModifierAnchorsAndSegments() &&

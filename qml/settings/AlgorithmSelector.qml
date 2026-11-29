@@ -45,18 +45,25 @@ ColumnLayout {
         font.weight: Font.Medium
     }
 
-    StyledComboBox {
-        id: optionCombo
-        objectName: root.comboObjectName
+    RowLayout {
         Layout.fillWidth: true
         visible: !root.iconMode
-        model: root.options
-        textRole: "label"
-        valueRole: "id"
-        currentIndex: root.optionIndex(root.selectedId)
-        enabled: !root.controller.running
-        onActivated: selectedIndex =>
-            root.selectionRequested(valueAt(selectedIndex).toString())
+        spacing: 4
+
+        StyledComboBox {
+            id: optionCombo
+            objectName: root.comboObjectName
+            // the chosen option's explanation in the Help panel
+            property string helpId: root.selectedId
+            Layout.fillWidth: true
+            model: root.options
+            textRole: "label"
+            valueRole: "id"
+            currentIndex: root.optionIndex(root.selectedId)
+            enabled: !root.controller.running
+            onActivated: selectedIndex =>
+                root.selectionRequested(valueAt(selectedIndex).toString())
+        }
     }
 
     GridLayout {
@@ -111,6 +118,8 @@ ColumnLayout {
                 }
 
                 objectName: "evaluationTargetIcon" + index
+                // what this target does, in the Help panel
+                property string helpId: modelData.id
                 Layout.fillWidth: true
                 Layout.preferredWidth:
                     (root.width - (targetGrid.columns - 1)

@@ -1,6 +1,7 @@
 #include "app/mcp_relay.h"
 
 #include "app/mcp_protocol.h"
+#include "app/numeric_locale.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -214,6 +215,7 @@ int RunMcpRelay(int argc, char **argv, const QString &version) {
     _setmode(_fileno(stdout), _O_BINARY);
 #endif
     QCoreApplication application(argc, argv);
+    UseDecimalPointNumbers();
     QCoreApplication::setApplicationVersion(version);
     McpRelay::Options options;
     options.socketName = McpSocketName();

@@ -29,6 +29,7 @@ class QThreadPool;
 namespace forevertas::app {
 
 class SearchController;
+class TabManager;
 struct McpSimulationCache;
 
 class McpBridge final : public QObject {
@@ -42,7 +43,8 @@ class McpBridge final : public QObject {
 
 public:
     // sessionEnabled: on for this run without changing the saved choice.
-    McpBridge(SearchController &controller, QQmlApplicationEngine *engine, bool sessionEnabled,
+    // Tools work on a tab of tabs: the one shown, or the one they name.
+    McpBridge(TabManager &tabs, QQmlApplicationEngine *engine, bool sessionEnabled,
               QObject *parent = nullptr);
     ~McpBridge() override;
 
@@ -90,6 +92,7 @@ private:
     void toolGetSearchHistory(const QJsonObject &arguments, Reply reply);
     void toolSaveInputScript(const QJsonObject &arguments, Reply reply);
     void toolCaptureWindow(const QJsonObject &arguments, Reply reply);
+    void toolListTabs(const QJsonObject &arguments, Reply reply);
 
     QJsonObject statusObject(bool includeInputs) const;
     QJsonObject configurationObject() const;
@@ -99,7 +102,9 @@ private:
     // Checks `done` every 100 ms on this thread until it holds or the
     // timeout passes, then calls `finish(timedOut)`. Ends early (timed out)
     // when MCP is turned off.
-    void waitUntil(std::function<bool()> done, int timeoutMs, std::function<void(bool)> finish);
+    // gone: the reply when the tool's tab closes meanwhile.
+    void waitUntil(std::function<bool()> done, int timeoutMs, std::function<void(bool)> finish,
+                   Reply gone = {});
     // Runs `work` on the simulation thread; its result (or failure) comes
     // back here. The request's cancel flag, MCP turned off and the app
     // closing all stop it at the next tick.
@@ -109,7 +114,11 @@ private:
     // Stops every running simulation at its next tick.
     void cancelJobs();
 
-    SearchController &controller_;
+    // The tab's search a tool works on (set as it is called, and again for
+    // its callbacks).
+    SearchController &controller() const { return *target_; }
+    TabManager &tabs_;
+    QPointer<SearchController> target_;
     QPointer<QQmlApplicationEngine> engine_;
     bool enabled_ = false;
     QString status_;

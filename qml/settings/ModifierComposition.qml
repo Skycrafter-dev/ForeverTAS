@@ -145,6 +145,7 @@ ColumnLayout {
             readonly property bool slotStyled: passTypeCombo.slotStyled
 
             objectName: "modifierPass" + index
+            property string helpId: "pass.row"
             visible: root.activePassIndex === index
             Layout.fillWidth: true
             spacing: 6
@@ -156,6 +157,7 @@ ColumnLayout {
 
             ThemeControls.ThemedCheckBox {
                 objectName: "modifierPassEnabled" + index
+                property string helpId: "pass.enabled"
                 text: qsTr("Enabled")
                 checked: passEnabled
                 enabled: !root.controller.running
@@ -163,20 +165,27 @@ ColumnLayout {
                                passDelegate.index, checked)
             }
 
-            StyledComboBox {
-                id: passTypeCombo
-
-                objectName: "modifierPassCombo" + index
+            RowLayout {
                 Layout.fillWidth: true
-                Accessible.name: qsTr("Pass type")
-                model: root.options
-                textRole: "label"
-                valueRole: "id"
-                currentIndex: root.optionIndex(passId)
-                enabled: !root.controller.running
-                onActivated: selectedIndex =>
-                    root.controller.setModifierPassId(
-                        passDelegate.index, valueAt(selectedIndex).toString())
+                spacing: 4
+
+                StyledComboBox {
+                    id: passTypeCombo
+
+                    objectName: "modifierPassCombo" + index
+                    // the chosen pass type's explanation in the Help panel
+                    property string helpId: passId
+                    Layout.fillWidth: true
+                    Accessible.name: qsTr("Pass type")
+                    model: root.options
+                    textRole: "label"
+                    valueRole: "id"
+                    currentIndex: root.optionIndex(passId)
+                    enabled: !root.controller.running
+                    onActivated: selectedIndex =>
+                        root.controller.setModifierPassId(
+                            passDelegate.index, valueAt(selectedIndex).toString())
+                }
             }
 
             Loader {

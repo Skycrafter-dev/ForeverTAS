@@ -13,6 +13,7 @@
 export interface GroupEnv {
   GROUPS: DurableObjectNamespace;
   SHARDS: DurableObjectNamespace;
+  TOGETHER: DurableObjectNamespace;
 }
 
 const SHARD_SIZE = 200;
@@ -26,6 +27,7 @@ const MAX_JOB_BYTES = 1_900_000; // (a stored value is at most 2 MB)
 const MAX_MESSAGE_BYTES = 256 * 1024;
 const OVERALL_BUDGET_PER_SECOND = 1000; // overall bests sent down a second per search (one per machine each)
 const SHARD_BATCH_MS = 100; // a shard passes its machines' messages up this often, in one request
+const MAX_SESSIONS_SHOWN = 50; // TAS together sessions a group shows its members at once
 
 export function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -249,6 +251,21 @@ export class Group implements DurableObject {
       return job ? new Response(job) : json({ error: "no such search" }, 404);
     }
 
+    // from a TAS together session: shown to the members (only if its creator is one), or no more
+    if (action === "session" && request.method === "POST") {
+      const body = (await request.json()) as { op: string; member?: string; secret?: string; session: string; invite?: string };
+      if (body.op === "add") {
+        if (await this.isPublic()) return json({ error: "a session is shown to a group of your own, not the public pool" }, 403);
+        if (!(await this.member(body.member ?? null, body.secret ?? null))) return json({ error: "not a member of this group" }, 403);
+        if ((await this.state.storage.list({ prefix: "together:" })).size >= MAX_SESSIONS_SHOWN)
+          return json({ error: "this group shows too many sessions already" }, 429);
+        await this.state.storage.put(`together:${body.session}`, body.invite ?? "");
+      } else if (body.op === "remove") {
+        await this.state.storage.delete(`together:${body.session}`);
+      }
+      return json({});
+    }
+
     const body = request.method === "POST" ? ((await request.json().catch(() => ({}))) as Record<string, unknown>) : {};
     if (action === "join" && request.method === "POST") {
       if (typeof body.member !== "string" || typeof body.secret !== "string" || body.secret.length < 16)
@@ -332,6 +349,18 @@ export class Group implements DurableObject {
           hours: credit.seconds / 3600,
         })).sort((a, b) => b.attempts - a.attempts).slice(0, 100),
       });
+    }
+    if (action === "sessions") {
+      // the TAS together sessions open to the members: each asked how it is now (one that ended is forgotten)
+      const shown = await this.state.storage.list<string>({ prefix: "together:" });
+      const sessions: { since?: number; invite?: string }[] = [];
+      await Promise.all(Array.from(shown, async ([key, invite]) => {
+        const session = this.env.TOGETHER.get(this.env.TOGETHER.idFromName(key.slice(9)));
+        const answer = await session.fetch("https://together/summary");
+        if (answer.status === 404) await this.state.storage.delete(key);
+        else if (answer.ok) sessions.push({ ...((await answer.json()) as object), invite });
+      }));
+      return json({ sessions: sessions.sort((a, b) => (a.since ?? 0) - (b.since ?? 0)) });
     }
     if (action === "client") {
       const pair = new WebSocketPair();

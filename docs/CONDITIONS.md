@@ -22,83 +22,111 @@ For multilap constraints use `car.completed_laps >= 1` (alias `car.laps`) to req
 
 The Properties and functions panel is always shown below both editors. It browses names as a tree: `car` opens to `car.prev`, `car.wheels` and the other car properties, so each level stays short. While you type in the editor, its search follows the word at the caret: the text before the last dot opens that branch and the rest filters it. Ctrl+Space moves focus to the results for keyboard selection. Selecting an entry replaces the word at the caret with the canonical spelling. Aliases remain valid.
 
+## Telemetry
+
+The race view's Scripted telemetry is text with values in braces, each an expression of this language (or a comparison: 1 when it holds, else 0) on the shown run at the shown time, with an optional `:N` for N decimals (2 by default): `Speed {kmh(car.speed):1} km/h`. Names marked telemetry only come from the race view (the camera, the target's readout); a text name is written alone in its braces. Search values (conditions only) are not the run's and are refused there. `{{` and `}}` write braces.
+
 ## Symbols
 
 | Name | Aliases | Type | Units | Context | Meaning |
 | --- | --- | --- | --- | --- | --- |
-| `car.position` | `car.pos` | vector | m | conditions and custom targets | Current tick: world position |
-| `car.velocity` | `car.vel` | vector | m/s | conditions and custom targets | Current tick: world velocity |
-| `car.localvelocity` | `car.localvel` | vector | m/s | conditions and custom targets | Current tick: car-local velocity |
-| `car.position.x` | `car.x` | scalar | m | conditions and custom targets | Current tick: world position component |
-| `car.velocity.x` | `car.vel.x` | scalar | m/s | conditions and custom targets | Current tick: world velocity component |
-| `car.localvelocity.x` | `car.localvel.x` | scalar | m/s | conditions and custom targets | Current tick: car-local velocity component |
-| `car.velocity.pitch` | `car.vel.pitch` | scalar | rad/s | conditions and custom targets | Current tick: angular velocity component |
-| `car.position.y` | `car.y` | scalar | m | conditions and custom targets | Current tick: world position component |
-| `car.velocity.y` | `car.vel.y` | scalar | m/s | conditions and custom targets | Current tick: world velocity component |
-| `car.localvelocity.y` | `car.localvel.y` | scalar | m/s | conditions and custom targets | Current tick: car-local velocity component |
-| `car.velocity.yaw` | `car.vel.yaw` | scalar | rad/s | conditions and custom targets | Current tick: angular velocity component |
-| `car.position.z` | `car.z` | scalar | m | conditions and custom targets | Current tick: world position component |
-| `car.velocity.z` | `car.vel.z` | scalar | m/s | conditions and custom targets | Current tick: world velocity component |
-| `car.localvelocity.z` | `car.localvel.z` | scalar | m/s | conditions and custom targets | Current tick: car-local velocity component |
-| `car.velocity.roll` | `car.vel.roll` | scalar | rad/s | conditions and custom targets | Current tick: angular velocity component |
-| `car.speed` |  | scalar | m/s | conditions and custom targets | Current tick: world velocity magnitude |
-| `car.localspeed` |  | scalar | m/s | conditions and custom targets | Current tick: car-local velocity magnitude |
-| `car.yaw` | `car.rotation.yaw` | scalar | rad | conditions and custom targets | Current tick: yaw angle |
-| `car.pitch` | `car.rotation.pitch` | scalar | rad | conditions and custom targets | Current tick: pitch angle |
-| `car.roll` | `car.rotation.roll` | scalar | rad | conditions and custom targets | Current tick: roll angle |
-| `car.prev.position` | `car.prev.pos` | vector | m | conditions and custom targets | Previous tick: world position |
-| `car.prev.velocity` | `car.prev.vel` | vector | m/s | conditions and custom targets | Previous tick: world velocity |
-| `car.prev.localvelocity` | `car.prev.localvel` | vector | m/s | conditions and custom targets | Previous tick: car-local velocity |
-| `car.prev.position.x` | `car.prev.x` | scalar | m | conditions and custom targets | Previous tick: world position component |
-| `car.prev.velocity.x` | `car.prev.vel.x` | scalar | m/s | conditions and custom targets | Previous tick: world velocity component |
-| `car.prev.localvelocity.x` | `car.prev.localvel.x` | scalar | m/s | conditions and custom targets | Previous tick: car-local velocity component |
-| `car.prev.velocity.pitch` | `car.prev.vel.pitch` | scalar | rad/s | conditions and custom targets | Previous tick: angular velocity component |
-| `car.prev.position.y` | `car.prev.y` | scalar | m | conditions and custom targets | Previous tick: world position component |
-| `car.prev.velocity.y` | `car.prev.vel.y` | scalar | m/s | conditions and custom targets | Previous tick: world velocity component |
-| `car.prev.localvelocity.y` | `car.prev.localvel.y` | scalar | m/s | conditions and custom targets | Previous tick: car-local velocity component |
-| `car.prev.velocity.yaw` | `car.prev.vel.yaw` | scalar | rad/s | conditions and custom targets | Previous tick: angular velocity component |
-| `car.prev.position.z` | `car.prev.z` | scalar | m | conditions and custom targets | Previous tick: world position component |
-| `car.prev.velocity.z` | `car.prev.vel.z` | scalar | m/s | conditions and custom targets | Previous tick: world velocity component |
-| `car.prev.localvelocity.z` | `car.prev.localvel.z` | scalar | m/s | conditions and custom targets | Previous tick: car-local velocity component |
-| `car.prev.velocity.roll` | `car.prev.vel.roll` | scalar | rad/s | conditions and custom targets | Previous tick: angular velocity component |
-| `car.prev.speed` |  | scalar | m/s | conditions and custom targets | Previous tick: world velocity magnitude |
-| `car.prev.localspeed` |  | scalar | m/s | conditions and custom targets | Previous tick: car-local velocity magnitude |
-| `car.prev.yaw` | `car.prev.rotation.yaw` | scalar | rad | conditions and custom targets | Previous tick: yaw angle |
-| `car.prev.pitch` | `car.prev.rotation.pitch` | scalar | rad | conditions and custom targets | Previous tick: pitch angle |
-| `car.prev.roll` | `car.prev.rotation.roll` | scalar | rad | conditions and custom targets | Previous tick: roll angle |
-| `car.freewheel` |  | boolean | 0 or 1 | conditions and custom targets | Free-wheeling flag |
-| `car.lateralcontact` |  | boolean | 0 or 1 | conditions and custom targets | Lateral-contact flag |
-| `car.sliding` | `car.is_sliding`, `car.is` | boolean | 0 or 1 | conditions and custom targets | Car sliding flag |
-| `car.gear` |  | integer | gear index | conditions and custom targets | Current gear |
-| `car.rpm` |  | scalar | native engine value | conditions and custom targets | Engine RPM telemetry |
-| `car.turning_rate` | `car.tr` | scalar | native engine value | conditions and custom targets | Turning-rate telemetry |
-| `car.turbo_type` | `car.tt` | integer | engine enum | conditions and custom targets | Turbo type |
-| `car.turbo_boost_factor` | `car.tbf` | scalar | factor | conditions and custom targets | Turbo boost multiplier |
-| `car.cps` |  | integer | checkpoints | conditions and custom targets | Cumulative accepted ordinary checkpoints across laps; excludes finish passages |
-| `car.completed_laps` | `car.laps` | integer | laps | conditions and custom targets | Completed laps, including the final finish passage; separate from car.cps |
+| `car.position` | `car.pos` | vector | m | conditions, custom targets and telemetry | Current tick: world position |
+| `car.velocity` | `car.vel` | vector | m/s | conditions, custom targets and telemetry | Current tick: world velocity |
+| `car.localvelocity` | `car.localvel` | vector | m/s | conditions, custom targets and telemetry | Current tick: car-local velocity |
+| `car.position.x` | `car.x` | scalar | m | conditions, custom targets and telemetry | Current tick: world position component |
+| `car.velocity.x` | `car.vel.x` | scalar | m/s | conditions, custom targets and telemetry | Current tick: world velocity component |
+| `car.localvelocity.x` | `car.localvel.x` | scalar | m/s | conditions, custom targets and telemetry | Current tick: car-local velocity component |
+| `car.velocity.pitch` | `car.vel.pitch` | scalar | rad/s | conditions, custom targets and telemetry | Current tick: angular velocity component |
+| `car.position.y` | `car.y` | scalar | m | conditions, custom targets and telemetry | Current tick: world position component |
+| `car.velocity.y` | `car.vel.y` | scalar | m/s | conditions, custom targets and telemetry | Current tick: world velocity component |
+| `car.localvelocity.y` | `car.localvel.y` | scalar | m/s | conditions, custom targets and telemetry | Current tick: car-local velocity component |
+| `car.velocity.yaw` | `car.vel.yaw` | scalar | rad/s | conditions, custom targets and telemetry | Current tick: angular velocity component |
+| `car.position.z` | `car.z` | scalar | m | conditions, custom targets and telemetry | Current tick: world position component |
+| `car.velocity.z` | `car.vel.z` | scalar | m/s | conditions, custom targets and telemetry | Current tick: world velocity component |
+| `car.localvelocity.z` | `car.localvel.z` | scalar | m/s | conditions, custom targets and telemetry | Current tick: car-local velocity component |
+| `car.velocity.roll` | `car.vel.roll` | scalar | rad/s | conditions, custom targets and telemetry | Current tick: angular velocity component |
+| `car.speed` |  | scalar | m/s | conditions, custom targets and telemetry | Current tick: world velocity magnitude |
+| `car.localspeed` |  | scalar | m/s | conditions, custom targets and telemetry | Current tick: car-local velocity magnitude |
+| `car.yaw` | `car.rotation.yaw` | scalar | rad | conditions, custom targets and telemetry | Current tick: yaw angle |
+| `car.pitch` | `car.rotation.pitch` | scalar | rad | conditions, custom targets and telemetry | Current tick: pitch angle |
+| `car.roll` | `car.rotation.roll` | scalar | rad | conditions, custom targets and telemetry | Current tick: roll angle |
+| `car.prev.position` | `car.prev.pos` | vector | m | conditions, custom targets and telemetry | Previous tick: world position |
+| `car.prev.velocity` | `car.prev.vel` | vector | m/s | conditions, custom targets and telemetry | Previous tick: world velocity |
+| `car.prev.localvelocity` | `car.prev.localvel` | vector | m/s | conditions, custom targets and telemetry | Previous tick: car-local velocity |
+| `car.prev.position.x` | `car.prev.x` | scalar | m | conditions, custom targets and telemetry | Previous tick: world position component |
+| `car.prev.velocity.x` | `car.prev.vel.x` | scalar | m/s | conditions, custom targets and telemetry | Previous tick: world velocity component |
+| `car.prev.localvelocity.x` | `car.prev.localvel.x` | scalar | m/s | conditions, custom targets and telemetry | Previous tick: car-local velocity component |
+| `car.prev.velocity.pitch` | `car.prev.vel.pitch` | scalar | rad/s | conditions, custom targets and telemetry | Previous tick: angular velocity component |
+| `car.prev.position.y` | `car.prev.y` | scalar | m | conditions, custom targets and telemetry | Previous tick: world position component |
+| `car.prev.velocity.y` | `car.prev.vel.y` | scalar | m/s | conditions, custom targets and telemetry | Previous tick: world velocity component |
+| `car.prev.localvelocity.y` | `car.prev.localvel.y` | scalar | m/s | conditions, custom targets and telemetry | Previous tick: car-local velocity component |
+| `car.prev.velocity.yaw` | `car.prev.vel.yaw` | scalar | rad/s | conditions, custom targets and telemetry | Previous tick: angular velocity component |
+| `car.prev.position.z` | `car.prev.z` | scalar | m | conditions, custom targets and telemetry | Previous tick: world position component |
+| `car.prev.velocity.z` | `car.prev.vel.z` | scalar | m/s | conditions, custom targets and telemetry | Previous tick: world velocity component |
+| `car.prev.localvelocity.z` | `car.prev.localvel.z` | scalar | m/s | conditions, custom targets and telemetry | Previous tick: car-local velocity component |
+| `car.prev.velocity.roll` | `car.prev.vel.roll` | scalar | rad/s | conditions, custom targets and telemetry | Previous tick: angular velocity component |
+| `car.prev.speed` |  | scalar | m/s | conditions, custom targets and telemetry | Previous tick: world velocity magnitude |
+| `car.prev.localspeed` |  | scalar | m/s | conditions, custom targets and telemetry | Previous tick: car-local velocity magnitude |
+| `car.prev.yaw` | `car.prev.rotation.yaw` | scalar | rad | conditions, custom targets and telemetry | Previous tick: yaw angle |
+| `car.prev.pitch` | `car.prev.rotation.pitch` | scalar | rad | conditions, custom targets and telemetry | Previous tick: pitch angle |
+| `car.prev.roll` | `car.prev.rotation.roll` | scalar | rad | conditions, custom targets and telemetry | Previous tick: roll angle |
+| `car.freewheel` |  | boolean | 0 or 1 | conditions, custom targets and telemetry | Free-wheeling flag |
+| `car.lateralcontact` |  | boolean | 0 or 1 | conditions, custom targets and telemetry | Lateral-contact flag |
+| `car.sliding` | `car.is_sliding`, `car.is` | boolean | 0 or 1 | conditions, custom targets and telemetry | Car sliding flag |
+| `car.gear` |  | integer | gear index | conditions, custom targets and telemetry | Current gear |
+| `car.rpm` |  | scalar | native engine value | conditions, custom targets and telemetry | Engine RPM telemetry |
+| `car.turning_rate` | `car.tr` | scalar | native engine value | conditions, custom targets and telemetry | Turning-rate telemetry |
+| `car.turbo_type` | `car.tt` | integer | engine enum | conditions, custom targets and telemetry | Turbo type |
+| `car.turbo_boost_factor` | `car.tbf` | scalar | factor | conditions, custom targets and telemetry | Turbo boost multiplier |
+| `car.cps` |  | integer | checkpoints | conditions, custom targets and telemetry | Cumulative accepted ordinary checkpoints across laps; excludes finish passages |
+| `car.completed_laps` | `car.laps` | integer | laps | conditions, custom targets and telemetry | Completed laps, including the final finish passage; separate from car.cps |
+| `input.steer` |  | scalar | -65536..65536 | conditions, custom targets and telemetry | The tick's steering as the car takes it, in script units (left negative) |
+| `input.accelerate` |  | scalar | 0..1 | conditions, custom targets and telemetry | The tick's acceleration as the car takes it |
+| `input.brake` |  | scalar | 0..1 | conditions, custom targets and telemetry | The tick's braking as the car takes it |
+| `race.time` |  | scalar | s | conditions, custom targets and telemetry | Race time of the tick (0.01 is the first tick) |
+| `map.cps` |  | integer | checkpoints | conditions, custom targets and telemetry | Checkpoints in one lap of the map, not counting the finish |
+| `map.laps` |  | integer | laps | conditions, custom targets and telemetry | Laps the race needs to finish |
 | `iterations` |  | integer | attempts | conditions only | Search iteration counter |
 | `last_improvement.time` |  | scalar | wall-clock s | conditions only | Search clock at last improvement; use time_since for elapsed time |
 | `last_restart.time` |  | scalar | wall-clock s | conditions only | Search clock at last restart; not simulation time |
-| `car.wheels.frontleft.groundcontact` |  | boolean | 0 or 1 | conditions and custom targets | Wheel ground contact |
-| `car.wheels.frontleft.is_sliding` | `car.wheels.frontleft.is` | boolean | 0 or 1 | conditions and custom targets | Wheel sliding flag |
-| `car.wheels.frontleft.surface` |  | integer | engine enum | conditions and custom targets | Wheel contact surface ID |
-| `car.wheels.frontright.groundcontact` |  | boolean | 0 or 1 | conditions and custom targets | Wheel ground contact |
-| `car.wheels.frontright.is_sliding` | `car.wheels.frontright.is` | boolean | 0 or 1 | conditions and custom targets | Wheel sliding flag |
-| `car.wheels.frontright.surface` |  | integer | engine enum | conditions and custom targets | Wheel contact surface ID |
-| `car.wheels.backleft.groundcontact` |  | boolean | 0 or 1 | conditions and custom targets | Wheel ground contact |
-| `car.wheels.backleft.is_sliding` | `car.wheels.backleft.is` | boolean | 0 or 1 | conditions and custom targets | Wheel sliding flag |
-| `car.wheels.backleft.surface` |  | integer | engine enum | conditions and custom targets | Wheel contact surface ID |
-| `car.wheels.backright.groundcontact` |  | boolean | 0 or 1 | conditions and custom targets | Wheel ground contact |
-| `car.wheels.backright.is_sliding` | `car.wheels.backright.is` | boolean | 0 or 1 | conditions and custom targets | Wheel sliding flag |
-| `car.wheels.backright.surface` |  | integer | engine enum | conditions and custom targets | Wheel contact surface ID |
+| `car.wheels.frontleft.groundcontact` |  | boolean | 0 or 1 | conditions, custom targets and telemetry | Wheel ground contact |
+| `car.wheels.frontleft.is_sliding` | `car.wheels.frontleft.is` | boolean | 0 or 1 | conditions, custom targets and telemetry | Wheel sliding flag |
+| `car.wheels.frontleft.surface` |  | integer | engine enum | conditions, custom targets and telemetry | Wheel contact surface ID |
+| `car.wheels.frontright.groundcontact` |  | boolean | 0 or 1 | conditions, custom targets and telemetry | Wheel ground contact |
+| `car.wheels.frontright.is_sliding` | `car.wheels.frontright.is` | boolean | 0 or 1 | conditions, custom targets and telemetry | Wheel sliding flag |
+| `car.wheels.frontright.surface` |  | integer | engine enum | conditions, custom targets and telemetry | Wheel contact surface ID |
+| `car.wheels.backleft.groundcontact` |  | boolean | 0 or 1 | conditions, custom targets and telemetry | Wheel ground contact |
+| `car.wheels.backleft.is_sliding` | `car.wheels.backleft.is` | boolean | 0 or 1 | conditions, custom targets and telemetry | Wheel sliding flag |
+| `car.wheels.backleft.surface` |  | integer | engine enum | conditions, custom targets and telemetry | Wheel contact surface ID |
+| `car.wheels.backright.groundcontact` |  | boolean | 0 or 1 | conditions, custom targets and telemetry | Wheel ground contact |
+| `car.wheels.backright.is_sliding` | `car.wheels.backright.is` | boolean | 0 or 1 | conditions, custom targets and telemetry | Wheel sliding flag |
+| `car.wheels.backright.surface` |  | integer | engine enum | conditions, custom targets and telemetry | Wheel contact surface ID |
+| `camera.position` |  | vector | m | telemetry only | The race view's camera position |
+| `camera.x` |  | scalar | m | telemetry only | The race view's camera position component |
+| `camera.y` |  | scalar | m | telemetry only | The race view's camera position component |
+| `camera.z` |  | scalar | m | telemetry only | The race view's camera position component |
+| `race.stunts` |  | integer | points | telemetry only | Stunt points so far (maps that count stunts) |
+| `target.score` |  | scalar | the target's unit | telemetry only | The target's score of the shown run, as the target ranks it |
+| `target.deadline` |  | scalar | s | telemetry only | The Stunts target's deadline |
+| `run.name` |  | text |  | telemetry only | The shown run's name |
+| `target.name` |  | text |  | telemetry only | The target's name |
+| `target.summary` |  | text |  | telemetry only | The target's result for the shown run |
+| `target.now` |  | text |  | telemetry only | How the target scores the shown run at this time |
+| `target.readout` |  | text |  | telemetry only | Target name, result and the score now, one per line |
+| `conditions.acceptance` |  | text |  | telemetry only | Whether the Conditions hold at this time, in colour |
 
 ## Functions
 
 | Function | Aliases | Result | Units | Context | Meaning | Example |
 | --- | --- | --- | --- | --- | --- | --- |
-| `kmh` |  | scalar | km/h | conditions and custom targets | Convert m/s to km/h | `kmh(car.speed)` |
-| `deg` |  | scalar | degrees | conditions and custom targets | Convert radians to degrees | `deg(car.yaw)` |
-| `distance` |  | scalar | input vector units | conditions and custom targets | Euclidean distance between two vectors | `distance(car.position, (0,0,0))` |
+| `kmh` |  | scalar | km/h | conditions, custom targets and telemetry | Convert m/s to km/h | `kmh(car.speed)` |
+| `deg` |  | scalar | degrees | conditions, custom targets and telemetry | Convert radians to degrees | `deg(car.yaw)` |
+| `distance` |  | scalar | input vector units | conditions, custom targets and telemetry | Euclidean distance between two vectors | `distance(car.position, (0,0,0))` |
+| `abs` |  | scalar | its argument's | conditions, custom targets and telemetry | Absolute value | `abs(car.vel.x)` |
+| `sqrt` |  | scalar |  | conditions, custom targets and telemetry | Square root (a negative gives no value) | `sqrt(car.vel.x * car.vel.x + car.vel.z * car.vel.z)` |
+| `round` |  | scalar | its argument's | conditions, custom targets and telemetry | Nearest whole number, halves away from zero | `round(kmh(car.speed))` |
+| `min` |  | scalar | its arguments' | conditions, custom targets and telemetry | The smaller of two values | `min(car.y, 100)` |
+| `max` |  | scalar | its arguments' | conditions, custom targets and telemetry | The larger of two values | `max(car.y, 100)` |
 | `time_since` |  | scalar | wall-clock s | conditions only | Elapsed search time since a search timestamp; not simulation time | `time_since(last_improvement.time)` |
 | `variable` | `var` | vector | m | point-target conditions | Active point-target position; unavailable for other targets | `variable("bf_target_point")` |
 

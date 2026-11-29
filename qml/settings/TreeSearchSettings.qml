@@ -36,6 +36,8 @@ ColumnLayout {
     SettingTextField {
         fieldObjectName: "treeSegmentCountField"
         label: qsTr("Segments")
+
+        helpId: "tree.segmentCount"
         value: root.settings["segmentCount"] ?? ""
         running: root.controller.running
         minimum: 1
@@ -47,6 +49,8 @@ ColumnLayout {
     SettingTextField {
         fieldObjectName: "treeBranchedSegmentCountField"
         label: qsTr("Segments changed per attempt (0 = all)")
+
+        helpId: "tree.branchedSegmentCount"
         value: root.settings["branchedSegmentCount"] ?? ""
         running: root.controller.running
         minimum: 0
@@ -59,6 +63,8 @@ ColumnLayout {
     SettingCombo {
         comboObjectName: "treeUnbranchedSegmentsCombo"
         label: qsTr("Other segments")
+
+        helpId: "tree.unbranchedSegments"
         value: root.settings["unbranchedSegments"] ?? "keep"
         options: [
             { "label": qsTr("Keep the current best"), "value": "keep" },
@@ -72,7 +78,9 @@ ColumnLayout {
 
     SettingTextField {
         fieldObjectName: "treeMigrationSecondsField"
-        label: qsTr("Island migration, seconds (0 = share every best)")
+        label: qsTr("Share the best every, seconds (0 = at once)")
+
+        helpId: "tree.migrationSeconds"
         value: root.settings["migrationSeconds"] ?? ""
         running: root.controller.running
         minimum: 0
@@ -84,7 +92,9 @@ ColumnLayout {
 
     SettingSwitch {
         objectName: "treeAutoPromoteBestSwitch"
-        label: qsTr("Promote each best result to baseline")
+        label: qsTr("Build on each new best")
+
+        helpId: "tree.autoPromoteBest"
         checked: root.settings["autoPromoteBest"] === "true"
         running: root.controller.running
         onToggled: checked =>
@@ -144,6 +154,8 @@ ColumnLayout {
         SettingTextField {
             fieldObjectName: "treeLeafCountField"
             label: qsTr("Leaves per tree (0 = 2^segments)")
+
+            helpId: "tree.leafCount"
             value: root.settings["leafCount"] ?? ""
             running: root.controller.running
             minimum: 0
@@ -155,6 +167,8 @@ ColumnLayout {
         SettingSwitch {
             objectName: "treeVaryBranchedSegmentCountSwitch"
             label: qsTr("Change a random number of segments up to that")
+
+            helpId: "tree.varyBranchedSegmentCount"
             checked: root.settings["varyBranchedSegmentCount"] === "true"
             running: root.controller.running
             onToggled: checked =>
@@ -165,6 +179,8 @@ ColumnLayout {
         SettingTextField {
             fieldObjectName: "treeFlatWorkerCountField"
             label: qsTr("Basic bruteforce workers (multi-threaded CPU)")
+
+            helpId: "tree.flatWorkerCount"
             value: root.settings["flatWorkerCount"] ?? ""
             running: root.controller.running
             minimum: 0

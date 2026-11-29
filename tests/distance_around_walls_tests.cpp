@@ -147,7 +147,11 @@ void TestAroundWalls(const char *packs, const char *path) {
 
     // The fast way (candidates precomputed around the point) against the
     // search through every node, one radius over the car on every tick of
-    // the run: the same answer, give or take where the nodes are.
+    // the run: the same answer, give or take where the nodes are. The fast
+    // way looks for the trigger in plain sight only when a point around it
+    // sees it there, so it may miss a narrow line of sight that none of
+    // them has (checked below, once every corner is filled); it then goes
+    // round, never shorter than the line.
     const auto scene = Require(sandbox.ReadScene());
     std::vector<PhysicsSandboxCollisionTriangle> triggers;
     const PhysicsSandboxCheckpointTrigger *target = nullptr;
@@ -164,6 +168,7 @@ void TestAroundWalls(const char *packs, const char *path) {
                                     kRadius, 32.0);
     AroundWallsDistance::Memory memory;
     double worse = 0.0;
+    std::vector<Vector3> missedSight;
     double fastSeconds = 0.0;
     double searchSeconds = 0.0;
     for (const auto &state : history) {
@@ -176,12 +181,16 @@ void TestAroundWalls(const char *packs, const char *path) {
         started = std::chrono::steady_clock::now();
         const auto search = graph.SearchPathTo(point);
         searchSeconds += Seconds(started);
-        Check(fast.inSight == search.inSight, "the fast way saw the trigger differently");
+        if (fast.inSight != search.inSight) {
+            Check(!fast.inSight, "the fast way saw the trigger where the search did not");
+            missedSight.push_back(point);
+        }
         Check(fast.length >= search.length - 1e-9, "the fast way was shorter than the shortest");
         worse = std::max(worse, fast.length - search.length);
     }
     std::cerr << "fast way at most " << worse << " m longer than the search through all "
-              << graph.stats().nodes << " nodes; " << fastSeconds * 1e9 / history.size()
+              << graph.stats().nodes << " nodes, " << missedSight.size()
+              << " lines of sight missed; " << fastSeconds * 1e9 / history.size()
               << " ns against " << searchSeconds * 1e9 / history.size()
               << " ns per point (first visits fill the candidates)\n";
     Check(worse < 1.0, "the fast way was much longer than the shortest");
@@ -222,6 +231,24 @@ void TestAroundWalls(const char *packs, const char *path) {
     const std::vector<std::uint8_t> filledHere = graph.GpuTableFilledHere();
     const double cpuFillSeconds = Seconds(started);
     Check(filledHere == table, "the table's corner fill differs from the CPU's");
+    // A line of sight the fast way missed: none of the corners and floor
+    // points around the point sees the trigger.
+    {
+        const around_walls::detail::Table filled(filledHere.data());
+        const auto *corners = reinterpret_cast<const around_walls::Corner *>(
+                filledHere.data() + header.corners);
+        for (const Vector3 &point : missedSight) {
+            const around_walls::detail::V at{point.x, point.y, point.z};
+            std::uint64_t around[8];
+            filled.CornersAround(at, around);
+            std::uint64_t floors[around_walls::kFloorPoints];
+            const int floorCount = filled.FloorPointsAround(at, floors);
+            bool seen = false;
+            for (const std::uint64_t corner : around) seen |= corners[corner].direct == 1u;
+            for (int i = 0; i < floorCount; ++i) seen |= corners[floors[i]].direct == 1u;
+            Check(!seen, "the fast way missed the trigger in plain sight where a point around saw it");
+        }
+    }
     std::vector<Vector3> points;
     for (const auto &state : history) {
         points.push_back({state.car.position.x, state.car.position.y + static_cast<float>(kRadius),

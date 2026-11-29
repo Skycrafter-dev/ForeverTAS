@@ -23,6 +23,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <system_error>
 #include <thread>
@@ -100,6 +101,7 @@ forevervalidator::experimental::PhysicsSandboxOptions CanonicalOptions(
     options.timelineMode = forevervalidator::experimental::
             PhysicsSandboxTimelineMode::Canonical;
     options.simulationHorizonMs = request.simulationHorizonMs;
+    options.validationSeed = request.validationSeed;
     return options;
 }
 
@@ -239,6 +241,8 @@ std::vector<SearchTimelineFrame> SampleTimeline(
     return frames;
 }
 
+// kept (may be null): a runtime kept between calls for the same request
+// (autorestart's restarts), loaded on first use instead of every time.
 std::vector<SearchTimelineFrame> SampleBestTimeline(
         const SearchRequest &request,
         const forevervalidator::AssetBytes &replay,
@@ -246,9 +250,14 @@ std::vector<SearchTimelineFrame> SampleBestTimeline(
         const std::vector<
                 forevervalidator::experimental::PhysicsSandboxInputEvent>
                 &inputs,
-        const SearchRunControl *control) {
+        const SearchRunControl *control,
+        std::optional<TimelineSamplingRuntime> *kept) {
     ReportProgress(
             control, SearchProgressStage::FinalSamplingSetup, 0u, 0u);
+    if (kept != nullptr) {
+        if (!*kept) kept->emplace(CreateTimelineSamplingRuntime(request, replay, identity));
+        return SampleTimeline(**kept, inputs, control, true);
+    }
     TimelineSamplingRuntime runtime =
             CreateTimelineSamplingRuntime(request, replay, identity);
     return SampleTimeline(runtime, inputs, control, true);
@@ -261,12 +270,14 @@ public:
             forevervalidator::AssetBytes replay,
             forevervalidator::ReplayIdentity identity,
             const SearchRunControl *control,
-            std::function<void(const SearchLiveUpdate &)> callback)
+            std::function<void(const SearchLiveUpdate &)> callback,
+            std::optional<TimelineSamplingRuntime> *kept)
         : request_(std::move(request)),
           replay_(std::move(replay)),
           identity_(std::move(identity)),
           control_(control),
-          callback_(std::move(callback)) {
+          callback_(std::move(callback)),
+          kept_(kept) {
         request_.backend = kAuxiliarySimulationBackend;
         samplingControl_.cancellationRequested = [this]() {
             return discardRequested_.load(std::memory_order_relaxed) ||
@@ -330,7 +341,8 @@ public:
 private:
     void Run() noexcept {
         try {
-            std::optional<TimelineSamplingRuntime> runtime;
+            std::optional<TimelineSamplingRuntime> own;
+            std::optional<TimelineSamplingRuntime> &runtime = kept_ != nullptr ? *kept_ : own;
             for (;;) {
                 std::optional<SearchLiveUpdate> task;
                 {
@@ -375,18 +387,25 @@ private:
     std::deque<SearchLiveUpdate> pending_;
     std::exception_ptr failure_;
     bool stopRequested_ = false;
+    // (may be null) the runtime kept between restarts: this thread's alone
+    // until Stop
+    std::optional<TimelineSamplingRuntime> *kept_ = nullptr;
     std::thread worker_;
 };
 
 class OptimizedCpuWinnerWorker final {
 public:
+    // kept (may be null): a runtime kept between restarts, this worker's
+    // alone while it lives
     OptimizedCpuWinnerWorker(
             SearchRequest request,
             forevervalidator::AssetBytes replay,
-            forevervalidator::ReplayIdentity identity)
+            forevervalidator::ReplayIdentity identity,
+            std::optional<TimelineSamplingRuntime> *kept = nullptr)
         : request_(std::move(request)),
           replay_(std::move(replay)),
-          identity_(std::move(identity)) {
+          identity_(std::move(identity)),
+          kept_(kept) {
         request_.backend = kAuxiliarySimulationBackend;
         worker_ = std::thread([this]() { Run(); });
     }
@@ -439,7 +458,8 @@ private:
     };
 
     void Run() noexcept {
-        std::optional<TimelineSamplingRuntime> runtime;
+        std::optional<TimelineSamplingRuntime> own;
+        std::optional<TimelineSamplingRuntime> &runtime = kept_ != nullptr ? *kept_ : own;
         std::unique_ptr<IterationEvaluator> evaluator;
         for (;;) {
             std::optional<Task> task;
@@ -458,6 +478,8 @@ private:
                 if (!runtime) {
                     runtime.emplace(CreateTimelineSamplingRuntime(
                             request_, replay_, identity_));
+                }
+                if (!evaluator) {
                     const EvaluationTargetRegistration *registration =
                             FindEvaluationTarget(
                                     request_.evaluationTarget.id);
@@ -519,6 +541,7 @@ private:
     std::condition_variable ready_;
     std::optional<Task> pending_;
     bool stopRequested_ = false;
+    std::optional<TimelineSamplingRuntime> *kept_ = nullptr;
     std::thread worker_;
 };
 
@@ -534,29 +557,65 @@ struct CachedSearchSandbox {
     std::vector<
             forevervalidator::experimental::PhysicsSandboxInputEvent>
             initialInputs;
+    // kept for the next restart: the best run's sampling (improvements and
+    // the final one) and the GPU winners' check on optimized CPU
+    std::optional<TimelineSamplingRuntime> finalSampler;
+    std::optional<TimelineSamplingRuntime> winnerChecker;
 };
 
 std::shared_ptr<CachedSearchSandbox> CachedSandboxFor(
         const SearchRequest &request) {
+    // the map's settings (the race's seed too: where the car starts), and
+    // which of its copies (searches running at once on one map, in several
+    // tabs, each have their own)
     using Key = std::tuple<std::string,
                            std::string,
                            PhysicsBackend,
                            std::uint32_t,
-                           bool>;
+                           bool,
+                           std::optional<std::uint32_t>,
+                           std::uint32_t>;
+    // A loaded map is hundreds of MB: only the most recently used ones no
+    // search holds stay (two: a search on two GPUs at once uses one each);
+    // one no search holds goes when a newer one is needed.
+    constexpr std::size_t kKept = 2u;
+    struct Entry {
+        std::shared_ptr<CachedSearchSandbox> sandbox;
+        std::uint64_t lastUse = 0u;
+    };
     static std::mutex cacheLock;
-    static std::map<Key, std::shared_ptr<CachedSearchSandbox>> cache;
-    const Key key{
-            request.packDirectory,
-            request.replayPath,
-            request.backend,
-            request.simulationHorizonMs,
-            request.approximatePhysics};
+    static std::map<Key, Entry> cache;
+    static std::uint64_t uses = 0u;
     std::lock_guard<std::mutex> guard(cacheLock);
-    auto &entry = cache[key];
-    if (!entry) {
-        entry = std::make_shared<CachedSearchSandbox>();
+    // the first copy of this map no search holds, else a new one
+    Key key;
+    for (std::uint32_t copy = 0;; ++copy) {
+        key = Key{request.packDirectory, request.replayPath, request.backend,
+                  request.simulationHorizonMs, request.approximatePhysics, request.validationSeed, copy};
+        const auto existing = cache.find(key);
+        if (existing == cache.end() || existing->second.sandbox.use_count() == 1) break;
     }
-    return entry;
+    Entry &entry = cache[key];
+    if (!entry.sandbox) {
+        entry.sandbox = std::make_shared<CachedSearchSandbox>();
+    }
+    entry.lastUse = ++uses;
+    std::shared_ptr<CachedSearchSandbox> found = entry.sandbox;
+    const auto idle = [&] {
+        return static_cast<std::size_t>(std::count_if(cache.begin(), cache.end(), [](const auto &item) {
+            return item.second.sandbox.use_count() == 1;
+        }));
+    };
+    while (idle() > kKept) {
+        auto oldest = cache.end();
+        for (auto it = cache.begin(); it != cache.end(); ++it) {
+            if (it->first == key || it->second.sandbox.use_count() > 1) continue;
+            if (oldest == cache.end() || it->second.lastUse < oldest->second.lastUse) oldest = it;
+        }
+        if (oldest == cache.end()) break;
+        cache.erase(oldest);
+    }
+    return found;
 }
 
 SearchResult RunLoadedSearch(
@@ -566,7 +625,9 @@ SearchResult RunLoadedSearch(
         forevervalidator::experimental::PhysicsSandbox &sandbox,
         const SearchAlgorithmRegistration &searchRegistration,
         const EvaluationTargetRegistration &evaluationRegistration,
-        const SearchRunControl *control) {
+        const SearchRunControl *control,
+        std::optional<TimelineSamplingRuntime> *keptFinalSampler = nullptr,
+        [[maybe_unused]] std::optional<TimelineSamplingRuntime> *keptWinnerChecker = nullptr) {
     using namespace forevervalidator::experimental;
 
     std::unique_ptr<SearchAlgorithm> search =
@@ -610,7 +671,12 @@ SearchResult RunLoadedSearch(
 #endif
     const SearchRunControl *executionControl = control;
     SearchRunControl instrumentedControl;
-    std::unique_ptr<TimelineSamplingRuntime> improvementSampler;
+    // improvements are sampled on the runtime the final sampling uses, kept
+    // between restarts when the caller keeps one (one at a time: the
+    // improvements' sampling ends before the final one)
+    std::optional<TimelineSamplingRuntime> ownImprovementSampler;
+    std::optional<TimelineSamplingRuntime> &improvementSampler =
+            keptFinalSampler != nullptr ? *keptFinalSampler : ownImprovementSampler;
     std::unique_ptr<AsyncImprovementTimelineSampler>
             asyncImprovementSampler;
     std::uint64_t sampledImprovementCount = 0u;
@@ -620,7 +686,7 @@ SearchResult RunLoadedSearch(
     std::unique_ptr<OptimizedCpuWinnerWorker> cudaWinnerWorker;
     if (IsGpuBackend(request.backend) || request.approximatePhysics) {
         cudaWinnerWorker = std::make_unique<OptimizedCpuWinnerWorker>(
-                request, replay, identity);
+                request, replay, identity, keptWinnerChecker);
     }
 #endif
     if (control != nullptr && control->liveChanged &&
@@ -642,7 +708,8 @@ SearchResult RunLoadedSearch(
                             replay,
                             identity,
                             control,
-                            control->improvementTimelineSampled);
+                            control->improvementTimelineSampled,
+                            keptFinalSampler);
         }
         instrumentedControl.liveChanged =
                 [&, downstreamLiveChanged](
@@ -675,12 +742,11 @@ SearchResult RunLoadedSearch(
                         return;
                     }
                     if (!improvementSampler) {
-                        improvementSampler =
-                                std::make_unique<TimelineSamplingRuntime>(
-                                        CreateTimelineSamplingRuntime(
-                                                request,
-                                                replay,
-                                                identity));
+                        improvementSampler.emplace(
+                                CreateTimelineSamplingRuntime(
+                                        request,
+                                        replay,
+                                        identity));
                     }
                     SearchLiveUpdate enriched = live;
                     enriched.bestTimeline = SampleTimeline(
@@ -772,7 +838,7 @@ SearchResult RunLoadedSearch(
     CheckCancellation(control);
     if (control == nullptr || control->sampleBestTimeline) {
         result.bestTimeline = SampleBestTimeline(
-                request, replay, identity, result.bestInputs, control);
+                request, replay, identity, result.bestInputs, control, keptFinalSampler);
     }
     return result;
 }
@@ -1050,16 +1116,16 @@ SearchResult RunWorkerPool(
     std::condition_variable stateChanged;
     std::vector<CpuWorkerState> states(workerCount);
     std::atomic_bool internalCancellation{false};
-    // A custom (scripted) target ranks every attempt in order; on a CPU device
-    // of a larger search (its candidates claimed from the search's sequence)
-    // the search ranks them all, so this pool passes them up instead.
-    const bool scriptedDevice = request.evaluationTarget.id ==
-                    kScriptedTargetEvaluationId &&
-            !gpu && control != nullptr && control->claimIterations &&
-            control->attemptCompleted;
+    // A custom (scripted) target can find runs that are each better at
+    // something: which one stays best depends on the order they are ranked.
+    // This computer's CPU threads rank every attempt in candidate order, so a
+    // search gives the same result each time. A pool of devices (GPUs report
+    // no attempts; other machines send only their best) or a pool taking its
+    // candidates from a larger search (it sees only some of them) ranks each
+    // worker's own best instead, as for other targets.
     const bool scripted = request.evaluationTarget.id ==
                     kScriptedTargetEvaluationId &&
-            !scriptedDevice;
+            !gpu && !(control != nullptr && control->claimIterations);
     std::optional<SearchLiveUpdate> scriptedBest;
     std::map<std::uint64_t, std::optional<SearchLiveUpdate>>
             scriptedPending;
@@ -1124,6 +1190,7 @@ SearchResult RunWorkerPool(
                     if (control != nullptr) {
                         workerControl = *control;
                     }
+                    if (!gpu) workerControl.cpuWorkerIndex = workerIndex;
                     const auto upstreamStop = workerControl.stopRequested;
                     workerControl.stopRequested =
                             [&, upstreamStop]() {
@@ -1192,7 +1259,6 @@ SearchResult RunWorkerPool(
                                 std::lock_guard<std::mutex> guard(
                                         stateMutex);
                                 if (autoPromoteBest && !scripted &&
-                                    !scriptedDevice &&
                                     live.winnerSource ==
                                             SearchWinnerSource::Mutation &&
                                     (!promotedEvaluation ||
@@ -1924,7 +1990,9 @@ SearchResult RunSearch(const SearchRequest &request,
                 *cached->sandbox,
                 *searchRegistration,
                 *evaluationRegistration,
-                control);
+                control,
+                &cached->finalSampler,
+                &cached->winnerChecker);
     }
 
     ReportProgress(

@@ -26,6 +26,10 @@ QtObject {
     property real darkening: defaultDarkening   // how much the glass darkens what is behind it
     property real blur: defaultBlur             // how blurred the race view is through the glass
     property real edgeBend: defaultEdgeBend     // how far the rim bends the race view, px
+    // Solid panels: the glass tint fills panels, menus and popups, so
+    // nothing shows through them (darkening, blur and edge bend then do
+    // nothing).
+    property bool solidPanels: false
     readonly property real defaultDarkening: 0.3
     readonly property real defaultBlur: 0.75
     readonly property real defaultEdgeBend: 16
@@ -61,10 +65,14 @@ QtObject {
 
     readonly property color text: "#f0f3ef"
     readonly property color textMuted: "#aeb8b0"
-    readonly property color textFaint: "#7f8981"
+    readonly property color textFaint: "#8d978f"
     readonly property color textOnAccent: "#101411"
     readonly property color disabledSurface: Qt.rgba(1, 1, 1, 0.03)
-    readonly property color disabledText: "#737b74"
+    // light enough to read on glass over a bright race view
+    readonly property color disabledText: "#9ea69f"
+    // text fields: a darker well in the glass, so they show on any backdrop
+    readonly property color field: Qt.rgba(0, 0, 0, 0.24)
+    readonly property color fieldBorder: Qt.rgba(1, 1, 1, 0.16)
 
     readonly property color accent: "#45b778"
     readonly property color accentHover: "#58c98c"
@@ -107,4 +115,13 @@ QtObject {
     readonly property color codeDraft: Qt.rgba(0.91, 0.71, 0.36, 0.18)
     readonly property color codeLineNumber: "#89938b"
     readonly property color codeBreakpoint: "#f07b78"
+
+    // Runs, ghosts and TASes, by their colour index.
+    readonly property var runColors: ["#ff8a3d", "#3d8dff", "#63c77b", "#c57aeb",
+                                      "#e7c24f", "#54c7c1", "#f56f70", "#7186f1",
+                                      "#a8ca4d", "#e881bb", "#4eb1e8", "#b7a45b",
+                                      "#d95f57", "#936ddb", "#43a98b", "#cf6daf"]
+    function runColor(index) {
+        return runColors[Math.max(0, index) % runColors.length]
+    }
 }

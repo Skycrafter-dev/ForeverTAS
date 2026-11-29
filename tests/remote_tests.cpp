@@ -714,7 +714,8 @@ int main(int argc, char **argv) {
             std::cerr << "the search on both CPUs did not run all its attempts\n";
             ++failures;
         }
-        // a custom (scripted) target: its attempts are ranked in order across every device
+        // a custom (scripted) target: each device ranks its own attempts (the worker sends
+        // only its best), and the search keeps the best of them
         SearchRequest scripted = promoting;
         OptionConfiguration custom{kScriptedTargetEvaluationId, FindEvaluationTarget(kScriptedTargetEvaluationId)->defaultSettings};
         custom.settings["minTimeMs"] = custom.settings["maxTimeMs"] = "1000";
@@ -728,6 +729,10 @@ int main(int argc, char **argv) {
                   << customResult.bestScore << '\n';
         if (customResult.iterations < 2u * kCpuAttempts) {
             std::cerr << "the custom-target search on both CPUs did not run all its attempts\n";
+            ++failures;
+        }
+        if (customResult.mutationImprovementCount == 0u) {
+            std::cerr << "the custom-target search on both CPUs found no improvement\n";
             ++failures;
         }
 #if FOREVERVALIDATOR_HAS_TWIN

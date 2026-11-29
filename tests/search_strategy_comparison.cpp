@@ -18,6 +18,8 @@
 // directory: SearchConfigurationModel may migrate and persist settings.
 
 #include "app/search_configuration_model.h"
+#include "app/setup_store.h"
+#include "app/tab_manager.h"
 #include "conditions/condition_program.h"
 #include "mutations/input_event_formatter.h"
 #include "searches/algorithm_registry.h"
@@ -197,8 +199,19 @@ Outcome Run(SearchRequest request, double seconds) {
     return outcome;
 }
 
-QString Stored(const QSettings &settings, const char *key) {
-    return settings.value(QString::fromLatin1(key)).toString();
+// What the window searches with: its active tab as saved (setup, TAS) and
+// the app's settings (the packs folder).
+struct SavedConfiguration {
+    app::TabManager::SavedTab tab = app::TabManager::ReadSavedActiveTab();
+    QSettings settings;
+};
+
+QString Stored(const SavedConfiguration &saved, const char *key) {
+    const QString name = QString::fromLatin1(key);
+    if (name == QLatin1String("paths/replayPath")) return saved.tab.scenarioPath;
+    if (name == QLatin1String("inputs/baseScript")) return saved.tab.baseScript;
+    if (saved.tab.setup.contains(name)) return saved.tab.setup.value(name).toString();
+    return saved.settings.value(name).toString();
 }
 
 struct Totals {
@@ -261,11 +274,12 @@ int main(int argc, char **argv) {
                             {"basic bruteforce", kBasicBruteForceSearchId, {}});
         }
 
-        QSettings settings;
+        SavedConfiguration settings;
         const std::uint32_t horizonMs =
-                settings.value(QStringLiteral("search/simulationHorizonMs"),
+                settings.tab.setup.value(QStringLiteral("search/simulationHorizonMs"),
                                kDefaultSimulationHorizonMs).toUInt();
-        app::SearchConfigurationModel model;
+        app::SetupStore store(settings.tab.setup);
+        app::SearchConfigurationModel model(store);
         const QByteArray target = qgetenv("FOREVERTAS_COMPARE_TARGET");
         if (!target.isEmpty() &&
             !model.setEvaluationTargetId(QString::fromUtf8(target)) &&

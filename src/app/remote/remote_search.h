@@ -95,22 +95,54 @@ public:
     void setLocalGpuBusy(bool busy);
     // The ForeverTAS lent machines run (default: this one; tests: the app beside them).
     void setLenderApp(const QString &app) { lenderApp_ = app; }
+    // Lends this computer to other people's rooms as well (TAS together: their pairing codes), before its
+    // groups. A room that ends (with its window) is not lent to again until it is given again. Its machines
+    // tell the rooms whose they are (`lender`: the person in the session).
+    void setRoomLending(const QStringList &codes, const QString &lender = QString());
+    QStringList roomLending() const { return lendRooms_; }
+    // The lent machine runs (for a group or a room).
+    bool lenderRunning() const;
+    // Why this computer lends nothing now though it would ("" when nothing stops it): it searches on its GPU,
+    // nothing is set to lend, no Packs folder.
+    QString lendingPaused() const;
     // Tests: the groups' connections drop, as when the network or the relay fails.
     void dropGroupConnections();
 
-    // The machines a search uses, as devices (each calibrates its own batches).
-    std::vector<SearchDevice> devices() const;
+    // TAS together: a room of its own for the people who lend to this window in a session (TogetherSession
+    // opens and closes it, and gives its code to them alone). Its machines search only for searches on the
+    // session's map (setSessionMapKey), never for this window's other searches.
+    void setSessionRoomOpen(bool open);
+    bool sessionRoomOpen() const { return sessionOpen_; }
+    QString sessionRoomCode() const { return sessionHub_.roomCode(); }
+    QString sessionRoomSecret() const { return sessionHub_.roomSecret(); }
+    void setSessionMapKey(const QString &mapKey);
+    QString sessionMapKey() const { return sessionMapKey_; }
+    // The machines in the session's room: worker id -> the person in the session who lent it ("" unknown).
+    std::map<QString, QString> sessionMachines() const;
+    // The device name a search uses for one of them (as SearchDevice::remote).
+    static QString SessionDevice(const QString &worker);
+    RemoteHub &sessionHub() { return sessionHub_; }
+
+    // The machines a search on a map (its key, as TASes have it) uses, as devices (each calibrates its own
+    // batches): the room's, the groups searched with, and on the session's map the session room's.
+    std::vector<SearchDevice> devices(const QString &mapKey = QString()) const;
     RemoteHub &hub() { return hub_; }
 
 signals:
     void changed();
     void groupsChanged();
+    // The session room opened (its code), closed or failed.
+    void sessionRoomChanged();
     // The machines a search would use changed.
     void devicesChanged();
 
 private:
     RemoteHub hub_;
     bool open_ = false;
+    RemoteHub sessionHub_;
+    bool sessionOpen_ = false;
+    bool sessionClosing_ = false;   // (closed on purpose: once it has, it opens again if wanted by then)
+    QString sessionMapKey_;
     QString status_;
     QSet<QString> unused_;
 
@@ -136,7 +168,9 @@ private:
     QString packsDirectory_;
     QString lenderApp_;
     QProcess *lender_ = nullptr;
-    QStringList lentTo_;   // the groups it lends to
+    QStringList lentTo_;   // the groups it lends to ("room:CODE": a room)
+    QStringList lendRooms_;
+    QString roomLender_;
     bool localGpuBusy_ = false;
     QNetworkAccessManager *network_ = nullptr;
     QTimer statusTimer_;

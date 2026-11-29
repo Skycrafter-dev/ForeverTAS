@@ -1,6 +1,9 @@
 #include "app/app_settings.h"
 #include "app/input_preview_binding.h"
+#include "app/app_preferences.h"
+#include "app/help_catalog.h"
 #include "app/search_controller.h"
+#include "test_tabs.h"
 #include "app/search_diagnostic.h"
 #include "app/system_file_dialog.h"
 #include "searches/option_settings_utils.h"
@@ -371,9 +374,10 @@ int main(int argc, char **argv) {
     QStandardPaths::setTestModeEnabled(true);
     forevertas::app::AppSettings::Instance().clear();
 
-    forevertas::app::SearchController controller;
-    forevertas::viewer::RaceViewerController viewer;
-    forevertas::app::BindInputPreview(controller, viewer);
+    // the window's tabs: one, whose search and viewer the test drives
+    forevertas::tests::TestTabs testTabs;
+    forevertas::app::SearchController &controller = testTabs.controller();
+    forevertas::viewer::RaceViewerController &viewer = testTabs.viewer();
     // The preview extent is its own setting: search end edits never move it,
     // and an invalid extent keeps the last valid one.
     const QString savedPreviewHorizon = controller.simulationHorizonMs();
@@ -415,10 +419,7 @@ int main(int argc, char **argv) {
                 }
             });
     engine.setInitialProperties({
-            {QStringLiteral("controller"),
-             QVariant::fromValue(static_cast<QObject *>(&controller))},
-            {QStringLiteral("viewer"),
-             QVariant::fromValue(static_cast<QObject *>(&viewer))}});
+            {QStringLiteral("tabs"), QVariant::fromValue(testTabs.object())}});
 
     int exitCode = 1;
     bool completed = false;
@@ -545,7 +546,7 @@ int main(int argc, char **argv) {
             initialPlaybackDock->property("color").value<QColor>().alpha() == 0 &&
             initialJumpStartButton != nullptr &&
             !initialJumpStartButton->property("enabled").toBool() &&
-            disabledTransportIcon == QColor(QStringLiteral("#737b74")) &&
+            disabledTransportIcon == QColor(QStringLiteral("#9ea69f")) &&
             initialRaceTimeline != nullptr &&
             !initialRaceTimeline->property("darkMode").isValid();
     const bool glassShellValid =
@@ -558,7 +559,7 @@ int main(int argc, char **argv) {
                     QColor(QStringLiteral("#f0f3ef")) &&
             application.palette().color(
                     QPalette::Disabled, QPalette::Text) ==
-                    QColor(QStringLiteral("#737b74")) &&
+                    QColor(QStringLiteral("#9ea69f")) &&
             controller.metaObject()->indexOfProperty("darkMode") < 0;
     // A switch on its own, to walk through focus, hover and pressed.
     QQmlComponent switchProbeComponent(&engine);
@@ -719,8 +720,8 @@ int main(int argc, char **argv) {
             qEnvironmentVariableIsSet("FOREVERTAS_PASS_UI_ONLY");
     bool passManagementValid = passEditor != nullptr && stablePassTabs;
     {
-        // View > Show viewer: hides the race view and its panels; the
-        // settings panels stay where they are.
+        // View > Show viewer: hides the race view; the inputs and settings
+        // panels stay where they are.
         auto *viewport = root->findChild<QQuickItem *>(QStringLiteral("raceViewport"));
         auto *settings = root->findChild<QQuickItem *>(QStringLiteral("settingsPanel"));
         auto *inputs = root->findChild<QQuickItem *>(QStringLiteral("inputsPanel"));
@@ -741,14 +742,14 @@ int main(int argc, char **argv) {
             QMetaObject::invokeMethod(show, "triggered");
             root->setProperty("renderMode", "textured-rt");
             settleLayout();
-            visibilityValid &= !controller.viewerVisible() && !viewport->isVisible() &&
-                    !inputs->isVisible() && settings->isVisible() &&
+            visibilityValid &= !forevertas::app::AppPreferences::Instance().viewerVisible() && !viewport->isVisible() &&
+                    inputs->isVisible() && settings->isVisible() &&
                     !rt->property("active").toBool() &&
                     std::abs(settings->width() - settingsWidth) < 1;
             root->setProperty("renderMode", renderMode);
             QMetaObject::invokeMethod(show, "triggered");
             settleLayout();
-            visibilityValid &= controller.viewerVisible() && viewport->isVisible() &&
+            visibilityValid &= forevertas::app::AppPreferences::Instance().viewerVisible() && viewport->isVisible() &&
                     inputs->isVisible() &&
                     std::abs(settings->width() - settingsWidth) < 1 &&
                     controller.baseInputScript() == script;
@@ -809,7 +810,7 @@ int main(int argc, char **argv) {
                  {"beginCustomInteraction", "custom-depth", "0"},
                  {"beginCustomInteraction", "custom-vertex", "0"}}) {
                 for (bool locked : {false, true}) {
-                    controller.setTargetMouseEditingLocked(locked);
+                    forevertas::app::AppPreferences::Instance().setTargetMouseEditingLocked(locked);
                     QVariant began;
                     QMetaObject::invokeMethod(cameraViewport, method,
                             Q_RETURN_ARG(QVariant, began), Q_ARG(QVariant, kind),
@@ -823,7 +824,7 @@ int main(int argc, char **argv) {
                     }
                 }
             }
-            controller.setTargetMouseEditingLocked(false);
+            forevertas::app::AppPreferences::Instance().setTargetMouseEditingLocked(false);
             const double distance = cameraViewport->property("orbitDistance").toDouble();
             QMetaObject::invokeMethod(cameraViewport, "enableOrbitalCamera");
             QVariant zoomed;
@@ -893,7 +894,7 @@ int main(int argc, char **argv) {
                 settle();
                 passManagementValid &= filter->property("visible").toBool();
                 check(QStringLiteral("rows.some(r => r.label === 'car' && r.branch && !r.entry) && "
-                                     "!rows.some(r => r.label.indexOf('.') >= 0) && rows.length <= 12"),
+                                     "!rows.some(r => r.label.indexOf('.') >= 0) && rows.length <= 20"),
                       "top level is not a compact list of branches");
                 conditionEditor->setProperty("text", QStringLiteral("car.spe > 0"));
                 conditionEditor->setProperty("cursorPosition", 7);
@@ -916,7 +917,7 @@ int main(int argc, char **argv) {
                                      "rows.every(r => r.branch && r.label.startsWith('front'))"),
                       "search did not follow the word typed in the editor");
                 check(QStringLiteral("(openPath('car.wheels.frontleft'), currentPath === 'car.wheels.frontleft') && "
-                                     "crumbs().length === 3 && rows.some(r => r.label === 'groundcontact') && "
+                                     "crumbs.length === 3 && rows.some(r => r.label === 'groundcontact') && "
                                      "(activate(rows.find(r => r.label === 'groundcontact')), true)"),
                       "drilling into a branch did not list only its children");
                 passManagementValid &= controller.conditionScript() ==
@@ -943,7 +944,7 @@ int main(int argc, char **argv) {
                 check(QStringLiteral("rows.length === 2 && rows.every(r => r.label.endsWith('.localspeed'))"),
                       "a search without a direct match did not offer deeper matches");
                 filter->setProperty("text", QStringLiteral("car.nothing.x"));
-                check(QStringLiteral("rows.length === 0 && location.node === null"),
+                check(QStringLiteral("rows.length === 0 && !found"),
                       "an unknown branch was not reported");
                 const QString originalTarget = controller.evaluationTargetId();
                 controller.setEvaluationTargetId(QStringLiteral("point-target"));
@@ -974,25 +975,13 @@ int main(int argc, char **argv) {
                 passManagementValid &= lockOnlyOnTargets;
                 auto *const resultsPanel = qobject_cast<QQuickItem *>(
                         root->findChild<QObject *>(QStringLiteral("searchInputs")));
-                auto *const resultTabs = qobject_cast<QQuickItem *>(
-                        root->findChild<QObject *>(QStringLiteral("bestInputsSourceTabs")));
-                auto *const sessionCombo = qobject_cast<QQuickItem *>(
-                        root->findChild<QObject *>(QStringLiteral("historyContent")));
-                bool historyInsideTab = resultsPanel != nullptr && resultTabs != nullptr &&
-                        sessionCombo != nullptr && resultsPanel->isVisible();
-                if (historyInsideTab) {
-                    const QVariant originalSource = resultsPanel->property("selectedSource");
-                    resultsPanel->setProperty("selectedSource", 1);
-                    settle();
-                    historyInsideTab &= sessionCombo->isVisible() &&
-                            resultTabs->mapToScene({0, 0}).y() < sessionCombo->mapToScene({0, 0}).y();
-                    resultsPanel->setProperty("selectedSource", 0);
-                    settle();
-                    historyInsideTab &= !sessionCombo->isVisible();
-                    resultsPanel->setProperty("selectedSource", originalSource);
-                    settle();
-                }
-                if (!historyInsideTab) std::cerr << "sessions are not shown only inside the History tab\n";
+                // History is a panel of its own, Results the current best only
+                auto *const historyPanel = qobject_cast<QQuickItem *>(
+                        root->findChild<QObject *>(QStringLiteral("historyPanel")));
+                const bool historyInsideTab = resultsPanel != nullptr && historyPanel != nullptr &&
+                        root->findChild<QObject *>(QStringLiteral("bestInputsSourceTabs")) == nullptr &&
+                        root->findChild<QObject *>(QStringLiteral("tasesPanel")) != nullptr;
+                if (!historyInsideTab) std::cerr << "History and TASes are not panels of their own\n";
                 passManagementValid &= historyInsideTab;
             } else {
                 passManagementValid = false;
@@ -1026,6 +1015,19 @@ int main(int argc, char **argv) {
             QTimer::singleShot(150, &loop, &QEventLoop::quit);
             loop.exec();
             return window->grabWindow().save(directory + "/" + name + ".png");
+        };
+        // Deleting a pass asks first: Cancel keeps it, Delete deletes it.
+        bool deleteConfirmCaptured = false;
+        const auto removePass = [&]() {
+            const int before = controller.modifierPasses().size();
+            const bool cancelled = click("modifierPassRemove") && click("cancelDeletePassButton") &&
+                    controller.modifierPasses().size() == before;
+            if (!cancelled || !click("modifierPassRemove")) return false;
+            if (!deleteConfirmCaptured) {
+                deleteConfirmCaptured = true;
+                if (!capture(QStringLiteral("02b-delete-pass"))) return false;
+            }
+            return click("confirmDeletePassButton") && controller.modifierPasses().size() == before - 1;
         };
         selectPage(2);
         settle();
@@ -1105,12 +1107,12 @@ int main(int argc, char **argv) {
                 controller.modifierPasses().at(1) == movedPass;
         passManagementValid &= add("input-deletion") && selected() == 2;
         passEditor->setProperty("activePassIndex", 1);
-        passManagementValid &= click("modifierPassRemove") && selected() == 1 &&
+        passManagementValid &= removePass() && selected() == 1 &&
                 controller.modifierPasses().at(1).toMap()
                         .value(QStringLiteral("id")).toString() ==
                         QStringLiteral("input-deletion");
-        passManagementValid &= click("modifierPassRemove") && selected() == 0;
-        passManagementValid &= click("modifierPassRemove") && selected() == -1 &&
+        passManagementValid &= removePass() && selected() == 0;
+        passManagementValid &= removePass() && selected() == -1 &&
                 controller.modifierPasses().isEmpty();
         passManagementValid &= capture(QStringLiteral("03-empty-passes"));
         passManagementValid &= add("random-steering") && selected() == 0 &&
@@ -1132,10 +1134,15 @@ int main(int argc, char **argv) {
         QObject *const passSelector = root->findChild<QObject *>(
                 QStringLiteral("modifierPassSelector"));
         if (passContent && passSelector) {
+            // each page scrolls on its own and keeps its place while others show
             passContent->setProperty("contentY", 100.0);
             selectPage(3);
             settle();
-            passContent->setProperty("contentY", 50.0);
+            QObject *const searchScroll = pageScroll();
+            QObject *const searchContent = searchScroll != nullptr && searchScroll != passScroll
+                    ? searchScroll->property("contentItem").value<QObject *>() : nullptr;
+            passManagementValid &= searchContent != nullptr;
+            if (searchContent) searchContent->setProperty("contentY", 50.0);
             selectPage(1);
             settle();
             selectPage(2);
@@ -1144,7 +1151,8 @@ int main(int argc, char **argv) {
                     passContent->property("contentY").toDouble() == 100.0;
             selectPage(3);
             settle();
-            passManagementValid &= passContent->property("contentY").toDouble() == 50.0;
+            passManagementValid &= searchContent != nullptr &&
+                    searchContent->property("contentY").toDouble() == 50.0;
             selectPage(2);
             settle();
             QQmlExpression selectFirst(
@@ -1172,7 +1180,7 @@ int main(int argc, char **argv) {
         root->setProperty("height", passWindowHeight);
         settle();
         for (int index = 0; index < 12; ++index)
-            passManagementValid &= click("modifierPassRemove");
+            passManagementValid &= removePass();
         selectPage(3);
         controller.addModifierPass(QStringLiteral("random-steering"));
         settle();
@@ -1193,7 +1201,7 @@ int main(int argc, char **argv) {
     stablePassTabs &= passManagementValid;
     if (passManagementOnly) return passManagementValid ? 0 : 1;
     QObject *const sessionHistory = root->findChild<QObject *>(
-            QStringLiteral("searchSessionHistory"));
+            QStringLiteral("historyPanel"));
     // The result table: best result first, then any column either way.
     QQmlComponent resultTableComponent(&engine);
     resultTableComponent.setData(R"QML(
@@ -1231,80 +1239,16 @@ int main(int argc, char **argv) {
                     body.front().toMap().value(QStringLiteral("row")).toMap()
                             .value(QStringLiteral("restart")).toInt() == expectedRestart;
         }
-        // the best row is marked, and the result reads in its unit
+        // the best row is marked, and the result reads in its unit with
+        // every decimal a distance has
         resultTable->setProperty("sortColumn", QString());
         const QVariantList body = resultTable->property("body").toList();
         sessionSorting &= body.size() == 2 && body.front().toMap().value(QStringLiteral("best")).toBool() &&
-                body.front().toMap().value(QStringLiteral("cells")).toList().value(1).toString() == QStringLiteral("2") &&
-                body.back().toMap().value(QStringLiteral("cells")).toList().value(1).toString() == QStringLiteral("9");
+                body.front().toMap().value(QStringLiteral("cells")).toList().value(1).toString() ==
+                        QStringLiteral("2.000000") &&
+                body.back().toMap().value(QStringLiteral("cells")).toList().value(1).toString() ==
+                        QStringLiteral("9.000000");
         if (!sessionSorting) std::cerr << "result table sorting regression\n";
-    }
-    QQmlComponent historyProbeComponent(&engine);
-    historyProbeComponent.setData(R"QML(
-        import QtQuick
-        import "."
-        Item {
-            property QtObject c: QtObject {
-                signal historyChanged()
-                property bool running: false
-                property string baseInputScript: "base"
-                property string selectedInputsText: ""
-                property string selectedSessionDirectory: "session"
-                property string packsDirectory: ""
-                property string replayPath: ""
-                property var sessionOptions: [{label: "Session", directory: "session", horizonMs: 4000}]
-                property var cycleRows: []
-                function selectCycle(index) { selectedInputsText = "winner" + index; historyChanged() }
-                function selectSession(index) {}
-                function addCycle() {
-                    cycleRows = cycleRows.concat([{restart: cycleRows.length, attempts: 1,
-                        elapsedMs: 10, columns: [], metrics: []}])
-                    historyChanged()
-                }
-            }
-            property QtObject v: QtObject {
-                property string previewInputScript: "base"
-                property bool previewingHistory: false
-                property int simulationHorizonMs: 1000
-                property bool loaded: true
-                function refreshInputPreview() {}
-            }
-            SearchSessionHistory { objectName: "probe"; width: 400; controller: c; viewer: v }
-        }
-    )QML", QUrl::fromLocalFile(QStringLiteral(FOREVERTAS_SOURCE_DIR "/qml/HistoryProbe.qml")));
-    std::unique_ptr<QObject> historyProbe(historyProbeComponent.create());
-    bool passiveHistoryValid = historyProbe != nullptr;
-    if (historyProbe) {
-        QObject *const c = historyProbe->property("c").value<QObject *>();
-        QObject *const v = historyProbe->property("v").value<QObject *>();
-        QObject *const history = historyProbe->findChild<QObject *>("probe");
-        QMetaObject::invokeMethod(c, "addCycle");
-        QCoreApplication::processEvents();
-        passiveHistoryValid &= v->property("previewInputScript") == "base" &&
-                v->property("simulationHorizonMs").toInt() == 1000;
-        QMetaObject::invokeMethod(history, "chooseRow", Q_ARG(QVariant, 0),
-                                  Q_ARG(QVariant, true));
-        passiveHistoryValid &= v->property("previewInputScript") == "winner0" &&
-                v->property("previewingHistory").toBool() &&
-                v->property("simulationHorizonMs").toInt() == 1000;
-        QMetaObject::invokeMethod(c, "addCycle");
-        QCoreApplication::processEvents();
-        passiveHistoryValid &= v->property("previewInputScript") == "winner0" &&
-                c->property("baseInputScript") == "base";
-        auto *const historyItem = qobject_cast<QQuickItem *>(history);
-        auto *const baseButton = history->findChild<QQuickItem *>("previewBaseInputsButton");
-        auto *const table = history->findChild<QQuickItem *>("sessionTableScroll");
-        const auto children = historyItem ? historyItem->childItems() : QList<QQuickItem *>{};
-        if (!(baseButton && table && baseButton->isVisible() &&
-              children.indexOf(baseButton) > children.indexOf(table) && children.indexOf(table) >= 0)) {
-            std::cerr << "Preview base inputs is not below the restart table\n";
-            passiveHistoryValid = false;
-        }
-    }
-    if (!passiveHistoryValid) {
-        std::cerr << "Automatic session history changed the base preview: "
-                  << historyProbeComponent.errorString().toStdString() << '\n';
-        return 1;
     }
     bool globalSettingsVisibleAcrossTabs =
             true;
@@ -1312,6 +1256,7 @@ int main(int argc, char **argv) {
     QQmlComponent timeWindowProbeComponent(&engine);
     timeWindowProbeComponent.setData(R"QML(
         import QtQuick
+        import ForeverTAS.Viewer 1.0
         import "settings"
         import "."
         TimeWindowSettings {
@@ -1391,6 +1336,7 @@ int main(int argc, char **argv) {
     QQmlComponent unitsProbeComponent(&engine);
     unitsProbeComponent.setData(R"QML(
         import QtQuick
+        import ForeverTAS.Viewer 1.0
         import "."
         QtObject {
             Component.onCompleted: SteeringDisplay.unit = "native"
@@ -1436,15 +1382,11 @@ int main(int argc, char **argv) {
     if (!inputsProbe) return 1;
     QObject *const inputsController = inputsProbe->property("controller").value<QObject *>();
     QObject *const copyInputs = inputsProbe->findChild<QObject *>("copyBestInputsButton");
+    // Results: the current best, whatever History has chosen
     inputsController->setProperty("running", true);
     inputsController->setProperty("selectedInputsText", "history-new");
     globalSettingsVisibleAcrossTabs &= inputsProbe->property("script") == "current";
-    inputsProbe->setProperty("selectedSource", 1);
     inputsController->setProperty("bestInputsText", "current-new");
-    QMetaObject::invokeMethod(copyInputs, "clicked");
-    globalSettingsVisibleAcrossTabs &= inputsProbe->property("script") == "history-new" &&
-            QApplication::clipboard()->text() == "history-new";
-    inputsProbe->setProperty("selectedSource", 0);
     QMetaObject::invokeMethod(copyInputs, "clicked");
     globalSettingsVisibleAcrossTabs &= inputsProbe->property("script") == "current-new" &&
             QApplication::clipboard()->text() == "current-new" &&
@@ -1795,17 +1737,6 @@ int main(int argc, char **argv) {
                     QObject *const telemetryScriptPreview =
                             root->findChild<QObject *>(QStringLiteral(
                                     "telemetryScriptPreview"));
-                    auto *const telemetryFieldCombo =
-                            qobject_cast<QQuickItem *>(
-                                    root->findChild<QObject *>(QStringLiteral(
-                                            "telemetryFieldCombo")));
-                    QObject *const telemetryFieldComboPopup =
-                            root->findChild<QObject *>(QStringLiteral(
-                                    "telemetryFieldComboPopup"));
-                    auto *const telemetryFieldComboPopupList =
-                            qobject_cast<QQuickItem *>(
-                                    root->findChild<QObject *>(QStringLiteral(
-                                            "telemetryFieldComboPopupList")));
                     QObject *const raceControls = root->findChild<QObject *>(
                             QStringLiteral("raceControls"));
                     QObject *const autoPacksSuggestion =
@@ -1961,9 +1892,9 @@ int main(int argc, char **argv) {
                     QObject *const firstTargetIcon =
                             FindVisualChild(evaluationTargetIconRow,
                                     QStringLiteral("evaluationTargetIcon0"));
-                    QObject *const lastTargetIcon =
+                    QObject *const customTargetIcon =
                             FindVisualChild(evaluationTargetIconRow,
-                                    QStringLiteral("evaluationTargetIcon7"));
+                                    QStringLiteral("evaluationTargetIcon8"));
                     QObject *const evaluationRaceOverlay =
                             root->findChild<QObject *>(
                                     QStringLiteral("evaluationRaceOverlay"));
@@ -2073,16 +2004,16 @@ int main(int argc, char **argv) {
                             [raceControls](Qt::Key key,
                                            Qt::KeyboardModifiers modifiers =
                                                    Qt::NoModifier) {
-                                QVariant result;
+                                QString result;
                                 const bool invoked =
                                         raceControls != nullptr &&
                                         QMetaObject::invokeMethod(
                                                 raceControls, "actionForKey",
-                                                Q_RETURN_ARG(QVariant, result),
-                                                Q_ARG(QVariant, QVariant::fromValue(static_cast<int>(key))),
-                                                Q_ARG(QVariant, QVariant::fromValue(static_cast<int>(modifiers))),
-                                                Q_ARG(QVariant, QVariant::fromValue(true)));
-                                return invoked ? result.toString()
+                                                Q_RETURN_ARG(QString, result),
+                                                Q_ARG(int, static_cast<int>(key)),
+                                                Q_ARG(int, static_cast<int>(modifiers)),
+                                                Q_ARG(bool, true));
+                                return invoked ? result
                                                : QStringLiteral("<invoke failed>");
                             };
                     const bool keyboardStepping =
@@ -2090,7 +2021,7 @@ int main(int argc, char **argv) {
                             raceAction(Qt::Key_F) == QStringLiteral("stepForward") &&
                             raceAction(Qt::Key_Space) == QStringLiteral("pause") &&
                             raceAction(Qt::Key_R) == QStringLiteral("rewind") &&
-                            raceAction(controller.keyboardIsAzerty() ? Qt::Key_A : Qt::Key_Q) ==
+                            raceAction(forevertas::app::AppPreferences::Instance().keyboardIsAzerty() ? Qt::Key_A : Qt::Key_Q) ==
                                     QStringLiteral("slower") &&
                             raceAction(Qt::Key_E) == QStringLiteral("faster") &&
                             raceAction(Qt::Key_F1) == QStringLiteral("load1") &&
@@ -2211,9 +2142,6 @@ int main(int argc, char **argv) {
                             telemetryEditorDialog != nullptr &&
                             telemetryScriptEditor != nullptr &&
                             telemetryScriptPreview != nullptr &&
-                            telemetryFieldCombo != nullptr &&
-                            telemetryFieldComboPopup != nullptr &&
-                            telemetryFieldComboPopupList != nullptr &&
                             freeCameraButton != nullptr &&
                             orbitalCameraButton != nullptr &&
                             focusCarButton != nullptr &&
@@ -2285,77 +2213,7 @@ int main(int argc, char **argv) {
                             QMetaObject::invokeMethod(
                                     editTelemetryButton, "clicked");
                     QCoreApplication::processEvents();
-                    bool telemetryComboCompactValid =
-                            telemetryEditorValid &&
-                            QMetaObject::invokeMethod(
-                                    telemetryFieldComboPopup, "open") &&
-                            WaitUntil([telemetryFieldComboPopup]() {
-                                return telemetryFieldComboPopup
-                                        ->property("visible").toBool();
-                            });
-                    QCoreApplication::processEvents();
-                    const qreal telemetryPopupListHeight =
-                            telemetryFieldComboPopupList != nullptr
-                            ? telemetryFieldComboPopupList->height()
-                            : -1.0;
-                    const qreal telemetryPopupContentHeight =
-                            telemetryFieldComboPopupList != nullptr
-                            ? telemetryFieldComboPopupList
-                                      ->property("contentHeight").toReal()
-                            : -1.0;
-                    const QPointF telemetryPopupTopLeft =
-                            telemetryFieldComboPopupList != nullptr
-                            ? telemetryFieldComboPopupList->mapToScene(
-                                      QPointF(0.0, 0.0))
-                            : QPointF(-1.0, -1.0);
-                    const QPointF telemetryComboBottomLeft =
-                            telemetryFieldCombo != nullptr
-                            ? telemetryFieldCombo->mapToScene(
-                                      QPointF(0.0,
-                                              telemetryFieldCombo->height()))
-                            : QPointF(-1.0, -1.0);
-                    if (telemetryFieldComboPopupList != nullptr) {
-                        telemetryFieldComboPopupList->setProperty(
-                                "contentY",
-                                telemetryPopupContentHeight -
-                                        telemetryPopupListHeight);
-                        QCoreApplication::processEvents();
-                    }
-                    telemetryComboCompactValid &=
-                            telemetryFieldComboPopupList != nullptr &&
-                            telemetryPopupContentHeight >
-                                    telemetryPopupListHeight &&
-                            telemetryPopupListHeight > 0.0 &&
-                            telemetryPopupTopLeft.y() >=
-                                    telemetryComboBottomLeft.y() - 1.0 &&
-                            telemetryPopupTopLeft.y() +
-                                            telemetryPopupListHeight <=
-                                    root->property("height").toReal() - 7.0 &&
-                            telemetryFieldComboPopupList
-                                            ->property("contentY").toReal() >
-                                    0.5;
-                    if (!telemetryComboCompactValid) {
-                        std::cerr
-                                << "compact telemetry combo popup invalid: "
-                                << "visible="
-                                << telemetryFieldComboPopup
-                                           ->property("visible").toBool()
-                                << ", list="
-                                << telemetryPopupListHeight << "/"
-                                << telemetryPopupContentHeight
-                                << ", sceneY="
-                                << telemetryPopupTopLeft.y() << "/"
-                                << telemetryComboBottomLeft.y()
-                                << ", contentY="
-                                << (telemetryFieldComboPopupList != nullptr
-                                            ? telemetryFieldComboPopupList
-                                                      ->property("contentY")
-                                                      .toReal()
-                                            : -1.0)
-                                << "\n";
-                    }
-                    QMetaObject::invokeMethod(
-                            telemetryFieldComboPopup, "close");
+                    bool telemetryComboCompactValid = telemetryEditorValid;
                     root->setProperty("width", telemetryOriginalWidth);
                     root->setProperty("height", telemetryOriginalHeight);
                     QCoreApplication::processEvents();
@@ -3191,7 +3049,7 @@ int main(int argc, char **argv) {
                             controller.setSimulationBackendId(
                                     QStringLiteral(
                                             "multi-threaded-cpu"));
-                            controller.setCpuWorkerCount(
+                            forevertas::app::AppPreferences::Instance().setCpuWorkerCount(
                                     QStringLiteral("2"));
                             QCoreApplication::processEvents();
                             backendSelectorValid =
@@ -3225,7 +3083,10 @@ int main(int argc, char **argv) {
                         if (backendSelectorValid) {
                             controller.setSimulationBackendId(
                                     QStringLiteral("cuda"));
-                            QCoreApplication::processEvents();
+                            // The settings shown for CUDA are placed at the
+                            // next polish: the checkbox's place below the
+                            // batch size is read after it.
+                            SettleQuickLayout();
                             backendSelectorValid =
                                     simulationBackendCombo
                                                     ->property("currentValue")
@@ -3256,15 +3117,14 @@ int main(int argc, char **argv) {
                                     cudaCompatibilityStatus
                                                     ->property("text")
                                                     .toString() ==
-                                            controller.cudaStatusText() &&
-                                    !controller.cudaStatusText().isEmpty() &&
+                                            forevertas::app::AppPreferences::Instance().cudaStatusText() &&
+                                    !forevertas::app::AppPreferences::Instance().cudaStatusText().isEmpty() &&
                                     ContainsText(
                                             root,
                                             QStringLiteral(
-                                                    "NVIDIA CUDA for Stadium; "
-                                                    "compute capability 5.0+"));
-                            controller.setCudaCalibrationEnabled(true);
-                            controller.setCudaParallelSampleCount(
+                                                    "NVIDIA CUDA; compute capability 5.0+"));
+                            forevertas::app::AppPreferences::Instance().setCudaCalibrationEnabled(true);
+                            forevertas::app::AppPreferences::Instance().setCudaParallelSampleCount(
                                     QStringLiteral("512"));
                             QCoreApplication::processEvents();
                             backendSelectorValid &=
@@ -3280,7 +3140,7 @@ int main(int argc, char **argv) {
 #if FOREVERVALIDATOR_HAS_HIP
                         controller.setSimulationBackendId(
                                 QStringLiteral("hip"));
-                        controller.setHipParallelSampleCount(
+                        forevertas::app::AppPreferences::Instance().setHipParallelSampleCount(
                                 QStringLiteral("128"));
                         QCoreApplication::processEvents();
                         auto *const hipBatch = root->findChild<QQuickItem *>(
@@ -3307,15 +3167,15 @@ int main(int argc, char **argv) {
                                         QStringLiteral("128") &&
                                 hipStatus && hipStatus->isVisible() &&
                                 hipStatus->property("text").toString() ==
-                                        controller.hipStatusText() &&
+                                        forevertas::app::AppPreferences::Instance().hipStatusText() &&
                                 hipCalibration && hipCalibration->isVisible();
                         if (hipCalibration) {
-                            controller.setHipCalibrationEnabled(true);
+                            forevertas::app::AppPreferences::Instance().setHipCalibrationEnabled(true);
                             QCoreApplication::processEvents();
                             backendSelectorValid &= hipCalibration
                                                             ->property("checked")
                                                             .toBool();
-                            controller.setHipCalibrationEnabled(false);
+                            forevertas::app::AppPreferences::Instance().setHipCalibrationEnabled(false);
                         }
 #if FOREVERVALIDATOR_HAS_CUDA
                         backendSelectorValid &=
@@ -3339,10 +3199,10 @@ int main(int argc, char **argv) {
                             addModifierButton != nullptr &&
                             evaluationTargetCombo != nullptr &&
                             firstTargetIcon != nullptr &&
-                            lastTargetIcon != nullptr &&
+                            customTargetIcon != nullptr &&
                             firstTargetIcon->property("text").toString() ==
                                     QStringLiteral("Velocity") &&
-                            lastTargetIcon->property("text").toString() ==
+                            customTargetIcon->property("text").toString() ==
                                     QStringLiteral("Custom") &&
                             evaluationRaceOverlay != nullptr &&
                             evaluationOverlayShapes != nullptr &&
@@ -3361,7 +3221,7 @@ int main(int argc, char **argv) {
                                             .toInt() == 5 &&
                             modifierPassSelector->property("count").toInt() == 1 &&
                             evaluationTargetCombo->property("count").toInt() ==
-                                    11 &&
+                                    12 &&
                             searchAlgorithmCombo->property("currentValue")
                                             .toString() ==
                                     QStringLiteral("basic-brute-force") &&
@@ -3650,8 +3510,15 @@ int main(int argc, char **argv) {
                         root->setProperty("width", 1240);
                         root->setProperty("height", 580);
                         SettleQuickLayout();
-                        valid &= simulationDebuggerPanel->width() >= 1180.0 &&
-                                simulationDebuggerPanel->height() >= 450.0 &&
+                        // It fills the panels' space, under the menu bar
+                        // and the tab strip.
+                        auto *const dockSpace = root->findChild<QQuickItem *>(
+                                QStringLiteral("dockSpace"));
+                        valid &= dockSpace != nullptr &&
+                                dockSpace->height() >= 520.0 &&
+                                simulationDebuggerPanel->width() >= 1180.0 &&
+                                simulationDebuggerPanel->height() >=
+                                        dockSpace->height() - 100.0 &&
                                 simulationCodeViewer->width() > 1100.0 &&
                                 simulationCodeViewer->height() >= 145.0;
 
@@ -4374,21 +4241,16 @@ int main(int argc, char **argv) {
                                         Q_RETURN_ARG(QVariant, displayedEventIndex)) &&
                                 displayedEventIndex.toString() == QStringLiteral("18446744073709551615"),
                                 "event index is not a standard number field showing the exact 64-bit value");
-                        for (const char *infoName : {"checkpointTimeNumberFieldInfo", "checkpointTimeSlotFieldInfo",
-                                                     "checkpointTimeEventIndexFieldInfo"}) {
-                            auto *const info = checkpointField(infoName);
-                            checkCheckpointUi(info != nullptr && info->property("visible").toBool() &&
-                                    info->property("info").toString().contains(QStringLiteral("Evaluate base")),
-                                    "checkpoint selector has no explanation recommending Evaluate base");
-                            if (info == nullptr) continue;
-                            info->setProperty("checked", true);
-                            checkCheckpointUi(WaitUntil([&]() { return info->property("tipShown").toBool(); }, 2000),
-                                    "checkpoint selector explanation did not open");
-                            info->setProperty("checked", false);
+                        // their explanations (the Help panel's) recommend Evaluate base
+                        for (const char *help : {"checkpoint-time.checkpointIndex", "checkpoint-time.checkpointSlot",
+                                                 "checkpoint-time.eventIndex"}) {
+                            checkCheckpointUi(forevertas::app::HelpCatalog::Instance()
+                                                      .entry(QString::fromLatin1(help))
+                                                      .value(QStringLiteral("text"))
+                                                      .toString()
+                                                      .contains(QStringLiteral("Evaluate base")),
+                                              "checkpoint selector has no explanation recommending Evaluate base");
                         }
-                        checkCheckpointUi(checkpointField("checkpointTimeLapFieldInfo") == nullptr ||
-                                !checkpointField("checkpointTimeLapFieldInfo")->property("visible").toBool(),
-                                "lap shows an empty explanation");
                         checkCheckpointUi(QMetaObject::invokeMethod(checkpointEvent, "activated", Q_ARG(int, 1)), "finish selection failed");
                         SettleQuickLayout();
                         checkCheckpointUi(controller.evaluationTargetSettings().value("eventType").toString() ==
@@ -4681,12 +4543,12 @@ int main(int argc, char **argv) {
                     selectPage(1);
                     QCoreApplication::processEvents();
                     dropdownStateUpdates &=
-                            activateCombo(evaluationTargetCombo, 5);
+                            activateCombo(evaluationTargetCombo, 6);
                     QCoreApplication::processEvents();
                     QCoreApplication::processEvents();
                     QObject *const pointTargetIcon =
                             FindVisualChild(evaluationTargetIconRow,
-                                            QStringLiteral("evaluationTargetIcon5"));
+                                            QStringLiteral("evaluationTargetIcon6"));
                     dropdownStateUpdates &=
                             controller.evaluationTargetId() ==
                                     QStringLiteral("point-target") &&
@@ -4713,7 +4575,7 @@ int main(int argc, char **argv) {
                                     != nullptr;
 
                     dropdownStateUpdates &=
-                            activateCombo(evaluationTargetCombo, 6);
+                            activateCombo(evaluationTargetCombo, 7);
                     QCoreApplication::processEvents();
                     QCoreApplication::processEvents();
                     QObject *const poseEditor =
@@ -6038,53 +5900,51 @@ int main(int argc, char **argv) {
                     QQmlExpression projectionCheck(
                             QQmlEngine::contextForObject(projectionOverlay),
                             projectionOverlay, QStringLiteral(R"JS((function() {
+                        // the C++ hit test (the overlay's hover) against View3D's own projection
                         const camera = projector.camera
-                        const source = viewer.selectedRunSamples()
-                        function legacy() {
-                            return source.map(sample => {
-                                const p = projector.mapFrom3DScene(sample.position)
-                                return {timeMs: Number(sample.timeMs),
-                                        point: p.z > 0 ? Qt.point(p.x, p.y) : null}
-                            })
-                        }
-                        function batch() {
-                            return viewer.projectSelectedRunSamples(
-                                camera.scenePosition, camera.sceneRotation,
-                                camera.fieldOfView, projector.width,
-                                projector.height, camera.clipNear)
-                                .map(sample => ({timeMs: Number(sample.timeMs),
-                                                 point: sample.point ?? null}))
-                        }
-                        const before = legacy()
-                        const after = batch()
-                        let valid = before.length === after.length && before.length > 0
-                        for (let i = 0; valid && i < before.length; ++i) {
-                            const a = before[i].point, b = after[i].point
-                            valid = before[i].timeMs === after[i].timeMs && !!a === !!b
-                            if (a && b) {
-                                const tolerance = 0.1 + Math.hypot(a.x, a.y) * 0.00001
-                                valid = valid && Math.hypot(a.x - b.x, a.y - b.y) < tolerance
-                            }
-                        }
+                        const source = viewer.selectedRunSamples(-1e15, 1e15)
+                        const args = [camera.scenePosition, camera.sceneRotation,
+                                      camera.fieldOfView, projector.width,
+                                      projector.height, camera.clipNear]
+                        let valid = source.length > 0
+                        let shown = 0
+                        let problem = ""
                         let started = Date.now()
-                        for (let i = 0; i < 5; ++i) legacy()
-                        const legacyMs = Date.now() - started
+                        for (let i = 0; valid && i < source.length; ++i) {
+                            const p = projector.mapFrom3DScene(source[i].position)
+                            if (p.z <= 0)
+                                continue
+                            ++shown
+                            const nearest = viewer.nearestProjectedSelectedRunSample(
+                                ...args, Qt.point(p.x, p.y), -Infinity, Infinity)
+                            valid = nearest.time >= 0 && nearest.distance < 0.1 + Math.hypot(p.x, p.y) * 0.00001
+                            if (!valid)
+                                problem = "frame " + i + " at " + p.x + "," + p.y + ": nearest " + nearest.time
+                                          + " ms, " + nearest.distance + " px"
+                        }
+                        const nearestMs = Date.now() - started
                         started = Date.now()
-                        for (let i = 0; i < 5; ++i) batch()
-                        return {valid: valid, samples: before.length,
-                                legacyMs: legacyMs, batchMs: Date.now() - started}
+                        let points = 0
+                        for (let i = 0; i < 5; ++i)
+                            for (const path of viewer.projectedSelectedRunPaths(...args, -1e15, 1e15))
+                                points += path.length
+                        valid = valid && (shown > 0) === (points > 0) && points <= 5 * source.length
+                        return {valid: valid, problem: problem + " " + shown + " in front of the camera", samples: source.length,
+                                legacyMs: nearestMs, batchMs: Date.now() - started}
                     })())JS"));
                     const QVariantMap projectionResult =
                             projectionCheck.evaluate().toMap();
                     std::cout << "Overlay projection: "
                               << projectionResult.value("samples").toInt()
-                              << " samples, 5 passes, legacy="
+                              << " samples, each found by its point in "
                               << projectionResult.value("legacyMs").toInt()
-                              << " ms, batch="
-                              << projectionResult.value("batchMs").toInt() << " ms\n";
+                              << " ms, paths 5 times in "
+                              << projectionResult.value("batchMs").toInt() << " ms ("
+                              << projectionResult.value("problem").toString().trimmed().toStdString() << ")\n";
                     if (projectionCheck.hasError() ||
                         !projectionResult.value("valid").toBool()) {
-                        std::cerr << "Batch projection differs from View3D: "
+                        std::cerr << "The run's projection differs from View3D's: "
+                                  << projectionResult.value("problem").toString().toStdString() << ' '
                                   << projectionCheck.error().toString().toStdString()
                                   << '\n';
                         application.exit(1);
@@ -7393,12 +7253,23 @@ int main(int argc, char **argv) {
                                         horizonCaptureButton
                                                 ->property("themedControl")
                                                 .toBool();
-                                viewer.setTimeMs(10);
                                 controller.setBaseInputScript(
                                         QStringLiteral(
                                                 "0.00 press down"));
                                 QCoreApplication::processEvents();
+                                // Editing the base inputs shows their run;
+                                // the best is chosen again to be copied.
+                                const bool baseEditShowsPreview =
+                                        viewer.selectedRunId() ==
+                                        QStringLiteral("preview");
+                                viewer.setSelectedRunId(
+                                        QStringLiteral("best"));
+                                viewer.setTimeMs(10);
+                                QCoreApplication::processEvents();
                                 const bool copyInvoked =
+                                        baseEditShowsPreview &&
+                                        viewer.selectedRunId() ==
+                                                QStringLiteral("best") &&
                                         copyCurrentRaceInputsButton != nullptr &&
                                         copyCurrentRaceInputsButton
                                                 ->property("enabled").toBool() &&
@@ -7407,11 +7278,15 @@ int main(int argc, char **argv) {
                                                 "clicked",
                                                 Qt::DirectConnection);
                                 QCoreApplication::processEvents();
+                                // The copied race becomes the base inputs,
+                                // and their run is shown.
                                 const bool copyCurrentRaceInputsValid =
                                         copyInvoked &&
                                         controller.baseInputScript() ==
                                                 QStringLiteral(
                                                         "0.00 press up") &&
+                                        viewer.selectedRunId() ==
+                                                QStringLiteral("preview") &&
                                         baseInputScriptTextArea != nullptr &&
                                         baseInputScriptTextArea
                                                         ->property("text")
@@ -8427,32 +8302,12 @@ int main(int argc, char **argv) {
                                                 if (keys == nullptr) {
                                                     return false;
                                                 }
-                                                QVariant handled;
-                                                const bool invoked =
-                                                        QMetaObject::invokeMethod(
-                                                                keys,
-                                                                "handleKey",
-                                                                Q_RETURN_ARG(
-                                                                        QVariant,
-                                                                        handled),
-                                                                Q_ARG(
-                                                                        QVariant,
-                                                                        QVariant::fromValue(
-                                                                                static_cast<int>(
-                                                                                        key))),
-                                                                Q_ARG(
-                                                                        QVariant,
-                                                                        QVariant::fromValue(0)),
-                                                                Q_ARG(
-                                                                        QVariant,
-                                                                        QVariant::fromValue(
-                                                                                active)),
-                                                                Q_ARG(
-                                                                        QVariant,
-                                                                        QVariant::fromValue(
-                                                                                autoRepeat)));
-                                                return invoked &&
-                                                        handled.toBool();
+                                                bool handled = false;
+                                                const bool invoked = QMetaObject::invokeMethod(
+                                                        keys, "handleKey", Q_RETURN_ARG(bool, handled),
+                                                        Q_ARG(int, static_cast<int>(key)), Q_ARG(int, 0),
+                                                        Q_ARG(bool, active), Q_ARG(bool, autoRepeat));
+                                                return invoked && handled;
                                             };
                                     QObject *const currentViewport =
                                             currentRoot->findChild<QObject *>(

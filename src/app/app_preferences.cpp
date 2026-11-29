@@ -1,0 +1,450 @@
+#include "app/app_preferences.h"
+
+#include "app/app_settings.h"
+#include "app/compact_number_format.h"
+#include "app/compute_modules.h"
+#include "app/keyboard_layout.h"
+#include "app/packs_directory_finder.h"
+#include "app/search_session_store.h"
+#include "app/system_file_dialog.h"
+#include "diagnostics/diagnostics_log.h"
+#include "searches/search_runner.h"
+#include "speed_format.h"
+
+#include <QApplication>
+#include <QColor>
+#include <QDir>
+#include <QFileInfo>
+#include <QPalette>
+#include <QThread>
+#include <QTimer>
+
+#include <atomic>
+
+namespace forevertas::app {
+namespace {
+
+constexpr char kPacksDirectoryKey[] = "paths/packsDirectory";
+constexpr char kCpuWorkerCountKey[] = "backends/cpu/workerCount";
+constexpr char kCudaParallelSampleCountKey[] = "backends/cuda/parallelSampleCount";
+constexpr char kHipParallelSampleCountKey[] = "backends/hip/parallelSampleCount";
+constexpr char kCudaCalibrationEnabledKey[] = "backends/cuda/calibrationEnabled";
+constexpr char kHipCalibrationEnabledKey[] = "backends/hip/calibrationEnabled";
+constexpr char kImprovementSoundKey[] = "search/improvementSound";
+constexpr char kDrawTargetsThroughBlocksKey[] = "viewer/drawTargetsThroughBlocks";
+constexpr char kTabGhostsKey[] = "viewer/tabGhosts";
+constexpr char kCheckpointNumbersKey[] = "viewer/checkpointNumbers";
+constexpr char kTogetherCarsKey[] = "viewer/togetherCars";
+constexpr char kTargetMouseEditingLockedKey[] = "viewer/targetMouseEditingLocked";
+constexpr char kViewerVisibleKey[] = "viewer/visible";
+// The machine's own search for the Packs folder runs once a session.
+std::atomic_bool gAutomaticPacksSearchScheduled{false};
+
+QString Stored(const char *key, const QString &fallback) {
+    return AppSettings::Instance().value(QLatin1String(key), fallback).toString();
+}
+
+bool StoredBool(const char *key, bool fallback) {
+    return AppSettings::Instance().value(QLatin1String(key), fallback).toBool();
+}
+
+void ApplyApplicationPalette() {
+    auto *const application = qobject_cast<QApplication *>(QCoreApplication::instance());
+    if (application == nullptr) return;
+    QPalette palette;
+    const QColor window(QStringLiteral("#171a18"));
+    const QColor surface(QStringLiteral("#292e2a"));
+    const QColor alternate(QStringLiteral("#242925"));
+    const QColor control(QStringLiteral("#343a35"));
+    const QColor text(QStringLiteral("#f0f3ef"));
+    const QColor muted(QStringLiteral("#aeb8b0"));
+    const QColor accent(QStringLiteral("#45b778"));
+    const QColor accentText(QStringLiteral("#101411"));
+    const QColor disabledSurface(QStringLiteral("#252925"));
+    const QColor disabledText(QStringLiteral("#9ea69f"));
+    const QColor tooltip(QStringLiteral("#141a17"));
+    const QColor tooltipText(QStringLiteral("#f0f3ef"));
+    palette.setColor(QPalette::Window, window);
+    palette.setColor(QPalette::WindowText, text);
+    palette.setColor(QPalette::Base, surface);
+    palette.setColor(QPalette::AlternateBase, alternate);
+    palette.setColor(QPalette::Text, text);
+    palette.setColor(QPalette::Button, control);
+    palette.setColor(QPalette::ButtonText, text);
+    palette.setColor(QPalette::BrightText, text);
+    palette.setColor(QPalette::Highlight, accent);
+    palette.setColor(QPalette::HighlightedText, accentText);
+    palette.setColor(QPalette::ToolTipBase, tooltip);
+    palette.setColor(QPalette::ToolTipText, tooltipText);
+    palette.setColor(QPalette::PlaceholderText, muted);
+    palette.setColor(QPalette::Disabled, QPalette::WindowText, disabledText);
+    palette.setColor(QPalette::Disabled, QPalette::Text, disabledText);
+    palette.setColor(QPalette::Disabled, QPalette::Button, disabledSurface);
+    palette.setColor(QPalette::Disabled, QPalette::ButtonText, disabledText);
+    palette.setColor(QPalette::Disabled, QPalette::HighlightedText, disabledText);
+    application->setPalette(palette);
+}
+
+}  // namespace
+
+AppPreferences &AppPreferences::Instance() {
+    static AppPreferences *const instance = new AppPreferences;
+    return *instance;
+}
+
+AppPreferences::AppPreferences() {
+    reload();
+    ApplyApplicationPalette();
+    readComputeBackends();
+    connect(this, &AppPreferences::packsDirectoryChanged, this, &AppPreferences::searchPreferencesChanged);
+    connect(this, &AppPreferences::cpuWorkerCountChanged, this, &AppPreferences::searchPreferencesChanged);
+    connect(this, &AppPreferences::cudaParallelSampleCountChanged, this,
+            &AppPreferences::searchPreferencesChanged);
+    connect(this, &AppPreferences::hipParallelSampleCountChanged, this,
+            &AppPreferences::searchPreferencesChanged);
+    connect(this, &AppPreferences::cudaCalibrationEnabledChanged, this,
+            &AppPreferences::searchPreferencesChanged);
+    connect(this, &AppPreferences::hipCalibrationEnabledChanged, this,
+            &AppPreferences::searchPreferencesChanged);
+    connect(this, &AppPreferences::computeBackendsChanged, this, &AppPreferences::searchPreferencesChanged);
+}
+
+void AppPreferences::reload() {
+    packsDirectory_ = Stored(kPacksDirectoryKey, {});
+    cpuWorkerCount_ = Stored(kCpuWorkerCountKey, QString::number(DefaultCpuWorkerCount()));
+    cudaParallelSampleCount_ =
+            Stored(kCudaParallelSampleCountKey, QString::number(kDefaultCudaParallelSampleCount));
+    hipParallelSampleCount_ =
+            Stored(kHipParallelSampleCountKey, QString::number(kDefaultCudaParallelSampleCount));
+    cudaCalibrationEnabled_ = StoredBool(kCudaCalibrationEnabledKey, false);
+    hipCalibrationEnabled_ = StoredBool(kHipCalibrationEnabledKey, false);
+    improvementSound_ = Stored(kImprovementSoundKey, QStringLiteral("off"));
+    if (improvementSound_ != QLatin1String("first") && improvementSound_ != QLatin1String("every"))
+        improvementSound_ = QStringLiteral("off");
+    drawTargetsThroughBlocks_ = StoredBool(kDrawTargetsThroughBlocksKey, false);
+    tabGhosts_ = StoredBool(kTabGhostsKey, false);
+    checkpointNumbers_ = StoredBool(kCheckpointNumbersKey, true);
+    togetherCars_ = StoredBool(kTogetherCarsKey, true);
+    targetMouseEditingLocked_ = StoredBool(kTargetMouseEditingLockedKey, false);
+    viewerVisible_ = StoredBool(kViewerVisibleKey, true);
+    emit packsDirectoryChanged();
+    emit cpuWorkerCountChanged();
+    emit cudaParallelSampleCountChanged();
+    emit hipParallelSampleCountChanged();
+    emit cudaCalibrationEnabledChanged();
+    emit hipCalibrationEnabledChanged();
+    emit improvementSoundChanged();
+    emit drawTargetsThroughBlocksChanged();
+    emit tabGhostsChanged();
+    emit checkpointNumbersChanged();
+    emit togetherCarsChanged();
+    emit viewerVisibleChanged();
+    emit targetMouseEditingLockedChanged();
+    emit resultsSavingChanged();
+}
+
+AppPreferences::~AppPreferences() {
+    if (autoDetectionThread_ != nullptr) {
+        autoDetectionThread_->wait();
+        delete autoDetectionThread_;
+    }
+}
+
+std::optional<std::uint32_t> AppPreferences::cpuThreads() const {
+    bool parsed = false;
+    const QString trimmed = cpuWorkerCount_.trimmed();
+    const uint value = trimmed.toUInt(&parsed);
+    if (!parsed || trimmed != cpuWorkerCount_ || value == 0u || value > kMaximumCpuWorkerCount)
+        return std::nullopt;
+    return value;
+}
+
+void AppPreferences::readComputeBackends() {
+    // GPU backends: compiled in (developer builds) or a module installed
+    // for this computer's GPU.
+    ComputeModules &modules = ComputeModules::Instance();
+    const compute::GpuStatus cuda = modules.Status(PhysicsBackend::Cuda);
+    cudaAvailable_ = modules.Has(PhysicsBackend::Cuda) && cuda.ready;
+    cudaApproximate_ = cudaAvailable_ && cuda.approximate;
+    if (!modules.Has(PhysicsBackend::Cuda)) {
+        cudaStatusText_ = QStringLiteral(
+                "CUDA is not installed. ForeverTAS installs it when it finds "
+                "an NVIDIA graphics card. Choose CPU Optimized.");
+    } else if (cuda.ready) {
+        cudaStatusText_ = QStringLiteral("CUDA ready: %1 (compute capability %2.%3).")
+                                  .arg(QString::fromStdString(cuda.deviceName))
+                                  .arg(cuda.computeMajor)
+                                  .arg(cuda.computeMinor);
+    } else {
+        cudaStatusText_ = QStringLiteral(
+                "CUDA cannot run on this computer. It needs an NVIDIA "
+                "graphics card with an up-to-date driver. Choose Optimized "
+                "CPU, or update the driver and restart ForeverTAS. "
+                "(Driver message: %1)")
+                                  .arg(QString::fromStdString(cuda.diagnostic));
+    }
+    const compute::GpuStatus hip = modules.Status(PhysicsBackend::Hip);
+    hipAvailable_ = modules.Has(PhysicsBackend::Hip) && hip.ready;
+    hipApproximate_ = hipAvailable_ && hip.approximate;
+    if (!modules.Has(PhysicsBackend::Hip)) {
+        hipStatusText_ = QStringLiteral(
+                "HIP is not installed. ForeverTAS installs it when it finds "
+                "an AMD Radeon RX 7000 or 9000 graphics card. Choose "
+                "CPU Optimized.");
+    } else if (hip.ready) {
+        hipStatusText_ = QStringLiteral("HIP ready: %1").arg(QString::fromStdString(hip.deviceName));
+    } else {
+        hipStatusText_ = QStringLiteral(
+                "HIP cannot run on this computer. It needs a "
+                "compatible graphics card with an up-to-date driver. "
+                "Choose CPU Optimized, or update the driver and "
+                "restart ForeverTAS. (Driver message: %1)")
+                                 .arg(QString::fromStdString(hip.diagnostic));
+    }
+    cudaCardName_ = cuda.ready && !cuda.deviceName.empty() ? QString::fromStdString(cuda.deviceName)
+                                                           : QStringLiteral("NVIDIA graphics card");
+    hipCardName_ = hip.ready && !hip.deviceName.empty() ? QString::fromStdString(hip.deviceName)
+                                                        : QStringLiteral("AMD graphics card");
+    diagnostics::Log("backend CUDA: %s", qUtf8Printable(cudaStatusText_));
+    diagnostics::Log("backend HIP: %s", qUtf8Printable(hipStatusText_));
+}
+
+void AppPreferences::refreshComputeBackends() {
+    readComputeBackends();
+    emit computeBackendsChanged();
+}
+
+bool AppPreferences::multipleGpus() const {
+    return ComputeModules::Instance().Has(PhysicsBackend::Cuda) &&
+            ComputeModules::Instance().Has(PhysicsBackend::Hip);
+}
+
+bool AppPreferences::approximatePhysicsCpuAvailable() const {
+#if FOREVERVALIDATOR_HAS_TWIN
+    return true;
+#else
+    return false;
+#endif
+}
+
+void AppPreferences::setPacksDirectory(const QString &value) {
+    clearAutoDetectedPacksDirectory();
+    if (packsDirectory_ == value) return;
+    packsDirectory_ = value;
+    diagnostics::Log("packs folder: %s", qUtf8Printable(value));
+    AppSettings::Instance().setValue(QLatin1String(kPacksDirectoryKey), value);
+    emit packsDirectoryChanged();
+}
+
+bool AppPreferences::browseForPacksDirectory() {
+    const QFileInfo current(packsDirectory_.isEmpty() ? autoDetectedPacksDirectory_ : packsDirectory_);
+    const QString selected = OpenSystemDirectoryDialog(
+            QStringLiteral("Select Packs directory"),
+            current.isDir() ? current.absoluteFilePath() : QDir::homePath());
+    if (selected.isEmpty()) return false;
+    setPacksDirectory(selected);
+    return true;
+}
+
+void AppPreferences::applyAutoDetectedPacksDirectory() {
+    if (autoDetectedPacksDirectory_.isEmpty()) return;
+    const QString detected = autoDetectedPacksDirectory_;
+    setPacksDirectory(detected);
+}
+
+void AppPreferences::detectPacksDirectory(const QStringList *patterns) {
+    if (autoDetectionScheduled_ || shuttingDown_ || !packsDirectory_.trimmed().isEmpty()) return;
+    if (patterns == nullptr && gAutomaticPacksSearchScheduled.exchange(true, std::memory_order_relaxed))
+        return;
+    autoDetectionScheduled_ = true;
+    const std::optional<QStringList> searched =
+            patterns == nullptr ? std::nullopt : std::optional<QStringList>(*patterns);
+    QTimer::singleShot(0, this, [this, searched]() {
+        if (shuttingDown_ || !packsDirectory_.trimmed().isEmpty() || autoDetectionThread_ != nullptr) {
+            autoDetectionScheduled_ = false;
+            return;
+        }
+        QThread *const thread = QThread::create([this, searched]() {
+            const QString detected =
+                    searched ? FindInstalledPacksDirectory(*searched) : FindInstalledPacksDirectory();
+            QMetaObject::invokeMethod(
+                    this, [this, detected]() { publishAutoDetectedPacksDirectory(detected); },
+                    Qt::QueuedConnection);
+        });
+        autoDetectionThread_ = thread;
+        connect(thread, &QThread::finished, this, [this, thread]() {
+            if (autoDetectionThread_ == thread) autoDetectionThread_ = nullptr;
+            autoDetectionScheduled_ = false;
+            thread->deleteLater();
+        }, Qt::QueuedConnection);
+        thread->start();
+    });
+}
+
+void AppPreferences::publishAutoDetectedPacksDirectory(const QString &detected) {
+    if (detected.isEmpty() || !packsDirectory_.trimmed().isEmpty()) return;
+    autoDetectedPacksDirectory_ = detected;
+    emit autoDetectedPacksDirectoryChanged();
+}
+
+void AppPreferences::clearAutoDetectedPacksDirectory() {
+    if (autoDetectedPacksDirectory_.isEmpty()) return;
+    autoDetectedPacksDirectory_.clear();
+    emit autoDetectedPacksDirectoryChanged();
+}
+
+void AppPreferences::requestShutdown() {
+    shuttingDown_ = true;
+    if (autoDetectionThread_ != nullptr) autoDetectionThread_->requestInterruption();
+}
+
+bool AppPreferences::shutdownReady() const {
+    return autoDetectionThread_ == nullptr || !autoDetectionThread_->isRunning();
+}
+
+void AppPreferences::setCpuWorkerCount(const QString &value) {
+    if (cpuWorkerCount_ == value) return;
+    cpuWorkerCount_ = value;
+    AppSettings::Instance().setValue(QLatin1String(kCpuWorkerCountKey), value);
+    emit cpuWorkerCountChanged();
+}
+
+void AppPreferences::setCudaParallelSampleCount(const QString &value) {
+    if (cudaParallelSampleCount_ == value) return;
+    cudaParallelSampleCount_ = value;
+    AppSettings::Instance().setValue(QLatin1String(kCudaParallelSampleCountKey), value);
+    emit cudaParallelSampleCountChanged();
+}
+
+void AppPreferences::setHipParallelSampleCount(const QString &value) {
+    if (hipParallelSampleCount_ == value) return;
+    hipParallelSampleCount_ = value;
+    AppSettings::Instance().setValue(QLatin1String(kHipParallelSampleCountKey), value);
+    emit hipParallelSampleCountChanged();
+}
+
+void AppPreferences::setCudaCalibrationEnabled(bool value) {
+    if (cudaCalibrationEnabled_ == value) return;
+    cudaCalibrationEnabled_ = value;
+    AppSettings::Instance().setValue(QLatin1String(kCudaCalibrationEnabledKey), value);
+    emit cudaCalibrationEnabledChanged();
+}
+
+void AppPreferences::setHipCalibrationEnabled(bool value) {
+    if (hipCalibrationEnabled_ == value) return;
+    hipCalibrationEnabled_ = value;
+    AppSettings::Instance().setValue(QLatin1String(kHipCalibrationEnabledKey), value);
+    emit hipCalibrationEnabledChanged();
+}
+
+void AppPreferences::setImprovementSound(const QString &value) {
+    const QString mode = value == QLatin1String("first") || value == QLatin1String("every")
+            ? value : QStringLiteral("off");
+    if (improvementSound_ == mode) return;
+    improvementSound_ = mode;
+    AppSettings::Instance().setValue(QLatin1String(kImprovementSoundKey), mode);
+    emit improvementSoundChanged();
+}
+
+void AppPreferences::playImprovementSound() {
+    chime_.Play();
+}
+
+void AppPreferences::setDrawTargetsThroughBlocks(bool value) {
+    if (drawTargetsThroughBlocks_ == value) return;
+    drawTargetsThroughBlocks_ = value;
+    AppSettings::Instance().setValue(QLatin1String(kDrawTargetsThroughBlocksKey), value);
+    emit drawTargetsThroughBlocksChanged();
+}
+
+void AppPreferences::setTabGhosts(bool value) {
+    if (tabGhosts_ == value) return;
+    tabGhosts_ = value;
+    AppSettings::Instance().setValue(QLatin1String(kTabGhostsKey), value);
+    emit tabGhostsChanged();
+}
+
+void AppPreferences::setCheckpointNumbers(bool value) {
+    if (checkpointNumbers_ == value) return;
+    checkpointNumbers_ = value;
+    AppSettings::Instance().setValue(QLatin1String(kCheckpointNumbersKey), value);
+    emit checkpointNumbersChanged();
+}
+
+void AppPreferences::setTogetherCars(bool value) {
+    if (togetherCars_ == value) return;
+    togetherCars_ = value;
+    AppSettings::Instance().setValue(QLatin1String(kTogetherCarsKey), value);
+    emit togetherCarsChanged();
+}
+
+void AppPreferences::setViewerVisible(bool value) {
+    if (viewerVisible_ == value) return;
+    viewerVisible_ = value;
+    AppSettings::Instance().setValue(QLatin1String(kViewerVisibleKey), value);
+    emit viewerVisibleChanged();
+}
+
+void AppPreferences::setTargetMouseEditingLocked(bool value) {
+    if (targetMouseEditingLocked_ == value) return;
+    targetMouseEditingLocked_ = value;
+    AppSettings::Instance().setValue(QLatin1String(kTargetMouseEditingLockedKey), value);
+    emit targetMouseEditingLockedChanged();
+}
+
+QString AppPreferences::resultsFolder() const {
+    return QDir::toNativeSeparators(SearchSessionStore::Root());
+}
+
+bool AppPreferences::resultsFolderChosen() const {
+    return !AppSettings::Instance().value(QLatin1String(SearchSessionStore::kResultsFolderKey)).toString().isEmpty();
+}
+
+QString AppPreferences::resultFileName() const {
+    return AppSettings::Instance().value(QLatin1String(SearchSessionStore::kResultFileNameKey)).toString();
+}
+
+void AppPreferences::setResultsFolder(const QString &value) {
+    const QString folder = value.isEmpty() ? QString() : QDir::cleanPath(value);
+    if (AppSettings::Instance().value(QLatin1String(SearchSessionStore::kResultsFolderKey)).toString() == folder)
+        return;
+    AppSettings::Instance().setValue(QLatin1String(SearchSessionStore::kResultsFolderKey), folder);
+    diagnostics::Log("settings: results folder %s", qUtf8Printable(SearchSessionStore::Root()));
+    emit resultsSavingChanged();
+}
+
+void AppPreferences::setResultFileName(const QString &value) {
+    if (resultFileName() == value) return;
+    AppSettings::Instance().setValue(QLatin1String(SearchSessionStore::kResultFileNameKey), value);
+    emit resultsSavingChanged();
+}
+
+bool AppPreferences::browseForResultsFolder() {
+    const QString selected =
+            OpenSystemDirectoryDialog(QStringLiteral("Save search results to"), SearchSessionStore::Root());
+    if (selected.isEmpty()) return false;
+    setResultsFolder(selected);
+    return true;
+}
+
+QVariant AppPreferences::uiSetting(const QString &key, const QVariant &fallback) const {
+    return AppSettings::Instance().value(QStringLiteral("ui/") + key, fallback);
+}
+
+void AppPreferences::setUiSetting(const QString &key, const QVariant &value) {
+    AppSettings::Instance().setValue(QStringLiteral("ui/") + key, value);
+}
+
+bool AppPreferences::keyboardIsAzerty() const {
+    return KeyboardLettersAreAzerty();
+}
+
+QString AppPreferences::formatCompactNumber(double value) const {
+    return FormatCompactNumber(value);
+}
+
+QString AppPreferences::formatSpeed(double metersPerSecond) const {
+    return QString::fromStdString(FormatDisplaySpeed(metersPerSecond));
+}
+
+}  // namespace forevertas::app

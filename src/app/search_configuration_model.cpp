@@ -1,6 +1,6 @@
 #include "app/search_configuration_model.h"
 #include "searches/setting_labels.h"
-#include "app/app_settings.h"
+#include "app/setup_store.h"
 
 #include "input_timeline_time.h"
 #include "searches/algorithm_registry.h"
@@ -20,12 +20,11 @@ namespace forevertas::app {
 namespace {
 
 constexpr char kSearchAlgorithmKey[] = "selection/searchAlgorithm";
-constexpr char kLegacyMutationAlgorithmKey[] = "selection/mutationAlgorithm";
 constexpr char kModifierPassesKey[] = "composition/modifiers";
 constexpr char kEvaluationTargetKey[] = "selection/evaluationTarget";
 
-QString StoredValue(const char *key, const QString &fallback) {
-    return AppSettings::Instance().value(QLatin1String(key), fallback).toString();
+QString StoredValue(const SetupStore &store, const char *key, const QString &fallback) {
+    return store.value(QLatin1String(key), fallback).toString();
 }
 
 QString OptionSettingPath(const QString &category,
@@ -33,23 +32,6 @@ QString OptionSettingPath(const QString &category,
                           const QString &key) {
     return QStringLiteral("configuration/%1/%2/%3")
             .arg(category, optionId, key);
-}
-
-void RemoveRetiredSearchBudget() {
-    const QString retiredKey = QString::fromLatin1(
-            QByteArray::fromHex("617474656d7074436f756e74"));
-    AppSettings &storage = AppSettings::Instance();
-    storage.remove(QStringLiteral("search/") + retiredKey);
-    storage.remove(OptionSettingPath(
-            QStringLiteral("search"),
-            QStringLiteral("basic-brute-force"),
-            retiredKey));
-    storage.remove(OptionSettingPath(
-            QStringLiteral("search"),
-            QStringLiteral("serial-brute-force"),
-            retiredKey));
-    storage.remove(QStringLiteral("search/minEvalTimeMs"));
-    storage.remove(QStringLiteral("search/maxEvalTimeMs"));
 }
 
 OptionSettings ToOptionSettings(const QVariantMap &values) {
@@ -87,44 +69,14 @@ QVariantMap ModifierPassValue(const ModifierRegistration &registration,
 }
 
 template<typename Registration>
-QVariantMap LoadOptionSettings(const QString &category,
+QVariantMap LoadOptionSettings(const SetupStore &storage, const QString &category,
                                const Registration &registration) {
-    AppSettings &storage = AppSettings::Instance();
     QVariantMap values;
     for (const auto &[key, defaultValue] : registration.defaultSettings) {
         const QString qKey = QString::fromStdString(key);
         const QString path = OptionSettingPath(
                 category, QString::fromStdString(registration.id), qKey);
-        QString value;
-        bool loaded = false;
-        if (storage.contains(path)) {
-            value = storage.value(path).toString();
-            loaded = true;
-        } else {
-            for (const std::string &legacyId : registration.legacyIds) {
-                const QString legacyPath = OptionSettingPath(
-                        category, QString::fromStdString(legacyId), qKey);
-                if (!storage.contains(legacyPath)) continue;
-                value = storage.value(legacyPath).toString();
-                storage.setValue(path, value);
-                loaded = true;
-                break;
-            }
-        }
-        if (!loaded) {
-            const auto legacyKey =
-                    registration.legacyPersistenceKeys.find(key);
-            if (legacyKey != registration.legacyPersistenceKeys.end() &&
-                storage.contains(QString::fromStdString(legacyKey->second))) {
-                value = storage.value(
-                                       QString::fromStdString(
-                                               legacyKey->second))
-                                .toString();
-            } else {
-                value = QString::fromStdString(defaultValue);
-            }
-        }
-        values.insert(qKey, value);
+        values.insert(qKey, storage.value(path, QString::fromStdString(defaultValue)).toString());
     }
     if (registration.defaultSettings.count("maxTimeMs")) {
         values.insert(QStringLiteral("maxTimeMode"), storage.value(OptionSettingPath(
@@ -152,16 +104,19 @@ QVariantList OptionList(const std::vector<Registration> &registrations) {
 
 }  // namespace
 
-SearchConfigurationModel::SearchConfigurationModel() {
-    RemoveRetiredSearchBudget();
+SearchConfigurationModel::SearchConfigurationModel(SetupStore &store) : store_(store) {
+    reload();
+}
+
+void SearchConfigurationModel::reload() {
     const OptionConfiguration defaultSearch =
             DefaultSearchAlgorithmConfiguration();
     const OptionConfiguration defaultEvaluation =
             DefaultEvaluationTargetConfiguration();
 
-    searchAlgorithmId_ = StoredValue(
+    searchAlgorithmId_ = StoredValue(store_,
             kSearchAlgorithmKey, QString::fromStdString(defaultSearch.id));
-    evaluationTargetId_ = StoredValue(
+    evaluationTargetId_ = StoredValue(store_,
             kEvaluationTargetKey,
             QString::fromStdString(defaultEvaluation.id));
 
@@ -170,7 +125,7 @@ SearchConfigurationModel::SearchConfigurationModel() {
         const QString canonical = QString::fromStdString(registration->id);
         if (searchAlgorithmId_ != canonical) {
             searchAlgorithmId_ = canonical;
-            AppSettings::Instance().setValue(
+            store_.setValue(
                     QLatin1String(kSearchAlgorithmKey), canonical);
         }
     } else {
@@ -182,7 +137,7 @@ SearchConfigurationModel::SearchConfigurationModel() {
         const QString canonical = QString::fromStdString(registration->id);
         if (evaluationTargetId_ != canonical) {
             evaluationTargetId_ = canonical;
-            AppSettings::Instance().setValue(
+            store_.setValue(
                     QLatin1String(kEvaluationTargetKey), canonical);
         }
     } else {
@@ -231,7 +186,7 @@ QVariantMap SearchConfigurationModel::evaluationTargetSettingsFor(
     const EvaluationTargetRegistration *const registration =
             FindEvaluationTarget(id.toStdString());
     if (registration == nullptr) return {};
-    return LoadOptionSettings(QStringLiteral("evaluation"), *registration);
+    return LoadOptionSettings(store_, QStringLiteral("evaluation"), *registration);
 }
 
 bool SearchConfigurationModel::setSearchAlgorithmId(const QString &value) {
@@ -242,7 +197,7 @@ bool SearchConfigurationModel::setSearchAlgorithmId(const QString &value) {
             : QString::fromStdString(registration->id);
     if (searchAlgorithmId_ == canonical) return false;
     searchAlgorithmId_ = canonical;
-    AppSettings::Instance().setValue(QLatin1String(kSearchAlgorithmKey), canonical);
+    store_.setValue(QLatin1String(kSearchAlgorithmKey), canonical);
     loadSearchAlgorithmSettings();
     return true;
 }
@@ -255,7 +210,7 @@ bool SearchConfigurationModel::setEvaluationTargetId(const QString &value) {
             : QString::fromStdString(registration->id);
     if (evaluationTargetId_ == canonical) return false;
     evaluationTargetId_ = canonical;
-    AppSettings::Instance().setValue(QLatin1String(kEvaluationTargetKey), canonical);
+    store_.setValue(QLatin1String(kEvaluationTargetKey), canonical);
     loadEvaluationTargetSettings();
     return true;
 }
@@ -557,14 +512,13 @@ void SearchConfigurationModel::loadSearchAlgorithmSettings() {
             FindSearchAlgorithm(searchAlgorithmId_.toStdString());
     searchAlgorithmSettings_ = registration == nullptr
             ? QVariantMap{}
-            : LoadOptionSettings(QStringLiteral("search"), *registration);
+            : LoadOptionSettings(store_, QStringLiteral("search"), *registration);
 }
 
 void SearchConfigurationModel::loadModifierPasses() {
     modifierPasses_.clear();
-    AppSettings &storage = AppSettings::Instance();
     const QJsonDocument document = QJsonDocument::fromJson(
-            storage.value(QLatin1String(kModifierPassesKey)).toByteArray());
+            store_.value(QLatin1String(kModifierPassesKey)).toByteArray());
     if (document.isArray()) {
         for (const QJsonValue &value : document.array()) {
             if (!value.isObject()) continue;
@@ -599,15 +553,7 @@ void SearchConfigurationModel::loadModifierPasses() {
     if (!modifierPasses_.isEmpty()) return;
 
     const ModifierRegistration &fallback = ModifierRegistry().front();
-    const QString legacyId = StoredValue(
-            kLegacyMutationAlgorithmKey,
-            QString::fromStdString(fallback.id));
-    const ModifierRegistration *registration =
-            FindModifier(legacyId.toStdString());
-    if (registration == nullptr) registration = &fallback;
-    modifierPasses_.push_back(ModifierPassValue(
-            *registration,
-            LoadOptionSettings(QStringLiteral("mutation"), *registration)));
+    modifierPasses_.push_back(ModifierPassValue(fallback, ToVariantMap(fallback.defaultSettings)));
     persistModifierPasses();
 }
 
@@ -635,7 +581,7 @@ void SearchConfigurationModel::persistModifierPasses() const {
         }
         array.push_back(stored);
     }
-    AppSettings::Instance().setValue(
+    store_.setValue(
             QLatin1String(kModifierPassesKey),
             QJsonDocument(array).toJson(QJsonDocument::Compact));
 }
@@ -645,7 +591,7 @@ void SearchConfigurationModel::loadEvaluationTargetSettings() {
             FindEvaluationTarget(evaluationTargetId_.toStdString());
     evaluationTargetSettings_ = registration == nullptr
             ? QVariantMap{}
-            : LoadOptionSettings(QStringLiteral("evaluation"), *registration);
+            : LoadOptionSettings(store_, QStringLiteral("evaluation"), *registration);
 }
 
 void SearchConfigurationModel::persistOptionSetting(
@@ -653,7 +599,7 @@ void SearchConfigurationModel::persistOptionSetting(
         const QString &optionId,
         const QString &key,
         const QString &value) const {
-    AppSettings::Instance().setValue(OptionSettingPath(category, optionId, key), value);
+    store_.setValue(OptionSettingPath(category, optionId, key), value);
 }
 
 }  // namespace forevertas::app

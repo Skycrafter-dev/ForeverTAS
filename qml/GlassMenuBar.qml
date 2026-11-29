@@ -23,7 +23,7 @@ MenuBar {
         contentItem: Text {
             text: item.text
             font: item.font
-            color: item.highlighted || item.menu?.visible ? AppTheme.text : AppTheme.textMuted
+            color: AppTheme.text
             verticalAlignment: Text.AlignVCenter
         }
         background: Gloss {

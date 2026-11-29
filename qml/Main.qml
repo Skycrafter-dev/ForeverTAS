@@ -11,8 +11,14 @@ import ForeverTAS.Viewer 1.0
 ApplicationWindow {
     id: window
 
-    required property var controller
-    required property var viewer
+    // The tabs (docs/TABS.md): the window shows the active one, its search
+    // (controller) and its race viewer.
+    required property var tabs
+    readonly property var session: tabs.current
+    readonly property var controller: session.controller
+    readonly property var viewer: session.viewer
+    // Run codes and settings codes (docs/TABS.md): copy, paste, built-in setups
+    readonly property var shareCodes: tabs.shareCodes
     property var updater: null
     property var shutdown: null
     // The session log (Help > Open log folder).
@@ -21,6 +27,8 @@ ApplicationWindow {
     property var mcp: null
     // Other machines searching for this one (docs/REMOTE.md)
     property var remote: null
+    // TAS together (TogetherLink, docs/REMOTE.md): the session, tied to the tabs
+    property var together: null
     // a GPU's own settings: its backend, or "GPU" with its card ticked
     readonly property bool cudaSettingsShown: controller.simulationBackendId === "cuda"
             || (controller.simulationBackendId === "gpus" && controller.cudaCardEnabled)
@@ -28,6 +36,7 @@ ApplicationWindow {
             || (controller.simulationBackendId === "gpus" && controller.hipCardEnabled)
     onClosing: close => {
         dockSpace.flushState()
+        window.saveShownView()
         if (windowSaveTimer.running)
             window.saveWindow()
         if (lookSaveTimer.running)
@@ -113,413 +122,10 @@ ApplicationWindow {
         }
     }
 
-    // ---- the vanishing car ------------------------------------------------------
-    // Once a second, while the car camera follows the selected car, what makes
-    // the car visible is checked; the log gets each change in what fails.
-    // Help > Check the car also tests the picture itself.
-    function selectedCarProblems() {
-        const problems = []
-        const root = selectedRunCarRoot
-        const style = root.layerStyle
-        const p = viewer.carPosition
-        const q = viewer.carRotation
-        if (!style.visible)
-            problems.push("its style is hidden in Graphics (car:" + viewer.selectedRunStyleId + ")")
-        if (style.opacity < 0.05)
-            problems.push("opacity " + style.opacity)
-        if (!isFinite(p.x) || !isFinite(p.y) || !isFinite(p.z))
-            problems.push("position not finite")
-        const length = Math.sqrt(q.scalar * q.scalar + q.x * q.x + q.y * q.y + q.z * q.z)
-        if (!isFinite(length) || Math.abs(length - 1) > 0.01)
-            problems.push("rotation length " + length)
-        if (viewer.carEllipsoids.length === 0)
-            problems.push("no car shape")
-        if (!viewer.selectedEllipsoidFilledGeometry)
-            problems.push("no car geometry")
-        else if (viewer.carGeometryState().indexOf("NOT IN THE SCENE") >= 0)
-            problems.push("its " + viewer.carGeometryState())
-        if (!style.throughBlocks) {
-            if (!root.visible)
-                problems.push("car node hidden")
-            for (let node = root.parent; node; node = node.parent) {
-                if (node.visible === false) {
-                    problems.push("a parent is hidden: " + (node.objectName || String(node)))
-                    break
-                }
-            }
-        }
-        const c = viewer.carCameraPosition
-        const distance = Math.sqrt((p.x - c.x) * (p.x - c.x) + (p.y - c.y) * (p.y - c.y)
-                                   + (p.z - c.z) * (p.z - c.z))
-        if (!(distance < 60))
-            problems.push("camera " + distance.toFixed(1) + " from the car")
-        const f = viewport.cameraForward
-        if ((p.x - c.x) * f.x + (p.y - c.y) * f.y + (p.z - c.z) * f.z < 0)
-            problems.push("car behind the camera")
-        return problems
-    }
-    function selectedCarState() {
-        const p = viewer.carPosition
-        const q = viewer.carRotation
-        const c = viewer.carCameraPosition
-        return "render " + renderMode + ", camera preset " + viewer.cameraPreset
-               + (viewport.carCameraActive ? " (car camera" + (viewer.hideSelectedCar ? ", internal)" : ")")
-                                           : " (not the car camera)")
-               + ", module car " + moduleCarShown + ", run " + viewer.selectedRunId
-               + " style " + viewer.selectedRunStyleId
-               + ", car (" + p.x.toFixed(2) + ", " + p.y.toFixed(2) + ", " + p.z.toFixed(2) + ")"
-               + " rot (" + q.scalar.toFixed(3) + ", " + q.x.toFixed(3) + ", " + q.y.toFixed(3) + ", " + q.z.toFixed(3) + ")"
-               + ", camera (" + c.x.toFixed(2) + ", " + c.y.toFixed(2) + ", " + c.z.toFixed(2) + ")"
-               + ", time " + viewer.timeMs + " ms" + (viewer.playing ? " playing" : "")
-               + ", " + viewer.carGeometryState()
-    }
-    // Another car drawn within a few meters of the selected one (the same
-    // inputs so far): it may cover it, so the picture can't tell.
-    function selectedCarCovered() {
-        const p = viewer.carPosition
-        for (const pose of viewer.runPoses) {
-            if (!pose || pose.selected || pose.hidden)
-                continue
-            const o = pose.position
-            if ((o.x - p.x) * (o.x - p.x) + (o.y - p.y) * (o.y - p.y) + (o.z - p.z) * (o.z - p.z) < 9)
-                return true
-        }
-        return false
-    }
-    readonly property bool selectedCarExpected: viewer.loaded && viewer.runCount > 0
-                                                && viewport.carCameraActive && !viewer.hideSelectedCar
-                                                && !rayTracingEnabled && !moduleCarShown
-    property string carWatchState: "?"
-    Timer {
-        objectName: "carWatch"
-        interval: 1000
-        repeat: true
-        running: window.logs !== null && window.viewer.loaded && window.viewer.runCount > 0
-        onTriggered: {
-            const state = window.selectedCarExpected ? window.selectedCarProblems().join("; ") : "-"
-            if (state === window.carWatchState)
-                return
-            window.carWatchState = state
-            if (state !== "-" && state !== "")
-                window.logs.note("car check: the car cannot show: " + state + " [" + window.selectedCarState() + "]")
-            else if (state === "")
-                window.logs.note("car check: everything for the car to show is in place")
-        }
-    }
-    // The car probe: every 2 s, while the car camera follows a car that should
-    // show and every check above passes, the race view's picture (as drawn,
-    // never drawn again or with the car hidden) is read around the car's
-    // center for the car's color. Missing twice in a row is logged with the
-    // viewer's state and the picture (at most 3 a session); and again when
-    // the car is back.
-    property int carProbeMisses: 0
-    property real carProbeMissingSince: 0
-    property int carProbePictures: 0
-    property string carProbeNoted: ""
-    function noteCarProbe(key, text) {
-        if (carProbeNoted === key)
-            return
-        carProbeNoted = key
-        logs.note(text)
-    }
-    Timer {
-        objectName: "carProbe"
-        interval: 2000
-        repeat: true
-        running: window.logs !== null && window.selectedCarExpected && window.visible
-                 && rasterMapView.visible && rasterMapView.width > 0
-        onTriggered: {
-            if (window.carWatchState !== "")
-                return   // the state checks already explain it
-            const style = selectedRunCarRoot.layerStyle
-            if (style.throughBlocks || style.opacity < 0.5)
-                return
-            const center = rasterMapView.mapFrom3DScene(window.viewer.carPosition)
-            const c = window.viewer.carCameraPosition
-            const p = window.viewer.carPosition
-            const distance = Math.sqrt((p.x - c.x) * (p.x - c.x) + (p.y - c.y) * (p.y - c.y)
-                                       + (p.z - c.z) * (p.z - c.z))
-            if (!(distance > 0.5) || center.z < 0)
-                return
-            if (window.selectedCarCovered()) {
-                window.noteCarProbe("covered", "car probe: not checking: another car is drawn where the car is")
-                return
-            }
-            // a quarter-size picture; half a meter around the car's center
-            const scale = 0.25
-            const pixelsPerMeter = rasterMapView.height
-                / (2 * distance * Math.tan(viewCamera.fieldOfView * Math.PI / 360))
-            const radius = Math.max(2, 0.5 * pixelsPerMeter * scale)
-            const size = Qt.size(Math.round(rasterMapView.width * scale),
-                                 Math.round(rasterMapView.height * scale))
-            const color = style.color
-            rasterMapView.grabToImage(result => {
-                const probe = window.logs.carPixels(result.image,
-                                                    Qt.point(center.x * scale, center.y * scale),
-                                                    radius, color)
-                if (probe.skipped !== undefined) {
-                    window.noteCarProbe("skipped", "car probe: not checking: " + probe.skipped)
-                    return
-                }
-                if (probe.fraction >= 0.25) {
-                    if (window.carProbeMisses >= 2)
-                        window.logs.note("car probe: the car is back in the picture after "
-                                         + ((Date.now() - window.carProbeMissingSince) / 1000).toFixed(1)
-                                         + " s (" + Math.round(probe.fraction * 100) + "% car pixels)")
-                    window.carProbeMisses = 0
-                    window.noteCarProbe("seen", "car probe: the car is in the picture ("
-                                        + Math.round(probe.fraction * 100) + "% car pixels)")
-                    return
-                }
-                if (probe.fraction > 0.05)
-                    return   // partly hidden: not a verdict
-                if (++window.carProbeMisses === 1) {
-                    window.carProbeMissingSince = Date.now()
-                    return
-                }
-                if (window.carProbeMisses !== 2)
-                    return
-                const stats = rasterMapView.renderStats
-                window.logs.note("car probe: THE CAR IS NOT IN THE PICTURE although everything for it to show"
-                                 + " is in place: " + Math.round(probe.fraction * 100) + "% car pixels of "
-                                 + probe.samples + " around (" + Math.round(center.x) + ", "
-                                 + Math.round(center.y) + "), " + distance.toFixed(1) + " m from the camera;"
-                                 + " car node visible " + selectedRunCarRoot.visible
-                                 + " at " + selectedRunCarRoot.scenePosition
-                                 + ", " + window.viewer.carEllipsoids.length + " parts"
-                                 + ", style color " + color + " opacity " + style.opacity
-                                 + "; view " + rasterMapView.width + "x" + rasterMapView.height
-                                 + " " + stats.fps + " fps"
-                                 + " [" + window.selectedCarState() + "]")
-                if (window.carProbePictures < 3) {
-                    ++window.carProbePictures
-                    rasterMapView.grabToImage(full => {
-                        const path = window.logs.savePicture(full.image,
-                                                             "car-missing-" + window.carProbePictures)
-                        window.logs.note("car probe: the picture is " + path)
-                    })
-                }
-            }, size)
-        }
-    }
-
-    // The In-game car: the module draws the game's car from its own run of the
-    // inputs. Every 2 s while the car camera follows it: was it asked to draw
-    // the car, is its car where ForeverTAS has the run at that frame's time,
-    // is the camera near it, is the frame the time shown. Changes are logged.
-    // (Its picture is checked by Help > Check the car: the game's skin has no
-    // color to look for.)
-    readonly property bool moduleCarExpected: moduleCarShown && viewer.loaded && viewer.runCount > 0
-                                              && viewport.carCameraActive && !viewer.hideSelectedCar
-    property string moduleCarState: "?"
-    Timer {
-        objectName: "moduleCarProbe"
-        interval: 2000
-        repeat: true
-        running: window.logs !== null && window.moduleCarExpected && window.visible
-        onTriggered: {
-            const car = moduleRenderView.carState()
-            const problems = []
-            let gap = -1
-            if (!car.available) {
-                problems.push("the In-game view has not reported its car (older module or no frame yet)")
-            } else {
-                if (!car.shown)
-                    problems.push("the In-game view was told not to draw the car")
-                // the module's car against the run at the module frame's time
-                const p = window.viewer.selectedRunPositionAt(car.raceTimeMs)
-                const q = car.position
-                gap = Math.sqrt((p.x - q.x) * (p.x - q.x) + (p.y - q.y) * (p.y - q.y)
-                                + (p.z - q.z) * (p.z - q.z))
-                if (!(gap < 5))
-                    problems.push("the In-game car is " + gap.toFixed(1)
-                                  + " m from the run at the same time (module car " + q + ", tick "
-                                  + car.tick + ", " + car.controls + " controls)")
-                // a frame left behind shows the car where the camera no longer is
-                const behind = Math.abs(car.raceTimeMs - window.viewer.presentationTimeMs)
-                if (!window.viewer.playing && behind > 50)
-                    problems.push("the In-game frame shows " + car.raceTimeMs.toFixed(0)
-                                  + " ms, not the " + window.viewer.presentationTimeMs.toFixed(0)
-                                  + " ms shown (" + car.frames + " frames drawn)")
-                const c = car.cameraPosition
-                const seen = Math.sqrt((q.x - c.x) * (q.x - c.x) + (q.y - c.y) * (q.y - c.y)
-                                       + (q.z - c.z) * (q.z - c.z))
-                if (!(seen < 60))
-                    problems.push("the In-game camera is " + seen.toFixed(1) + " m from the In-game car")
-            }
-            const state = problems.join("; ")
-            if (state !== window.moduleCarState) {
-                window.moduleCarState = state
-                window.logs.note(state === ""
-                    ? "in-game car check: drawn, where the camera looks (" + gap.toFixed(2) + " m apart)"
-                    : "in-game car check: the car cannot show: " + state + " [" + window.selectedCarState() + "]")
-            }
-        }
-    }
-
-    // The In-game picture of rect (item coordinates) as the module drew it:
-    // then(image), or then(null) after 2 s without one.
-    function moduleCapture(rect, then) {
-        const serial = moduleRenderView.requestPicture(rect)
-        const started = Date.now()
-        const poll = () => {
-            const picture = moduleRenderView.picture()
-            if (picture.serial >= serial)
-                then(picture.image)
-            else if (Date.now() - started > 2000)
-                then(null)
-            else
-                moduleCaptureTimer.later(poll)
-        }
-        moduleCaptureTimer.later(poll)
-    }
-    Timer {
-        id: moduleCaptureTimer
-        property var pending: []
-        interval: 30
-        function later(f) {
-            pending.push(f)
-            if (!running)
-                start()
-        }
-        onTriggered: {
-            const calls = pending
-            pending = []
-            for (const f of calls)
-                f()
-        }
-    }
-
-    // Calls then(true) once the In-game view has drawn a frame after frame
-    // number "frames", then(false) after 3 s without one.
-    function afterModuleFrame(frames, then) {
-        moduleFrameWait.frames = frames
-        moduleFrameWait.then = then
-        moduleFrameWait.started = Date.now()
-        moduleFrameWait.restart()
-    }
-    Timer {
-        id: moduleFrameWait
-        property int frames: 0
-        property var then: null
-        property real started: 0
-        interval: 50
-        repeat: true
-        onTriggered: {
-            const drawn = moduleRenderView.carState().frames > frames
-            if (!drawn && Date.now() - started < 3000)
-                return
-            stop()
-            // the frame is drawn; the next scene graph frame shows it
-            const then = moduleFrameWait.then
-            Qt.callLater(() => then(drawn))
-        }
-    }
-
-    // Help > Check the car: the picture with and without the car.
-    function checkCar() {
-        // the two pictures must show the same moment: paused, settled
-        if (viewer.playing) {
-            viewer.pause()
-            checkCarLater.restart()
-            return
-        }
-        const problems = selectedCarExpected ? selectedCarProblems() : []
-        logs.note("check the car: " + (problems.length ? problems.join("; ") : "no problem found")
-                  + " [" + selectedCarState() + "]")
-        if (moduleCarShown && viewer.loaded && viewer.runCount > 0) {
-            // the In-game view drawn with and without its car
-            const car = moduleRenderView.carState()
-            logs.note("check the car (In-game): " + JSON.stringify(car) + " [" + selectedCarState() + "]")
-            const failed = qsTr("The In-game view did not draw a new frame to compare with. What the viewer was doing is in the log: send it (Help > Open log folder) with what you did before.")
-            const whole = Qt.rect(0, 0, moduleRenderView.width, moduleRenderView.height)
-            moduleCapture(whole, withCar => {
-                if (withCar === null) {
-                    carCheckDialog.show(failed)
-                    return
-                }
-                logs.keepPicture(withCar)
-                moduleCarCheckHidden = true
-                afterModuleFrame(moduleRenderView.carState().frames, drawn => {
-                    if (!drawn) {
-                        moduleCarCheckHidden = false
-                        logs.note("check the car (In-game): no new frame without the car")
-                        carCheckDialog.show(failed)
-                        return
-                    }
-                    moduleCapture(whole, withoutCar => {
-                        moduleCarCheckHidden = false
-                        if (withoutCar === null) {
-                            carCheckDialog.show(failed)
-                            return
-                        }
-                        const pixels = logs.differingPixels(withoutCar)
-                        logs.note("check the car (In-game): " + pixels + " pixels show the car")
-                        if (pixels <= 30)
-                            logs.note("check the car (In-game): the pictures are "
-                                      + logs.savePicture(withoutCar, "check-in-game-without-car") + " and "
-                                      + logs.saveKeptPicture("check-in-game-with-car"))
-                        carCheckDialog.show(pixels > 30
-                            ? qsTr("The car is in the picture (%1 pixels).").arg(pixels)
-                            : qsTr("The car is not in the picture. What the viewer was doing is in the log: send it (Help > Open log folder) with what you did before."))
-                    })
-                })
-            })
-            return
-        }
-        if (rayTracingEnabled || !rasterMapView.visible || !viewer.loaded || viewer.runCount === 0) {
-            carCheckDialog.show(qsTr("Open a replay and use a raster render mode (not ray traced) to check the car."))
-            return
-        }
-        rasterMapView.grabToImage(withCar => {
-            logs.keepPicture(withCar.image)
-            selectedRunCarRoot.checkHidden = true
-            rasterMapView.grabToImage(withoutCar => {
-                selectedRunCarRoot.checkHidden = false
-                const pixels = logs.differingPixels(withoutCar.image)
-                logs.note("check the car: " + pixels + " pixels show the car")
-                if (pixels <= 30)
-                    logs.note("check the car: the pictures are "
-                              + logs.savePicture(withoutCar.image, "check-without-car") + " and "
-                              + logs.saveKeptPicture("check-with-car"))
-                carCheckDialog.show(pixels > 30
-                    ? qsTr("The car is in the picture (%1 pixels).").arg(pixels)
-                    : qsTr("The car is not in the picture%1. What the viewer was doing is in the log: send it (Help > Open log folder) with what you did before.")
-                          .arg(problems.length ? " (" + problems.join("; ") + ")" : ""))
-            })
-        })
-    }
-    Timer {
-        id: checkCarLater
-        interval: 500
-        onTriggered: window.checkCar()
-    }
-    GlassDialog {
-        id: carCheckDialog
-        objectName: "carCheckDialog"
-        parent: Overlay.overlay
-        anchors.centerIn: parent
-        width: Math.min(460, window.width - 32)
-        title: qsTr("Check the car")
-        modal: true
-        property string message: ""
-        function show(text) { message = text; open() }
-        contentItem: ColumnLayout {
-            spacing: 12
-            Label {
-                Layout.fillWidth: true
-                wrapMode: Text.WordWrap
-                text: carCheckDialog.message
-            }
-            ThemedButton {
-                Layout.alignment: Qt.AlignRight
-                text: qsTr("Close")
-                onClicked: carCheckDialog.close()
-            }
-        }
-    }
-
     property string renderMode: "textured"
+    ManualWindow {}
+    GuideOverlay {}
+
     VideoExportDialog {
         id: videoExportDialog
         objectName: "videoExportDialog"
@@ -539,14 +145,11 @@ ApplicationWindow {
                                            && moduleRenderView.ready
     // The render module draws the selected run's car as the game does,
     // in place of ForeverTAS's.
-    property bool moduleGameCar: String(window.controller.uiSetting(
+    property bool moduleGameCar: String(Preferences.uiSetting(
                                      "moduleGameCar", true)) !== "false"
     readonly property bool moduleCarShown: moduleMapShown && moduleGameCar
-    // Help > Check the car: one In-game frame without the car
-    property bool moduleCarCheckHidden: false
     readonly property real measuredFps: rayTracingEnabled
         ? rayTracingTrajectoryOverlay.renderStats.fps : rasterMapView.renderStats.fps
-    onRenderModeChanged: editHistory.noteChange()
     readonly property var settingsWheelRedirectorObject:
         settingsWheelRedirector
 
@@ -559,85 +162,21 @@ ApplicationWindow {
         onRenderModeRequested: mode => window.renderMode = mode
     }
 
+    // a new base script into its editor (unless it is being typed)
     Connections {
         target: window.controller
-        function onPacksDirectoryChanged() { editHistory.noteChange() }
-        function onReplayPathChanged() { editHistory.noteChange() }
         function onBaseInputScriptChanged() {
             if (editHistory.restoring || !baseInputScriptArea.activeFocus)
-                baseInputScriptArea.text = window.controller.baseInputScript
-            editHistory.noteChange()
+                window.showBaseInputScript()
         }
-        function onSimulationBackendIdChanged() { editHistory.noteChange() }
-        function onSimulationHorizonMsChanged() { editHistory.noteChange() }
-        function onConditionScriptChanged() { editHistory.noteChange() }
-        function onCpuWorkerCountChanged() { editHistory.noteChange() }
-        function onCudaParallelSampleCountChanged() { editHistory.noteChange() }
-        function onCudaCalibrationEnabledChanged() { editHistory.noteChange() }
-        function onHipParallelSampleCountChanged() { editHistory.noteChange() }
-        function onHipCalibrationEnabledChanged() { editHistory.noteChange() }
-        function onRandomizeSeedsOnStartChanged() { editHistory.noteChange() }
-        function onDrawTargetsThroughBlocksChanged() { editHistory.noteChange() }
-        function onSearchAlgorithmIdChanged() { editHistory.noteChange() }
-        function onSearchAlgorithmSettingsChanged() { editHistory.noteChange() }
-        function onModifierPassesChanged() { editHistory.noteChange() }
-        function onEvaluationTargetIdChanged() { editHistory.noteChange() }
-        function onEvaluationTargetSettingsChanged() { editHistory.noteChange() }
-    }
-
-    Connections {
-        target: window.controller.cuboidTargets
-        function onTargetsChanged() { editHistory.noteChange() }
-        function onSelectedTargetChanged() { editHistory.noteChange() }
-    }
-    Connections {
-        target: window.controller.customVolumeTargets
-        function onTargetsChanged() { editHistory.noteChange() }
-        function onSelectedTargetChanged() { editHistory.noteChange() }
-    }
-    Connections {
-        target: window.controller.poseTargets
-        function onTargetsChanged() { editHistory.noteChange() }
-        function onSelectedTargetChanged() { editHistory.noteChange() }
-    }
-    Connections {
-        target: window.viewer
-        function onVisualStylesChanged() { editHistory.noteChange() }
-        function onTelemetryScriptChanged() { editHistory.noteChange() }
-    }
-    Connections {
-        target: window.viewer.whiteboard
-        function onItemsChanged() { editHistory.noteChange() }
-        function onBoardsChanged() { editHistory.noteChange() }
-        function onSelectionChanged() { editHistory.noteChange() }
-        function onBoardSelectionChanged() { editHistory.noteChange() }
-        function onActiveChanged() { editHistory.noteChange() }
-        function onToolChanged() { editHistory.noteChange() }
-        function onColorChanged() { editHistory.noteChange() }
-        function onSizeChanged() { editHistory.noteChange() }
-        function onMapKeyChanged() { editHistory.reset() }
     }
 
     function runColor(index) {
-        const colors = ["#ff8a3d", "#3d8dff", "#63c77b", "#c57aeb",
-                        "#e7c24f", "#54c7c1", "#f56f70", "#7186f1",
-                        "#a8ca4d", "#e881bb", "#4eb1e8", "#b7a45b",
-                        "#d95f57", "#936ddb", "#43a98b", "#cf6daf"]
-        const normalized = Math.max(0, index) % colors.length
-        return colors[normalized]
+        return AppTheme.runColor(index)
     }
 
     function visualStyle(id, defaults) {
-        const revision = viewer.visualStyleRevision
-        const saved = viewer.visualStyle(id)
-        return {
-            visible: saved.visible ?? true,
-            throughBlocks: saved.throughBlocks ?? (defaults.throughBlocks ?? false),
-            color: saved.color ?? defaults.color,
-            width: saved.width ?? (defaults.width ?? 2),
-            opacity: saved.opacity ?? (defaults.opacity ?? 1),
-            linePattern: saved.linePattern ?? "solid"
-        }
+        return viewer.visualStyleOr(id, defaults, viewer.visualStyleRevision)
     }
 
     function overlayWindowRange(id) {
@@ -647,50 +186,16 @@ ApplicationWindow {
         return evaluationOverlay.windowRange("modifier", index)
     }
 
-    function hasThroughVisuals() {
-        if (rayTracingEnabled)
-            return true
-        for (const path of viewer.trajectoryPaths) {
-            const style = visualStyle(path.visualId,
-                                      { color: path.color })
-            if ((path.visible ?? true)
-                && style.visible && style.throughBlocks)
-                return true
-        }
-        for (const run of viewer.runOptions) {
-            const style = visualStyle("car:" + run.id,
-                                      { color: "#ffffff" })
-            if (style.visible && style.throughBlocks)
-                return true
-        }
-        if (viewer.improvementCarCount > 0) {
-            const style = visualStyle("car:improvements", { color: "#ffffff" })
-            if (style.visible && style.throughBlocks)
-                return true
-        }
-        const targets = [
-            ["cuboid", controller.cuboidTargets.targets],
-            ["custom", controller.customVolumeTargets.targets],
-            ["pose", controller.poseTargets.targets]
-        ]
-        for (const pair of targets) {
-            const kind = pair[0]
-            const entries = pair[1]
-            for (const entry of entries) {
-                const style = visualStyle("target:" + kind + ":" + entry.id,
-                                          { color: "#ffffff",
-                                            throughBlocks:
-                                                controller.drawTargetsThroughBlocks })
-                if (style.visible && style.throughBlocks)
-                    return true
-            }
-        }
-        return false
+    function showBaseInputScript() {
+        baseInputScriptArea.text = window.controller.baseInputScript
+        baseInputScriptArea.flickable.contentX = 0
+        baseInputScriptArea.flickable.contentY = 0
     }
 
     function commitBaseInputScript() {
-        if (window.controller.baseInputScript !== baseInputScriptArea.text)
-            window.controller.baseInputScript = baseInputScriptArea.text
+        const script = baseInputScriptArea.text
+        if (window.controller.baseInputScript !== script)
+            window.controller.baseInputScript = script
     }
 
     function focusedTextEditor() {
@@ -737,7 +242,7 @@ ApplicationWindow {
     Binding {
         target: window.viewer.gamepad
         property: "active"
-        value: window.active && window.controller.viewerVisible &&
+        value: window.active && Preferences.viewerVisible &&
                (!window.shutdown || !window.shutdown.closing) &&
                !preferencesDialog.visible &&
                (window.viewer.manualDriving ||
@@ -745,18 +250,72 @@ ApplicationWindow {
     }
 
     Component.onCompleted: {
+        // the Help panel follows the pointer and the focus here
+        Help.watch(window)
+        // the guided first run rings controls of this window
+        Guide.attach(window, window.tabs, dockSpace.layout)
         // Some window systems place a new window themselves: put it back
         // once it is up too.
         window.placeSavedWindow()
         Qt.callLater(window.placeSavedWindow)
         Qt.callLater(function() {
-            if (window.viewer.loaded)
+            window.shownSession = window.session
+            if (!window.restoreView(window.session.viewState) && window.viewer.loaded)
                 viewport.resetCameraFocus()
-            else if (!window.viewer.loading && window.controller.packsDirectory.length
-                     && window.controller.replayPath.length)
-                window.viewer.loadMap(window.controller.packsDirectory,
-                                      window.controller.replayPath)
         })
+    }
+
+    // ---- tabs: the window follows the active one -------------------------------
+    // The session shown, kept until the next one is (its camera is saved
+    // with it).
+    property var shownSession: null
+    // The camera of the race view, as a tab keeps it.
+    function captureView() {
+        const p = viewport.freeCameraPosition
+        const c = viewport.cuboidFocusCenter
+        return {
+            orbitYaw: viewport.orbitYaw, orbitPitch: viewport.orbitPitch,
+            orbitDistance: viewport.orbitDistance, fieldOfView: viewport.cameraFieldOfView,
+            freeCamera: viewport.freeCamera, orbitalCamera: viewport.orbitalCamera,
+            free: [p.x, p.y, p.z], cuboidFocused: viewport.cuboidFocused,
+            focus: [c.x, c.y, c.z], hasObjectFocus: viewport.hasObjectFocus
+        }
+    }
+    // False when the state has no camera (a new tab).
+    function restoreView(state) {
+        if (!state || state.orbitYaw === undefined)
+            return false
+        viewport.releaseFreeMovement()
+        viewport.orbitYaw = state.orbitYaw
+        viewport.orbitPitch = state.orbitPitch
+        viewport.orbitDistance = state.orbitDistance
+        viewport.cameraFieldOfView = state.fieldOfView
+        viewport.freeCamera = state.freeCamera
+        viewport.orbitalCamera = state.orbitalCamera
+        viewport.freeCameraPosition = Qt.vector3d(state.free[0], state.free[1], state.free[2])
+        viewport.cuboidFocused = state.cuboidFocused
+        viewport.cuboidFocusCenter = Qt.vector3d(state.focus[0], state.focus[1], state.focus[2])
+        viewport.hasObjectFocus = state.hasObjectFocus
+        return true
+    }
+    function saveShownView() {
+        if (window.shownSession)
+            window.shownSession.viewState = window.captureView()
+    }
+    Connections {
+        target: window.tabs
+        function onCurrentChanged() {
+            if (window.shownSession === window.session)
+                return
+            window.saveShownView()
+            window.shownSession = window.session
+            window.showBaseInputScript()
+            attemptsPanel.canUndoKeep = false
+            if (!window.restoreView(window.session.viewState))
+                viewport.resetCameraFocus()
+            // Undo covers the edits made in the tab shown, since it is.
+            Qt.callLater(editHistory.reset)
+        }
     }
 
     Connections {
@@ -771,7 +330,7 @@ ApplicationWindow {
     // maximized, and whether it was maximized or full screen.
     readonly property var savedWindow: {
         try {
-            const saved = JSON.parse(String(window.controller.uiSetting("window", "")))
+            const saved = JSON.parse(String(Preferences.uiSetting("window", "")))
             return saved && saved.width > 0 && saved.height > 0 ? saved : null
         } catch (error) {
             return null
@@ -794,7 +353,7 @@ ApplicationWindow {
     }
     width: normalGeometry.width
     height: normalGeometry.height
-    minimumWidth: window.controller.viewerVisible ? 1240 : 390
+    minimumWidth: Preferences.viewerVisible ? 1240 : 390
     minimumHeight: 580
     visible: true
     visibility: windowState === "maximized" ? Window.Maximized
@@ -848,7 +407,7 @@ ApplicationWindow {
             return
         }
         const r = normalGeometry
-        window.controller.setUiSetting("window", JSON.stringify({
+        Preferences.setUiSetting("window", JSON.stringify({
             x: r.x, y: r.y, width: r.width, height: r.height, state: windowState,
             before: stateBeforeFullScreen
         }))
@@ -976,8 +535,6 @@ ApplicationWindow {
                 DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
             }
 
-            onAccepted: replaceBaseInputScriptDialog.accept()
-            onRejected: replaceBaseInputScriptDialog.reject()
 
             background: Rectangle {
                 color: AppTheme.panel
@@ -1031,8 +588,6 @@ ApplicationWindow {
                 DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
             }
 
-            onAccepted: telemetryEditorDialog.accept()
-            onRejected: telemetryEditorDialog.reject()
 
             background: Rectangle {
                 color: AppTheme.panel
@@ -1042,53 +597,17 @@ ApplicationWindow {
         contentItem: ColumnLayout {
             spacing: 8
 
-            RowLayout {
+            Label {
                 Layout.fillWidth: true
-                spacing: 8
-
-                StyledComboBox {
-                    id: telemetryFieldCombo
-                    objectName: "telemetryFieldCombo"
-                    Layout.fillWidth: true
-                    model: [
-                        "{camera.x:2}", "{camera.y:2}", "{camera.z:2}",
-                        "{car.x:2}", "{car.y:2}", "{car.z:2}",
-                        "{car.velocity.x:2}", "{car.velocity.y:2}",
-                        "{car.velocity.z:2}", "{car.speed:2}",
-                        "{car.speedKph:2}", "{input.accelerate:2}",
-                        "{input.brake:2}", "{input.steering:2}",
-                        "{race.checkpoints:0}",
-                        "{race.totalCheckpoints:0}", "{race.laps:0}",
-                        "{race.totalLaps:0}", "{race.finished}",
-                        "{time.ms:0}", "{time.s:2}", "{tick:0}",
-                        "{run.name}", "{target.readout}",
-                        "{target.name}", "{target.summary}",
-                        "{target.now}", "{target.score:2}",
-                        "{stunt.score:0}", "{stunt.deadline:0}",
-                        "{conditions.acceptance}",
-                        "{car.speedKph / 3.6:2}",
-                        "{abs(car.x - camera.x):2}",
-                        "{max(car.speed, 20):1}"
-                    ]
-                    Accessible.name: qsTr("Telemetry field")
-                }
-
-                ThemedButton {
-                    objectName: "insertTelemetryFieldButton"
-                    text: qsTr("Insert")
-                    onClicked: {
-                        const token = telemetryFieldCombo.currentText
-                        telemetryScriptEditor.insert(
-                                    telemetryScriptEditor.cursorPosition,
-                                    token)
-                        telemetryScriptEditor.forceActiveFocus()
-                    }
-                }
+                text: qsTr("Text, with values in braces: {kmh(car.speed):1} shows the speed in km/h with one decimal. Values are written as in the Conditions.")
+                color: AppTheme.textMuted
+                font.pixelSize: 12
+                wrapMode: Text.WordWrap
             }
 
             ScrollView {
                 Layout.fillWidth: true
-                Layout.preferredHeight: 150
+                Layout.preferredHeight: 110
                 clip: true
 
                 TextArea {
@@ -1119,6 +638,15 @@ ApplicationWindow {
                           telemetryScriptEditor.text)
                 color: AppTheme.error
                 wrapMode: Text.WordWrap
+            }
+
+            ConditionReference {
+                objectName: "telemetryReference"
+                Layout.fillWidth: true
+                listHeight: 130
+                controller: window.controller
+                editor: telemetryScriptEditor
+                telemetry: true
             }
 
             Rectangle {
@@ -1209,6 +737,8 @@ ApplicationWindow {
     // ---- glass UI: menus, zoom, saved look and layout -------------------------
 
     readonly property real menuBarHeight: 30
+    // The tab bar, right under the menu bar.
+    readonly property real tabBarHeight: 28
     // The text field last typed in, for Edit > Cut/Copy/Paste/Select all
     // (opening the menu takes the focus away from it).
     property Item lastTextEditor: null
@@ -1231,32 +761,227 @@ ApplicationWindow {
         AppTheme.zoom = Math.round(Math.max(0.7, Math.min(1.6, value)) * 10) / 10
     }
 
-    readonly property bool canOpenMap: !window.viewer.loading
-                                       && !window.viewer.manualDriving
-                                       && !window.controller.running
-                                       && !window.controller.extractingReplayInputs
+    // Opening a file asks which TAS and which tab (OpenRunDialog): a tab
+    // that searches can still open one in a new tab.
+    property bool openingFile: false
+    readonly property bool canOpenMap: !window.openingFile && !window.viewer.manualDriving
     readonly property bool canExtractInputs: window.controller.canExtractReplayInputs
                                              && !window.viewer.loading
                                              && !window.viewer.manualDriving
 
     function loadMapIfReady() {
-        if (window.canOpenMap
-                && window.controller.packsDirectory.length > 0
-                && window.controller.replayPath.length > 0)
-            window.viewer.loadMap(window.controller.packsDirectory,
-                                  window.controller.replayPath)
+        if (packsDialog.pendingFile.length > 0) {
+            const path = packsDialog.pendingFile
+            packsDialog.pendingFile = ""
+            if (Preferences.packsDirectory.length > 0)
+                window.openFile(path)
+        }
+    }
+
+    function openFile(path) {
+        window.openingFile = true
+        window.tabs.prepareOpen(path)
     }
 
     function openMapOrReplay() {
-        if (!window.controller.browseForReplay())
+        const path = window.controller.chooseReplayFile()
+        if (path.length === 0)
             return
-        if (window.controller.packsDirectory.length === 0) {
-            // Needed first; the map loads when the dialog closes.
-            packsDialog.loadAfter = true
+        if (Preferences.packsDirectory.length === 0) {
+            // Needed first; the file opens when the dialog closes.
+            packsDialog.pendingFile = path
             packsDialog.open()
             return
         }
-        window.loadMapIfReady()
+        window.openFile(path)
+    }
+
+    // What a tab could not do, said once.
+    GlassDialog {
+        id: tabNotice
+        objectName: "tabNotice"
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(440, window.width - 32)
+        modal: true
+        property string text: ""
+        function show(message) {
+            text = message
+            open()
+        }
+        contentItem: Label {
+            text: tabNotice.text
+            wrapMode: Text.WordWrap
+            color: AppTheme.text
+        }
+        footer: DialogButtonBox {
+            ThemedButton {
+                text: qsTr("OK")
+                DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
+            }
+            background: Item {}
+        }
+    }
+
+    OpenRunDialog {
+        id: openRunDialog
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(440, window.width - 32)
+        tabs: window.tabs
+    }
+
+    // ---- run codes and settings codes ----
+    readonly property var builtInSetups: window.shareCodes ? window.shareCodes.builtInSetups() : []
+    ShareCodeDialog {
+        id: shareCodeDialog
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(470, window.width - 32)
+        tabs: window.tabs
+        shareCodes: window.shareCodes
+    }
+    ShareCodeNotice {
+        id: shareCodeNotice
+        parent: Overlay.overlay
+    }
+    Connections {
+        target: window.shareCodes
+        function onPasted() { shareCodeDialog.show() }
+        function onPasteRefused(reason) { shareCodeNotice.show(reason, true) }
+        function onCopied(notice) { shareCodeNotice.show(notice.message, notice.overLimit) }
+        function onCopyFailed(reason) { shareCodeNotice.show(reason, true) }
+        function onUsed(message) { shareCodeNotice.show(message, false) }
+        function onMakingChanged() { shareCodeNotice.busy = window.shareCodes.making > 0 }
+        function onOpenRequested(path) { window.openFile(path) }
+    }
+    // Ctrl+M: the manual, where it says more about what the Help panel shows
+    Shortcut {
+        objectName: "manualShortcut"
+        sequence: "Ctrl+M"
+        context: Qt.ApplicationShortcut
+        onActivated: Manual.open(Help.manual.length > 0 ? Help.manual : "setup")
+    }
+    // Ctrl+V outside text fields reads a code from the clipboard
+    Shortcut {
+        objectName: "pasteCodeShortcut"
+        sequences: [StandardKey.Paste]
+        context: Qt.ApplicationShortcut
+        enabled: !(window.activeFocusItem && typeof window.activeFocusItem.paste === "function")
+                 && !shareCodeDialog.visible
+        onActivated: window.shareCodes.pasteClipboard()
+    }
+    // A dropped text file (Discord's message.txt...) or text is read as a
+    // code; a dropped replay or map opens like File > Open
+    DropArea {
+        id: codeDrop
+        objectName: "codeDropArea"
+        parent: window.contentItem
+        anchors.fill: parent
+        z: 10000
+        keys: ["text/uri-list", "text/plain"]
+        onEntered: drag => drag.accept(Qt.CopyAction)
+        onDropped: drop => {
+            drop.accept(Qt.CopyAction)
+            if (drop.hasUrls && drop.urls.length > 0) {
+                window.shareCodes.readFile(drop.urls[0])
+            } else if (drop.hasText) {
+                window.shareCodes.readText(drop.text, "drop")
+            }
+        }
+        Rectangle {
+            anchors.fill: parent
+            visible: codeDrop.containsDrag
+            color: AppTheme.scrim
+            Label {
+                anchors.centerIn: parent
+                text: qsTr("Drop a run code, a settings code, a replay or a map")
+                color: AppTheme.text
+                font.pixelSize: 18
+            }
+        }
+    }
+    Connections {
+        target: window.tabs
+        function onOpenReady(plan) {
+            window.openingFile = false
+            // nothing to choose: an empty tab, a map with no TAS yet
+            if (plan.activeTabEmpty && plan.tases.length === 0)
+                window.tabs.openPrepared(plan, "new", false)
+            else
+                openRunDialog.show(plan)
+        }
+        function onOpenFailed(path, reason) {
+            window.openingFile = false
+            tabNotice.show(qsTr("%1 could not be opened: %2").arg(path).arg(reason))
+        }
+        function onRefused(reason) {
+            tabNotice.show(reason)
+        }
+    }
+    // TAS together: the session's map or someone's run, opened in a TAS and tab of yours
+    Connections {
+        target: window.together
+        function onOpenPlan(plan) {
+            if (plan.activeTabEmpty && plan.tases.length === 0)
+                window.tabs.openPrepared(plan, "new", false)
+            else
+                openRunDialog.show(plan)
+        }
+        function onRefused(reason) {
+            tabNotice.show(reason)
+        }
+        function onCopied(notice) { shareCodeNotice.show(notice.message, notice.overLimit) }
+    }
+    // out of the session (it ended, or this window left): what it offered to open goes
+    Connections {
+        target: window.together ? window.together.session : null
+        function onStatusChanged() {
+            const status = window.together.session.status
+            if ((status === 0 || status === 4) && openRunDialog.opened && openRunDialog.plan.together === true)
+                openRunDialog.close()
+        }
+    }
+    // following someone (TAS together): the race view goes where they are, as they move
+    Timer {
+        interval: 200
+        repeat: true
+        running: window.together !== null && window.together.following.length > 0
+        property string last: ""
+        onRunningChanged: last = ""
+        onTriggered: {
+            const position = window.together.positionOf(window.together.following)
+            const text = JSON.stringify(position)
+            if (position.tas === undefined || text === last)
+                return
+            last = text
+            window.goToPosition(position)
+        }
+    }
+    // Where this window is, for the others: the shown tab's TAS, its time and the camera (only changes are
+    // sent, at most 3 a second)
+    Timer {
+        interval: 250
+        repeat: true
+        running: window.together !== null && window.together.mapReady
+        onTriggered: {
+            const tas = window.session ? window.session.tas : null
+            if (!tas || tas.mapKey !== window.together.mapKey)
+                return
+            const camera = window.captureView()
+            camera.preset = window.viewer.cameraPreset
+            window.together.setPosition(tas.id, window.viewer.timeMs, camera)
+        }
+    }
+    // Goes where someone is: their time on the timeline, their camera.
+    function goToPosition(position) {
+        if (!position || position.tas === undefined)
+            return
+        const camera = position.camera ?? {}
+        if (camera.preset !== undefined)
+            window.viewer.cameraPreset = camera.preset
+        window.restoreView(camera)
+        window.viewer.timeMs = position.time
     }
 
     function extractInputs() {
@@ -1281,78 +1006,20 @@ ApplicationWindow {
     // Bruteforce and Code as tabs on the right, the race viewer header above
     // the race view, and the old race view overlays floating where they were.
     function defaultLayout(w, h) {
-        const m = AppTheme.margin, g = AppTheme.gap, hh = AppTheme.headerHeight
-        const left = 300, right = 390
-        const headerHeight = hh + 52
-        const x0 = m + left + g, x1 = m + w - right - g
-        const y0 = m + headerHeight + g, y1 = m + h
-        const mid = (x0 + x1) / 2
-        function tabs(id, panels) {
-            return { type: "tabs", id: id, tabs: panels, current: panels[0] }
-        }
-        function floating(id, panel, x, y, fw, fh) {
-            return { id: id, tabs: [panel], current: panel,
-                     rect: { x: x, y: y, w: fw, h: fh }, collapsed: false }
-        }
-        // The whiteboard toolbar gets taller while drawing (two rows of
-        // buttons when narrow); leave it room.
-        const whiteboardWidth = Math.min(520, Math.max(330, (x1 - x0 - 24) * 0.6))
-        const whiteboardHeight = hh + 46
-        const whiteboardRoom = hh + 164
-        const telemetryHeight = hh + 46
-        const playbackHeight = hh + 58
-        // Camera sits top right of the race view, next to the whiteboard
-        // when there is room, under it otherwise.
-        const room = x1 - x0 - 24 - whiteboardWidth - g
-        const cameraWidth = Math.max(260, Math.min(480, room))
-        // Below 440 px the camera buttons wrap onto two rows.
-        const cameraHeight = hh + (cameraWidth < 440 ? 80 : 44)
-        const cameraY = room >= 260 ? y0 + 12 : y0 + 12 + whiteboardRoom + g
-        return {
-            version: 1,
-            nextId: 40,
-            root: {
-                type: "split", id: "g1", dir: "row", ratio: left / Math.max(1, w - g), size: left,
-                a: { type: "split", id: "g2", dir: "column", ratio: 0.5,
-                     a: tabs("g3", ["inputs", "attempts"]), b: tabs("g4", ["graphics"]) },
-                b: { type: "split", id: "g5", dir: "row",
-                     ratio: (w - left - right - 2 * g) / Math.max(1, w - left - 2 * g),
-                     size: right,
-                     a: { type: "split", id: "g6", dir: "column",
-                          ratio: headerHeight / Math.max(1, h - g), size: headerHeight,
-                          a: tabs("g7", ["race"]),
-                          b: { type: "center", id: "center" } },
-                     b: { type: "split", id: "g9", dir: "column", ratio: 0.58,
-                          a: tabs("g8", ["base", "target", "passes", "search", "code"]),
-                          b: tabs("g10", ["results"]) } }
-            },
-            floating: [
-                floating("g20", "whiteboard", x0 + 12, y0 + 12, whiteboardWidth, whiteboardHeight),
-                floating("g21", "drawings", x0 + 12, y0 + 12 + whiteboardRoom + g,
-                         330, 420),
-                floating("g22", "camera", x1 - 12 - cameraWidth, cameraY, cameraWidth, cameraHeight),
-                floating("g23", "telemetry", x1 - 12 - 300, cameraY + cameraHeight + g,
-                         300, telemetryHeight),
-                floating("g24", "splits", x1 - 12 - 230,
-                         cameraY + cameraHeight + g + telemetryHeight + g, 230, hh + 230),
-                floating("g25", "playback", mid - 215, y1 - 12 - playbackHeight, 430, playbackHeight),
-                floating("g26", "manualDrive", mid - 130,
-                         y1 - 12 - playbackHeight - g - (hh + 36), 260, hh + 36)
-            ],
-            closed: []
-        }
+        return DockDefaults.state(w, h, AppTheme.margin, AppTheme.gap, AppTheme.headerHeight)
     }
 
     // Zoom, glass look: saved preferences.
     QtObject {
         Component.onCompleted: {
-            window.setZoom(Number(window.controller.uiSetting("zoom", 1.0)))
-            AppTheme.darkening = Number(window.controller.uiSetting("glassDarkening", AppTheme.defaultDarkening))
-            AppTheme.blur = Number(window.controller.uiSetting("glassBlur", AppTheme.defaultBlur))
-            AppTheme.edgeBend = Number(window.controller.uiSetting("glassEdgeBend", AppTheme.defaultEdgeBend))
-            AppTheme.shadowStrength = Number(window.controller.uiSetting("glassShadowStrength", AppTheme.defaultShadowStrength))
-            AppTheme.shadowSize = Number(window.controller.uiSetting("glassShadowSize", AppTheme.defaultShadowSize))
-            AppTheme.cornerRadius = Number(window.controller.uiSetting("glassCornerRadius", AppTheme.defaultCornerRadius))
+            window.setZoom(Number(Preferences.uiSetting("zoom", 1.0)))
+            AppTheme.darkening = Number(Preferences.uiSetting("glassDarkening", AppTheme.defaultDarkening))
+            AppTheme.blur = Number(Preferences.uiSetting("glassBlur", AppTheme.defaultBlur))
+            AppTheme.edgeBend = Number(Preferences.uiSetting("glassEdgeBend", AppTheme.defaultEdgeBend))
+            AppTheme.shadowStrength = Number(Preferences.uiSetting("glassShadowStrength", AppTheme.defaultShadowStrength))
+            AppTheme.shadowSize = Number(Preferences.uiSetting("glassShadowSize", AppTheme.defaultShadowSize))
+            AppTheme.cornerRadius = Number(Preferences.uiSetting("glassCornerRadius", AppTheme.defaultCornerRadius))
+            AppTheme.solidPanels = String(Preferences.uiSetting("glassSolid", false)) === "true"
             // Popups and dialogs live in the overlay: zoom it too.
             const overlay = window.Overlay.overlay
             overlay.transformOrigin = Item.TopLeft
@@ -1385,6 +1052,7 @@ ApplicationWindow {
         function onShadowStrengthChanged() { lookSaveTimer.restart() }
         function onShadowSizeChanged() { lookSaveTimer.restart() }
         function onCornerRadiusChanged() { lookSaveTimer.restart() }
+        function onSolidPanelsChanged() { lookSaveTimer.restart() }
     }
     // Saved once a slider stops moving: each save rewrites the settings file.
     Timer {
@@ -1394,13 +1062,14 @@ ApplicationWindow {
     }
     function saveLook() {
         lookSaveTimer.stop()
-        window.controller.setUiSetting("zoom", AppTheme.zoom)
-        window.controller.setUiSetting("glassDarkening", AppTheme.darkening)
-        window.controller.setUiSetting("glassBlur", AppTheme.blur)
-        window.controller.setUiSetting("glassEdgeBend", AppTheme.edgeBend)
-        window.controller.setUiSetting("glassShadowStrength", AppTheme.shadowStrength)
-        window.controller.setUiSetting("glassShadowSize", AppTheme.shadowSize)
-        window.controller.setUiSetting("glassCornerRadius", AppTheme.cornerRadius)
+        Preferences.setUiSetting("zoom", AppTheme.zoom)
+        Preferences.setUiSetting("glassDarkening", AppTheme.darkening)
+        Preferences.setUiSetting("glassBlur", AppTheme.blur)
+        Preferences.setUiSetting("glassEdgeBend", AppTheme.edgeBend)
+        Preferences.setUiSetting("glassShadowStrength", AppTheme.shadowStrength)
+        Preferences.setUiSetting("glassShadowSize", AppTheme.shadowSize)
+        Preferences.setUiSetting("glassCornerRadius", AppTheme.cornerRadius)
+        Preferences.setUiSetting("glassSolid", AppTheme.solidPanels)
     }
     onWidthChanged: {
         Qt.callLater(window.fitOverlay)
@@ -1417,6 +1086,103 @@ ApplicationWindow {
         context: Qt.ApplicationShortcut
         enabled: window.canOpenMap
         onActivated: window.openMapOrReplay()
+    }
+
+    // ---- tabs ----
+    function closeTab(index) {
+        const session = window.tabs.tabAt(index)
+        if (!session)
+            return
+        if (session.controller.running) {
+            closeTabDialog.index = index
+            closeTabDialog.open()
+        } else {
+            window.tabs.closeTab(index)
+        }
+    }
+    GlassDialog {
+        id: closeTabDialog
+        objectName: "closeTabDialog"
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(420, window.width - 32)
+        modal: true
+        property int index: -1
+        title: qsTr("Close %1?").arg(window.tabs.tabAt(index) ? window.tabs.tabAt(index).name : "")
+        contentItem: Label {
+            text: qsTr("This tab is searching: closing it stops its search. Its results so far stay in History.")
+            wrapMode: Text.WordWrap
+            color: AppTheme.text
+        }
+        footer: DialogButtonBox {
+            spacing: 8
+            ThemedButton {
+                objectName: "confirmCloseTabButton"
+                text: qsTr("Close tab")
+                highlighted: true
+                DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
+            }
+            ThemedButton {
+                text: qsTr("Cancel")
+                DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
+            }
+            background: Item {}
+        }
+        onAccepted: window.tabs.closeTab(index)
+    }
+    // TAS together: ending the session for everyone can't be undone, asked first
+    GlassDialog {
+        id: endSessionDialog
+        objectName: "togetherEndDialog"
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(420, window.width - 32)
+        modal: true
+        title: qsTr("End %1 for everyone?").arg(window.together ? window.together.session.name : "")
+        contentItem: Label {
+            text: qsTr("Everyone in it leaves and its invite stops working. This can't be undone. Your TASes stay yours.")
+            wrapMode: Text.WordWrap
+            color: AppTheme.text
+        }
+        footer: DialogButtonBox {
+            spacing: 8
+            ThemedButton {
+                objectName: "togetherEndConfirm"
+                text: qsTr("End for everyone")
+                highlighted: true
+                DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
+            }
+            ThemedButton {
+                text: qsTr("Cancel")
+                DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
+            }
+            background: Item {}
+        }
+        onAccepted: window.together.closeForEveryone()
+    }
+    Shortcut {
+        objectName: "newTabShortcut"
+        sequence: "Ctrl+T"
+        context: Qt.ApplicationShortcut
+        onActivated: window.tabs.newTab()
+    }
+    Shortcut {
+        objectName: "closeTabShortcut"
+        sequences: [StandardKey.Close]
+        context: Qt.ApplicationShortcut
+        onActivated: window.closeTab(window.tabs.currentIndex)
+    }
+    Shortcut {
+        objectName: "nextTabShortcut"
+        sequences: ["Ctrl+Tab", "Ctrl+PgDown"]
+        context: Qt.ApplicationShortcut
+        onActivated: window.tabs.nextTab()
+    }
+    Shortcut {
+        objectName: "previousTabShortcut"
+        sequences: ["Ctrl+Shift+Tab", "Ctrl+Backtab", "Ctrl+PgUp"]
+        context: Qt.ApplicationShortcut
+        onActivated: window.tabs.previousTab()
     }
 
     Shortcut {
@@ -1466,11 +1232,44 @@ ApplicationWindow {
         onActivated: window.setZoom(1.0)
     }
 
-    component PanelMenuItem: ThemedMenuItem {
+    // View > a panel: whether it shows, its header, floating, collapsed
+    // (floating and collapsed are its tab group's)
+    component PanelMenu: GlassMenu {
+        id: panelMenu
         property string panelId
-        showMark: true
-        marked: dockSpace.layout.revision >= 0 && dockSpace.layout.isOpen(panelId)
-        onTriggered: dockSpace.setOpen(panelId, !dockSpace.layout.isOpen(panelId))
+        readonly property bool open: dockSpace.layout.revision >= 0 && dockSpace.layout.isOpen(panelId)
+        readonly property string group: dockSpace.layout.revision >= 0 ? dockSpace.layout.groupOf(panelId) : ""
+        readonly property bool floating: open && dockSpace.layout.revision >= 0 && dockSpace.layout.isFloating(group)
+        ThemedMenuItem {
+            objectName: "panelShownMenuItem"
+            text: qsTr("Shown")
+            showMark: true
+            marked: panelMenu.open
+            onTriggered: dockSpace.setOpen(panelMenu.panelId, !panelMenu.open)
+        }
+        ThemedMenuItem {
+            objectName: "panelHeaderMenuItem"
+            text: qsTr("Header")
+            showMark: true
+            marked: dockSpace.layout.hiddenHeaders.indexOf(panelMenu.panelId) < 0
+            onTriggered: dockSpace.setHeaderShown(panelMenu.panelId, !marked)
+        }
+        ThemedMenuItem {
+            objectName: "panelFloatingMenuItem"
+            text: qsTr("Floating")
+            showMark: true
+            enabled: panelMenu.open
+            marked: panelMenu.floating
+            onTriggered: dockSpace.toggleFloating(panelMenu.group)
+        }
+        ThemedMenuItem {
+            objectName: "panelCollapsedMenuItem"
+            text: qsTr("Collapsed")
+            showMark: true
+            enabled: panelMenu.floating
+            marked: panelMenu.floating && dockSpace.layout.isCollapsed(panelMenu.group)
+            onTriggered: dockSpace.setCollapsed(panelMenu.group, !marked)
+        }
     }
 
     component LookSlider: RowLayout {
@@ -1484,7 +1283,7 @@ ApplicationWindow {
         Label {
             id: label
             Layout.preferredWidth: 90
-            color: AppTheme.text
+            color: enabled ? AppTheme.text : AppTheme.disabledText
         }
         ThemedSlider {
             id: slider
@@ -1500,7 +1299,7 @@ ApplicationWindow {
     Connections {
         target: window.viewer.gamepad
         function onButtonChanged(button, pressed) {
-            if (preferencesDialog.visible || (pressed && (!window.active || !window.controller.viewerVisible)))
+            if (preferencesDialog.visible || (pressed && (!window.active || !Preferences.viewerVisible)))
                 return
             raceControls.handlePad(button, pressed)
         }
@@ -1508,7 +1307,7 @@ ApplicationWindow {
 
     RaceControls {
         id: raceControls
-        controller: window.controller
+        objectName: "raceControls"
         viewer: window.viewer
         onGoToRequested: goToPopup.open()
     }
@@ -1574,8 +1373,15 @@ ApplicationWindow {
         contentItem: ColumnLayout {
             spacing: 8
 
+            ThemedCheckBox {
+                objectName: "solidPanelsCheckBox"
+                text: qsTr("Solid panels")
+                checked: AppTheme.solidPanels
+                onToggled: AppTheme.solidPanels = checked
+            }
             LookSlider {
                 text: qsTr("Darkening")
+                enabled: !AppTheme.solidPanels
                 from: 0
                 to: 0.85
                 value: AppTheme.darkening
@@ -1583,6 +1389,7 @@ ApplicationWindow {
             }
             LookSlider {
                 text: qsTr("Blur")
+                enabled: !AppTheme.solidPanels
                 from: 0
                 to: 1.0
                 value: AppTheme.blur
@@ -1590,6 +1397,7 @@ ApplicationWindow {
             }
             LookSlider {
                 text: qsTr("Edge bend")
+                enabled: !AppTheme.solidPanels
                 from: 0
                 to: 32
                 value: AppTheme.edgeBend
@@ -1625,6 +1433,7 @@ ApplicationWindow {
                     objectName: "glassLookReset"
                     text: qsTr("Reset")
                     onClicked: {
+                        AppTheme.solidPanels = false
                         AppTheme.darkening = AppTheme.defaultDarkening
                         AppTheme.blur = AppTheme.defaultBlur
                         AppTheme.edgeBend = AppTheme.defaultEdgeBend
@@ -1793,7 +1602,7 @@ ApplicationWindow {
                 id: viewport
                 objectName: "raceViewport"
                 anchors.fill: parent
-                visible: window.controller.viewerVisible
+                visible: Preferences.viewerVisible
                          && !window.codeEditorExpanded
                 onVisibleChanged: {
                     if (!visible) releaseFreeMovement()
@@ -1807,7 +1616,7 @@ ApplicationWindow {
                 property bool orbitalCamera: false
                 property bool pointPlacementActive: false
                 readonly property bool targetMouseEditingAllowed:
-                    !window.controller.running && !window.controller.targetMouseEditingLocked
+                    !window.controller.running && !Preferences.targetMouseEditingLocked
                 onTargetMouseEditingAllowedChanged: {
                     if (!targetMouseEditingAllowed) {
                         endCuboidInteraction()
@@ -2763,7 +2572,7 @@ ApplicationWindow {
                                                    { color: "#55a7d8",
                                                      opacity: 0.13,
                                                      throughBlocks:
-                                                         window.controller.drawTargetsThroughBlocks })
+                                                         Preferences.drawTargetsThroughBlocks })
                             readonly property bool targetActive:
                                 targetSelected
                                 && window.controller.evaluationTargetId
@@ -2957,7 +2766,7 @@ ApplicationWindow {
                                                    { color: "#ca7ccc",
                                                      opacity: 0.14,
                                                      throughBlocks:
-                                                         window.controller.drawTargetsThroughBlocks })
+                                                         Preferences.drawTargetsThroughBlocks })
                             readonly property bool targetSelected:
                                 modelData.selected
                             readonly property bool targetActive:
@@ -3236,7 +3045,7 @@ ApplicationWindow {
                                                    { color: "#65a7d8",
                                                      opacity: 0.36,
                                                      throughBlocks:
-                                                         window.controller.drawTargetsThroughBlocks })
+                                                         Preferences.drawTargetsThroughBlocks })
                             readonly property bool targetActive:
                                 modelData.selected
                                 && window.controller.evaluationTargetId
@@ -3472,7 +3281,7 @@ ApplicationWindow {
                     mapPath: window.viewer.loadedReplayPath
                     viewer: window.viewer
                     raceTimeMs: window.viewer.presentationTimeMs
-                    showCar: window.moduleGameCar && !window.moduleCarCheckHidden
+                    showCar: window.moduleGameCar
                     // The 3D view's map meshes show this frame: draw them
                     // again with it.
                     onFrameChanged: rasterMapView.update()
@@ -3764,8 +3573,7 @@ ApplicationWindow {
                     }
 
                     Repeater3D {
-                        model: graphicsInspector.windowRows.filter(
-                            row => !row.group && row.kind === "window")
+                        model: graphicsInspector.timeWindows
                         delegate: Model {
                             required property var modelData
                             readonly property var layerStyle:
@@ -3798,8 +3606,7 @@ ApplicationWindow {
                     }
 
                     Repeater3D {
-                        model: graphicsInspector.windowRows.filter(
-                            row => !row.group && row.kind === "window")
+                        model: graphicsInspector.timeWindows
                         delegate: Node {
                             id: windowEndpoints
                             required property var modelData
@@ -3866,7 +3673,7 @@ ApplicationWindow {
                             : evaluationOverlay.summary.event
                         readonly property var layerStyle:
                             evaluationOverlay.eventStyle
-                        visible: window.viewer.loaded && event
+                        visible: window.viewer.loaded && !!event
                                  && layerStyle.visible
                                  && !layerStyle.throughBlocks
                         position: event ? event.position
@@ -4065,9 +3872,7 @@ ApplicationWindow {
                                   opacity: 1 })
 
                         objectName: "selectedRunCarRoot"
-                        // Help > Check the car: one frame without it
-                        property bool checkHidden: false
-                        visible: !checkHidden && window.viewer.loaded
+                        visible: window.viewer.loaded
                                  && window.viewer.runCount > 0
                                  && layerStyle.visible
                                  && !layerStyle.throughBlocks
@@ -4158,7 +3963,7 @@ ApplicationWindow {
                     z: 1.5
                     camera: rayTracingOverlayCamera
                     visible: window.viewer.loaded
-                             && window.hasThroughVisuals()
+                             && (window.rayTracingEnabled || graphicsInspector.anyThroughBlocks)
 
                     environment: SceneEnvironment {
                         backgroundMode: SceneEnvironment.Transparent
@@ -4344,6 +4149,62 @@ ApplicationWindow {
                     contentTop: whiteboardOverlay.boardTop
                 }
 
+                // The ghost cars (other tabs on this map, TAS together),
+                // each named over its car.
+                Item {
+                    id: ghostLabels
+                    objectName: "ghostLabels"
+                    anchors.fill: parent
+                    z: 1.8
+                    visible: window.viewer.loaded && !window.rayTracingEnabled
+                    readonly property var ghosts: window.viewer.runPoses.filter(
+                        pose => pose && String(pose.id).startsWith("ghost:") && !pose.hidden)
+                    // the camera moves without telling: placed again 30 times a second
+                    property int tick: 0
+                    Timer {
+                        interval: 33
+                        repeat: true
+                        running: ghostLabels.visible && ghostLabels.ghosts.length > 0
+                        onTriggered: ghostLabels.tick++
+                    }
+                    Repeater {
+                        model: ghostLabels.ghosts.length
+                        delegate: Rectangle {
+                            id: ghostLabel
+                            required property int index
+                            readonly property var pose: ghostLabels.ghosts[index]
+                            // over the car, where the camera sees it
+                            readonly property vector3d at: {
+                                ghostLabels.tick
+                                ghostLabels.width
+                                ghostLabels.height
+                                return pose ? rasterMapView.mapFrom3DScene(pose.position.plus(Qt.vector3d(0, 1.4, 0)))
+                                            : Qt.vector3d(0, 0, -1)
+                            }
+                            objectName: "ghostLabel"
+                            visible: !!pose && isFinite(at.x) && isFinite(at.y) && at.z > 0
+                                     && at.x > -width && at.x < ghostLabels.width + width
+                                     && at.y > 0 && at.y < ghostLabels.height + height
+                            x: Math.round(at.x - width / 2)
+                            y: Math.round(at.y - height)
+                            width: ghostName.implicitWidth + 14
+                            height: ghostName.implicitHeight + 6
+                            radius: height / 2
+                            color: Qt.rgba(0.05, 0.07, 0.06, 0.72)
+                            border.width: 1
+                            border.color: pose ? window.runColor(pose.colorIndex) : "transparent"
+                            Label {
+                                id: ghostName
+                                objectName: "ghostLabelText"
+                                anchors.centerIn: parent
+                                text: ghostLabel.pose ? String(ghostLabel.pose.name).replace(/^Tab: /, "") : ""
+                                color: AppTheme.text
+                                font.pixelSize: 11
+                            }
+                        }
+                    }
+                }
+
                 Connections {
                     target: window.viewer.whiteboard
 
@@ -4436,8 +4297,7 @@ ApplicationWindow {
                             }
                         }
                         const view = window.rayTracingEnabled
-                                     || window.controller
-                                              .drawTargetsThroughBlocks
+                                     || Preferences.drawTargetsThroughBlocks
                                      ? rayTracingTrajectoryOverlay
                                      : rasterMapView
                         if (viewport.pointPlacementActive
@@ -4696,16 +4556,57 @@ ApplicationWindow {
         DockSpace {
             id: dockSpace
             objectName: "dockSpace"
-            y: window.menuBarHeight
+            y: window.menuBarHeight + window.tabBarHeight
             width: parent.width
             height: parent.height - y
             backdropOrigin: Qt.point(dockSpace.x * AppTheme.zoom - raceBackdrop.x,
                                      dockSpace.y * AppTheme.zoom - raceBackdrop.y)
             maximizedPanel: window.codeEditorExpanded ? "code" : ""
             onMaximizeEnded: window.codeEditorExpanded = false
-            savedState: String(window.controller.uiSetting("layout", ""))
-            onStateSaved: state => window.controller.setUiSetting("layout", state)
+            savedState: String(Preferences.uiSetting("layout", ""))
+            onStateSaved: state => Preferences.setUiSetting("layout", state)
             defaultLayout: window.defaultLayout
+
+            // following someone in TAS together: said over the race view, with a way to stop
+            Rectangle {
+                id: followingChip
+                objectName: "followingChip"
+                visible: window.together !== null && window.together.following.length > 0
+                z: 1000
+                // (top left of the race view, under the whiteboard's toolbar: clear of the car and of the panels
+                // that float by the race view's right edge)
+                x: dockSpace.layout.center.x + 12
+                y: dockSpace.layout.center.y + AppTheme.headerHeight + 64
+                width: followingRow.implicitWidth + 20
+                height: followingRow.implicitHeight + 12
+                radius: height / 2
+                color: AppTheme.overlayStrong
+                border.width: 1
+                border.color: AppTheme.accentBorder
+                RowLayout {
+                    id: followingRow
+                    anchors.centerIn: parent
+                    spacing: 10
+                    Rectangle {
+                        implicitWidth: 8
+                        implicitHeight: 8
+                        radius: 4
+                        color: AppTheme.accent
+                    }
+                    Label {
+                        objectName: "followingText"
+                        text: window.together ? qsTr("Following %1").arg(window.together.followingName) : ""
+                        color: AppTheme.text
+                        font.weight: Font.Medium
+                    }
+                    ThemedButton {
+                        text: qsTr("Stop")
+                        implicitHeight: 24
+                        font.pixelSize: 11
+                        onClicked: window.together.following = ""
+                    }
+                }
+            }
 
             DockPanel {
                 id: inputsPanel
@@ -4821,7 +4722,7 @@ ApplicationWindow {
                                     color: AppTheme.accent
                                 }
                                 Label {
-                                    text: qsTr("Gas")
+                                    text: qsTr("Accelerate")
                                     color: AppTheme.viewerOverlayMuted
                                     font.pixelSize: 10
                                 }
@@ -4860,10 +4761,12 @@ ApplicationWindow {
                     moduleRenderLabel: moduleRenderView.available
                                        ? moduleRenderView.label : ""
                     moduleRenderStatus: moduleRenderView.status
+                    moduleRenderLoading: moduleRenderView.loading
+                    moduleRenderLoadingSeconds: moduleRenderView.loadingSeconds
                     moduleGameCar: window.moduleGameCar
                     onModuleGameCarRequested: show => {
                         window.moduleGameCar = show
-                        window.controller.setUiSetting("moduleGameCar", show)
+                        Preferences.setUiSetting("moduleGameCar", show)
                     }
                     rayTracingStatus: gpuRayTracingView.status
                     onRenderModeRequested: mode => window.renderMode = mode
@@ -4874,8 +4777,8 @@ ApplicationWindow {
                 id: racePanel
                 objectName: "racePanel"
                 panelId: "race"
-                title: qsTr("Race viewer")
-                available: window.controller.viewerVisible
+                title: qsTr("Race view")
+                available: Preferences.viewerVisible
 
                 Rectangle {
                     id: raceViewerHeader
@@ -4903,7 +4806,7 @@ ApplicationWindow {
                             spacing: 0
 
                             Label {
-                                text: qsTr("Race Viewer")
+                                text: qsTr("Race view")
                                 color: AppTheme.viewerOverlayText
                                 font.pixelSize: 17
                                 font.weight: Font.DemiBold
@@ -4913,12 +4816,10 @@ ApplicationWindow {
                                 Layout.fillWidth: true
                                 text: window.viewer.loaded
                                       ? qsTr("%1 triangles · %2 batches · %3 FPS")
-                                            .arg(window.controller
-                                                     .formatCompactNumber(
+                                            .arg(Preferences.formatCompactNumber(
                                                          window.viewer
                                                            .visualTriangleCount))
-                                            .arg(window.controller
-                                                     .formatCompactNumber(
+                                            .arg(Preferences.formatCompactNumber(
                                                          window.viewer
                                                            .visualBatchCount))
                                             .arg(Math.round(
@@ -4997,7 +4898,7 @@ ApplicationWindow {
                 objectName: "cameraPanel"
                 panelId: "camera"
                 title: qsTr("Camera")
-                available: window.controller.viewerVisible && window.viewer.loaded
+                available: Preferences.viewerVisible && window.viewer.loaded
 
                 Rectangle {
                     id: cameraFocusToolbar
@@ -5023,9 +4924,6 @@ ApplicationWindow {
                                 viewport.enableFreeCamera()
                                 manualInputFocus.forceActiveFocus()
                             }
-                            ToolTip.visible: hovered
-                            ToolTip.delay: 350
-                            ToolTip.text: qsTr("Free camera")
                         }
 
                         ThemedButton {
@@ -5041,10 +4939,6 @@ ApplicationWindow {
                                 viewport.enableOrbitalCamera()
                                 manualInputFocus.forceActiveFocus()
                             }
-                            ToolTip.visible: hovered
-                            ToolTip.delay: 350
-                            ToolTip.text: qsTr(
-                                "Orbit around the car with drag and wheel")
                         }
 
                         ThemedButton {
@@ -5063,9 +4957,6 @@ ApplicationWindow {
                                 viewport.focusCurrentCar()
                                 manualInputFocus.forceActiveFocus()
                             }
-                            ToolTip.visible: hovered
-                            ToolTip.delay: 350
-                            ToolTip.text: qsTr("Far car camera (1)")
                         }
 
                         ThemedButton {
@@ -5084,9 +4975,6 @@ ApplicationWindow {
                                 viewport.focusCurrentCar()
                                 manualInputFocus.forceActiveFocus()
                             }
-                            ToolTip.visible: hovered
-                            ToolTip.delay: 350
-                            ToolTip.text: qsTr("Near car camera (2)")
                         }
 
                         ThemedButton {
@@ -5105,9 +4993,6 @@ ApplicationWindow {
                                 viewport.focusCurrentCar()
                                 manualInputFocus.forceActiveFocus()
                             }
-                            ToolTip.visible: hovered
-                            ToolTip.delay: 350
-                            ToolTip.text: qsTr("Internal car camera (3)")
                         }
 
                         ThemedButton {
@@ -5123,9 +5008,6 @@ ApplicationWindow {
                                 viewport.focusLastObject()
                                 manualInputFocus.forceActiveFocus()
                             }
-                            ToolTip.visible: hovered
-                            ToolTip.delay: 350
-                            ToolTip.text: qsTr("Focus selected target")
                         }
                     }
                 }
@@ -5136,7 +5018,7 @@ ApplicationWindow {
                 objectName: "telemetryPanel"
                 panelId: "telemetry"
                 title: qsTr("Scripted telemetry")
-                available: window.controller.viewerVisible && window.viewer.loaded
+                available: Preferences.viewerVisible && window.viewer.loaded
 
                 Rectangle {
                     id: scriptedTelemetry
@@ -5196,7 +5078,7 @@ ApplicationWindow {
                 objectName: "splitsPanel"
                 panelId: "splits"
                 title: qsTr("Splits")
-                available: window.controller.viewerVisible
+                available: Preferences.viewerVisible
                            && window.viewer.checkpointSplits.length > 0
 
                 Rectangle {
@@ -5314,7 +5196,7 @@ ApplicationWindow {
                 objectName: "playbackPanel"
                 panelId: "playback"
                 title: qsTr("Playback")
-                available: window.controller.viewerVisible
+                available: Preferences.viewerVisible
 
                 Rectangle {
                     id: playbackDock
@@ -5585,8 +5467,6 @@ ApplicationWindow {
                                 color: speed === 1 ? AppTheme.viewerOverlayText : AppTheme.accent
                                 font.pixelSize: 12
                                 font.weight: Font.DemiBold
-                                ToolTip.visible: speedMouse.containsMouse
-                                ToolTip.text: qsTr("Race speed; click for real time")
                                 MouseArea {
                                     id: speedMouse
                                     anchors.fill: parent
@@ -5621,7 +5501,7 @@ ApplicationWindow {
                 objectName: "manualDrivePanel"
                 panelId: "manualDrive"
                 title: qsTr("Manual driving")
-                available: window.controller.viewerVisible
+                available: Preferences.viewerVisible
                            && window.viewer.manualDriving
 
                 Rectangle {
@@ -5688,8 +5568,8 @@ ApplicationWindow {
                 id: attemptsPanel
                 objectName: "attemptsPanel"
                 panelId: "attempts"
-                title: qsTr("Attempts")
-                available: window.controller.viewerVisible
+                title: qsTr("Driven runs")
+                available: Preferences.viewerVisible
                 // The base inputs before the last Keep, for Undo.
                 property string inputsBeforeKeep: ""
                 property bool canUndoKeep: false
@@ -5757,12 +5637,12 @@ ApplicationWindow {
                             enabled: attemptsPanel.shown !== null
                                      && !window.controller.running
                                      && !window.controller.extractingReplayInputs
-                            ToolTip.visible: hovered
-                            ToolTip.text: qsTr("Make the selected attempt the base inputs")
                             onClicked: {
                                 attemptsPanel.inputsBeforeKeep = window.controller.baseInputScript
-                                window.controller.baseInputScript =
-                                    window.viewer.attemptScript(attemptsPanel.shown.id)
+                                // the TAS's base: of every tab on it
+                                window.controller.keepInputs(
+                                    window.viewer.attemptScript(attemptsPanel.shown.id),
+                                    { attempt: attemptsPanel.shown.name })
                                 attemptsPanel.canUndoKeep = true
                             }
                         }
@@ -5786,7 +5666,7 @@ ApplicationWindow {
                 objectName: "whiteboardPanel"
                 panelId: "whiteboard"
                 title: qsTr("Whiteboard")
-                available: window.controller.viewerVisible && window.viewer.loaded
+                available: Preferences.viewerVisible && window.viewer.loaded
 
                 Item {
                     id: whiteboardToolbarHost
@@ -5800,7 +5680,7 @@ ApplicationWindow {
                 objectName: "drawingsPanel"
                 panelId: "drawings"
                 title: qsTr("Drawings")
-                available: window.controller.viewerVisible
+                available: Preferences.viewerVisible
                            && whiteboardOverlay.drawingListOpen
                 closeHandler: function() { whiteboardOverlay.drawingListOpen = false }
 
@@ -5904,7 +5784,7 @@ ApplicationWindow {
                                     ThemedButton {
                                         id: copyCurrentRaceInputsButton
                                         objectName: "copyCurrentRaceInputsButton"
-                                        text: qsTr("Copy current race")
+                                        text: qsTr("Use shown run as base")
                                         enabled: window.viewer.canCopyCurrentInputs
                                                  && !window.controller.running
                                                  && !window.controller.extractingReplayInputs
@@ -5913,12 +5793,12 @@ ApplicationWindow {
                                                 window.viewer.currentInputScript()
                                             baseInputScriptArea.forceActiveFocus()
                                         }
-                                        ToolTip.visible: hovered
-                                        ToolTip.text: qsTr(
-                                            "Replace the base input with the selected race through its current time")
                                     }
                                 }
 
+                                // Any length (a run's inputs reach hundreds of
+                                // thousands of lines): ScriptEditor draws only
+                                // the lines in view.
                                 ScrollView {
                                     id: baseInputScriptScroll
 
@@ -5930,39 +5810,59 @@ ApplicationWindow {
                                         ScrollBar.AsNeeded
                                     ScrollBar.vertical.policy:
                                         ScrollBar.AsNeeded
+                                    background: Rectangle {
+                                        color: baseInputScriptArea.enabled ? AppTheme.surface
+                                                                           : AppTheme.disabledSurface
+                                        border.width: 1
+                                        border.color:
+                                            window.controller.baseInputScriptError.length
+                                            > 0 ? AppTheme.error
+                                                : baseInputScriptArea.activeFocus
+                                                  ? AppTheme.focus : AppTheme.border
+                                        radius: 6
+                                    }
 
-                                    TextArea {
+                                    ScriptEditor {
                                         id: baseInputScriptArea
 
+                                        readonly property Flickable flickable:
+                                            baseInputScriptScroll.contentItem
+
                                         objectName: "baseInputScriptTextArea"
-                                        width: Math.max(
-                                            baseInputScriptScroll.availableWidth,
-                                            contentWidth + leftPadding + rightPadding)
-                                        text: window.controller.baseInputScript
+                                        width: Math.max(baseInputScriptScroll.availableWidth,
+                                                        implicitWidth)
+                                        height: Math.max(baseInputScriptScroll.availableHeight,
+                                                         implicitHeight)
+                                        viewport: Qt.rect(flickable.contentX, flickable.contentY,
+                                                          flickable.width, flickable.height)
+                                        Component.onCompleted: window.showBaseInputScript()
                                         enabled: !window.controller.running
                                                  && !window.controller.extractingReplayInputs
-                                        selectByMouse: true
-                                        wrapMode: TextEdit.NoWrap
-                                        textFormat: TextEdit.PlainText
                                         font.family: "monospace"
                                         font.pixelSize: 12
                                         color: enabled ? AppTheme.text
                                                        : AppTheme.disabledText
+                                        selectionColor: AppTheme.accent
+                                        selectedTextColor: AppTheme.textOnAccent
                                         placeholderText: qsTr("0.00 press up")
+                                        placeholderTextColor: AppTheme.textFaint
                                         onActiveFocusChanged: {
                                             if (!activeFocus)
                                                 window.commitBaseInputScript()
                                         }
-                                        background: Rectangle {
-                                            color: enabled ? AppTheme.surface
-                                                           : AppTheme.disabledSurface
-                                            border.width: 1
-                                            border.color:
-                                                window.controller.baseInputScriptError.length
-                                                > 0 ? AppTheme.error
-                                                    : baseInputScriptArea.activeFocus
-                                                      ? AppTheme.focus : AppTheme.border
-                                            radius: 6
+                                        // the cursor kept in view as it moves
+                                        onCursorRectangleChanged: {
+                                            if (!activeFocus)
+                                                return
+                                            const r = cursorRectangle
+                                            if (r.y < flickable.contentY)
+                                                flickable.contentY = r.y
+                                            else if (r.y + r.height > flickable.contentY + flickable.height)
+                                                flickable.contentY = r.y + r.height - flickable.height
+                                            if (r.x < flickable.contentX)
+                                                flickable.contentX = Math.max(0, r.x - 20)
+                                            else if (r.x + r.width > flickable.contentX + flickable.width)
+                                                flickable.contentX = r.x + r.width + 20 - flickable.width
                                         }
                                     }
                                 }
@@ -6195,6 +6095,59 @@ ApplicationWindow {
                                 Layout.preferredHeight: 12
                             }
 
+                            // ready setups and this tab's setup as a code
+                            RowLayout {
+                                Layout.fillWidth: true
+                                Layout.leftMargin: 20
+                                Layout.rightMargin: 20
+                                spacing: 8
+                                ThemedButton {
+                                    id: builtInSetupsButton
+                                    objectName: "builtInSetupsButton"
+                                    Layout.fillWidth: true
+                                    text: qsTr("Built-in setups")
+                                    icon.source: "qrc:/icons/chevron-down.svg"
+                                    enabled: !window.controller.running
+                                    onClicked: builtInSetupsPopup.popup(builtInSetupsButton, 0, builtInSetupsButton.height + 4)
+                                    GlassMenu {
+                                        id: builtInSetupsPopup
+                                        objectName: "builtInSetupsPopup"
+                                        width: 340
+                                        Repeater {
+                                            model: window.builtInSetups
+                                            delegate: ThemedMenuItem {
+                                                required property var modelData
+                                                implicitHeight: setupText.implicitHeight + 12
+                                                contentItem: Column {
+                                                    id: setupText
+                                                    spacing: 1
+                                                    Label {
+                                                        width: parent.width
+                                                        text: modelData.name
+                                                        color: AppTheme.text
+                                                    }
+                                                    Label {
+                                                        width: parent.width
+                                                        text: modelData.description
+                                                        color: AppTheme.textMuted
+                                                        font.pixelSize: 11
+                                                        wrapMode: Text.WordWrap
+                                                    }
+                                                }
+                                                onTriggered: window.shareCodes.useBuiltInSetup(modelData.id)
+                                            }
+                                        }
+                                    }
+                                }
+                                ThemedButton {
+                                    objectName: "copySettingsCodeButton"
+                                    Layout.fillWidth: true
+                                    text: qsTr("Copy settings code")
+                                    icon.source: "qrc:/icons/copy.svg"
+                                    onClicked: window.shareCodes.copySettingsCodeOfTab(window.tabs.currentIndex)
+                                }
+                            }
+
                             ColumnLayout {
                                 Layout.fillWidth: true
                                 Layout.leftMargin: 20
@@ -6246,9 +6199,9 @@ ApplicationWindow {
                                           ? qsTr("The ticked graphics cards search at the same time and share their best runs")
                                           : window.controller.simulationBackendId
                                           === "cuda"
-                                          ? qsTr("NVIDIA CUDA for Stadium; compute capability 5.0+")
+                                          ? qsTr("NVIDIA CUDA; compute capability 5.0+")
                                           : window.controller.simulationBackendId === "hip"
-                                            ? qsTr("HIP Compute for Stadium on compatible GPUs")
+                                            ? qsTr("HIP Compute on compatible GPUs")
                                           : window.controller.simulationBackendId
                                             === "optimized-cpu"
                                             ? qsTr("Faster runtime optimized for Stadium, may break compatibility in other environments")
@@ -6264,7 +6217,7 @@ ApplicationWindow {
                                 ThemedCheckBox {
                                     objectName: "cudaCardCheckBox"
                                     visible: window.controller.simulationBackendId === "gpus"
-                                    text: window.controller.cudaCardName
+                                    text: Preferences.cudaCardName
                                     checked: window.controller.cudaCardEnabled
                                     enabled: !window.controller.running
                                     onToggled: window.controller.cudaCardEnabled = checked
@@ -6273,7 +6226,7 @@ ApplicationWindow {
                                 ThemedCheckBox {
                                     objectName: "hipCardCheckBox"
                                     visible: window.controller.simulationBackendId === "gpus"
-                                    text: window.controller.hipCardName
+                                    text: Preferences.hipCardName
                                     checked: window.controller.hipCardEnabled
                                     enabled: !window.controller.running
                                     onToggled: window.controller.hipCardEnabled = checked
@@ -6308,8 +6261,8 @@ ApplicationWindow {
                                     Layout.fillWidth: true
                                     visible: window.controller.approximatePhysicsOnGpu
                                              || (window.controller.simulationBackendId === "multi-threaded-cpu"
-                                                 && window.controller.approximatePhysicsCpuAvailable
-                                                 && Number(window.controller.cpuWorkerCount) >= 2)
+                                                 && Preferences.approximatePhysicsCpuAvailable
+                                                 && Number(Preferences.cpuWorkerCount) >= 2)
                                     model: [
                                         { id: "exact", label: qsTr("Exact") },
                                         { id: "approximate", label: qsTr("Approximate") }
@@ -6350,8 +6303,8 @@ ApplicationWindow {
                                     objectName: "cudaCompatibilityStatus"
                                     Layout.fillWidth: true
                                     visible: window.cudaSettingsShown
-                                    text: window.controller.cudaStatusText
-                                    color: window.controller.cudaAvailable
+                                    text: Preferences.cudaStatusText
+                                    color: Preferences.cudaAvailable
                                            ? AppTheme.success : AppTheme.error
                                     wrapMode: Text.WordWrap
                                     font.pixelSize: 11
@@ -6361,8 +6314,8 @@ ApplicationWindow {
                                     objectName: "hipCompatibilityStatus"
                                     Layout.fillWidth: true
                                     visible: window.hipSettingsShown
-                                    text: window.controller.hipStatusText
-                                    color: window.controller.hipAvailable
+                                    text: Preferences.hipStatusText
+                                    color: Preferences.hipAvailable
                                            ? AppTheme.success : AppTheme.error
                                     wrapMode: Text.WordWrap
                                     font.pixelSize: 11
@@ -6375,6 +6328,7 @@ ApplicationWindow {
                                         objectName: "simulationHorizonSettings"
                                         fieldObjectName: "simulationHorizonField"
                                         label: qsTr("Search end")
+                                        helpId: "search.horizon"
                                         value: window.controller.simulationHorizonMs
                                         running: window.controller.running
                                         minimum: 10
@@ -6407,10 +6361,7 @@ ApplicationWindow {
                                         objectName: "previewExtentSettings"
                                         fieldObjectName: "previewExtentField"
                                         label: qsTr("Preview extent")
-                                        info: qsTr("How far the viewer simulates your inputs, "
-                                                   + "including history and best runs. It does "
-                                                   + "not change how far the search simulates "
-                                                   + "(Search end).")
+                                        helpId: "search.previewExtent"
                                         value: window.controller.previewExtentMs
                                         minimum: 10
                                         maximum: 2147481040
@@ -6433,14 +6384,14 @@ ApplicationWindow {
                                     visible: window.controller.requiredSimulationHorizonMs >
                                              Number(window.controller.simulationHorizonMs)
                                     enabled: !window.controller.running
-                                    text: qsTr("Extend search to %1").arg(
-                                              DurationDisplay.text(window.controller.requiredSimulationHorizonMs))
+                                    text: qsTr("Extend search end to %1").arg(
+                                              DurationDisplay.text(window.controller.requiredSimulationHorizonMs, DurationDisplay.unit))
                                     onClicked: window.controller.extendSimulationHorizon()
                                 }
 
                                 ThemedCheckBox {
                                     objectName: "randomizeSeedsOnStartCheckBox"
-                                    text: qsTr("Randomize modifier seeds on Start")
+                                    text: qsTr("Randomize pass seeds on Start")
                                     checked: window.controller.randomizeSeedsOnStart
                                     enabled: !window.controller.running
                                     onToggled:
@@ -6454,52 +6405,55 @@ ApplicationWindow {
                                              === "multi-threaded-cpu"
                                     fieldObjectName: "cpuWorkerCountField"
                                     label: qsTr("Worker threads")
-                                    value: window.controller.cpuWorkerCount
+                                    helpId: "search.cpuThreads"
+                                    value: Preferences.cpuWorkerCount
                                     running: window.controller.running
                                     minimum: 1
                                     maximum: 256
                                     onEdited: value =>
-                                        window.controller.cpuWorkerCount = value
+                                        Preferences.cpuWorkerCount = value
                                 }
 
                                 SettingTextField {
                                     objectName: "cudaParallelSampleSettings"
                                     visible: window.cudaSettingsShown
                                     fieldObjectName: "cudaParallelSampleCountField"
+                                    helpId: "search.cudaBatch"
                                     label: window.controller.simulationBackendId === "gpus"
-                                           ? qsTr("%1: parallel samples at a time").arg(window.controller.cudaCardName)
+                                           ? qsTr("%1: parallel samples at a time").arg(Preferences.cudaCardName)
                                            : qsTr("Parallel samples at a time")
-                                    value: window.controller.cudaParallelSampleCount
+                                    value: Preferences.cudaParallelSampleCount
                                     running: window.controller.running
                                     minimum: 1
                                     onEdited: value =>
-                                        window.controller.cudaParallelSampleCount = value
+                                        Preferences.cudaParallelSampleCount = value
                                 }
 
                                 SettingTextField {
                                     objectName: "hipParallelSampleSettings"
                                     visible: window.hipSettingsShown
                                     fieldObjectName: "hipParallelSampleCountField"
+                                    helpId: "search.hipBatch"
                                     label: window.controller.simulationBackendId === "gpus"
-                                           ? qsTr("%1: parallel samples at a time").arg(window.controller.hipCardName)
+                                           ? qsTr("%1: parallel samples at a time").arg(Preferences.hipCardName)
                                            : qsTr("Parallel samples at a time")
-                                    value: window.controller.hipParallelSampleCount
+                                    value: Preferences.hipParallelSampleCount
                                     running: window.controller.running
                                     minimum: 1
                                     onEdited: value =>
-                                        window.controller.hipParallelSampleCount = value
+                                        Preferences.hipParallelSampleCount = value
                                 }
 
                                 ThemedCheckBox {
                                     objectName: "cudaCalibrationCheckBox"
                                     visible: window.cudaSettingsShown
                                     text: window.controller.simulationBackendId === "gpus"
-                                          ? qsTr("%1: calibrate for maximum throughput").arg(window.controller.cudaCardName)
+                                          ? qsTr("%1: calibrate for maximum throughput").arg(Preferences.cudaCardName)
                                           : qsTr("Calibrate for maximum throughput")
-                                    checked: window.controller.cudaCalibrationEnabled
+                                    checked: Preferences.cudaCalibrationEnabled
                                     enabled: !window.controller.running
                                     onToggled:
-                                        window.controller.cudaCalibrationEnabled =
+                                        Preferences.cudaCalibrationEnabled =
                                             checked
                                 }
 
@@ -6507,12 +6461,12 @@ ApplicationWindow {
                                     objectName: "hipCalibrationCheckBox"
                                     visible: window.hipSettingsShown
                                     text: window.controller.simulationBackendId === "gpus"
-                                          ? qsTr("%1: calibrate for maximum throughput").arg(window.controller.hipCardName)
+                                          ? qsTr("%1: calibrate for maximum throughput").arg(Preferences.hipCardName)
                                           : qsTr("Calibrate for maximum throughput")
-                                    checked: window.controller.hipCalibrationEnabled
+                                    checked: Preferences.hipCalibrationEnabled
                                     enabled: !window.controller.running
                                     onToggled:
-                                        window.controller.hipCalibrationEnabled =
+                                        Preferences.hipCalibrationEnabled =
                                             checked
                                 }
                             }
@@ -6659,6 +6613,196 @@ ApplicationWindow {
                                     onTextEdited:
                                         window.controller.autoRestartAttempts = text
                                 }
+
+                                ThemedCheckBox {
+                                    objectName: "autoRestartFromFirstValidCheckBox"
+                                    Layout.fillWidth: true
+                                    visible: window.controller.autoRestartMode === "duration"
+                                    text: qsTr("Start the timer at the first valid run")
+                                    checked: window.controller.autoRestartFromFirstValid
+                                    enabled: !window.controller.running
+                                    onToggled: window.controller.autoRestartFromFirstValid = checked
+                                }
+
+                                // Also restart when the best reaches a value of one of
+                                // the target's results.
+                                ColumnLayout {
+                                    id: restartGoalSettings
+                                    objectName: "restartGoalSettings"
+                                    Layout.fillWidth: true
+                                    visible: window.controller.autoRestartMode !== "off"
+                                    spacing: 6
+
+                                    readonly property var columns: {
+                                        window.controller.evaluationTargetId
+                                        window.controller.evaluationTargetSettings
+                                        return window.controller.restartGoalColumns()
+                                    }
+                                    readonly property int chosen: {
+                                        for (let index = 0; index < columns.length; ++index) {
+                                            if (columns[index].index === window.controller.autoRestartGoalColumn)
+                                                return index
+                                        }
+                                        return 0
+                                    }
+                                    readonly property var column: columns.length > 0 ? columns[chosen] : null
+
+                                    ThemedCheckBox {
+                                        objectName: "autoRestartGoalCheckBox"
+                                        Layout.fillWidth: true
+                                        text: restartGoalSettings.columns.length > 0
+                                              ? qsTr("Also restart when the best reaches")
+                                              : qsTr("Also restart when the best reaches (not for this target)")
+                                        checked: window.controller.autoRestartGoalEnabled
+                                        enabled: !window.controller.running
+                                                 && restartGoalSettings.columns.length > 0
+                                        onToggled: window.controller.autoRestartGoalEnabled = checked
+                                    }
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        visible: window.controller.autoRestartGoalEnabled
+                                                 && restartGoalSettings.column !== null
+                                        spacing: 6
+
+                                        StyledComboBox {
+                                            objectName: "autoRestartGoalColumnCombo"
+                                            Layout.fillWidth: true
+                                            visible: restartGoalSettings.columns.length > 1
+                                            model: restartGoalSettings.columns.map(column => column.label)
+                                            currentIndex: restartGoalSettings.chosen
+                                            enabled: !window.controller.running
+                                            onActivated: index =>
+                                                window.controller.autoRestartGoalColumn =
+                                                    restartGoalSettings.columns[index].index
+                                        }
+                                        Label {
+                                            visible: restartGoalSettings.columns.length === 1
+                                            Layout.fillWidth: true
+                                            text: restartGoalSettings.column
+                                                  ? restartGoalSettings.column.label : ""
+                                            color: AppTheme.textMuted
+                                        }
+                                        Label {
+                                            text: restartGoalSettings.column
+                                                  ? (restartGoalSettings.column.better === "higher"
+                                                     ? "\u2265" : "\u2264")
+                                                  : ""
+                                            color: AppTheme.textMuted
+                                        }
+                                        TextField {
+                                            objectName: "autoRestartGoalField"
+                                            Layout.preferredWidth: 96
+                                            enabled: !window.controller.running
+                                            text: window.controller.autoRestartGoal
+                                            placeholderText: restartGoalSettings.column
+                                                             && restartGoalSettings.column.unit.length > 0
+                                                             ? restartGoalSettings.column.unit : qsTr("value")
+                                            onTextEdited: window.controller.autoRestartGoal = text
+                                        }
+                                        Label {
+                                            text: restartGoalSettings.column ? restartGoalSettings.column.unit : ""
+                                            color: AppTheme.textMuted
+                                        }
+                                    }
+                                }
+
+                                // Where every search's result is saved, and its name.
+                                Label {
+                                    Layout.topMargin: 6
+                                    text: qsTr("Save results to")
+                                    font.weight: Font.Medium
+                                }
+                                Label {
+                                    objectName: "resultsFolderLabel"
+                                    Layout.fillWidth: true
+                                    text: Preferences.resultsFolder
+                                    color: AppTheme.textMuted
+                                    elide: Text.ElideMiddle
+                                    font.pixelSize: 11
+                                    HoverHandler { id: resultsFolderHover }
+                                    ToolTip.visible: resultsFolderHover.hovered
+                                    ToolTip.text: text
+                                }
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 6
+
+                                    ThemedButton {
+                                        objectName: "chooseResultsFolderButton"
+                                        text: qsTr("Choose...")
+                                        enabled: !window.controller.running
+                                        onClicked: Preferences.browseForResultsFolder()
+                                    }
+                                    ThemedButton {
+                                        objectName: "openResultsFolderButton"
+                                        text: qsTr("Open")
+                                        onClicked: window.controller.openResultsFolder()
+                                    }
+                                    ThemedButton {
+                                        objectName: "defaultResultsFolderButton"
+                                        visible: Preferences.resultsFolderChosen
+                                        text: qsTr("Default")
+                                        enabled: !window.controller.running
+                                        onClicked: Preferences.setResultsFolder("")
+                                    }
+                                    Item { Layout.fillWidth: true }
+                                }
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 4
+
+                                    Label { text: qsTr("File name") }
+                                    TextField {
+                                        id: resultFileNameField
+                                        objectName: "resultFileNameField"
+                                        Layout.fillWidth: true
+                                        enabled: !window.controller.running
+                                        text: Preferences.resultFileName
+                                        placeholderText: "restart-{restart}"
+                                        onTextEdited: Preferences.resultFileName = text
+                                    }
+                                }
+                                Label {
+                                    objectName: "resultFileNameExample"
+                                    Layout.fillWidth: true
+                                    text: {
+                                        window.controller.evaluationTargetId
+                                        return qsTr("For example: %1").arg(
+                                                    window.controller.resultFileNameExample(resultFileNameField.text))
+                                    }
+                                    color: AppTheme.textMuted
+                                    elide: Text.ElideRight
+                                    font.pixelSize: 11
+                                }
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Layout.topMargin: 6
+                                    spacing: 6
+
+                                    SettingCombo {
+                                        comboObjectName: "improvementSoundCombo"
+                                        Layout.fillWidth: true
+                                        label: qsTr("Sound on improvement")
+                                        helpId: "preferences.improvementSound"
+                                        options: [
+                                            { label: qsTr("Off"), value: "off" },
+                                            { label: qsTr("First improvement"), value: "first" },
+                                            { label: qsTr("Every improvement"), value: "every" }
+                                        ]
+                                        value: Preferences.improvementSound
+                                        onSelected: value => Preferences.improvementSound = value
+                                    }
+                                    ThemedButton {
+                                        objectName: "playImprovementSoundButton"
+                                        text: qsTr("Play")
+                                        ToolTip.visible: hovered
+                                        ToolTip.delay: 300
+                                        ToolTip.text: qsTr("Play the sound now")
+                                        onClicked: Preferences.playImprovementSound()
+                                    }
+                                }
                             }
 
                             Item {
@@ -6666,6 +6810,27 @@ ApplicationWindow {
                                 Layout.preferredHeight: 16
                             }
                         }
+                    }
+                }
+            }
+
+            DockPanel {
+                id: liveTasPanel
+                objectName: "liveTasPanel"
+                panelId: "liveTas"
+                title: qsTr("TAS together")
+                available: window.together !== null
+                minimumContentWidth: 340
+
+                Loader {
+                    anchors.fill: parent
+                    active: window.together !== null
+                    sourceComponent: LiveTasPanel {
+                        together: window.together
+                        tabs: window.tabs
+                        remote: window.remote
+                        onJumpTo: position => window.goToPosition(position)
+                        onEndRequested: endSessionDialog.open()
                     }
                 }
             }
@@ -6700,7 +6865,7 @@ ApplicationWindow {
 
                         ColumnLayout {
                             width: resultsScroll.availableWidth
-                            spacing: 14
+                            spacing: 10
 
                             Item {
                                 Layout.fillWidth: true
@@ -6811,6 +6976,28 @@ ApplicationWindow {
                                     wrapMode: Text.WordWrap
                                 }
 
+                                Label {
+                                    objectName: "searchBaseBehindLabel"
+                                    Layout.fillWidth: true
+                                    visible: window.controller.searchBaseBehind
+                                    // who changed it: this tab, another tab, or elsewhere
+                                    readonly property string changedBy: {
+                                        const session = window.tabs.current
+                                        const lineage = visible && session && session.tas ? session.tas.lineage : []
+                                        const last = lineage.length > 0 ? lineage[lineage.length - 1] : null
+                                        if (!last) return qsTr("The TAS's base changed")
+                                        if (last.tabId === session.id) return qsTr("This tab changed the TAS's base")
+                                        return (last.tabName ?? "").length > 0 ? qsTr("Tab %1 changed the TAS's base").arg(last.tabName)
+                                                                               : qsTr("The TAS's base changed")
+                                    }
+                                    text: window.controller.autoRestartMode !== "off"
+                                          ? qsTr("%1: the next restart searches from it.").arg(changedBy)
+                                          : qsTr("%1: this search goes on from the base it started with; start again to search from the new one.").arg(changedBy)
+                                    color: AppTheme.warning
+                                    font.pixelSize: 11
+                                    wrapMode: Text.WordWrap
+                                }
+
                                 RowLayout {
                                     id: searchMetricsRow
 
@@ -6823,7 +7010,7 @@ ApplicationWindow {
                                         objectName: "iterationsMetricCard"
                                         Layout.fillWidth: true
                                         Layout.preferredWidth: 1
-                                        Layout.preferredHeight: 58
+                                        Layout.preferredHeight: 46
                                         radius: 7
                                         color: AppTheme.surfaceRaised
                                         border.width: 1
@@ -6842,7 +7029,7 @@ ApplicationWindow {
                                         GlassMenu {
                                             id: iterationCountMenu
                                             ThemedMenuItem {
-                                                text: qsTr("Copy exact count")
+                                                text: qsTr("Copy exact attempt count")
                                                 onTriggered: {
                                                     iterationCountClipboard.selectAll()
                                                     iterationCountClipboard.copy()
@@ -6857,12 +7044,12 @@ ApplicationWindow {
 
                                         ColumnLayout {
                                             anchors.fill: parent
-                                            anchors.margins: 8
-                                            spacing: 2
+                                            anchors.margins: 5
+                                            spacing: 1
 
                                             Label {
                                                 Layout.fillWidth: true
-                                                text: qsTr("Iterations")
+                                                text: qsTr("Attempts")
                                                 color: AppTheme.textMuted
                                                 font.pixelSize: 10
                                                 horizontalAlignment: Text.AlignHCenter
@@ -6886,7 +7073,7 @@ ApplicationWindow {
                                         objectName: "throughputMetricCard"
                                         Layout.fillWidth: true
                                         Layout.preferredWidth: 1
-                                        Layout.preferredHeight: 58
+                                        Layout.preferredHeight: 46
                                         radius: 7
                                         color: AppTheme.surfaceRaised
                                         border.width: 1
@@ -6895,12 +7082,12 @@ ApplicationWindow {
 
                                         ColumnLayout {
                                             anchors.fill: parent
-                                            anchors.margins: 8
-                                            spacing: 2
+                                            anchors.margins: 5
+                                            spacing: 1
 
                                             Label {
                                                 Layout.fillWidth: true
-                                                text: qsTr("Throughput")
+                                                text: qsTr("Attempts per second")
                                                 color: AppTheme.textMuted
                                                 font.pixelSize: 10
                                                 horizontalAlignment: Text.AlignHCenter
@@ -6909,10 +7096,7 @@ ApplicationWindow {
                                             Label {
                                                 objectName: "throughputMetricValue"
                                                 Layout.fillWidth: true
-                                                text: window.controller.throughputText.length > 0
-                                                      ? window.controller.throughputText
-                                                            + qsTr(" /s")
-                                                      : ""
+                                                text: window.controller.throughputText
                                                 color: AppTheme.text
                                                 font.family: "monospace"
                                                 font.pixelSize: 13
@@ -6927,7 +7111,7 @@ ApplicationWindow {
                                         objectName: "elapsedMetricCard"
                                         Layout.fillWidth: true
                                         Layout.preferredWidth: 1
-                                        Layout.preferredHeight: 58
+                                        Layout.preferredHeight: 46
                                         radius: 7
                                         color: AppTheme.surfaceRaised
                                         border.width: 1
@@ -6936,8 +7120,8 @@ ApplicationWindow {
 
                                         ColumnLayout {
                                             anchors.fill: parent
-                                            anchors.margins: 8
-                                            spacing: 2
+                                            anchors.margins: 5
+                                            spacing: 1
 
                                             Label {
                                                 Layout.fillWidth: true
@@ -6984,14 +7168,8 @@ ApplicationWindow {
                                     id: searchInputs
                                     Layout.fillWidth: true
                                     controller: window.controller
-
-                                    SearchSessionHistory {
-                                        Layout.fillWidth: true
-                                        controller: window.controller
-                                        viewer: window.viewer
-                                        onInputsSelected: searchInputs.selectedSource = 1
-                                        onLiveSelected: searchInputs.selectedSource = 0
-                                    }
+                                    shareCodes: window.shareCodes
+                                    tabIndex: window.tabs.currentIndex
                                 }
                             }
 
@@ -7001,6 +7179,57 @@ ApplicationWindow {
                             }
                         }
                     }
+                }
+            }
+
+            DockPanel {
+                id: historyDockPanel
+                objectName: "historyDockPanel"
+                panelId: "history"
+                title: qsTr("History")
+                minimumContentWidth: 280
+                minimumContentHeight: 160
+
+                HistoryPanel {
+                    id: historyPanel
+                    anchors.fill: parent
+                    tabs: window.tabs
+                    controller: window.controller
+                    viewer: window.viewer
+                    together: window.together
+                }
+            }
+
+            DockPanel {
+                id: tasesDockPanel
+                objectName: "tasesDockPanel"
+                panelId: "tases"
+                title: qsTr("TASes")
+                minimumContentWidth: 220
+                minimumContentHeight: 120
+
+                TasesPanel {
+                    anchors.fill: parent
+                    tabs: window.tabs
+                    controller: window.controller
+                    viewer: window.viewer
+                    onShowHistory: tasId => {
+                        historyPanel.showTas(tasId)
+                        dockSpace.setOpen("history", true)
+                        const group = dockSpace.layout.groupOf("history")
+                        dockSpace.layout.setCurrent(group, "history")
+                    }
+                }
+            }
+
+            DockPanel {
+                id: helpPanel
+                objectName: "helpPanel"
+                panelId: "help"
+                title: qsTr("Help")
+
+                HelpPanel {
+                    anchors.fill: parent
                 }
             }
 
@@ -7039,6 +7268,17 @@ ApplicationWindow {
             }
         }
 
+        TabStrip {
+            id: tabStrip
+            y: window.menuBarHeight
+            width: parent.width
+            height: window.tabBarHeight
+            tabs: window.tabs
+            backdropOrigin: Qt.point(-raceBackdrop.x,
+                                     window.menuBarHeight * AppTheme.zoom - raceBackdrop.y)
+            onCloseRequested: index => window.closeTab(index)
+        }
+
         GlassMenuBar {
             id: menuBar
             objectName: "mainMenuBar"
@@ -7051,6 +7291,19 @@ ApplicationWindow {
                 objectName: "fileMenu"
                 title: qsTr("File")
 
+                ThemedMenuItem {
+                    objectName: "newTabMenuItem"
+                    text: qsTr("New tab")
+                    shortcutText: "Ctrl+T"
+                    onTriggered: window.tabs.newTab()
+                }
+                ThemedMenuItem {
+                    objectName: "closeTabMenuItem"
+                    text: qsTr("Close tab")
+                    shortcutText: "Ctrl+W"
+                    onTriggered: window.closeTab(window.tabs.currentIndex)
+                }
+                MenuSeparator {}
                 ThemedMenuItem {
                     objectName: "openMapMenuItem"
                     text: window.viewer.loading ? qsTr("Loading map...")
@@ -7073,6 +7326,25 @@ ApplicationWindow {
                           : qsTr("Extract inputs from replay")
                     enabled: window.canExtractInputs
                     onTriggered: window.extractInputs()
+                }
+                ThemedMenuItem {
+                    objectName: "compareReplayMenuItem"
+                    text: window.viewer.comparisonLoading ? qsTr("Loading the comparison car...")
+                                                          : qsTr("Compare with a replay...")
+                    enabled: window.viewer.loaded && !window.viewer.loading
+                             && !window.viewer.comparisonLoading
+                    onTriggered: {
+                        const path = window.controller.chooseComparisonReplay()
+                        if (path.length > 0)
+                            window.viewer.loadComparison(path)
+                    }
+                }
+                ThemedMenuItem {
+                    objectName: "removeComparisonMenuItem"
+                    visible: window.viewer.comparisonName.length > 0
+                    height: visible ? implicitHeight : 0
+                    text: qsTr("Remove the comparison car")
+                    onTriggered: window.viewer.removeComparison()
                 }
                 ThemedMenuItem {
                     objectName: "exportVideoMenuItem"
@@ -7139,6 +7411,38 @@ ApplicationWindow {
                 }
                 MenuSeparator {}
                 ThemedMenuItem {
+                    objectName: "pasteCodeMenuItem"
+                    text: qsTr("Paste code")
+                    onTriggered: window.shareCodes.pasteClipboard()
+                }
+                ThemedMenuItem {
+                    objectName: "copyRunCodeMenuItem"
+                    text: qsTr("Share run")
+                    enabled: window.session.tas !== null && window.session.tas.stored
+                    onTriggered: window.shareCodes.copyRunCodeOfTas(window.session.tas.id)
+                }
+                ThemedMenuItem {
+                    objectName: "copySettingsCodeMenuItem"
+                    text: qsTr("Copy settings code")
+                    onTriggered: window.shareCodes.copySettingsCodeOfTab(window.tabs.currentIndex)
+                }
+                GlassMenu {
+                    objectName: "builtInSetupsMenu"
+                    title: qsTr("Built-in setups")
+                    Repeater {
+                        model: window.builtInSetups
+                        delegate: ThemedMenuItem {
+                            required property var modelData
+                            text: modelData.name
+                            ToolTip.visible: hovered
+                            ToolTip.delay: 400
+                            ToolTip.text: modelData.description
+                            onTriggered: window.shareCodes.useBuiltInSetup(modelData.id)
+                        }
+                    }
+                }
+                MenuSeparator {}
+                ThemedMenuItem {
                     objectName: "preferencesMenuItem"
                     text: qsTr("Preferences...")
                     onTriggered: preferencesDialog.open()
@@ -7150,22 +7454,26 @@ ApplicationWindow {
                 objectName: "viewMenu"
                 title: qsTr("View")
 
-                PanelMenuItem { panelId: "inputs"; text: qsTr("Inputs") }
-                PanelMenuItem { panelId: "graphics"; text: qsTr("Graphics") }
-                PanelMenuItem { panelId: "base"; text: qsTr("Base") }
-                PanelMenuItem { panelId: "target"; text: qsTr("Target") }
-                PanelMenuItem { panelId: "passes"; text: qsTr("Passes") }
-                PanelMenuItem { panelId: "search"; text: qsTr("Search") }
-                PanelMenuItem { panelId: "results"; text: qsTr("Results") }
-                PanelMenuItem { panelId: "code"; text: qsTr("Code") }
-                PanelMenuItem { panelId: "race"; text: qsTr("Race viewer") }
-                PanelMenuItem { panelId: "camera"; text: qsTr("Camera") }
-                PanelMenuItem { panelId: "telemetry"; text: qsTr("Scripted telemetry") }
-                PanelMenuItem { panelId: "splits"; text: qsTr("Splits") }
-                PanelMenuItem { panelId: "playback"; text: qsTr("Playback") }
-                PanelMenuItem { panelId: "manualDrive"; text: qsTr("Manual driving") }
-                PanelMenuItem { panelId: "attempts"; text: qsTr("Attempts") }
-                PanelMenuItem { panelId: "whiteboard"; text: qsTr("Whiteboard") }
+                PanelMenu { panelId: "inputs"; title: qsTr("Inputs") }
+                PanelMenu { panelId: "graphics"; title: qsTr("Graphics") }
+                PanelMenu { panelId: "base"; title: qsTr("Base") }
+                PanelMenu { panelId: "target"; title: qsTr("Target") }
+                PanelMenu { panelId: "passes"; title: qsTr("Passes") }
+                PanelMenu { panelId: "search"; title: qsTr("Search") }
+                PanelMenu { panelId: "results"; title: qsTr("Results") }
+                PanelMenu { panelId: "history"; title: qsTr("History") }
+                PanelMenu { panelId: "tases"; title: qsTr("TASes") }
+                PanelMenu { panelId: "code"; title: qsTr("Code") }
+                PanelMenu { panelId: "race"; title: qsTr("Race view") }
+                PanelMenu { panelId: "camera"; title: qsTr("Camera") }
+                PanelMenu { panelId: "telemetry"; title: qsTr("Scripted telemetry") }
+                PanelMenu { panelId: "splits"; title: qsTr("Splits") }
+                PanelMenu { panelId: "playback"; title: qsTr("Playback") }
+                PanelMenu { panelId: "manualDrive"; title: qsTr("Manual driving") }
+                PanelMenu { panelId: "attempts"; title: qsTr("Driven runs") }
+                PanelMenu { panelId: "whiteboard"; title: qsTr("Whiteboard") }
+                PanelMenu { panelId: "liveTas"; title: qsTr("TAS together") }
+                PanelMenu { panelId: "help"; title: qsTr("Help") }
                 ThemedMenuItem {
                     text: qsTr("Drawings")
                     showMark: true
@@ -7173,13 +7481,6 @@ ApplicationWindow {
                     onTriggered: whiteboardOverlay.drawingListOpen = !whiteboardOverlay.drawingListOpen
                 }
                 MenuSeparator {}
-                ThemedMenuItem {
-                    objectName: "panelHeadersMenuItem"
-                    text: qsTr("Panel headers")
-                    showMark: true
-                    marked: dockSpace.allHeadersShown
-                    onTriggered: dockSpace.setAllHeadersShown(!dockSpace.allHeadersShown)
-                }
                 ThemedMenuItem {
                     objectName: "hideAllPanelsMenuItem"
                     text: qsTr("Hide all panels")
@@ -7190,11 +7491,11 @@ ApplicationWindow {
                 }
                 ThemedMenuItem {
                     objectName: "showViewerMenuItem"
-                    text: qsTr("Show viewer")
+                    text: qsTr("Show race view")
                     showMark: true
-                    marked: window.controller.viewerVisible
+                    marked: Preferences.viewerVisible
                     enabled: !window.viewer.manualDriving
-                    onTriggered: window.controller.viewerVisible = !window.controller.viewerVisible
+                    onTriggered: Preferences.viewerVisible = !Preferences.viewerVisible
                 }
                 MenuSeparator {}
                 ThemedMenuItem {
@@ -7241,11 +7542,17 @@ ApplicationWindow {
                 title: qsTr("Help")
 
                 ThemedMenuItem {
-                    objectName: "checkCarMenuItem"
-                    text: qsTr("Check the car")
-                    enabled: window.logs !== null && window.viewer.loaded
-                    onTriggered: window.checkCar()
+                    objectName: "manualMenuItem"
+                    text: qsTr("Manual")
+                    onTriggered: Manual.open("setup")
                 }
+
+                ThemedMenuItem {
+                    objectName: "guideMenuItem"
+                    text: qsTr("Guided first run")
+                    onTriggered: Guide.start()
+                }
+
                 ThemedMenuItem {
                     objectName: "openLogFolderMenuItem"
                     text: qsTr("Open log folder")
@@ -7295,13 +7602,9 @@ ApplicationWindow {
                 onClicked: packsDialog.close()
             }
         }
-        // Set when Open map or replay needed the packs folder first.
-        property bool loadAfter: false
-        onClosed: {
-            if (loadAfter)
-                window.loadMapIfReady()
-            loadAfter = false
-        }
+        // A file to open once the packs folder is set (Open map or replay).
+        property string pendingFile: ""
+        onClosed: window.loadMapIfReady()
 
     ColumnLayout {
         objectName: "packsDirectorySection"
@@ -7323,7 +7626,7 @@ ApplicationWindow {
             border.width: 1
             border.color: AppTheme.accentBorder
             visible:
-                window.controller.autoDetectedPacksDirectory.length
+                Preferences.autoDetectedPacksDirectory.length
                 > 0
 
             RowLayout {
@@ -7348,7 +7651,7 @@ ApplicationWindow {
 
                     Label {
                         Layout.fillWidth: true
-                        text: window.controller.autoDetectedPacksDirectory
+                        text: Preferences.autoDetectedPacksDirectory
                         color: AppTheme.textMuted
                         elide: Text.ElideMiddle
                         font.family: "monospace"
@@ -7362,7 +7665,7 @@ ApplicationWindow {
                     enabled: !window.controller.running
                              && !window.controller.extractingReplayInputs
                     onClicked:
-                        window.controller.applyAutoDetectedPacksDirectory()
+                        Preferences.applyAutoDetectedPacksDirectory()
                 }
             }
         }
@@ -7373,13 +7676,13 @@ ApplicationWindow {
 
             TextField {
                 Layout.fillWidth: true
-                text: window.controller.packsDirectory
+                text: Preferences.packsDirectory
                 enabled: !window.controller.running
                          && !window.controller.extractingReplayInputs
                 placeholderText: qsTr("Select installed Packs directory")
                 selectByMouse: true
                 onTextEdited:
-                    window.controller.packsDirectory = text
+                    Preferences.packsDirectory = text
             }
 
             ThemedButton {
@@ -7387,7 +7690,7 @@ ApplicationWindow {
                 enabled: !window.controller.running
                          && !window.controller.extractingReplayInputs
                 onClicked:
-                    window.controller.browseForPacksDirectory()
+                    Preferences.browseForPacksDirectory()
             }
         }
 
@@ -7395,9 +7698,9 @@ ApplicationWindow {
     }
 
     Connections {
-        target: window.controller
+        target: Preferences
         function onAutoDetectedPacksDirectoryChanged() {
-            if (window.controller.autoDetectedPacksDirectory.length > 0
+            if (Preferences.autoDetectedPacksDirectory.length > 0
                     && !packsDialog.visible)
                 packsDialog.open()
         }

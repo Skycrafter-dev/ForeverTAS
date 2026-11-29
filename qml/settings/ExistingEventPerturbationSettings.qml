@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Layouts
 import ".." as ThemeControls
+import ForeverTAS.Viewer 1.0
 
 ColumnLayout {
     id: root
@@ -23,10 +24,13 @@ ColumnLayout {
         settings: root.settings
         updateSetting: root.updateSetting
         running: root.running
+        helpId: "pass.window"
     }
 
     SettingTextField {
         label: qsTr("Seed")
+
+        helpId: "existing-event-perturbation.seed"
         value: root.settings["seed"] ?? ""
         running: root.running
         minimum: 0
@@ -34,6 +38,7 @@ ColumnLayout {
     }
     SettingTextField {
         label: qsTr("Minimum event count")
+        helpId: "existing-event-perturbation.minCount"
         value: root.settings["minCount"] ?? ""
         running: root.running
         minimum: 0
@@ -41,6 +46,7 @@ ColumnLayout {
     }
     SettingTextField {
         label: qsTr("Maximum event count")
+        helpId: "existing-event-perturbation.maxCount"
         value: root.settings["maxCount"] ?? ""
         running: root.running
         minimum: 0
@@ -48,6 +54,7 @@ ColumnLayout {
     }
     DurationField {
         label: qsTr("Maximum timing shift")
+        helpId: "existing-event-perturbation.maxTimeShiftMs"
         value: root.settings["maxTimeShiftMs"] ?? ""
         running: root.running
         dragStep: 10
@@ -56,61 +63,67 @@ ColumnLayout {
     }
     SettingCombo {
         comboObjectName: "perturbationSteeringModeCombo"
-        label: qsTr("Steering perturbation")
+        label: qsTr("Steering change")
+        helpId: "existing-event-perturbation.steerMode"
         options: [
-            { label: qsTr("Delta"), value: "delta" },
-            { label: qsTr("Absolute"), value: "absolute" }
+            { label: qsTr("Change by"), value: "delta" },
+            { label: qsTr("Set to"), value: "absolute" }
         ]
         value: root.settings["steerMode"] ?? "delta"
         running: root.running
         onSelected: value => root.updateSetting("steerMode", value)
     }
     SettingTextField {
-        label: qsTr("Steering delta minimum")
-        value: ThemeControls.SteeringDisplay.displayValue(root.settings["steerDeltaMin"] ?? "")
+        label: qsTr("Smallest steering change")
+        helpId: "existing-event-perturbation.steerDeltaMin"
+        value: SteeringDisplay.displayValue(root.settings["steerDeltaMin"] ?? "", SteeringDisplay.unit)
         running: root.running
-        integer: ThemeControls.SteeringDisplay.nativeUnits
-        decimals: ThemeControls.SteeringDisplay.nativeUnits ? 0 : 3
-        dragStep: ThemeControls.SteeringDisplay.nativeUnits ? 1 : 0.01
-        minimum: ThemeControls.SteeringDisplay.nativeUnits ? -65536 : -1
-        maximum: ThemeControls.SteeringDisplay.nativeUnits ? 65536 : 1
-        onEdited: value => root.updateSetting("steerDeltaMin", ThemeControls.SteeringDisplay.storedValue(value))
+        integer: SteeringDisplay.nativeUnits
+        decimals: SteeringDisplay.nativeUnits ? 0 : 3
+        dragStep: SteeringDisplay.nativeUnits ? 1 : 0.01
+        minimum: SteeringDisplay.nativeUnits ? -65536 : -1
+        maximum: SteeringDisplay.nativeUnits ? 65536 : 1
+        onEdited: value => root.updateSetting("steerDeltaMin", SteeringDisplay.storedValue(value, SteeringDisplay.unit))
     }
     SettingTextField {
-        label: qsTr("Steering delta maximum")
-        value: ThemeControls.SteeringDisplay.displayValue(root.settings["steerDeltaMax"] ?? "")
+        label: qsTr("Largest steering change")
+        helpId: "existing-event-perturbation.steerDeltaMax"
+        value: SteeringDisplay.displayValue(root.settings["steerDeltaMax"] ?? "", SteeringDisplay.unit)
         running: root.running
-        integer: ThemeControls.SteeringDisplay.nativeUnits
-        decimals: ThemeControls.SteeringDisplay.nativeUnits ? 0 : 3
-        dragStep: ThemeControls.SteeringDisplay.nativeUnits ? 1 : 0.01
-        minimum: ThemeControls.SteeringDisplay.nativeUnits ? -65536 : -1
-        maximum: ThemeControls.SteeringDisplay.nativeUnits ? 65536 : 1
-        onEdited: value => root.updateSetting("steerDeltaMax", ThemeControls.SteeringDisplay.storedValue(value))
+        integer: SteeringDisplay.nativeUnits
+        decimals: SteeringDisplay.nativeUnits ? 0 : 3
+        dragStep: SteeringDisplay.nativeUnits ? 1 : 0.01
+        minimum: SteeringDisplay.nativeUnits ? -65536 : -1
+        maximum: SteeringDisplay.nativeUnits ? 65536 : 1
+        onEdited: value => root.updateSetting("steerDeltaMax", SteeringDisplay.storedValue(value, SteeringDisplay.unit))
     }
     SettingSlider {
         sliderObjectName: "perturbationAbsoluteMinimumSlider"
-        label: qsTr("Steering absolute minimum")
-        value: ThemeControls.SteeringDisplay.displayValue(root.settings["steerAbsoluteMin"] ?? "")
+        label: qsTr("Lowest steering value")
+        helpId: "existing-event-perturbation.steerAbsoluteMin"
+        value: SteeringDisplay.displayValue(root.settings["steerAbsoluteMin"] ?? "", SteeringDisplay.unit)
         running: root.running
-        from: ThemeControls.SteeringDisplay.nativeUnits ? -65536 : -1
-        to: ThemeControls.SteeringDisplay.nativeUnits ? 65536 : 1
-        stepSize: ThemeControls.SteeringDisplay.nativeUnits ? 1 : 0.01
-        decimals: ThemeControls.SteeringDisplay.nativeUnits ? 0 : 2
-        onEdited: value => root.updateSetting("steerAbsoluteMin", ThemeControls.SteeringDisplay.storedValue(value))
+        from: SteeringDisplay.nativeUnits ? -65536 : -1
+        to: SteeringDisplay.nativeUnits ? 65536 : 1
+        stepSize: SteeringDisplay.nativeUnits ? 1 : 0.01
+        decimals: SteeringDisplay.nativeUnits ? 0 : 2
+        onEdited: value => root.updateSetting("steerAbsoluteMin", SteeringDisplay.storedValue(value, SteeringDisplay.unit))
     }
     SettingSlider {
         sliderObjectName: "perturbationAbsoluteMaximumSlider"
-        label: qsTr("Steering absolute maximum")
-        value: ThemeControls.SteeringDisplay.displayValue(root.settings["steerAbsoluteMax"] ?? "")
+        label: qsTr("Highest steering value")
+        helpId: "existing-event-perturbation.steerAbsoluteMax"
+        value: SteeringDisplay.displayValue(root.settings["steerAbsoluteMax"] ?? "", SteeringDisplay.unit)
         running: root.running
-        from: ThemeControls.SteeringDisplay.nativeUnits ? -65536 : -1
-        to: ThemeControls.SteeringDisplay.nativeUnits ? 65536 : 1
-        stepSize: ThemeControls.SteeringDisplay.nativeUnits ? 1 : 0.01
-        decimals: ThemeControls.SteeringDisplay.nativeUnits ? 0 : 2
-        onEdited: value => root.updateSetting("steerAbsoluteMax", ThemeControls.SteeringDisplay.storedValue(value))
+        from: SteeringDisplay.nativeUnits ? -65536 : -1
+        to: SteeringDisplay.nativeUnits ? 65536 : 1
+        stepSize: SteeringDisplay.nativeUnits ? 1 : 0.01
+        decimals: SteeringDisplay.nativeUnits ? 0 : 2
+        onEdited: value => root.updateSetting("steerAbsoluteMax", SteeringDisplay.storedValue(value, SteeringDisplay.unit))
     }
     SettingSwitch {
         label: qsTr("Toggle accelerate events")
+        helpId: "existing-event-perturbation.toggleAccelerate"
         checked: (root.settings["toggleAccelerate"] ?? "false") === "true"
         running: root.running
         onToggled: checked =>
@@ -118,6 +131,7 @@ ColumnLayout {
     }
     SettingSwitch {
         label: qsTr("Toggle brake events")
+        helpId: "existing-event-perturbation.toggleBrake"
         checked: (root.settings["toggleBrake"] ?? "false") === "true"
         running: root.running
         onToggled: checked =>

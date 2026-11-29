@@ -4,6 +4,8 @@
 #include "app/mcp_protocol.h"
 #include "diagnostics/diagnostics_log.h"
 #include "app/search_controller.h"
+#include "app/app_preferences.h"
+#include "app/tab_manager.h"
 #include "evaluators/gate_entry_evaluator.h"
 #include "input_timeline_time.h"
 #include "mutations/input_event_formatter.h"
@@ -197,6 +199,9 @@ struct McpSimulationSnapshot {
 struct McpSimulationCache {
     std::string packs;
     std::string scenario;
+    // the race's validation seed (a map rebuilt from a run code); unset:
+    // the scenario file's own
+    std::optional<std::uint32_t> seed;
     std::uint32_t horizonMs = 0u;
     std::optional<fvx::PhysicsSandbox> sandbox;
     std::optional<fvx::PhysicsSandboxState> initialState;
@@ -240,9 +245,10 @@ struct McpSimulationCache {
     // horizon beyond the capacity.
     void ensure(const std::string &packsDirectory,
                 const std::string &scenarioPath,
-                std::uint32_t requiredHorizonMs) {
+                std::uint32_t requiredHorizonMs,
+                std::optional<std::uint32_t> validationSeed) {
         const bool sameScenario = sandbox && packs == packsDirectory &&
-                scenario == scenarioPath;
+                scenario == scenarioPath && seed == validationSeed;
         if (sameScenario && requiredHorizonMs <= horizonMs) return;
         const std::uint32_t simulationHorizonMs =
                 std::max(requiredHorizonMs, kDefaultSimulateHorizonMs);
@@ -273,6 +279,7 @@ struct McpSimulationCache {
         options.tickDurationMs = kTickMs;
         options.timelineMode = fvx::PhysicsSandboxTimelineMode::Canonical;
         options.simulationHorizonMs = simulationHorizonMs;
+        options.validationSeed = validationSeed;
         fvx::PhysicsSandbox created = Require(
                 fvx::CreatePhysicsSandbox(std::move(source), options),
                 "creating simulation");
@@ -293,6 +300,7 @@ struct McpSimulationCache {
         sandbox.emplace(std::move(created));
         packs = packsDirectory;
         scenario = scenarioPath;
+        seed = validationSeed;
         horizonMs = simulationHorizonMs;
     }
 
@@ -835,9 +843,9 @@ void Guarded(const char *where, Work &&work) {
 // Transport.
 // --------------------------------------------------------------------------
 
-McpBridge::McpBridge(SearchController &controller, QQmlApplicationEngine *engine, bool sessionEnabled,
+McpBridge::McpBridge(TabManager &tabs, QQmlApplicationEngine *engine, bool sessionEnabled,
                      QObject *parent)
-    : QObject(parent), controller_(controller), engine_(engine) {
+    : QObject(parent), tabs_(tabs), engine_(engine) {
     enabled_ = sessionEnabled ||
             AppSettings::Instance().value(QLatin1String(kEnabledSetting), false).toBool();
     retry_.setSingleShot(true);
@@ -1091,10 +1099,29 @@ void McpBridge::callTool(const QString &name, const QJsonObject &arguments, cons
             {QStringLiteral("get_best_result"), &McpBridge::toolGetBestResult},
             {QStringLiteral("get_search_history"), &McpBridge::toolGetSearchHistory},
             {QStringLiteral("save_input_script"), &McpBridge::toolSaveInputScript},
-            {QStringLiteral("capture_window"), &McpBridge::toolCaptureWindow}};
+            {QStringLiteral("capture_window"), &McpBridge::toolCaptureWindow},
+            {QStringLiteral("list_tabs"), &McpBridge::toolListTabs}};
     const auto handler = handlers.constFind(name);
     if (handler == handlers.constEnd()) {
         reply(Error(QStringLiteral("Unknown tool: %1").arg(name)), true);
+        return;
+    }
+    // the tab it works on: the one named, else the one shown
+    const QString tab = arguments.value(QStringLiteral("tab")).toString();
+    TabSession *session = tabs_.current();
+    if (!tab.isEmpty()) {
+        session = tabs_.tabAt(tabs_.indexOf(tab));
+        for (int index = 0; session == nullptr && index < tabs_.count(); ++index) {
+            if (tabs_.tabAt(index)->name().compare(tab, Qt::CaseInsensitive) == 0) session = tabs_.tabAt(index);
+        }
+        if (session == nullptr) {
+            reply(Error(QStringLiteral("No tab %1 (list_tabs names them).").arg(tab)), true);
+            return;
+        }
+    }
+    target_ = session != nullptr ? session->controller() : nullptr;
+    if (target_ == nullptr) {
+        reply(Error(QStringLiteral("The window has no tab.")), true);
         return;
     }
     // Simulating tools find their request's cancel flag here.
@@ -1109,7 +1136,8 @@ void McpBridge::callTool(const QString &name, const QJsonObject &arguments, cons
     currentRequest_.clear();
 }
 
-void McpBridge::waitUntil(std::function<bool()> done, int timeoutMs, std::function<void(bool)> finish) {
+void McpBridge::waitUntil(std::function<bool()> done, int timeoutMs, std::function<void(bool)> finish,
+                          Reply gone) {
     if (done()) {
         finish(false);
         return;
@@ -1119,8 +1147,17 @@ void McpBridge::waitUntil(std::function<bool()> done, int timeoutMs, std::functi
     clock->start();
     timer->setInterval(100);
     connect(timer, &QTimer::timeout, this,
-            [this, timer, clock, timeoutMs, done = std::move(done), finish = std::move(finish)] {
+            [this, timer, clock, timeoutMs, target = target_, done = std::move(done), finish = std::move(finish),
+             gone = std::move(gone)] {
                 Guarded("waiting", [&] {
+                    // the tab the tool was called for (gone: it closed)
+                    if (target == nullptr) {
+                        timer->stop();
+                        timer->deleteLater();
+                        if (gone) gone(Error(QStringLiteral("The tab was closed.")), true);
+                        return;
+                    }
+                    target_ = target;
                     const bool satisfied = done();
                     if (!satisfied && clock->elapsed() < timeoutMs && enabled_) return;
                     timer->stop();
@@ -1205,91 +1242,91 @@ QString McpBridge::clientConfig() const {
 
 std::uint32_t McpBridge::configuredHorizonMs() const {
     bool ok = false;
-    const qint64 value = controller_.simulationHorizonMs().toLongLong(&ok);
+    const qint64 value = controller().simulationHorizonMs().toLongLong(&ok);
     if (!ok || value <= 0) return kDefaultSimulationHorizonMs;
     return static_cast<std::uint32_t>(std::min<qint64>(value, kMaximumSimulationHorizonMs));
 }
 
 QJsonObject McpBridge::configurationObject() const {
     QJsonArray backends;
-    for (const QVariant &option : controller_.simulationBackendOptions()) {
+    for (const QVariant &option : controller().simulationBackendOptions()) {
         QJsonObject backend = QJsonObject::fromVariantMap(option.toMap());
         const QString id = backend.value(QStringLiteral("id")).toString();
         if (id == QLatin1String("cuda")) {
-            backend.insert(QStringLiteral("available"), controller_.cudaAvailable());
-            backend.insert(QStringLiteral("status"), controller_.cudaStatusText());
+            backend.insert(QStringLiteral("available"), AppPreferences::Instance().cudaAvailable());
+            backend.insert(QStringLiteral("status"), AppPreferences::Instance().cudaStatusText());
         } else if (id == QLatin1String("hip")) {
-            backend.insert(QStringLiteral("available"), controller_.hipAvailable());
-            backend.insert(QStringLiteral("status"), controller_.hipStatusText());
+            backend.insert(QStringLiteral("available"), AppPreferences::Instance().hipAvailable());
+            backend.insert(QStringLiteral("status"), AppPreferences::Instance().hipStatusText());
         } else if (id == QLatin1String("gpus")) {
-            backend.insert(QStringLiteral("available"), controller_.multipleGpus());
+            backend.insert(QStringLiteral("available"), AppPreferences::Instance().multipleGpus());
         } else if (!backend.contains(QStringLiteral("available"))) {
             backend.insert(QStringLiteral("available"), true);
         }
         backends.append(backend);
     }
     return QJsonObject{
-            {QStringLiteral("backend"), controller_.simulationBackendId()},
+            {QStringLiteral("backend"), controller().simulationBackendId()},
             {QStringLiteral("backend_options"), backends},
-            {QStringLiteral("approximate_physics"), controller_.approximatePhysics()},
-            {QStringLiteral("approximate_physics_available"), controller_.approximatePhysicsAvailable()},
-            {QStringLiteral("simulation_horizon_ms"), controller_.simulationHorizonMs()},
-            {QStringLiteral("required_horizon_ms"), static_cast<qint64>(controller_.requiredSimulationHorizonMs())},
-            {QStringLiteral("condition_script"), controller_.conditionScript()},
+            {QStringLiteral("approximate_physics"), controller().approximatePhysics()},
+            {QStringLiteral("approximate_physics_available"), AppPreferences::Instance().approximatePhysicsAvailable()},
+            {QStringLiteral("simulation_horizon_ms"), controller().simulationHorizonMs()},
+            {QStringLiteral("required_horizon_ms"), static_cast<qint64>(controller().requiredSimulationHorizonMs())},
+            {QStringLiteral("condition_script"), controller().conditionScript()},
             {QStringLiteral("algorithm"),
-             QJsonObject{{QStringLiteral("id"), controller_.searchAlgorithmId()},
+             QJsonObject{{QStringLiteral("id"), controller().searchAlgorithmId()},
                          {QStringLiteral("settings"),
-                          QJsonObject::fromVariantMap(controller_.searchAlgorithmSettings())}}},
-            {QStringLiteral("modifiers"), QJsonArray::fromVariantList(controller_.modifierPasses())},
+                          QJsonObject::fromVariantMap(controller().searchAlgorithmSettings())}}},
+            {QStringLiteral("modifiers"), QJsonArray::fromVariantList(controller().modifierPasses())},
             {QStringLiteral("target"),
-             QJsonObject{{QStringLiteral("id"), controller_.evaluationTargetId()},
+             QJsonObject{{QStringLiteral("id"), controller().evaluationTargetId()},
                          {QStringLiteral("settings"),
-                          QJsonObject::fromVariantMap(controller_.evaluationTargetSettings())}}},
-            {QStringLiteral("cpu_workers"), controller_.cpuWorkerCount()},
-            {QStringLiteral("cuda_batch_size"), controller_.cudaParallelSampleCount()},
-            {QStringLiteral("cuda_calibration"), controller_.cudaCalibrationEnabled()},
-            {QStringLiteral("hip_batch_size"), controller_.hipParallelSampleCount()},
-            {QStringLiteral("hip_calibration"), controller_.hipCalibrationEnabled()},
-            {QStringLiteral("randomize_seeds"), controller_.randomizeSeedsOnStart()},
+                          QJsonObject::fromVariantMap(controller().evaluationTargetSettings())}}},
+            {QStringLiteral("cpu_workers"), AppPreferences::Instance().cpuWorkerCount()},
+            {QStringLiteral("cuda_batch_size"), AppPreferences::Instance().cudaParallelSampleCount()},
+            {QStringLiteral("cuda_calibration"), AppPreferences::Instance().cudaCalibrationEnabled()},
+            {QStringLiteral("hip_batch_size"), AppPreferences::Instance().hipParallelSampleCount()},
+            {QStringLiteral("hip_calibration"), AppPreferences::Instance().hipCalibrationEnabled()},
+            {QStringLiteral("randomize_seeds"), controller().randomizeSeedsOnStart()},
             {QStringLiteral("autorestart"),
-             QJsonObject{{QStringLiteral("mode"), controller_.autoRestartMode()},
-                         {QStringLiteral("duration"), controller_.autoRestartDuration()},
-                         {QStringLiteral("attempts"), controller_.autoRestartAttempts()}}}};
+             QJsonObject{{QStringLiteral("mode"), controller().autoRestartMode()},
+                         {QStringLiteral("duration"), controller().autoRestartDuration()},
+                         {QStringLiteral("attempts"), controller().autoRestartAttempts()}}}};
 }
 
 QJsonObject McpBridge::searchProgressObject() const {
     return QJsonObject{
-            {QStringLiteral("running"), controller_.running()},
-            {QStringLiteral("stopping"), controller_.stopping()},
-            {QStringLiteral("status_text"), controller_.statusText()},
-            {QStringLiteral("attempts"), controller_.iterationCountRawText()},
-            {QStringLiteral("attempts_per_second"), controller_.throughputText()},
-            {QStringLiteral("elapsed"), controller_.elapsedText()},
-            {QStringLiteral("best_summary"), controller_.resultText()},
-            {QStringLiteral("failure"), QJsonObject::fromVariantMap(controller_.failureDiagnostic())}};
+            {QStringLiteral("running"), controller().running()},
+            {QStringLiteral("stopping"), controller().stopping()},
+            {QStringLiteral("status_text"), controller().statusText()},
+            {QStringLiteral("attempts"), controller().iterationCountRawText()},
+            {QStringLiteral("attempts_per_second"), controller().throughputText()},
+            {QStringLiteral("elapsed"), controller().elapsedText()},
+            {QStringLiteral("best_summary"), controller().resultText()},
+            {QStringLiteral("failure"), QJsonObject::fromVariantMap(controller().failureDiagnostic())}};
 }
 
 QJsonObject McpBridge::statusObject(bool includeInputs) const {
-    const QString script = controller_.baseInputScript();
+    const QString script = controller().baseInputScript();
     QJsonObject status{
             {QStringLiteral("version"), QCoreApplication::applicationVersion()},
-            {QStringLiteral("packs_directory"), controller_.packsDirectory()},
-            {QStringLiteral("auto_detected_packs_directory"), controller_.autoDetectedPacksDirectory()},
-            {QStringLiteral("scenario_path"), controller_.replayPath()},
+            {QStringLiteral("packs_directory"), controller().packsDirectory()},
+            {QStringLiteral("auto_detected_packs_directory"), AppPreferences::Instance().autoDetectedPacksDirectory()},
+            {QStringLiteral("scenario_path"), controller().replayPath()},
             {QStringLiteral("base_script_lines"), script.isEmpty() ? 0 : static_cast<int>(script.count('\n') + 1)},
-            {QStringLiteral("base_script_error"), controller_.baseInputScriptError()},
-            {QStringLiteral("replay_input_status"), controller_.replayInputStatusText()},
+            {QStringLiteral("base_script_error"), controller().baseInputScriptError()},
+            {QStringLiteral("replay_input_status"), controller().replayInputStatusText()},
             {QStringLiteral("configuration"), configurationObject()},
-            {QStringLiteral("validation_message"), controller_.validationMessage()},
-            {QStringLiteral("can_start"), controller_.canStart()},
+            {QStringLiteral("validation_message"), controller().validationMessage()},
+            {QStringLiteral("can_start"), controller().canStart()},
             {QStringLiteral("search"), searchProgressObject()},
             {QStringLiteral("output_directory"), QDir::toNativeSeparators(McpOutputDirectory())},
             {QStringLiteral("base_evaluation"),
-             QJsonObject{{QStringLiteral("text"), controller_.baseEvaluationText()},
-                         {QStringLiteral("result"), QJsonObject::fromVariantMap(controller_.baseEvaluationResult())}}}};
+             QJsonObject{{QStringLiteral("text"), controller().baseEvaluationText()},
+                         {QStringLiteral("result"), QJsonObject::fromVariantMap(controller().baseEvaluationResult())}}}};
     if (includeInputs) {
         status.insert(QStringLiteral("base_script"), script);
-        status.insert(QStringLiteral("best_script"), controller_.bestInputsText());
+        status.insert(QStringLiteral("best_script"), controller().bestInputsText());
     }
     return status;
 }
@@ -1355,7 +1392,7 @@ void McpBridge::toolListComponents(const QJsonObject &arguments, Reply reply) {
                                        "need a CPU backend and exact physics.")}};
     if (arguments.value(QStringLiteral("include_condition_reference")).toBool()) {
         result.insert(QStringLiteral("condition_reference"),
-                      QJsonArray::fromVariantList(controller_.conditionReference()));
+                      QJsonArray::fromVariantList(controller().conditionReference()));
     }
     reply(result, false);
 }
@@ -1390,7 +1427,7 @@ void McpBridge::toolGetDocumentation(const QJsonObject &arguments, Reply reply) 
 }
 
 void McpBridge::toolLoadScenario(const QJsonObject &arguments, Reply reply) {
-    if (controller_.running()) {
+    if (controller().running()) {
         reply(Error(QStringLiteral("Stop the running search before loading another scenario")), true);
         return;
     }
@@ -1415,63 +1452,103 @@ void McpBridge::toolLoadScenario(const QJsonObject &arguments, Reply reply) {
             reply(Error(QStringLiteral("Packs directory not found: %1").arg(packs)), true);
             return;
         }
-        controller_.setPacksDirectory(QDir::fromNativeSeparators(packs));
-    } else if (controller_.packsDirectory().isEmpty() &&
-               !controller_.autoDetectedPacksDirectory().isEmpty()) {
-        controller_.applyAutoDetectedPacksDirectory();
+        AppPreferences::Instance().setPacksDirectory(QDir::fromNativeSeparators(packs));
+    } else if (controller().packsDirectory().isEmpty() &&
+               !AppPreferences::Instance().autoDetectedPacksDirectory().isEmpty()) {
+        AppPreferences::Instance().applyAutoDetectedPacksDirectory();
     }
-    controller_.setReplayPath(path);
-
+    // The map read: the inputs, extracted when asked, and the scenario.
     const bool extract = arguments.value(QStringLiteral("extract_inputs")).toBool();
     const QString request = currentRequest_;
-    const auto finish = [this, reply, extract, request](bool timedOut) {
-        if (timedOut) {
-            reply(Error(QStringLiteral("Timed out extracting replay inputs")), true);
+    const auto loaded = [this, reply, extract, request] {
+        const auto finish = [this, reply, extract, request](bool timedOut) {
+            if (timedOut) {
+                reply(Error(QStringLiteral("Timed out extracting replay inputs")), true);
+                return;
+            }
+            const std::string packsDirectory = S(controller().packsDirectory());
+            const std::string scenario = S(controller().replayPath());
+            const std::optional<std::uint32_t> seed = controller().validationSeed();
+            const std::string script = S(controller().baseInputScript());
+            const QString extraction = controller().replayInputStatusText();
+            const std::uint32_t horizon = std::max(configuredHorizonMs(), kDefaultSimulateHorizonMs);
+            runSimulationJob(
+                    request,
+                    [packsDirectory, scenario, seed, script, extract, extraction, horizon](
+                            McpSimulationCache &cache, const std::atomic<bool> &cancelled) {
+                        cache.ensure(packsDirectory, scenario, horizon, seed);
+                        QJsonObject result = ScenarioInfo(cache);
+                        result.insert(QStringLiteral("packs_directory"), Q(packsDirectory));
+                        result.insert(QStringLiteral("scenario_path"), Q(scenario));
+                        if (extract) {
+                            result.insert(QStringLiteral("extraction"), extraction);
+                            result.insert(QStringLiteral("base_script"), Q(script));
+                            SimulationOptions options;
+                            options.samples = false;
+                            options.cancelled = &cancelled;
+                            options.deadline = std::chrono::steady_clock::now() + kSimulationLimit;
+                            result.insert(QStringLiteral("base_script_result"), SimulateScript(cache, script, options));
+                        }
+                        return result;
+                    },
+                    reply);
+        };
+        if (!extract) {
+            finish(false);
             return;
         }
-        const std::string packsDirectory = S(controller_.packsDirectory());
-        const std::string scenario = S(controller_.replayPath());
-        const std::string script = S(controller_.baseInputScript());
-        const QString extraction = controller_.replayInputStatusText();
-        const std::uint32_t horizon = std::max(configuredHorizonMs(), kDefaultSimulateHorizonMs);
-        runSimulationJob(
-                request,
-                [packsDirectory, scenario, script, extract, extraction, horizon](
-                        McpSimulationCache &cache, const std::atomic<bool> &cancelled) {
-                    cache.ensure(packsDirectory, scenario, horizon);
-                    QJsonObject result = ScenarioInfo(cache);
-                    result.insert(QStringLiteral("packs_directory"), Q(packsDirectory));
-                    result.insert(QStringLiteral("scenario_path"), Q(scenario));
-                    if (extract) {
-                        result.insert(QStringLiteral("extraction"), extraction);
-                        result.insert(QStringLiteral("base_script"), Q(script));
-                        SimulationOptions options;
-                        options.samples = false;
-                        options.cancelled = &cancelled;
-                        options.deadline = std::chrono::steady_clock::now() + kSimulationLimit;
-                        result.insert(QStringLiteral("base_script_result"), SimulateScript(cache, script, options));
-                    }
-                    return result;
-                },
-                reply);
+        if (!controller().canExtractReplayInputs()) {
+            reply(Error(QStringLiteral("Inputs cannot be extracted from this scenario (standalone challenges have no "
+                                       "inputs, or the Packs directory is missing)")),
+                  true);
+            return;
+        }
+        controller().extractReplayInputs();
+        waitUntil([this] { return !controller().extractingReplayInputs(); }, 120000, finish, reply);
     };
-    if (!extract) {
-        finish(false);
+    if (!controller().tas()->stored()) {
+        controller().setReplayPath(path);
+        loaded();
         return;
     }
-    if (!controller_.canExtractReplayInputs()) {
-        reply(Error(QStringLiteral("Inputs cannot be extracted from this scenario (standalone challenges have no "
-                                   "inputs, or the Packs directory is missing)")),
-              true);
+    // the tab's TAS keeps its map: another file is a TAS of its own, in this
+    // tab (the map read off the window's thread)
+    if (QFileInfo(controller().replayPath()) == QFileInfo(path)) {
+        loaded();
         return;
     }
-    controller_.extractReplayInputs();
-    waitUntil([this] { return !controller_.extractingReplayInputs(); }, 120000, finish);
+    tabs_.planRun({path, {}, std::nullopt, {}},
+                  [this, target = target_, path, reply, loaded](const QVariantMap &read, const QString &error) {
+                      if (target == nullptr) {
+                          reply(Error(QStringLiteral("The tab was closed.")), true);
+                          return;
+                      }
+                      target_ = target;
+                      if (read.isEmpty()) {
+                          reply(Error(QStringLiteral("Cannot open %1: %2").arg(path, error)), true);
+                          return;
+                      }
+                      QVariantMap plan = read;
+                      plan.insert(QStringLiteral("hasInputs"), false);
+                      plan.insert(QStringLiteral("inputs"), QString());
+                      // into the tool's tab (the one named, else the one shown)
+                      int tab = -1;
+                      for (int index = 0; index < tabs_.count() && tab < 0; ++index) {
+                          if (tabs_.tabAt(index)->controller() == &controller()) tab = index;
+                      }
+                      if (tabs_.openPreparedIn(tab, plan, QStringLiteral("new")) < 0) {
+                          reply(Error(QStringLiteral("This tab cannot take another TAS now (it is searching).")),
+                                true);
+                          return;
+                      }
+                      loaded();
+                  });
 }
 
 void McpBridge::toolGetMapLayout(const QJsonObject &arguments, Reply reply) {
-    const std::string packsDirectory = S(controller_.packsDirectory());
-    const std::string scenario = S(controller_.replayPath());
+    const std::string packsDirectory = S(controller().packsDirectory());
+    const std::string scenario = S(controller().replayPath());
+    const std::optional<std::uint32_t> seed = controller().validationSeed();
     const bool blocks = arguments.value(QStringLiteral("include_blocks")).toBool();
     const int maxBlocks = ClampedInt(arguments.value(QStringLiteral("max_blocks")), 400, 1, 100000);
     const std::uint32_t horizon = std::max(configuredHorizonMs(), kDefaultSimulateHorizonMs);
@@ -1480,20 +1557,21 @@ void McpBridge::toolGetMapLayout(const QJsonObject &arguments, Reply reply) {
             [=](McpSimulationCache &cache, const std::atomic<bool> &) {
                 cache.ensure(packsDirectory, scenario,
                              cache.sandbox && cache.packs == packsDirectory && cache.scenario == scenario
-                                     ? cache.horizonMs : horizon);
+                                     ? cache.horizonMs : horizon,
+                             seed);
                 return MapLayout(cache, blocks, maxBlocks);
             },
             reply);
 }
 
 void McpBridge::toolGetInputScript(const QJsonObject &, Reply reply) {
-    reply(QJsonObject{{QStringLiteral("script"), controller_.baseInputScript()},
-                      {QStringLiteral("parse_error"), controller_.baseInputScriptError()}},
+    reply(QJsonObject{{QStringLiteral("script"), controller().baseInputScript()},
+                      {QStringLiteral("parse_error"), controller().baseInputScriptError()}},
           false);
 }
 
 void McpBridge::toolSetInputScript(const QJsonObject &arguments, Reply reply) {
-    if (controller_.running()) {
+    if (controller().running()) {
         reply(Error(QStringLiteral("Stop the running search before changing the base script")), true);
         return;
     }
@@ -1508,16 +1586,16 @@ void McpBridge::toolSetInputScript(const QJsonObject &arguments, Reply reply) {
         reply(Error(QStringLiteral("Script parse error (not applied): %1").arg(Q(*parsed.error))), true);
         return;
     }
-    controller_.setBaseInputScript(script);
-    if (arguments.value(QStringLiteral("preview")).toBool()) controller_.previewBaseInputs();
+    controller().setBaseInputScript(script);
+    if (arguments.value(QStringLiteral("preview")).toBool()) controller().previewBaseInputs();
     reply(QJsonObject{{QStringLiteral("applied"), true},
                       {QStringLiteral("commands"), static_cast<qint64>(parsed.commands.size())},
-                      {QStringLiteral("validation_message"), controller_.validationMessage()}},
+                      {QStringLiteral("validation_message"), controller().validationMessage()}},
           false);
 }
 
 void McpBridge::toolUseBestAsBase(const QJsonObject &arguments, Reply reply) {
-    if (controller_.running()) {
+    if (controller().running()) {
         reply(Error(QStringLiteral("Stop the running search first (stop_search)")), true);
         return;
     }
@@ -1526,16 +1604,22 @@ void McpBridge::toolUseBestAsBase(const QJsonObject &arguments, Reply reply) {
         reply(Error(QStringLiteral("'source' must be 'best' or 'selected_cycle'")), true);
         return;
     }
-    const QString script = source == QLatin1String("selected_cycle") ? controller_.selectedInputsText()
-                                                                      : controller_.bestInputsText();
+    const QString script = source == QLatin1String("selected_cycle") ? controller().selectedInputsText()
+                                                                      : controller().bestInputsText();
     if (script.trimmed().isEmpty()) {
         reply(Error(QStringLiteral("There is no %1 script yet").arg(source)), true);
         return;
     }
-    controller_.setBaseInputScript(script);
+    // kept: the TAS's base, in every tab on it
+    QVariantMap from{{QStringLiteral("mcp"), source}};
+    if (source == QLatin1String("selected_cycle")) {
+        from.insert(QStringLiteral("session"), controller().selectedSessionDirectory());
+        from.insert(QStringLiteral("restart"), controller().selectedCycleRestart());
+    }
+    controller().keepInputs(script, from);
     reply(QJsonObject{{QStringLiteral("applied"), true},
                       {QStringLiteral("source"), source},
-                      {QStringLiteral("base_script_error"), controller_.baseInputScriptError()},
+                      {QStringLiteral("base_script_error"), controller().baseInputScriptError()},
                       {QStringLiteral("lines"), static_cast<int>(script.count('\n') + 1)}},
           false);
 }
@@ -1623,7 +1707,7 @@ void McpBridge::toolSimulate(const QJsonObject &arguments, Reply reply) {
         }
         scripts.push_back(S(arguments.contains(QStringLiteral("script"))
                                     ? arguments.value(QStringLiteral("script")).toString()
-                                    : controller_.baseInputScript()));
+                                    : controller().baseInputScript()));
     }
     QString argumentError;
     const QString scenarioOverride = StringArgument(arguments, "replay_path", &argumentError).value_or(QString());
@@ -1631,9 +1715,12 @@ void McpBridge::toolSimulate(const QJsonObject &arguments, Reply reply) {
         reply(Error(argumentError), true);
         return;
     }
-    const std::string packsDirectory = S(controller_.packsDirectory());
+    const std::string packsDirectory = S(controller().packsDirectory());
     const std::string scenario =
-            S(scenarioOverride.isEmpty() ? controller_.replayPath() : QDir::fromNativeSeparators(scenarioOverride));
+            S(scenarioOverride.isEmpty() ? controller().replayPath() : QDir::fromNativeSeparators(scenarioOverride));
+    // another file than the tab's map carries its own seed
+    const std::optional<std::uint32_t> seed =
+            scenario == S(controller().replayPath()) ? controller().validationSeed() : std::nullopt;
     std::uint32_t horizon = kDefaultSimulateHorizonMs;
     if (arguments.contains(QStringLiteral("horizon_ms"))) {
         const double requested = arguments.value(QStringLiteral("horizon_ms")).toDouble(-1.0);
@@ -1719,13 +1806,13 @@ void McpBridge::toolSimulate(const QJsonObject &arguments, Reply reply) {
                                    kMaximumSimulationThreads);
     runSimulationJob(
             currentRequest_,
-            [packsDirectory, scenario, horizon, scripts = std::move(scripts), options, compare, fromSnapshot,
+            [packsDirectory, scenario, seed, horizon, scripts = std::move(scripts), options, compare, fromSnapshot,
              threads](McpSimulationCache &cache, const std::atomic<bool> &cancelled) mutable {
                 options.cancelled = &cancelled;
                 options.deadline = std::chrono::steady_clock::now() +
                         (compare ? std::chrono::duration_cast<std::chrono::steady_clock::duration>(kBatchSimulationLimit)
                                  : std::chrono::duration_cast<std::chrono::steady_clock::duration>(kSimulationLimit));
-                cache.ensure(packsDirectory, scenario, horizon);
+                cache.ensure(packsDirectory, scenario, horizon, seed);
                 if (!fromSnapshot.empty()) {
                     const auto found = cache.snapshots.find(fromSnapshot);
                     if (found == cache.snapshots.end()) {
@@ -1756,7 +1843,7 @@ void McpBridge::toolSimulate(const QJsonObject &arguments, Reply reply) {
 }
 
 void McpBridge::toolConfigureSearch(const QJsonObject &arguments, Reply reply) {
-    if (controller_.running()) {
+    if (controller().running()) {
         reply(Error(QStringLiteral("Stop the running search before reconfiguring it")), true);
         return;
     }
@@ -1786,40 +1873,40 @@ void McpBridge::toolConfigureSearch(const QJsonObject &arguments, Reply reply) {
 
     if (arguments.contains(QStringLiteral("backend"))) {
         const QString backend = arguments.value(QStringLiteral("backend")).toString();
-        controller_.setSimulationBackendId(backend);
-        if (controller_.simulationBackendId() != backend) {
+        controller().setSimulationBackendId(backend);
+        if (controller().simulationBackendId() != backend) {
             note(QStringLiteral("backend '%1' is not available here (kept '%2')")
-                         .arg(backend, controller_.simulationBackendId()));
+                         .arg(backend, controller().simulationBackendId()));
         }
     }
     if (arguments.contains(QStringLiteral("approximate_physics"))) {
         const bool wanted = arguments.value(QStringLiteral("approximate_physics")).toBool();
-        controller_.setApproximatePhysics(wanted);
-        if (controller_.approximatePhysics() != wanted) note(QStringLiteral("approximate physics is not available here"));
+        controller().setApproximatePhysics(wanted);
+        if (controller().approximatePhysics() != wanted) note(QStringLiteral("approximate physics is not available here"));
     }
     if (arguments.contains(QStringLiteral("simulation_horizon_ms"))) {
-        controller_.setSimulationHorizonMs(SettingString(arguments.value(QStringLiteral("simulation_horizon_ms"))));
+        controller().setSimulationHorizonMs(SettingString(arguments.value(QStringLiteral("simulation_horizon_ms"))));
     }
     if (arguments.contains(QStringLiteral("condition_script"))) {
-        controller_.setConditionScript(arguments.value(QStringLiteral("condition_script")).toString());
+        controller().setConditionScript(arguments.value(QStringLiteral("condition_script")).toString());
     }
     if (arguments.contains(QStringLiteral("algorithm"))) {
         const QJsonObject algorithm = arguments.value(QStringLiteral("algorithm")).toObject();
         if (algorithm.contains(QStringLiteral("id"))) {
             const QString id = algorithm.value(QStringLiteral("id")).toString();
             if (!FindSearchAlgorithm(S(id))) note(QStringLiteral("unknown algorithm '%1'").arg(id));
-            else controller_.setSearchAlgorithmId(id);
+            else controller().setSearchAlgorithmId(id);
         }
         applySettings(algorithm.value(QStringLiteral("settings")),
-                      [this](const QString &k, const QString &v) { controller_.setSearchAlgorithmSetting(k, v); },
-                      [this] { return controller_.searchAlgorithmSettings(); }, QStringLiteral("algorithm"));
+                      [this](const QString &k, const QString &v) { controller().setSearchAlgorithmSetting(k, v); },
+                      [this] { return controller().searchAlgorithmSettings(); }, QStringLiteral("algorithm"));
     }
     if (arguments.contains(QStringLiteral("target"))) {
         const QJsonObject target = arguments.value(QStringLiteral("target")).toObject();
         if (target.contains(QStringLiteral("id"))) {
             const QString id = target.value(QStringLiteral("id")).toString();
             if (!FindEvaluationTarget(S(id))) note(QStringLiteral("unknown target '%1'").arg(id));
-            else controller_.setEvaluationTargetId(id);
+            else controller().setEvaluationTargetId(id);
         }
         QJsonObject targetSettings = target.value(QStringLiteral("settings")).toObject();
         if (targetSettings.contains(QStringLiteral("gates")) && !targetSettings.value(QStringLiteral("gates")).isString()) {
@@ -1834,8 +1921,8 @@ void McpBridge::toolConfigureSearch(const QJsonObject &arguments, Reply reply) {
         }
         if (target.contains(QStringLiteral("settings"))) {
             applySettings(targetSettings,
-                          [this](const QString &k, const QString &v) { controller_.setEvaluationTargetSetting(k, v); },
-                          [this] { return controller_.evaluationTargetSettings(); }, QStringLiteral("target"));
+                          [this](const QString &k, const QString &v) { controller().setEvaluationTargetSetting(k, v); },
+                          [this] { return controller().evaluationTargetSettings(); }, QStringLiteral("target"));
         }
     }
     if (arguments.contains(QStringLiteral("modifiers"))) {
@@ -1843,8 +1930,8 @@ void McpBridge::toolConfigureSearch(const QJsonObject &arguments, Reply reply) {
             note(QStringLiteral("'modifiers' must be an array; the passes were kept"));
         } else {
             const QJsonArray passes = arguments.value(QStringLiteral("modifiers")).toArray();
-            for (int index = static_cast<int>(controller_.modifierPasses().size()) - 1; index >= 0; --index) {
-                controller_.removeModifierPass(index);
+            for (int index = static_cast<int>(controller().modifierPasses().size()) - 1; index >= 0; --index) {
+                controller().removeModifierPass(index);
             }
             for (const QJsonValue &value : passes) {
                 const QJsonObject pass = value.toObject();
@@ -1853,22 +1940,22 @@ void McpBridge::toolConfigureSearch(const QJsonObject &arguments, Reply reply) {
                     note(QStringLiteral("unknown modifier '%1'").arg(id));
                     continue;
                 }
-                const int before = static_cast<int>(controller_.modifierPasses().size());
-                controller_.addModifierPass(id);
-                const int index = static_cast<int>(controller_.modifierPasses().size()) - 1;
+                const int before = static_cast<int>(controller().modifierPasses().size());
+                controller().addModifierPass(id);
+                const int index = static_cast<int>(controller().modifierPasses().size()) - 1;
                 if (index < before) {
                     note(QStringLiteral("modifier '%1' could not be added").arg(id));
                     continue;
                 }
                 if (pass.contains(QStringLiteral("enabled"))) {
-                    controller_.setModifierPassEnabled(index, pass.value(QStringLiteral("enabled")).toBool());
+                    controller().setModifierPassEnabled(index, pass.value(QStringLiteral("enabled")).toBool());
                 }
                 applySettings(pass.value(QStringLiteral("settings")),
                               [this, index](const QString &k, const QString &v) {
-                                  controller_.setModifierPassSetting(index, k, v);
+                                  controller().setModifierPassSetting(index, k, v);
                               },
                               [this, index] {
-                                  return controller_.modifierPasses().value(index).toMap()
+                                  return controller().modifierPasses().value(index).toMap()
                                           .value(QStringLiteral("settings")).toMap();
                               },
                               QStringLiteral("modifier %1 (%2)").arg(index).arg(id));
@@ -1876,73 +1963,73 @@ void McpBridge::toolConfigureSearch(const QJsonObject &arguments, Reply reply) {
         }
     }
     if (arguments.contains(QStringLiteral("cpu_workers"))) {
-        controller_.setCpuWorkerCount(SettingString(arguments.value(QStringLiteral("cpu_workers"))));
+        AppPreferences::Instance().setCpuWorkerCount(SettingString(arguments.value(QStringLiteral("cpu_workers"))));
     }
     if (arguments.contains(QStringLiteral("gpu_batch_size"))) {
         const QString size = SettingString(arguments.value(QStringLiteral("gpu_batch_size")));
-        controller_.setCudaParallelSampleCount(size);
-        controller_.setHipParallelSampleCount(size);
+        AppPreferences::Instance().setCudaParallelSampleCount(size);
+        AppPreferences::Instance().setHipParallelSampleCount(size);
     }
     if (arguments.contains(QStringLiteral("gpu_calibration"))) {
         const bool enabled = arguments.value(QStringLiteral("gpu_calibration")).toBool();
-        controller_.setCudaCalibrationEnabled(enabled);
-        controller_.setHipCalibrationEnabled(enabled);
+        AppPreferences::Instance().setCudaCalibrationEnabled(enabled);
+        AppPreferences::Instance().setHipCalibrationEnabled(enabled);
     }
     if (arguments.contains(QStringLiteral("randomize_seeds"))) {
-        controller_.setRandomizeSeedsOnStart(arguments.value(QStringLiteral("randomize_seeds")).toBool());
+        controller().setRandomizeSeedsOnStart(arguments.value(QStringLiteral("randomize_seeds")).toBool());
     }
     if (arguments.value(QStringLiteral("autorestart")).isObject()) {
         const QJsonObject restart = arguments.value(QStringLiteral("autorestart")).toObject();
         if (restart.contains(QStringLiteral("mode")))
-            controller_.setAutoRestartMode(restart.value(QStringLiteral("mode")).toString());
+            controller().setAutoRestartMode(restart.value(QStringLiteral("mode")).toString());
         if (restart.contains(QStringLiteral("duration")))
-            controller_.setAutoRestartDuration(restart.value(QStringLiteral("duration")).toString());
+            controller().setAutoRestartDuration(restart.value(QStringLiteral("duration")).toString());
         if (restart.contains(QStringLiteral("attempts")))
-            controller_.setAutoRestartAttempts(SettingString(restart.value(QStringLiteral("attempts"))));
+            controller().setAutoRestartAttempts(SettingString(restart.value(QStringLiteral("attempts"))));
     }
-    if (arguments.value(QStringLiteral("extend_horizon")).toBool()) controller_.extendSimulationHorizon();
+    if (arguments.value(QStringLiteral("extend_horizon")).toBool()) controller().extendSimulationHorizon();
     reply(QJsonObject{{QStringLiteral("configuration"), configurationObject()},
                       {QStringLiteral("problems"), problems},
-                      {QStringLiteral("validation_message"), controller_.validationMessage()},
-                      {QStringLiteral("can_start"), controller_.canStart()}},
+                      {QStringLiteral("validation_message"), controller().validationMessage()},
+                      {QStringLiteral("can_start"), controller().canStart()}},
           false);
 }
 
 void McpBridge::toolEvaluateBase(const QJsonObject &arguments, Reply reply) {
-    if (!controller_.canEvaluateBase()) {
+    if (!controller().canEvaluateBase()) {
         reply(Error(QStringLiteral("Base evaluation is not possible now: %1")
-                            .arg(controller_.running() ? QStringLiteral("a search is running")
-                                                       : controller_.validationMessage())),
+                            .arg(controller().running() ? QStringLiteral("a search is running")
+                                                       : controller().validationMessage())),
               true);
         return;
     }
     const int timeoutMs = static_cast<int>(
             std::clamp(arguments.value(QStringLiteral("timeout_seconds")).toDouble(60.0), 1.0, 290.0) * 1000.0);
-    controller_.evaluateBase();
-    waitUntil([this] { return !controller_.evaluatingBase(); }, timeoutMs, [this, reply](bool timedOut) {
+    controller().evaluateBase();
+    waitUntil([this] { return !controller().evaluatingBase(); }, timeoutMs, [this, reply](bool timedOut) {
         reply(QJsonObject{{QStringLiteral("timed_out"), timedOut},
-                          {QStringLiteral("text"), controller_.baseEvaluationText()},
-                          {QStringLiteral("result"), QJsonObject::fromVariantMap(controller_.baseEvaluationResult())}},
+                          {QStringLiteral("text"), controller().baseEvaluationText()},
+                          {QStringLiteral("result"), QJsonObject::fromVariantMap(controller().baseEvaluationResult())}},
               false);
-    });
+    }, reply);
 }
 
 void McpBridge::toolStartSearch(const QJsonObject &, Reply reply) {
-    if (controller_.running()) {
+    if (controller().running()) {
         reply(Error(QStringLiteral("A search is already running")), true);
         return;
     }
-    if (!controller_.canStart()) {
-        reply(Error(QStringLiteral("Cannot start: %1").arg(controller_.validationMessage())), true);
+    if (!controller().canStart()) {
+        reply(Error(QStringLiteral("Cannot start: %1").arg(controller().validationMessage())), true);
         return;
     }
-    controller_.startSearch();
-    waitUntil([this] { return controller_.running(); }, 2000, [this, reply](bool) {
-        reply(QJsonObject{{QStringLiteral("started"), controller_.running()},
+    controller().startSearch();
+    waitUntil([this] { return controller().running(); }, 2000, [this, reply](bool) {
+        reply(QJsonObject{{QStringLiteral("started"), controller().running()},
                           {QStringLiteral("search"), searchProgressObject()},
                           {QStringLiteral("configuration"), configurationObject()}},
-              !controller_.running());
-    });
+              !controller().running());
+    }, reply);
 }
 
 void McpBridge::toolWaitForSearch(const QJsonObject &arguments, Reply reply) {
@@ -1951,55 +2038,58 @@ void McpBridge::toolWaitForSearch(const QJsonObject &arguments, Reply reply) {
     const bool untilFinished = arguments.value(QStringLiteral("until")).toString() == QLatin1String("finished");
     // a new best changes the best script (the improvement count is shown
     // rounded, so it can stay the same)
-    const QString initialBest = controller_.bestInputsText();
+    const QString initialBest = controller().bestInputsText();
     waitUntil(
             [this, untilFinished, initialBest] {
-                if (!controller_.running()) return true;
-                return !untilFinished && controller_.bestInputsText() != initialBest;
+                if (!controller().running()) return true;
+                return !untilFinished && controller().bestInputsText() != initialBest;
             },
             timeoutMs,
             [this, reply, initialBest](bool timedOut) {
                 QJsonObject result = searchProgressObject();
                 result.insert(QStringLiteral("timed_out"), timedOut);
-                result.insert(QStringLiteral("improved"), controller_.bestInputsText() != initialBest);
+                result.insert(QStringLiteral("improved"), controller().bestInputsText() != initialBest);
                 reply(result, false);
-            });
+            },
+            reply);
 }
 
 void McpBridge::toolStopSearch(const QJsonObject &arguments, Reply reply) {
-    if (!controller_.running()) {
+    if (!controller().running()) {
         reply(QJsonObject{{QStringLiteral("stopped"), true}, {QStringLiteral("search"), searchProgressObject()}}, false);
         return;
     }
-    controller_.stopSearch();
+    controller().stopSearch();
     const int timeoutMs = static_cast<int>(
             std::clamp(arguments.value(QStringLiteral("wait_seconds")).toDouble(30.0), 0.0, 290.0) * 1000.0);
-    waitUntil([this] { return !controller_.running(); }, timeoutMs, [this, reply](bool timedOut) {
-        reply(QJsonObject{{QStringLiteral("stopped"), !controller_.running()},
+    waitUntil([this] { return !controller().running(); }, timeoutMs, [this, reply](bool timedOut) {
+        reply(QJsonObject{{QStringLiteral("stopped"), !controller().running()},
                           {QStringLiteral("timed_out"), timedOut},
                           {QStringLiteral("search"), searchProgressObject()}},
               false);
-    });
+    }, reply);
 }
 
 void McpBridge::toolGetBestResult(const QJsonObject &arguments, Reply reply) {
-    const QString best = controller_.bestInputsText();
+    const QString best = controller().bestInputsText();
     QJsonObject result = searchProgressObject();
     result.insert(QStringLiteral("best_script"), best);
     if (best.trimmed().isEmpty() || !arguments.value(QStringLiteral("simulate")).toBool(true)) {
         reply(result, false);
         return;
     }
-    const std::string packsDirectory = S(controller_.packsDirectory());
-    const std::string scenario = S(controller_.replayPath());
+    const std::string packsDirectory = S(controller().packsDirectory());
+    const std::string scenario = S(controller().replayPath());
+    const std::optional<std::uint32_t> seed = controller().validationSeed();
     const std::string script = S(best);
-    const std::string base = S(controller_.baseInputScript());
+    const std::string base = S(controller().baseInputScript());
     runSimulationJob(
             currentRequest_,
             [=](McpSimulationCache &cache, const std::atomic<bool> &cancelled) {
                 cache.ensure(packsDirectory, scenario,
                              cache.sandbox && cache.packs == packsDirectory && cache.scenario == scenario
-                                     ? cache.horizonMs : kDefaultSimulateHorizonMs);
+                                     ? cache.horizonMs : kDefaultSimulateHorizonMs,
+                             seed);
                 SimulationOptions options;
                 options.samples = false;
                 options.cancelled = &cancelled;
@@ -2016,16 +2106,16 @@ void McpBridge::toolGetBestResult(const QJsonObject &arguments, Reply reply) {
 
 void McpBridge::toolGetSearchHistory(const QJsonObject &arguments, Reply reply) {
     if (arguments.value(QStringLiteral("session_index")).isDouble()) {
-        controller_.selectSession(arguments.value(QStringLiteral("session_index")).toInt());
+        controller().selectSession(arguments.value(QStringLiteral("session_index")).toInt());
     }
     if (arguments.value(QStringLiteral("cycle_index")).isDouble()) {
-        controller_.selectCycle(arguments.value(QStringLiteral("cycle_index")).toInt());
+        controller().selectCycle(arguments.value(QStringLiteral("cycle_index")).toInt());
     }
-    reply(QJsonObject{{QStringLiteral("sessions"), QJsonArray::fromVariantList(controller_.sessionOptions())},
-                      {QStringLiteral("selected_session"), controller_.selectedSessionDirectory()},
-                      {QStringLiteral("cycles"), QJsonArray::fromVariantList(controller_.cycleRows())},
-                      {QStringLiteral("selected_cycle_restart"), static_cast<qint64>(controller_.selectedCycleRestart())},
-                      {QStringLiteral("selected_cycle_script"), controller_.selectedInputsText()}},
+    reply(QJsonObject{{QStringLiteral("sessions"), QJsonArray::fromVariantList(controller().sessionOptions())},
+                      {QStringLiteral("selected_session"), controller().selectedSessionDirectory()},
+                      {QStringLiteral("cycles"), QJsonArray::fromVariantList(controller().cycleRows())},
+                      {QStringLiteral("selected_cycle_restart"), static_cast<qint64>(controller().selectedCycleRestart())},
+                      {QStringLiteral("selected_cycle_script"), controller().selectedInputsText()}},
           false);
 }
 
@@ -2041,9 +2131,9 @@ void McpBridge::toolSaveInputScript(const QJsonObject &arguments, Reply reply) {
         script = arguments.value(QStringLiteral("script")).toString();
     } else {
         const QString source = arguments.value(QStringLiteral("source")).toString(QStringLiteral("best"));
-        script = source == QLatin1String("base")             ? controller_.baseInputScript()
-                : source == QLatin1String("selected_cycle") ? controller_.selectedInputsText()
-                                                            : controller_.bestInputsText();
+        script = source == QLatin1String("base")             ? controller().baseInputScript()
+                : source == QLatin1String("selected_cycle") ? controller().selectedInputsText()
+                                                            : controller().bestInputsText();
     }
     if (given.trimmed().isEmpty() || script.trimmed().isEmpty()) {
         reply(Error(QStringLiteral("Need a path and a non-empty script")), true);
@@ -2059,6 +2149,26 @@ void McpBridge::toolSaveInputScript(const QJsonObject &arguments, Reply reply) {
     reply(QJsonObject{{QStringLiteral("saved"), QDir::toNativeSeparators(path)},
                       {QStringLiteral("lines"), static_cast<int>(script.count('\n') + 1)}},
           false);
+}
+
+void McpBridge::toolListTabs(const QJsonObject &, Reply reply) {
+    QJsonArray tabs;
+    for (int index = 0; index < tabs_.count(); ++index) {
+        const TabSession *const session = tabs_.tabAt(index);
+        const SearchController *const search = session->controller();
+        const Tas *const tas = session->tas();
+        tabs.append(QJsonObject{{QStringLiteral("id"), session->id()},
+                                {QStringLiteral("name"), session->name()},
+                                {QStringLiteral("shown"), index == tabs_.currentIndex()},
+                                {QStringLiteral("tas"), tas != nullptr && tas->stored() ? tas->name() : QString()},
+                                {QStringLiteral("tas_id"), tas != nullptr && tas->stored() ? tas->id() : QString()},
+                                {QStringLiteral("map"), tas != nullptr ? tas->mapName() : QString()},
+                                {QStringLiteral("scenario_path"), search->replayPath()},
+                                {QStringLiteral("searching"), search->running()},
+                                {QStringLiteral("attempts"), search->iterationCountRawText()},
+                                {QStringLiteral("attempts_per_second"), search->attemptsPerSecond()}});
+    }
+    reply(QJsonObject{{QStringLiteral("tabs"), tabs}}, false);
 }
 
 void McpBridge::toolCaptureWindow(const QJsonObject &arguments, Reply reply) {

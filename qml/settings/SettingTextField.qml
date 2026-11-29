@@ -7,7 +7,8 @@ RowLayout {
     id: root
 
     property string label
-    property string info: ""
+    // Its explanation in the Help panel (help/controls.json)
+    property string helpId: ""
     property string value
     property bool running: false
     property string fieldObjectName: ""
@@ -40,11 +41,6 @@ RowLayout {
             wrapMode: Text.WordWrap
         }
 
-        InfoTip {
-            objectName: root.fieldObjectName.length > 0 ? root.fieldObjectName + "Info" : ""
-            visible: root.info.length > 0
-            info: root.info
-        }
 
         Item {
             Layout.fillWidth: true

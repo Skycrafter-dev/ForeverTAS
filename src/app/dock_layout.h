@@ -197,6 +197,14 @@ class DockLayoutModel : public QObject {
     Q_PROPERTY(QString dragGroup READ dragGroup NOTIFY draggingChanged)
     Q_PROPERTY(QRectF previewRect READ previewRect NOTIFY geometryChanged)
     Q_PROPERTY(int revision READ revision NOTIFY stateChanged)
+    // While a drag goes: the drop targets it offers ([{target, side, x, y,
+    // size, edge?}]) and the one under the pointer ("target|side"; "" none).
+    Q_PROPERTY(QVariantList dropTargets READ dropTargets NOTIFY dropTargetsChanged)
+    Q_PROPERTY(QString hitKey READ hitKey NOTIFY dropTargetsChanged)
+    // Panels whose header is hidden (their content takes its place).
+    Q_PROPERTY(QStringList hiddenHeaders READ hiddenHeaders NOTIFY headersChanged)
+    // Where the hidden headers are kept (AppSettings key; "" not kept).
+    Q_PROPERTY(QString headersKey READ headersKey WRITE setHeadersKey NOTIFY headersChanged)
 
 public:
     explicit DockLayoutModel(QObject *parent = nullptr);
@@ -230,6 +238,12 @@ public:
     Q_INVOKABLE bool isShown(const QString &panel) const;
     Q_INVOKABLE QString groupOf(const QString &panel) const;
     Q_INVOKABLE bool isFloating(const QString &group) const;
+    Q_INVOKABLE bool isCollapsed(const QString &group) const;
+    Q_INVOKABLE bool headerShown(const QString &panel) const;
+    Q_INVOKABLE void setHeaderShown(const QString &panel, bool shown);
+    QStringList hiddenHeaders() const { return hiddenHeaders_; }
+    QString headersKey() const { return headersKey_; }
+    void setHeadersKey(const QString &key);
     Q_INVOKABLE void resetLayout();
 
     Q_INVOKABLE void setCurrent(const QString &group, const QString &panel);
@@ -256,6 +270,20 @@ public:
     Q_INVOKABLE void previewDrop(const QString &target, const QString &side);
     Q_INVOKABLE QString endDrag(const QRectF &floatingRect);
     Q_INVOKABLE QRectF snapDrag(const QRectF &rect) const;
+    // A drag of the frame at `frame`, pressed at `press`: its size (a docked
+    // panel keeps its size floated, within reason) and where the pointer
+    // holds it, {size, grabOffset}.
+    Q_INVOKABLE QVariantMap dragGrip(const QRectF &frame, bool floating, bool singleTab,
+                                     const QPointF &press) const;
+    // The dragged frame with the pointer at `pointer` (in a space of
+    // `space`): the targets offered (the four sides and the middle of the
+    // group under it, the race view's sides, the window's edges; pushing
+    // against a window edge docks there too), the one hit (previewed), and
+    // the frame's place: in the window, snapped to others when it floats.
+    Q_INVOKABLE QRectF dragTo(const QPointF &pointer, const QPointF &grabOffset, const QSizeF &size,
+                              const QSizeF &space, qreal edgeReach);
+    QVariantList dropTargets() const { return dropTargets_; }
+    QString hitKey() const { return hitKey_; }
 
 signals:
     void areaChanged();
@@ -266,6 +294,8 @@ signals:
     void defaultStateChanged();
     void geometryChanged();
     void draggingChanged();
+    void dropTargetsChanged();
+    void headersChanged();
 
 private:
     DockPanelState panelState(const QString &panel) const;
@@ -287,6 +317,8 @@ private:
     qreal gap_ = 8;
     qreal headerHeight_ = 32;
     bool hideAll_ = false;
+    QStringList hiddenHeaders_;
+    QString headersKey_;
     QString defaultState_;
     QStringList order_;
     QHash<QString, Panel> panels_;
@@ -297,6 +329,9 @@ private:
     QSizeF dragSize_;
     QString previewTarget_;
     QString previewSide_;
+    QVariantList dropTargets_;
+    QString hoverTarget_ = QStringLiteral("-");
+    QString hitKey_;
     QRectF previewRect_;
     QString pendingState_;
     int revision_ = 0;

@@ -695,6 +695,9 @@ their corresponding generic settings map and update method.
 
 Reusable field/layout components belong in `qml/settings/`; implementation
 logic and implementation-specific field lists belong in the owned component.
+A search or modifier component also says what it does: its
+`description` property is shown in an (i) beside the algorithm or pass type,
+and its fields carry an `info` explanation of their own.
 
 ## Adding a Modifier
 

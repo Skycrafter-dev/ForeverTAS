@@ -181,7 +181,7 @@ void TestDistanceToTriggers(const char *packs, const char *path) {
     auto second = CreateDistanceTargetEvaluator(
             {{"minTimeMs", "0"}, {"maxTimeMs", "600000"}, {"eventType", "checkpoint"},
              {"checkpointIndex", "2"}, {"lap", "1"}, {"checkpointSlot", "-1"},
-             {"eventIndex", "0"}}, 10);
+             {"eventIndex", "0"}, {"route", "straight"}, {"reach", "32"}}, 10);
     second->BindScene(sandbox);
     auto secondSession = second->CreateSession();
     std::optional<double> secondReachedMs;
@@ -228,7 +228,7 @@ void TestDistanceToTriggers(const char *packs, const char *path) {
     auto evaluator = CreateDistanceTargetEvaluator(
             {{"minTimeMs", "0"}, {"maxTimeMs", "600000"}, {"eventType", "finish"},
              {"checkpointIndex", "1"}, {"lap", "1"}, {"checkpointSlot", "-1"},
-             {"eventIndex", "0"}}, 10);
+             {"eventIndex", "0"}, {"route", "straight"}, {"reach", "32"}}, 10);
     evaluator->BindScene(sandbox);
     auto session = evaluator->CreateSession();
     PhysicsSandboxStateView state;

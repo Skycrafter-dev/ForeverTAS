@@ -28,9 +28,6 @@ ColumnLayout {
                 root.went()
             }
         }
-        ToolTip.visible: hovered && !activeFocus
-        ToolTip.delay: 600
-        ToolTip.text: qsTr("A time (30, 1:02.35, 1500ms), from here (+2, -0.5), a checkpoint (cp 3, next, prev, finish), a share of the race (50%) or a tick (tick 120). Enter goes there.")
     }
     Label {
         objectName: "goToError"

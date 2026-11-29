@@ -4,7 +4,9 @@
 // the moves handled, the window thread's time per move (mean, 99th
 // percentile, worst) and the frames drawn.
 #include "app/input_preview_binding.h"
+#include "app/app_preferences.h"
 #include "app/search_controller.h"
+#include "test_tabs.h"
 #include "viewer/race_timeline_item.h"
 #include "viewer/race_viewer_controller.h"
 
@@ -92,15 +94,15 @@ int main(int argc, char **argv) {
     QCoreApplication::setApplicationName(QStringLiteral("DragBenchmark"));
     QStandardPaths::setTestModeEnabled(true);
 
-    forevertas::app::SearchController controller;
-    forevertas::viewer::RaceViewerController viewer;
-    forevertas::app::BindInputPreview(controller, viewer);
+    // the window's tabs: one, whose search and viewer the test drives
+    forevertas::tests::TestTabs testTabs;
+    forevertas::app::SearchController &controller = testTabs.controller();
+    forevertas::viewer::RaceViewerController &viewer = testTabs.viewer();
     forevertas::viewer::RegisterRaceViewerQmlTypes();
     QQmlApplicationEngine engine;
     engine.addImportPath(QStringLiteral(FOREVERTAS_QML_IMPORT_DIR));
     engine.setInitialProperties({
-            {QStringLiteral("controller"), QVariant::fromValue(static_cast<QObject *>(&controller))},
-            {QStringLiteral("viewer"), QVariant::fromValue(static_cast<QObject *>(&viewer))}});
+            {QStringLiteral("tabs"), QVariant::fromValue(testTabs.object())}});
     engine.loadFromModule(QStringLiteral("ForeverTAS"), QStringLiteral("Main"));
     auto *const window = qobject_cast<QQuickWindow *>(
             engine.rootObjects().isEmpty() ? nullptr : engine.rootObjects().front());
@@ -108,7 +110,7 @@ int main(int argc, char **argv) {
         return 1;
     window->resize(1600, 1000);
     window->show();
-    controller.setPacksDirectory(QString::fromLocal8Bit(argv[1]));
+    forevertas::app::AppPreferences::Instance().setPacksDirectory(QString::fromLocal8Bit(argv[1]));
     controller.setReplayPath(QString::fromLocal8Bit(argv[2]));
     viewer.loadMap(QString::fromLocal8Bit(argv[1]), QString::fromLocal8Bit(argv[2]));
     QElapsedTimer loading;

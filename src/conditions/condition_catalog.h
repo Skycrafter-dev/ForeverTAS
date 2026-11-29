@@ -17,6 +17,10 @@ struct ConditionSymbol {
     forevervalidator::experimental::PhysicsSandboxCudaConditionValue value;
     int component = 0;
     bool conditionsOnly = false;
+    // Only the viewer's telemetry has it (the camera, the target's readout):
+    // its value comes from the viewer (TelemetryValues), never from a search.
+    // Type "text" is shown as written, alone in its braces.
+    bool telemetryOnly = false;
 };
 
 struct ConditionFunction {

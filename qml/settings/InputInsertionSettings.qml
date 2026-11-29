@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import ".." as ThemeControls
+import ForeverTAS.Viewer 1.0
 
 ColumnLayout {
     id: root
@@ -24,9 +25,11 @@ ColumnLayout {
         settings: root.settings
         updateSetting: root.updateSetting
         running: root.running
+        helpId: "pass.window"
     }
     SettingTextField {
         label: qsTr("Seed")
+        helpId: "input-insertion.seed"
         value: root.settings["seed"] ?? ""
         running: root.running
         minimum: 0
@@ -35,6 +38,7 @@ ColumnLayout {
 
     Label { text: qsTr("Steering"); font.weight: Font.Medium }
     SettingSwitch {
+        helpId: "input-insertion.steerEnabled"
         label: qsTr("Enable steering insertion")
         checked: (root.settings["steerEnabled"] ?? "false") === "true"
         running: root.running
@@ -44,9 +48,10 @@ ColumnLayout {
     SettingCombo {
         comboObjectName: "insertionSteeringModeCombo"
         label: qsTr("Steering value mode")
+        helpId: "input-insertion.steerMode"
         options: [
-            { label: qsTr("Offset"), value: "offset" },
-            { label: qsTr("Absolute"), value: "absolute" }
+            { label: qsTr("Change by"), value: "offset" },
+            { label: qsTr("Set to"), value: "absolute" }
         ]
         value: root.settings["steerMode"] ?? "offset"
         running: root.running
@@ -54,6 +59,7 @@ ColumnLayout {
     }
     SettingTextField {
         label: qsTr("Minimum steering insertions")
+        helpId: "input-insertion.steerMinCount"
         value: root.settings["steerMinCount"] ?? ""
         running: root.running
         minimum: 0
@@ -61,6 +67,7 @@ ColumnLayout {
     }
     SettingTextField {
         label: qsTr("Maximum steering insertions")
+        helpId: "input-insertion.steerMaxCount"
         value: root.settings["steerMaxCount"] ?? ""
         running: root.running
         minimum: 0
@@ -68,6 +75,7 @@ ColumnLayout {
     }
     DurationField {
         label: qsTr("Maximum steering hold")
+        helpId: "input-insertion.steerMaxHoldMs"
         value: root.settings["steerMaxHoldMs"] ?? ""
         running: root.running
         dragStep: 10
@@ -76,51 +84,56 @@ ColumnLayout {
     }
     SettingSlider {
         sliderObjectName: "insertionAbsoluteMinimumSlider"
-        label: qsTr("Absolute steering minimum")
-        value: ThemeControls.SteeringDisplay.displayValue(root.settings["steerAbsoluteMin"] ?? "")
+        label: qsTr("Lowest steering value")
+        helpId: "input-insertion.steerAbsoluteMin"
+        value: SteeringDisplay.displayValue(root.settings["steerAbsoluteMin"] ?? "", SteeringDisplay.unit)
         running: root.running
-        from: ThemeControls.SteeringDisplay.nativeUnits ? -65536 : -1
-        to: ThemeControls.SteeringDisplay.nativeUnits ? 65536 : 1
-        stepSize: ThemeControls.SteeringDisplay.nativeUnits ? 1 : 0.01
-        decimals: ThemeControls.SteeringDisplay.nativeUnits ? 0 : 2
-        onEdited: value => root.updateSetting("steerAbsoluteMin", ThemeControls.SteeringDisplay.storedValue(value))
+        from: SteeringDisplay.nativeUnits ? -65536 : -1
+        to: SteeringDisplay.nativeUnits ? 65536 : 1
+        stepSize: SteeringDisplay.nativeUnits ? 1 : 0.01
+        decimals: SteeringDisplay.nativeUnits ? 0 : 2
+        onEdited: value => root.updateSetting("steerAbsoluteMin", SteeringDisplay.storedValue(value, SteeringDisplay.unit))
     }
     SettingSlider {
         sliderObjectName: "insertionAbsoluteMaximumSlider"
-        label: qsTr("Absolute steering maximum")
-        value: ThemeControls.SteeringDisplay.displayValue(root.settings["steerAbsoluteMax"] ?? "")
+        label: qsTr("Highest steering value")
+        helpId: "input-insertion.steerAbsoluteMax"
+        value: SteeringDisplay.displayValue(root.settings["steerAbsoluteMax"] ?? "", SteeringDisplay.unit)
         running: root.running
-        from: ThemeControls.SteeringDisplay.nativeUnits ? -65536 : -1
-        to: ThemeControls.SteeringDisplay.nativeUnits ? 65536 : 1
-        stepSize: ThemeControls.SteeringDisplay.nativeUnits ? 1 : 0.01
-        decimals: ThemeControls.SteeringDisplay.nativeUnits ? 0 : 2
-        onEdited: value => root.updateSetting("steerAbsoluteMax", ThemeControls.SteeringDisplay.storedValue(value))
+        from: SteeringDisplay.nativeUnits ? -65536 : -1
+        to: SteeringDisplay.nativeUnits ? 65536 : 1
+        stepSize: SteeringDisplay.nativeUnits ? 1 : 0.01
+        decimals: SteeringDisplay.nativeUnits ? 0 : 2
+        onEdited: value => root.updateSetting("steerAbsoluteMax", SteeringDisplay.storedValue(value, SteeringDisplay.unit))
     }
     SettingTextField {
-        label: qsTr("Steering offset minimum")
-        value: ThemeControls.SteeringDisplay.displayValue(root.settings["steerOffsetMin"] ?? "")
+        label: qsTr("Smallest steering change")
+        helpId: "input-insertion.steerOffsetMin"
+        value: SteeringDisplay.displayValue(root.settings["steerOffsetMin"] ?? "", SteeringDisplay.unit)
         running: root.running
-        integer: ThemeControls.SteeringDisplay.nativeUnits
-        decimals: ThemeControls.SteeringDisplay.nativeUnits ? 0 : 3
-        dragStep: ThemeControls.SteeringDisplay.nativeUnits ? 1 : 0.01
-        minimum: ThemeControls.SteeringDisplay.nativeUnits ? -65536 : -1
-        maximum: ThemeControls.SteeringDisplay.nativeUnits ? 65536 : 1
-        onEdited: value => root.updateSetting("steerOffsetMin", ThemeControls.SteeringDisplay.storedValue(value))
+        integer: SteeringDisplay.nativeUnits
+        decimals: SteeringDisplay.nativeUnits ? 0 : 3
+        dragStep: SteeringDisplay.nativeUnits ? 1 : 0.01
+        minimum: SteeringDisplay.nativeUnits ? -65536 : -1
+        maximum: SteeringDisplay.nativeUnits ? 65536 : 1
+        onEdited: value => root.updateSetting("steerOffsetMin", SteeringDisplay.storedValue(value, SteeringDisplay.unit))
     }
     SettingTextField {
-        label: qsTr("Steering offset maximum")
-        value: ThemeControls.SteeringDisplay.displayValue(root.settings["steerOffsetMax"] ?? "")
+        label: qsTr("Largest steering change")
+        helpId: "input-insertion.steerOffsetMax"
+        value: SteeringDisplay.displayValue(root.settings["steerOffsetMax"] ?? "", SteeringDisplay.unit)
         running: root.running
-        integer: ThemeControls.SteeringDisplay.nativeUnits
-        decimals: ThemeControls.SteeringDisplay.nativeUnits ? 0 : 3
-        dragStep: ThemeControls.SteeringDisplay.nativeUnits ? 1 : 0.01
-        minimum: ThemeControls.SteeringDisplay.nativeUnits ? -65536 : -1
-        maximum: ThemeControls.SteeringDisplay.nativeUnits ? 65536 : 1
-        onEdited: value => root.updateSetting("steerOffsetMax", ThemeControls.SteeringDisplay.storedValue(value))
+        integer: SteeringDisplay.nativeUnits
+        decimals: SteeringDisplay.nativeUnits ? 0 : 3
+        dragStep: SteeringDisplay.nativeUnits ? 1 : 0.01
+        minimum: SteeringDisplay.nativeUnits ? -65536 : -1
+        maximum: SteeringDisplay.nativeUnits ? 65536 : 1
+        onEdited: value => root.updateSetting("steerOffsetMax", SteeringDisplay.storedValue(value, SteeringDisplay.unit))
     }
 
     Label { text: qsTr("Accelerate"); font.weight: Font.Medium }
     SettingSwitch {
+        helpId: "input-insertion.accelerateEnabled"
         label: qsTr("Enable accelerate insertion")
         checked: (root.settings["accelerateEnabled"] ?? "false") === "true"
         running: root.running
@@ -129,6 +142,7 @@ ColumnLayout {
     }
     SettingTextField {
         label: qsTr("Minimum accelerate insertions")
+        helpId: "input-insertion.accelerateMinCount"
         value: root.settings["accelerateMinCount"] ?? ""
         running: root.running
         minimum: 0
@@ -136,6 +150,7 @@ ColumnLayout {
     }
     SettingTextField {
         label: qsTr("Maximum accelerate insertions")
+        helpId: "input-insertion.accelerateMaxCount"
         value: root.settings["accelerateMaxCount"] ?? ""
         running: root.running
         minimum: 0
@@ -143,6 +158,7 @@ ColumnLayout {
     }
     DurationField {
         label: qsTr("Maximum accelerate hold")
+        helpId: "input-insertion.accelerateMaxHoldMs"
         value: root.settings["accelerateMaxHoldMs"] ?? ""
         running: root.running
         dragStep: 10
@@ -152,6 +168,7 @@ ColumnLayout {
 
     Label { text: qsTr("Brake"); font.weight: Font.Medium }
     SettingSwitch {
+        helpId: "input-insertion.brakeEnabled"
         label: qsTr("Enable brake insertion")
         checked: (root.settings["brakeEnabled"] ?? "false") === "true"
         running: root.running
@@ -160,6 +177,7 @@ ColumnLayout {
     }
     SettingTextField {
         label: qsTr("Minimum brake insertions")
+        helpId: "input-insertion.brakeMinCount"
         value: root.settings["brakeMinCount"] ?? ""
         running: root.running
         minimum: 0
@@ -167,6 +185,7 @@ ColumnLayout {
     }
     SettingTextField {
         label: qsTr("Maximum brake insertions")
+        helpId: "input-insertion.brakeMaxCount"
         value: root.settings["brakeMaxCount"] ?? ""
         running: root.running
         minimum: 0
@@ -174,6 +193,7 @@ ColumnLayout {
     }
     DurationField {
         label: qsTr("Maximum brake hold")
+        helpId: "input-insertion.brakeMaxHoldMs"
         value: root.settings["brakeMaxHoldMs"] ?? ""
         running: root.running
         dragStep: 10

@@ -17,13 +17,15 @@ ColumnLayout {
         Layout.fillWidth: true
         text: qsTr("Finds the first moment when all your Conditions are true, "
                    + "then makes that moment happen as early or as late as "
-                   + "possible. Set the conditions on the Search tab.")
+                   + "possible. Set the conditions in the Search panel, under Conditions.")
         color: ThemeControls.AppTheme.textMuted
         wrapMode: Text.WordWrap
         font.pixelSize: 12
     }
 
     SettingCombo {
+
+        helpId: "time.goal"
         comboObjectName: "timeGoalCombo"
         label: qsTr("Goal")
         options: [
@@ -48,7 +50,7 @@ ColumnLayout {
         objectName: "timeNeedsConditionsHint"
         Layout.fillWidth: true
         visible: root.controller.conditionScript.trim().length === 0
-        text: qsTr("No conditions yet. Add at least one on the Search tab, "
+        text: qsTr("No conditions yet. Add at least one in the Search panel, under Conditions, "
                    + "for example car.cps >= 2.")
         color: ThemeControls.AppTheme.warning
         wrapMode: Text.WordWrap

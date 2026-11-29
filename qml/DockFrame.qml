@@ -18,9 +18,9 @@ Item {
     readonly property bool maximized: space !== null && space.maximizedPanel !== ""
                                       && currentPanel === space.maximizedPanel
     property bool retiring: false
-    // The header shows or hides panel by panel (DockSpace.hiddenHeaders); a
+    // The header shows or hides panel by panel (DockLayout.hiddenHeaders); a
     // collapsed panel is only its header, which stays.
-    readonly property bool headerShown: space === null || collapsed || space.headerShown(currentPanel)
+    readonly property bool headerShown: space === null || collapsed || space.layout.hiddenHeaders.indexOf(currentPanel) < 0
     // The header's height, sliding in and out over headerT. While it slides,
     // the frame's own change of place (shiftY, shiftH) slides with it, so the
     // content stays still.
@@ -253,13 +253,30 @@ Item {
             spacing: 2
             width: Math.min(implicitWidth, buttons.x - 12)
             clip: true
+            // More tabs than room: the shown tab keeps its whole name, the others share what is left (their
+            // names cut short), so every tab, and which one is shown, stays in view.
+            readonly property real room: buttons.x - 12 - anchors.leftMargin
+            function natural(panel) { return tabMetrics.advanceWidth(frame.panelTitle(panel)) + 20 }
+            readonly property bool crowded: {
+                let total = spacing * Math.max(0, frame.tabs.length - 1)
+                for (const panel of frame.tabs) total += natural(panel)
+                return total > room
+            }
+            readonly property real share: frame.tabs.length < 2 ? room
+                : (room - natural(frame.currentPanel) - spacing * (frame.tabs.length - 1)) / (frame.tabs.length - 1)
+            FontMetrics {
+                id: tabMetrics
+                font.pixelSize: 12
+                font.weight: Font.DemiBold
+            }
 
             Repeater {
                 model: frame.tabs
                 Item {
                     readonly property string panelId: modelData
                     readonly property bool active: modelData === frame.currentPanel
-                    width: tabLabel.implicitWidth + 20
+                    width: !tabRow.crowded || active ? tabLabel.implicitWidth + 20
+                                                     : Math.max(30, Math.min(tabLabel.implicitWidth + 20, tabRow.share))
                     height: AppTheme.headerHeight - 8
 
                     Gloss {
@@ -273,6 +290,8 @@ Item {
                     Label {
                         id: tabLabel
                         anchors.centerIn: parent
+                        width: Math.min(implicitWidth, parent.width - 12)
+                        elide: Text.ElideRight
                         text: frame.panelTitle(modelData)
                         color: parent.active ? AppTheme.text : AppTheme.textMuted
                         font.pixelSize: 12

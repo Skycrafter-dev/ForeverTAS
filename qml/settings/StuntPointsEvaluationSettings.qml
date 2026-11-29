@@ -11,6 +11,8 @@ ColumnLayout {
     spacing: 8
 
     DurationField {
+
+        helpId: "stunt-points.targetTimeMs"
         fieldObjectName: "stuntPointsTimeField"
         label: qsTr("Target time")
         value: parent.settings["targetTimeMs"] ?? ""

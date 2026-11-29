@@ -74,13 +74,13 @@ void QtMessage(QtMsgType type, const QMessageLogContext &context, const QString 
 }
 
 // The newest logs stay; older ones and all but the newest crash dumps go.
-void PruneLogs(const QDir &folder) {
-    const QFileInfoList logs = folder.entryInfoList({QStringLiteral("ForeverTAS-*.log")},
+void PruneLogs(const QDir &folder, const QString &prefix) {
+    const QFileInfoList logs = folder.entryInfoList({prefix + QStringLiteral("-*.log")},
                                                     QDir::Files, QDir::Name | QDir::Reversed);
     for (qsizetype index = kKeptLogs; index < logs.size(); ++index) {
         QFile::remove(logs[index].absoluteFilePath());
     }
-    const QFileInfoList dumps = folder.entryInfoList({QStringLiteral("ForeverTAS-*.dmp")},
+    const QFileInfoList dumps = folder.entryInfoList({prefix + QStringLiteral("-*.dmp")},
                                                      QDir::Files, QDir::Name | QDir::Reversed);
     for (qsizetype index = kKeptCrashDumps; index < dumps.size(); ++index) {
         QFile::remove(dumps[index].absoluteFilePath());
@@ -495,15 +495,17 @@ void Terminated() {
 
 }  // namespace
 
-bool StartDiagnostics() {
+bool StartDiagnostics(const QString &prefix) {
     logsFolder = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) +
                  QStringLiteral("/logs");
     QDir folder(logsFolder);
     if (!folder.mkpath(QStringLiteral("."))) return false;
-    InspectPreviousLog(folder);
-    PruneLogs(folder);
-    const QString stem = QStringLiteral("ForeverTAS-%1-%2")
-                                 .arg(QDateTime::currentDateTime().toString(
+    // (the app's sessions only: a helper process's log is not a session)
+    if (prefix == QLatin1String(kAppLogPrefix)) InspectPreviousLog(folder);
+    PruneLogs(folder, prefix);
+    const QString stem = QStringLiteral("%1-%2-%3")
+                                 .arg(prefix,
+                                      QDateTime::currentDateTime().toString(
                                               QStringLiteral("yyyy-MM-dd_HH-mm-ss")))
                                  .arg(QCoreApplication::applicationPid());
     if (!diagnostics::OpenLog(QDir::toNativeSeparators(folder.filePath(stem + QStringLiteral(".log")))
@@ -726,80 +728,6 @@ void DiagnosticsLogs::dismissPreviousSession() {
 
 void DiagnosticsLogs::note(const QString &text) const {
     Log("ui: %s", qUtf8Printable(text));
-}
-
-void DiagnosticsLogs::keepPicture(const QVariant &image) {
-    keptPicture_ = image.value<QImage>().convertToFormat(QImage::Format_ARGB32);
-}
-
-int DiagnosticsLogs::differingPixels(const QVariant &image) const {
-    const QImage &a = keptPicture_;
-    const QImage b = image.value<QImage>().convertToFormat(QImage::Format_ARGB32);
-    if (a.isNull() || a.size() != b.size()) {
-        Log("pixel comparison impossible: %dx%d against %dx%d", a.width(), a.height(), b.width(),
-            b.height());
-        return -1;
-    }
-    int count = 0;
-    for (int y = 0; y < a.height(); ++y) {
-        const auto *rowA = reinterpret_cast<const QRgb *>(a.constScanLine(y));
-        const auto *rowB = reinterpret_cast<const QRgb *>(b.constScanLine(y));
-        for (int x = 0; x < a.width(); ++x) {
-            // a few levels of noise (antialiasing, dithering) are not the car
-            const QRgb pa = rowA[x];
-            const QRgb pb = rowB[x];
-            if (std::abs(qRed(pa) - qRed(pb)) + std::abs(qGreen(pa) - qGreen(pb)) +
-                        std::abs(qBlue(pa) - qBlue(pb)) > 24) {
-                ++count;
-            }
-        }
-    }
-    return count;
-}
-
-QVariantMap DiagnosticsLogs::carPixels(const QVariant &image, const QPointF &center, qreal radius,
-                                       const QColor &color) const {
-    float hue = 0.0f, saturation = 0.0f, value = 0.0f;
-    color.getHsvF(&hue, &saturation, &value);
-    if (hue < 0.0f || saturation < 0.3f) {
-        return {{QStringLiteral("skipped"), QStringLiteral("the car's color has no hue to look for")}};
-    }
-    const QImage picture = image.value<QImage>();
-    if (picture.isNull()) return {{QStringLiteral("skipped"), QStringLiteral("no picture")}};
-    const int left = std::max(0, static_cast<int>(std::floor(center.x() - radius)));
-    const int top = std::max(0, static_cast<int>(std::floor(center.y() - radius)));
-    const int right = std::min(picture.width() - 1, static_cast<int>(std::ceil(center.x() + radius)));
-    const int bottom = std::min(picture.height() - 1, static_cast<int>(std::ceil(center.y() + radius)));
-    int samples = 0;
-    int matches = 0;
-    for (int y = top; y <= bottom; ++y) {
-        for (int x = left; x <= right; ++x) {
-            const qreal dx = x - center.x(), dy = y - center.y();
-            if (dx * dx + dy * dy > radius * radius) continue;
-            ++samples;
-            float h = 0.0f, sat = 0.0f, val = 0.0f;
-            QColor(picture.pixel(x, y)).getHsvF(&h, &sat, &val);
-            // tone mapping moves the hue a little (orange 24 -> 35 degrees)
-            const float turn = std::fabs(h - hue);
-            const float distance = std::min(turn, 1.0f - turn) * 360.0f;
-            if (h >= 0.0f && distance <= 25.0f && sat >= 0.3f && val >= 0.15f) ++matches;
-        }
-    }
-    if (samples == 0) return {{QStringLiteral("skipped"), QStringLiteral("the car is off the picture")}};
-    return {{QStringLiteral("fraction"), static_cast<double>(matches) / samples},
-            {QStringLiteral("samples"), samples}};
-}
-
-QString DiagnosticsLogs::saveKeptPicture(const QString &suffix) const {
-    return savePicture(QVariant::fromValue(keptPicture_), suffix);
-}
-
-QString DiagnosticsLogs::savePicture(const QVariant &image, const QString &suffix) const {
-    QString path = QString::fromStdString(diagnostics::LogPath());
-    if (path.isEmpty()) return {};
-    path.chop(4);   // ".log"
-    path += QStringLiteral("-") + suffix + QStringLiteral(".png");
-    return image.value<QImage>().save(path) ? path : QString();
 }
 
 }  // namespace forevertas::app

@@ -46,6 +46,10 @@ public:
     void openRoom(const QUrl &relay = RelayUrl());
     void closeRoom();
     QString roomCode() const;
+    // The room's secret (what proves it is this window's), "" when closed.
+    QString roomSecret() const { return roomCode_.isEmpty() ? QString() : roomSecret_; }
+    // A room is being opened, is open, or is closing (roomChanged("") follows).
+    bool roomActive() const { return room_ != nullptr || opening_; }
     // Connects to a group's search side (its client address, with the
     // member's credentials); groupChanged says when it is connected or not.
     void openGroup(const QUrl &clientUrl);
@@ -100,7 +104,8 @@ private:
     QWebSocketServer *server_ = nullptr;
     QNetworkAccessManager *network_ = nullptr;
     QWebSocket *room_ = nullptr;
-    QString roomCode_;
+    QString roomCode_, roomSecret_;
+    bool opening_ = false;
     bool groupOpen_ = false;
     // a group's: its search running (one at a time), and what the relay says of it
     bool groupMode_ = false;

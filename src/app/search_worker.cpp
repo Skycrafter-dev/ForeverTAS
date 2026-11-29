@@ -11,6 +11,8 @@
 
 #include <chrono>
 #include <exception>
+#include <mutex>
+#include <optional>
 #include <QRandomGenerator>
 #include <random>
 #include <utility>
@@ -25,7 +27,7 @@ QString IterationLabel(
         return QStringLiteral("Baseline");
     }
     return iterationIndex
-            ? QStringLiteral("Iteration #%1")
+            ? QStringLiteral("Attempt #%1")
                       .arg(FormatCompactNumber(
                               static_cast<double>(*iterationIndex + 1u)))
             : QStringLiteral("Mutation");
@@ -242,6 +244,21 @@ SearchWorker::SearchWorker(
       restartPolicy_(restartPolicy),
       devices_(std::move(devices)) {}
 
+bool SearchWorker::adoptLatestBase() {
+    if (!baseFeed_) return false;
+    const TasBaseFeed::Base base = baseFeed_->current();
+    if (base.revision == baseRevision_) return false;
+    InputScriptParseResult parsed = ParseInputScript(base.script.toStdString());
+    if (parsed.error) {
+        diagnostics::Log("search %llu: the TAS's base revision %d does not parse; the last one stays",
+                         static_cast<unsigned long long>(searchId_), base.revision);
+        return false;
+    }
+    request_.baseInputCommands = std::move(parsed.commands);
+    baseRevision_ = base.revision;
+    return true;
+}
+
 void SearchWorker::run() {
     emit stageChanged(QStringLiteral("Preparing search..."), true);
 
@@ -253,7 +270,36 @@ void SearchWorker::run() {
     control.cancellationRequested = [flag = cancellationRequested_]() {
         return flag->load(std::memory_order_relaxed);
     };
-    control.progressChanged = [this](const SearchProgress &progress) {
+    // each stage in the log, with how long the one before took (after the
+    // first few, as autorestarts repeat them: only the slow ones)
+    struct StageClock {
+        std::mutex lock;
+        std::optional<SearchProgressStage> stage;
+        std::chrono::steady_clock::time_point since;
+        std::uint32_t logged = 0u;
+    };
+    const auto stageClock = std::make_shared<StageClock>();
+    control.progressChanged = [this, stageClock](const SearchProgress &progress) {
+        {
+            const std::lock_guard<std::mutex> hold(stageClock->lock);
+            if (stageClock->stage != progress.stage) {
+                const auto now = std::chrono::steady_clock::now();
+                const long long previousMs = stageClock->stage
+                        ? static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  now - stageClock->since).count())
+                        : 0;
+                if (stageClock->logged < 32u || previousMs >= 1000) {
+                    ++stageClock->logged;
+                    diagnostics::Log("search %llu stage: %s (the stage before took %lld ms)",
+                                     static_cast<unsigned long long>(searchId_),
+                                     qUtf8Printable(SearchStageStatus(progress.stage,
+                                                                      PhysicsBackendId(request_.backend))),
+                                     previousMs);
+                }
+                stageClock->stage = progress.stage;
+                stageClock->since = now;
+            }
+        }
         if (progress.stage == SearchProgressStage::FinalSampling) {
             const double value = progress.totalWork == 0u
                     ? 1.0
@@ -283,13 +329,12 @@ void SearchWorker::run() {
             [this, throughput = RollingThroughput()](
                     const SearchStatisticsUpdate &statistics) mutable {
                 emit iterationCountChanged(statistics.iterations);
+                const double rate = throughput.Observe(statistics.iterations, statistics.elapsed);
+                emit throughputChanged(rate);
                 emit metricsChanged(
                         FormatCompactNumber(
                                 static_cast<double>(statistics.iterations)),
-                        IterationsPerSecond(
-                                throughput.Observe(
-                                        statistics.iterations,
-                                        statistics.elapsed)),
+                        IterationsPerSecond(rate),
                         RoundedDuration(statistics.elapsed));
             };
     const auto publishedTrajectoryNumber =
@@ -321,13 +366,31 @@ void SearchWorker::run() {
                 emit improvementFound(std::move(improvement));
             };
     std::optional<SearchLiveUpdate> retainedResult;
-    control.liveChanged = [this, &retainedResult,
+    // The base inputs' own result in the running restart (its first
+    // baseline report): what History's gain is from.
+    std::optional<SearchLiveUpdate> restartBase;
+    // The running restart's clock (its first attempt, or its first valid run)
+    // and whether its best reached the restart goal.
+    const auto attemptStartedNs = std::make_shared<std::atomic<std::int64_t>>(0);
+    const auto goalReached = std::make_shared<std::atomic_bool>(false);
+    const auto steadyNowNs = []() {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                       std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    control.liveChanged = [this, &retainedResult, &restartBase, attemptStartedNs, goalReached, steadyNowNs,
                            latestInputsText = QString(),
                            latestSource = SearchWinnerSource::Baseline,
                            latestIteration =
                                    std::optional<std::uint64_t>{},
                            publishImprovement, currentRestart](
                                   const SearchLiveUpdate &live) mutable {
+        if (!restartBase && live.winnerSource == SearchWinnerSource::Baseline) {
+            restartBase.emplace();
+            restartBase->bestScore = live.bestScore;
+            restartBase->bestEvaluationTimeMs = live.bestEvaluationTimeMs;
+            restartBase->metricValues = live.metricValues;
+            restartBase->objectiveScores = live.objectiveScores;
+        }
         if (!retainedResult || latestInputsText.isEmpty() ||
             latestSource != live.winnerSource ||
             latestIteration != live.winningIterationIndex) {
@@ -347,8 +410,19 @@ void SearchWorker::run() {
         emit bestChanged(
                 FormatLive(live, QStringLiteral("Current best")),
                 latestInputsText);
-        emit liveRowChanged(SearchSessionStore::LiveRow(
-                request_, currentRestart->load(std::memory_order_relaxed), live));
+        const QVariantMap row = SearchSessionStore::LiveRow(
+                request_, currentRestart->load(std::memory_order_relaxed), live, baseRevision_,
+                restartBase ? &*restartBase : nullptr);
+        if (restartPolicy_.durationFromFirstValid) {
+            std::int64_t unset = 0;
+            attemptStartedNs->compare_exchange_strong(unset, steadyNowNs());
+        }
+        // a run found in this restart (the base inputs reaching it would
+        // restart at once, again and again)
+        if (restartPolicy_.goal && live.winnerSource != SearchWinnerSource::Baseline &&
+            RestartGoalReached(*restartPolicy_.goal, row))
+            goalReached->store(true, std::memory_order_relaxed);
+        emit liveRowChanged(row);
     };
     if (IsGpuBackend(request_.backend)) {
         control.improvementTimelineSampled =
@@ -367,7 +441,9 @@ void SearchWorker::run() {
             throw SearchCancelled();
         }
         emit stageChanged(QStringLiteral("Creating search history..."), true);
-        activeSession = SearchSessionStore::Create(request_);
+        SearchTags tags = tags_;
+        tags.searchId = searchId_;
+        activeSession = SearchSessionStore::Create(request_, tags);
         const SearchSessionLocation &session = *activeSession;
         emit sessionCreated(session.mapKey, session.directory);
         if (cancellationRequested_->load(std::memory_order_relaxed)) {
@@ -379,25 +455,25 @@ void SearchWorker::run() {
         for (;;) {
             result.reset();
             retainedResult.reset();
+            restartBase.reset();
             cyclePersisted = false;
-            const auto attemptStartedNs =
-                    std::make_shared<std::atomic<std::int64_t>>(0);
+            attemptStartedNs->store(0);
+            goalReached->store(false);
             control.beginIteration = [phase = iterationPhase_,
-                                      attemptStartedNs]() {
+                                      attemptStartedNs, steadyNowNs,
+                                      fromFirstValid = restartPolicy_.durationFromFirstValid]() {
                 if (!TryBeginSearchIteration(phase)) return false;
-                const auto nowNs = std::chrono::duration_cast<
-                        std::chrono::nanoseconds>(
-                        std::chrono::steady_clock::now()
-                                .time_since_epoch()).count();
                 std::int64_t expected = 0;
-                attemptStartedNs->compare_exchange_strong(expected, nowNs);
+                if (!fromFirstValid)
+                    attemptStartedNs->compare_exchange_strong(expected, steadyNowNs());
                 return true;
             };
             control.stopRequested = [flag = stopRequested_,
                                      mode = restartPolicy_.mode,
                                      duration = restartPolicy_.duration,
-                                     attemptStartedNs]() {
+                                     attemptStartedNs, goalReached]() {
                 if (flag->load(std::memory_order_relaxed)) return true;
+                if (goalReached->load(std::memory_order_relaxed)) return true;
                 if (mode != AutoRestartPolicy::Mode::Duration) return false;
                 const std::int64_t started = attemptStartedNs->load();
                 if (started == 0) return false;
@@ -423,6 +499,13 @@ void SearchWorker::run() {
                     seed->second = std::to_string(next);
                 }
             }
+            if (restartNumber > 0 && adoptLatestBase()) {
+                diagnostics::Log("search %llu (restart %llu): searches from the TAS's base revision %d",
+                                 static_cast<unsigned long long>(searchId_),
+                                 static_cast<unsigned long long>(restartNumber), baseRevision_);
+            }
+            emit baseRevisionChanged(baseRevision_);
+            if (hooks_) hooks_(control);
             currentRestart->store(restartNumber, std::memory_order_relaxed);
             if (diagnostics::LogOpen()) {
                 std::string modifiers;
@@ -459,7 +542,8 @@ void SearchWorker::run() {
             if (result) {
                 emit stageChanged(QStringLiteral("Saving search result..."), true);
                 SearchSessionStore::SaveCycle(
-                        session, request_, restartNumber, *result);
+                        session, request_, restartNumber, *result, baseRevision_,
+                        restartBase ? &*restartBase : nullptr);
                 cyclePersisted = true;
                 emit cycleSaved(session.mapKey, session.directory,
                                 restartNumber);
@@ -503,7 +587,8 @@ void SearchWorker::run() {
         if (activeSession && retainedResult && !cyclePersisted) {
             try {
                 SearchSessionStore::SaveAbortedCycle(
-                        *activeSession, request_, restartNumber, *retainedResult);
+                        *activeSession, request_, restartNumber, *retainedResult, baseRevision_,
+                        restartBase ? &*restartBase : nullptr);
                 emit this->cycleSaved(activeSession->mapKey, activeSession->directory,
                                       restartNumber);
             } catch (const std::exception &error) {

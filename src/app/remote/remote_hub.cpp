@@ -64,8 +64,10 @@ void RemoteHub::openRoom(const QUrl &relay) {
     QNetworkRequest request(relay.resolved(QUrl(QStringLiteral("/rooms"))));
     request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
     QNetworkReply *reply = network_->post(request, QByteArray("{}"));
+    opening_ = true;
     connect(reply, &QNetworkReply::finished, this, [this, reply, relay] {
         reply->deleteLater();
+        opening_ = false;
         const QJsonObject answer = QJsonDocument::fromJson(reply->readAll()).object();
         if (reply->error() != QNetworkReply::NoError || answer.value("code").toString().isEmpty()) {
             const QString why = reply->error() != QNetworkReply::NoError ? reply->errorString()
@@ -77,7 +79,8 @@ void RemoteHub::openRoom(const QUrl &relay) {
         const QString code = answer.value("code").toString();
         QUrl url = relay.resolved(QUrl(QStringLiteral("/rooms/%1/client").arg(code)));
         url.setScheme(relay.scheme() == QLatin1String("http") ? QStringLiteral("ws") : QStringLiteral("wss"));
-        url.setQuery(QStringLiteral("secret=") + answer.value("secret").toString());
+        roomSecret_ = answer.value("secret").toString();
+        url.setQuery(QStringLiteral("secret=") + roomSecret_);
         connectRelay(url, code);
     });
 }
@@ -378,14 +381,6 @@ SearchResult RemoteHub::runOnWorker(const QString &id, const SearchRequest &requ
                     statistics.elapsed = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                             std::chrono::nanoseconds(message.value("elapsed").toString().toLongLong()));
                     control->statisticsChanged(statistics);
-                }
-            } else if (type == QLatin1String("attempt")) {
-                if (control != nullptr && control->attemptCompleted) {
-                    std::optional<std::uint64_t> index;
-                    if (message.contains("index")) index = message.value("index").toString().toULongLong();
-                    std::optional<SearchLiveUpdate> attempt;
-                    if (message.contains("live")) attempt = DecodeLive(message.value("live").toObject());
-                    control->attemptCompleted(index, std::move(attempt));
                 }
             } else if (type == QLatin1String("error")) {
                 const QString kind = message.value("kind").toString();

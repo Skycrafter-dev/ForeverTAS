@@ -30,6 +30,8 @@ ColumnLayout {
     SettingTextField {
         fieldObjectName: "escalationSegmentCountField"
         label: qsTr("Segments")
+
+        helpId: "adaptive-escalation.segmentCount"
         value: root.settings["segmentCount"] ?? ""
         running: root.controller.running
         minimum: 1
@@ -41,6 +43,8 @@ ColumnLayout {
     SettingTextField {
         fieldObjectName: "escalationTreesField"
         label: qsTr("Trees without improvement before widening")
+
+        helpId: "adaptive-escalation.escalateAfterTrees"
         value: root.settings["escalateAfterTrees"] ?? ""
         running: root.controller.running
         minimum: 1
@@ -52,7 +56,9 @@ ColumnLayout {
 
     SettingTextField {
         fieldObjectName: "escalationMigrationSecondsField"
-        label: qsTr("Island migration, seconds (0 = share every best)")
+        label: qsTr("Share the best every, seconds (0 = at once)")
+
+        helpId: "adaptive-escalation.migrationSeconds"
         value: root.settings["migrationSeconds"] ?? ""
         running: root.controller.running
         minimum: 0
@@ -64,7 +70,9 @@ ColumnLayout {
 
     SettingSwitch {
         objectName: "escalationAutoPromoteBestSwitch"
-        label: qsTr("Promote each best result to baseline")
+        label: qsTr("Build on each new best")
+
+        helpId: "adaptive-escalation.autoPromoteBest"
         checked: root.settings["autoPromoteBest"] === "true"
         running: root.controller.running
         onToggled: checked =>

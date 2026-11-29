@@ -7,11 +7,14 @@
 // and TrackMania's display settings (see the module).
 #include "app/app_settings.h"
 #include "app/input_preview_binding.h"
+#include "app/app_preferences.h"
 #include "app/search_controller.h"
 #include "viewer/race_viewer_controller.h"
 #include "viewer/video_export_controller.h"
+#include "viewer/video_export_process.h"
 
 #include <QApplication>
+#include <QGuiApplication>
 #include <QElapsedTimer>
 #include <QSettings>
 #include <QStandardPaths>
@@ -19,6 +22,7 @@
 
 #include <functional>
 #include <iostream>
+#include <string>
 
 namespace {
 
@@ -37,6 +41,11 @@ bool WaitUntil(const std::function<bool()> &condition, int milliseconds) {
 }  // namespace
 
 int main(int argc, char **argv) {
+    // the exporter process the controller starts (this program, see below)
+    if (argc == 3 && std::string(argv[1]) == forevertas::viewer::kVideoExportArgument) {
+        QGuiApplication exporter(argc, argv);
+        return forevertas::viewer::RunVideoExport(QString::fromLocal8Bit(argv[2]));
+    }
     if (argc < 4) {
         std::cerr << "usage: forevertas-video-export PACKS REPLAY OUT.mp4 [WIDTH HEIGHT FPS]\n";
         return 2;
@@ -50,7 +59,7 @@ int main(int argc, char **argv) {
     forevertas::app::SearchController controller;
     forevertas::viewer::RaceViewerController viewer;
     forevertas::app::BindInputPreview(controller, viewer);
-    controller.setPacksDirectory(QString::fromLocal8Bit(argv[1]));
+    forevertas::app::AppPreferences::Instance().setPacksDirectory(QString::fromLocal8Bit(argv[1]));
     controller.setReplayPath(QString::fromLocal8Bit(argv[2]));
     controller.extractReplayInputs();
     WaitUntil([&] { return !controller.baseInputScript().isEmpty(); }, 20000);

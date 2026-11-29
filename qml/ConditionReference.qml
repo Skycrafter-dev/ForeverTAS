@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import ForeverTAS.Viewer 1.0
 
 // Always-visible property browser for condition and custom-target editors.
 // Names are browsed as a tree: the search text "car.prev.sp" opens the
@@ -11,121 +12,25 @@ ColumnLayout {
     property var controller
     property var editor
     property bool customTarget: false
-    // Every entry available in this editor's context.
-    readonly property var entries: (controller ? controller.conditionReference : []).filter(entry =>
-            (!customTarget || !entry.conditionsOnly) &&
-            (!entry.needsPointTarget || controller.evaluationTargetId === "point-target"))
-    readonly property var tree: buildTree(entries)
-    readonly property var location: resolveLocation(filter.text.trim())
-    // Rows shown for the current branch and search text.
-    readonly property var rows: buildRows(location)
-    readonly property string currentPath: location.node ? location.node.path : ""
+    property bool telemetry: false
+    // the list's height at most (it scrolls past it)
+    property real listHeight: 240
+    // The tree and its search (C++): rows for the branch open.
+    ConditionBrowser {
+        id: browser
+        reference: root.controller ? root.controller.conditionReference : []
+        customTarget: root.customTarget
+        telemetry: root.telemetry
+        pointTarget: !!root.controller && root.controller.evaluationTargetId === "point-target"
+        query: filter.text
+    }
+    readonly property var entries: browser.entries
+    readonly property var rows: browser.rows
+    readonly property var crumbs: browser.crumbs
+    readonly property bool found: browser.found
+    readonly property string currentPath: browser.currentPath
     Layout.fillWidth: true
     spacing: 6
-
-    function buildTree(list) {
-        const top = { segment: "", path: "", entry: null, children: [], index: Object.create(null),
-                      parent: null, entryCount: 0, localAliases: [] }
-        const aliases = Object.create(null)
-        for (const entry of list) {
-            let node = top
-            for (const segment of entry.name.split(".")) {
-                const key = segment.toLowerCase()
-                let child = node.index[key]
-                if (!child) {
-                    child = { segment: segment, path: node.path ? node.path + "." + segment : segment,
-                              entry: null, children: [], index: Object.create(null), parent: node,
-                              entryCount: 0, localAliases: [] }
-                    node.index[key] = child
-                    node.children.push(child)
-                }
-                node = child
-            }
-            node.entry = entry
-            for (let counted = node; counted; counted = counted.parent) ++counted.entryCount
-            for (const alias of entry.aliases) aliases[alias.toLowerCase()] = node
-        }
-        // An alias is listed in the branch that contains its last segment,
-        // e.g. "car.x" in "car" although it means car.position.x.
-        for (const alias in aliases) {
-            const dot = alias.lastIndexOf(".")
-            const parent = dot < 0 ? top : findNode(top, aliases, alias.slice(0, dot))
-            if (parent) parent.localAliases.push({ segment: alias.slice(dot + 1), node: aliases[alias] })
-        }
-        top.aliases = aliases
-        return top
-    }
-
-    function findNode(top, aliases, path) {
-        let node = top
-        for (const segment of path.split(".")) {
-            const key = segment.toLowerCase()
-            const next = node.index[key] ?? aliases[node.path ? node.path.toLowerCase() + "." + key : key]
-            if (!next) return null
-            node = next
-        }
-        return node
-    }
-
-    function resolveLocation(query) {
-        const dot = query.lastIndexOf(".")
-        const node = dot < 0 ? tree : findNode(tree, tree.aliases, query.slice(0, dot))
-        return { node: node, partial: (dot < 0 ? query : query.slice(dot + 1)).toLowerCase(),
-                 unknownPath: dot < 0 ? "" : query.slice(0, dot) }
-    }
-
-    function makeRow(node, label, aliasOf) {
-        return { label: label, path: node.path, entry: node.entry, branch: node.children.length > 0,
-                 entryCount: node.entryCount - (node.entry ? 1 : 0), aliasOf: aliasOf }
-    }
-
-    function buildRows(where) {
-        if (!where.node) return []
-        const partial = where.partial
-        const result = []
-        const listed = new Set()
-        // Names starting with the search text come first, then names
-        // containing it, so Enter picks the most likely completion.
-        for (const prefix of [true, false]) {
-            for (const child of where.node.children) {
-                const segment = child.segment.toLowerCase()
-                if (listed.has(child) || (prefix ? !segment.startsWith(partial) : !segment.includes(partial)))
-                    continue
-                result.push(makeRow(child, child.segment, ""))
-                listed.add(child)
-            }
-        }
-        if (partial.length === 0) return result
-        for (const alias of where.node.localAliases) {
-            if (!alias.segment.includes(partial)) continue
-            if (alias.node.parent === where.node) {
-                if (listed.has(alias.node)) continue
-                result.push(makeRow(alias.node, alias.node.segment, ""))
-                listed.add(alias.node)
-            } else {
-                result.push(makeRow(alias.node, alias.segment, alias.node.path))
-            }
-        }
-        if (result.length > 0) return result
-        // Nothing in this branch matches: offer deeper matches by full name.
-        const deeper = node => {
-            for (const child of node.children) {
-                if (child.entry && (child.segment.toLowerCase().includes(partial) ||
-                        child.entry.aliases.some(alias => alias.toLowerCase().includes(partial))))
-                    result.push(makeRow(child, child.path, ""))
-                deeper(child)
-            }
-        }
-        deeper(where.node)
-        return result
-    }
-
-    function crumbs() {
-        const result = []
-        for (let node = location.node; node && node.parent; node = node.parent)
-            result.unshift({ label: node.segment, path: node.path })
-        return result
-    }
 
     function openPath(path) {
         filter.text = path.length > 0 ? path + "." : ""
@@ -133,10 +38,7 @@ ColumnLayout {
     }
 
     function tokenBeforeCursor() {
-        if (!editor) return ""
-        let start = editor.cursorPosition
-        while (start > 0 && /[A-Za-z0-9_.]/.test(editor.text[start - 1])) --start
-        return editor.text.slice(start, editor.cursorPosition)
+        return editor ? browser.wordBefore(editor.text, editor.cursorPosition) : ""
     }
 
     function followEditor() {
@@ -159,12 +61,9 @@ ColumnLayout {
     // Replaces the word at the editor caret with the entry's canonical text.
     function insertEntry(entry) {
         if (!editor || !editor.enabled) return
-        const text = editor.text
-        let start = editor.cursorPosition
-        let end = start
-        while (start > 0 && /[A-Za-z0-9_.]/.test(text[start - 1])) --start
-        while (end < text.length && /[A-Za-z0-9_.]/.test(text[end])) ++end
-        editor.remove(start, end)
+        const word = browser.wordAround(editor.text, editor.cursorPosition)
+        const start = word[0]
+        editor.remove(start, word[1])
         editor.insert(start, entry.insertion)
         editor.cursorPosition = start + entry.insertion.length
         editor.forceActiveFocus()
@@ -218,7 +117,7 @@ ColumnLayout {
     Flow {
         objectName: "conditionReferencePath"
         Layout.fillWidth: true
-        visible: root.location.node !== null && root.currentPath.length > 0
+        visible: browser.found && root.currentPath.length > 0
         spacing: 2
 
         ThemedButton {
@@ -231,7 +130,7 @@ ColumnLayout {
             onClicked: root.openPath("")
         }
         Repeater {
-            model: root.crumbs()
+            model: browser.crumbs
             delegate: Row {
                 required property var modelData
                 spacing: 2
@@ -258,8 +157,8 @@ ColumnLayout {
         objectName: "conditionReferenceEmpty"
         Layout.fillWidth: true
         visible: root.rows.length === 0
-        text: root.location.node === null
-              ? qsTr("Nothing is named “%1”.").arg(root.location.unknownPath)
+        text: !browser.found
+              ? qsTr("Nothing is named “%1”.").arg(browser.unknownPath)
               : qsTr("No matches.")
         color: AppTheme.textMuted
         wrapMode: Text.WordWrap
@@ -271,7 +170,7 @@ ColumnLayout {
         objectName: "conditionReferenceList"
         visible: count > 0
         Layout.fillWidth: true
-        Layout.preferredHeight: Math.min(contentHeight, 240)
+        Layout.preferredHeight: Math.min(contentHeight, root.listHeight)
         clip: true
         model: root.rows
         spacing: 1

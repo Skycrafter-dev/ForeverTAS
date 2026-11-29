@@ -124,6 +124,8 @@ Item {
     Item {
         id: boardArea
         objectName: "whiteboardBoardArea"
+        // explained while drawing; otherwise the race view under it is
+        property string helpId: root.model.active ? "whiteboard.board" : ""
         anchors.top: parent.top
         anchors.topMargin: root.boardTop
         anchors.left: parent.left
@@ -134,6 +136,8 @@ Item {
         MouseArea {
             id: drawingInput
             objectName: "whiteboardDrawingInput"
+            // explained while drawing; otherwise the race view under it is
+            property string helpId: root.model.active ? "whiteboard.board" : ""
             anchors.fill: parent
             z: 5
             enabled: root.model.active
@@ -243,6 +247,8 @@ Item {
 
                 WhiteboardCanvasItem {
                     objectName: "whiteboardCanvasItem"
+                    // explained while drawing; otherwise the race view under it is
+                    property string helpId: root.model.active ? "whiteboard.board" : ""
                     anchors.fill: parent
                     drawing: drawingDelegate.modelData
                 }
@@ -519,7 +525,7 @@ Item {
                         visible: root.model.active
                         width: 34
                         height: 34
-                        Accessible.name: qsTr("Drawing color")
+                        Accessible.name: qsTr("Drawing colour")
                         onClicked: colorPopup.open()
 
                         contentItem: Rectangle {
@@ -534,7 +540,7 @@ Item {
 
                         ToolTip.visible: hovered
                         ToolTip.delay: 350
-                        ToolTip.text: qsTr("Drawing color")
+                        ToolTip.text: qsTr("Drawing colour")
                     }
 
                     Label {
@@ -621,10 +627,6 @@ Item {
                                     root.model.selectedBoardIndex))
                                 root.afterPickUp()
                         }
-                        ToolTip.visible: hovered
-                        ToolTip.delay: 350
-                        ToolTip.text: qsTr(
-                                          "Pick up the selected drawing so it can be placed again")
                     }
 
                     ThemedButton {
@@ -645,10 +647,6 @@ Item {
                             if (index >= 0)
                                 root.drawingListOpen = true
                         }
-                        ToolTip.visible: hovered
-                        ToolTip.delay: 350
-                        ToolTip.text: qsTr(
-                                          "Place this drawing at the current camera view")
                     }
 
                     ThemedButton {

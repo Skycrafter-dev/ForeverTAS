@@ -94,10 +94,10 @@ R"json({
 })json",
 R"json({
  "name": "set_input_script",
- "description": "Replaces the base input script shown in the application (the search baseline). Returns the parse result. Set preview=true to also render the run in the Race Viewer for the user. Use simulate first if you only want to test a script without changing the application state.",
+ "description": "Replaces the base input script shown in the application (the search baseline). Returns the parse result. Set preview=true to also show the run in the race view for the user. Use simulate first if you only want to test a script without changing the application state.",
  "inputSchema": {"type": "object", "properties": {
    "script": {"type": "string"},
-   "preview": {"type": "boolean", "description": "Show the base run in the Race Viewer. Default false."}
+   "preview": {"type": "boolean", "description": "Show the base run in the race view. Default false."}
  }, "required": ["script"]}
 })json",
 R"json({
@@ -158,7 +158,7 @@ R"json({
 })json",
 R"json({
  "name": "start_search",
- "description": "Starts the configured search in the application (visible live in the GUI and Race Viewer). Returns immediately; poll with wait_for_search. Fails with the validation message when the configuration is not startable.",
+ "description": "Starts the configured search in the application (visible live in the window and the race view). Returns immediately; poll with wait_for_search. Fails with the validation message when the configuration is not startable.",
  "inputSchema": {"type": "object", "properties": {}}
 })json",
 R"json({
@@ -201,8 +201,13 @@ R"json({
  }, "required": ["path"]}
 })json",
 R"json({
+ "name": "list_tabs",
+ "description": "The window's tabs (each a window onto a TAS, a named strategy on a map, with its own search settings): id, name, TAS, map, whether it is the tab shown and whether it is searching, with its attempts and attempts per second. Every other tool works on the tab shown unless given a tab.",
+ "inputSchema": {"type": "object", "properties": {}}
+})json",
+R"json({
  "name": "capture_window",
- "description": "Saves a PNG screenshot of the ForeverTAS window (configuration panels and 3D Race Viewer) and returns its path.",
+ "description": "Saves a PNG screenshot of the ForeverTAS window (settings panels and the 3D race view) and returns its path.",
  "inputSchema": {"type": "object", "properties": {
    "path": {"type": "string", "description": "PNG path. Default Documents/ForeverTAS/MCP/window-<time>.png; a bare file name or a relative path goes there too."}
  }}
@@ -249,7 +254,23 @@ QString McpOutputDirectory() {
 QJsonArray McpToolCatalog() {
     static const QJsonArray catalog = [] {
         QJsonArray tools;
-        for (const char *const definition : kToolDefinitions) tools.append(ParseObject(definition));
+        for (const char *const definition : kToolDefinitions) {
+            QJsonObject tool = ParseObject(definition);
+            // every tool but list_tabs works on a tab: the one shown, or
+            // the one named
+            if (tool.value(QStringLiteral("name")).toString() != QLatin1String("list_tabs")) {
+                QJsonObject schema = tool.value(QStringLiteral("inputSchema")).toObject();
+                QJsonObject properties = schema.value(QStringLiteral("properties")).toObject();
+                properties.insert(QStringLiteral("tab"),
+                                  QJsonObject{{QStringLiteral("type"), QStringLiteral("string")},
+                                              {QStringLiteral("description"),
+                                               QStringLiteral("The tab to work on: its id or its name "
+                                                              "(list_tabs). Default: the tab shown.")}});
+                schema.insert(QStringLiteral("properties"), properties);
+                tool.insert(QStringLiteral("inputSchema"), schema);
+            }
+            tools.append(tool);
+        }
         return tools;
     }();
     return catalog;

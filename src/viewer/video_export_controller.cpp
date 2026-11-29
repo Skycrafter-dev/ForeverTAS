@@ -5,17 +5,20 @@
 #include "app/system_file_dialog.h"
 #include "viewer/race_viewer_controller.h"
 #include "viewer/render_module_library.h"
+#include "viewer/video_export_process.h"
 
+#include <QCoreApplication>
 #include <QDesktopServices>
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QSaveFile>
 #include <QStandardPaths>
-#include <QThread>
 #include <QUrl>
 
 #include <algorithm>
-#include <array>
-#include <vector>
 
 namespace forevertas::viewer {
 namespace {
@@ -38,10 +41,13 @@ VideoExportController::VideoExportController(QObject *parent)
 }
 
 VideoExportController::~VideoExportController() {
-    if (worker_ != nullptr) {
-        cancel_ = 1;
-        worker_->wait();
-        delete worker_;
+    if (process_ != nullptr) {
+        // stopped, and given a moment to remove its unfinished file
+        disconnect(process_, nullptr, this, nullptr);
+        QFile stop(QDir(exchange_->path()).filePath(QStringLiteral("stop")));
+        static_cast<void>(stop.open(QIODevice::WriteOnly));
+        if (!process_->waitForFinished(3000)) process_->kill();
+        process_->waitForFinished(1000);
     }
 }
 
@@ -156,73 +162,83 @@ bool VideoExportController::start() {
     }
     QDir().mkpath(QFileInfo(outputPath_).absolutePath());
 
-    const std::vector<FtrmControl> controls =
-            RenderModuleControls(viewer_->selectedRunInputs());
-    const QByteArray packs = viewer_->loadedPacksDirectory().toUtf8();
-    const QByteArray cache = RenderModuleCacheDirectory().toUtf8();
-    const QByteArray map = viewer_->loadedReplayPath().toUtf8();
-    const QByteArray output = outputPath_.toUtf8();
-    FtrmVideoSettings settings{};
-    settings.controlCount = static_cast<int>(controls.size());
-    settings.durationMs = static_cast<int>(viewer_->durationMs());
-    settings.camera = camera_;
-    settings.width = videoWidth_;
-    settings.height = videoHeight_;
-    settings.framesPerSecond = framesPerSecond_;
+    QJsonArray controls;
+    for (const FtrmControl &control : RenderModuleControls(viewer_->selectedRunInputs())) {
+        controls.append(QJsonArray{control.timeMs, control.control, control.value});
+    }
+    const QJsonObject request{
+            {QStringLiteral("packs"), viewer_->loadedPacksDirectory()},
+            {QStringLiteral("cache"), RenderModuleCacheDirectory()},
+            {QStringLiteral("map"), viewer_->loadedReplayPath()},
+            {QStringLiteral("output"), outputPath_},
+            {QStringLiteral("durationMs"), static_cast<int>(viewer_->durationMs())},
+            {QStringLiteral("camera"), camera_},
+            {QStringLiteral("width"), videoWidth_},
+            {QStringLiteral("height"), videoHeight_},
+            {QStringLiteral("framesPerSecond"), framesPerSecond_},
+            {QStringLiteral("controls"), controls}};
+    return launch(request);
+}
 
-    cancel_ = 0;
+bool VideoExportController::launch(const QJsonObject &request) {
+    if (running_) {
+        return false;
+    }
+    exchange_ = std::make_unique<QTemporaryDir>();
+    if (!exchange_->isValid()) {
+        exchange_.reset();
+        status_ = tr("The video could not be made: no folder for the exporter.");
+        emit stateChanged();
+        return false;
+    }
+    QSaveFile requestFile(QDir(exchange_->path()).filePath(QStringLiteral("request.json")));
+    if (!requestFile.open(QIODevice::WriteOnly) ||
+        requestFile.write(QJsonDocument(request).toJson(QJsonDocument::Compact)) < 0 || !requestFile.commit()) {
+        exchange_.reset();
+        status_ = tr("The video could not be made: the export request could not be written.");
+        emit stateChanged();
+        return false;
+    }
+
     framesDone_ = 0;
     frameCount_ = 0;
     progress_ = 0.0;
+    stopping_ = false;
+    exporterLog_.clear();
     running_ = true;
-    runningPath_ = outputPath_;
+    runningPath_ = request.value(QStringLiteral("output")).toString();
     status_ = tr("Loading the map…");
-    diagnostics::Log("video export: %s, %dx%d at %d fps, camera %d, %d ms, %zu controls, map %s",
-                     qUtf8Printable(outputPath_), videoWidth_, videoHeight_, framesPerSecond_,
-                     static_cast<int>(camera_), settings.durationMs, controls.size(), map.constData());
+    diagnostics::Log("video export: %s, %dx%d at %d fps, camera %d, %d ms, %lld controls, map %s",
+                     qUtf8Printable(runningPath_), request.value(QStringLiteral("width")).toInt(),
+                     request.value(QStringLiteral("height")).toInt(),
+                     request.value(QStringLiteral("framesPerSecond")).toInt(),
+                     request.value(QStringLiteral("camera")).toInt(),
+                     request.value(QStringLiteral("durationMs")).toInt(),
+                     static_cast<long long>(request.value(QStringLiteral("controls")).toArray().size()),
+                     qUtf8Printable(request.value(QStringLiteral("map")).toString()));
     emit progressChanged();
     emit stateChanged();
 
-    auto context = std::make_shared<RenderModuleWorkerContext>();
-    worker_ = QThread::create([this, controls, packs, cache, map, output,
-                               settings, context]() mutable {
-        settings.useCurrentContext = context->makeCurrent() ? 1 : 0;
-        diagnostics::Log("video export: OpenGL context %s; the module starts",
-                         settings.useCurrentContext != 0 ? "shared" : "unavailable (module's own)");
-        settings.packsDirectory = packs.constData();
-        settings.cacheDirectory = cache.constData();
-        settings.mapPath = map.constData();
-        settings.outputPath = output.constData();
-        settings.controls = controls.data();
-        std::array<char, 1024> error{};
-        const int succeeded = LoadedRenderModule().exportVideo(
-                &settings,
-                [](void *user, int done, int count) {
-                    auto *const self = static_cast<VideoExportController *>(user);
-                    self->framesDone_.store(done, std::memory_order_relaxed);
-                    self->frameCount_.store(count, std::memory_order_relaxed);
-                },
-                this, &cancel_, error.data(), static_cast<int>(error.size()));
-        context->release();
-        diagnostics::Log("video export: the module returned %d%s%s", succeeded,
-                         error[0] != '\0' ? ": " : "", error.data());
-        const QString message = QString::fromUtf8(error.data());
-        QMetaObject::invokeMethod(
-                this,
-                [this, succeeded, message, context] {
-                    finish(succeeded != 0, message);
-                },
-                Qt::QueuedConnection);
+    process_ = new QProcess(this);
+    process_->setProcessChannelMode(QProcess::ForwardedChannels);
+    connect(process_, &QProcess::finished, this,
+            [this](int exitCode, QProcess::ExitStatus exitStatus) { exporterFinished(exitCode, exitStatus); });
+    connect(process_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart) exporterFinished(-1, QProcess::CrashExit);
     });
-    worker_->setObjectName(QStringLiteral("VideoExport"));
-    worker_->start();
+    // this program again (video_export_process.h)
+    const QString program = QCoreApplication::applicationFilePath();
+    diagnostics::Log("video export: starting the exporter %s", qUtf8Printable(program));
+    process_->start(program, {QString::fromLatin1(kVideoExportArgument), exchange_->path()});
     progressTimer_.start();
     return true;
 }
 
 void VideoExportController::abort() {
-    if (running_) {
-        cancel_ = 1;
+    if (running_ && !stopping_) {
+        stopping_ = true;
+        QFile stop(QDir(exchange_->path()).filePath(QStringLiteral("stop")));
+        static_cast<void>(stop.open(QIODevice::WriteOnly));
         status_ = tr("Stopping…");
         emit stateChanged();
     }
@@ -235,21 +251,38 @@ void VideoExportController::showFinished() const {
     }
 }
 
+QJsonObject VideoExportController::exporterStatus() const {
+    if (exchange_ == nullptr) return {};
+    QFile file(QDir(exchange_->path()).filePath(QStringLiteral("status.json")));
+    if (!file.open(QIODevice::ReadOnly)) return {};
+    const QJsonDocument document = QJsonDocument::fromJson(file.readAll());
+    return document.isObject() ? document.object() : QJsonObject{};
+}
+
 void VideoExportController::pollProgress() {
-    const int count = frameCount_.load(std::memory_order_relaxed);
-    const int done = framesDone_.load(std::memory_order_relaxed);
+    const QJsonObject exporter = exporterStatus();
+    if (exporter.isEmpty()) return;
+    const QString log = exporter.value(QStringLiteral("log")).toString();
+    if (!log.isEmpty() && log != exporterLog_) {
+        exporterLog_ = log;
+        diagnostics::Log("video export: the exporter's log is %s", qUtf8Printable(log));
+    }
+    const int count = exporter.value(QStringLiteral("count")).toInt();
+    const int done = exporter.value(QStringLiteral("done")).toInt();
     if (count <= 0) {
         return;
     }
-    const double progress = static_cast<double>(done) / count;
-    if (static_cast<int>(progress * 10.0) != static_cast<int>(progress_ * 10.0)) {
+    if (done * 10 / count != framesDone_ * 10 / std::max(1, frameCount_) || frameCount_ == 0) {
         diagnostics::Log("video export: frame %d of %d", done, count);
     }
+    framesDone_ = done;
+    frameCount_ = count;
+    const double progress = static_cast<double>(done) / count;
     if (progress != progress_) {
         progress_ = progress;
         emit progressChanged();
     }
-    if (cancel_ == 0) {
+    if (!stopping_) {
         const QString status = tr("Frame %1 of %2").arg(done).arg(count);
         if (status != status_) {
             status_ = status;
@@ -258,23 +291,55 @@ void VideoExportController::pollProgress() {
     }
 }
 
+void VideoExportController::exporterFinished(int exitCode, QProcess::ExitStatus exitStatus) {
+    if (process_ == nullptr) return;
+    pollProgress();
+    const QJsonObject exporter = exporterStatus();
+    const bool returned = exporter.contains(QStringLiteral("returned"));
+    const bool succeeded = exporter.value(QStringLiteral("returned")).toInt() != 0;
+    const QString error = exporter.value(QStringLiteral("error")).toString();
+    const QString exit = exitStatus == QProcess::NormalExit
+            ? QStringLiteral("exit code %1").arg(exitCode)
+            : QStringLiteral("crashed, code 0x%1").arg(static_cast<quint32>(exitCode), 8, 16, QLatin1Char('0'));
+    diagnostics::Log("video export: the exporter closed (%s), the module %s", qUtf8Printable(exit),
+                     returned ? (succeeded ? "succeeded" : "failed") : "never returned");
+    process_->deleteLater();
+    process_ = nullptr;
+    exchange_.reset();
+    if (returned) {
+        finish(succeeded, error);
+        return;
+    }
+    // It stopped inside the module: after the last frame, the file may be whole.
+    const bool allFrames = frameCount_ > 0 && framesDone_ == frameCount_;
+    if (allFrames && !stopping_ && Mp4Complete(runningPath_)) {
+        diagnostics::Log("video export: %s is a complete MP4", qUtf8Printable(runningPath_));
+        finish(true, {});
+        return;
+    }
+    if (stopping_) {
+        finish(false, {});
+        return;
+    }
+    finish(false, exporterLog_.isEmpty()
+                          ? tr("The exporter stopped unexpectedly (%1).").arg(exit)
+                          : tr("The exporter stopped unexpectedly (%1). Its log: %2")
+                                    .arg(exit, QDir::toNativeSeparators(exporterLog_)));
+}
+
 void VideoExportController::finish(bool succeeded, const QString &error) {
     progressTimer_.stop();
-    if (worker_ != nullptr) {
-        worker_->wait();
-        delete worker_;
-        worker_ = nullptr;
-    }
     running_ = false;
     if (succeeded) {
         progress_ = 1.0;
         finishedPath_ = runningPath_;
         status_ = tr("Saved %1").arg(QDir::toNativeSeparators(runningPath_));
-    } else if (cancel_ != 0) {
+    } else if (stopping_) {
         status_ = tr("Stopped.");
     } else {
         status_ = error.isEmpty() ? tr("The video could not be made.") : error;
     }
+    stopping_ = false;
     diagnostics::Log("video export: %s", qUtf8Printable(status_));
     emit progressChanged();
     emit stateChanged();

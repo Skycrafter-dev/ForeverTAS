@@ -5,7 +5,7 @@ if(CMAKE_HOST_APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Darwin")
 endif()
 
 project(ForeverTAS
-    VERSION 0.3.1
+    VERSION 0.4.0
     DESCRIPTION "Native TrackMania Nations Forever tool-assisted search tool"
     HOMEPAGE_URL "https://github.com/Skycrafter-dev/ForeverTAS"
     LANGUAGES CXX)
@@ -229,7 +229,7 @@ else()
     FetchContent_Declare(
         ForeverValidator
         GIT_REPOSITORY https://github.com/Skycrafter-dev/ForeverValidator.git
-        GIT_TAG 543b94e64a47d40b007c221684d7b42d8042d074
+        GIT_TAG d3692efb0be6b4c43e34b4abc98b48499ac912bc
         GIT_SHALLOW FALSE)
     FetchContent_MakeAvailable(ForeverValidator)
 endif()
@@ -322,6 +322,12 @@ add_library(forevertas_core STATIC
     src/diagnostics/diagnostics_log.cpp
     src/diagnostics/diagnostics_log.h
     src/searches/result_input_script.h
+    src/share/share_block_names.inc
+    src/share/share_code.cpp
+    src/share/share_code.h
+    src/share/share_coder.h
+    src/share/share_run.cpp
+    src/share/share_run.h
     src/time_format.h
     src/searches/search_runner.h)
 target_include_directories(forevertas_core PUBLIC
@@ -369,10 +375,20 @@ add_library(forevertas_gui STATIC
     src/viewer/render_module_library.cpp
     src/viewer/render_module_library.h
     src/viewer/render_module_view.cpp
+    src/viewer/module_run_preview.cpp
+    src/viewer/race_controls.cpp
+    src/viewer/race_controls.h
+    src/viewer/target_readout.cpp
+    src/viewer/target_readout.h
+    src/viewer/visual_layers.cpp
+    src/viewer/visual_layers.h
+    src/viewer/module_run_preview.h
     src/viewer/return_freed_memory.h
     src/viewer/render_module_view.h
     src/viewer/video_export_controller.cpp
     src/viewer/video_export_controller.h
+    src/viewer/video_export_process.cpp
+    src/viewer/video_export_process.h
     src/viewer/ray_tracing_scene.cpp
     src/viewer/ray_tracing_scene.h
     src/viewer/race_timeline_item.cpp
@@ -380,6 +396,8 @@ add_library(forevertas_gui STATIC
     src/viewer/pointer_lock.h
     src/viewer/race_timeline_item.h
     src/viewer/race_viewer_controller.cpp
+    src/viewer/viewer_shared.cpp
+    src/viewer/viewer_shared.h
     src/viewer/race_viewer_controller.h
     src/viewer/map_identity.cpp
     src/viewer/map_identity.h
@@ -416,13 +434,39 @@ add_library(forevertas_gui STATIC
     src/app/mcp_protocol.h
     src/app/mcp_relay.cpp
     src/app/remote/remote_codec.cpp
+    src/app/share_variant.cpp
+    src/app/share_variant.h
     src/app/remote/remote_hub.cpp
     src/app/remote/group_search.cpp
     src/app/remote/remote_groups.cpp
     src/app/remote/remote_search.cpp
     src/app/remote/remote_worker.cpp
+    src/app/remote/together_session.cpp
+    src/app/together_link.cpp
+    src/app/together_link.h
     src/app/mcp_relay.h
     src/app/search_controller.cpp
+    src/app/search_controller_share.cpp
+    src/app/built_in_setups.cpp
+    src/app/built_in_setups.h
+    src/app/share_codes.cpp
+    src/app/share_codes.h
+    src/app/setup_store.cpp
+    src/app/setup_store.h
+    src/app/app_preferences.cpp
+    src/app/app_preferences.h
+    src/app/tas.cpp
+    src/app/tas.h
+    src/app/tas_library.cpp
+    src/app/tas_library.h
+    src/app/tab_session.cpp
+    src/app/tab_session.h
+    src/app/tab_manager.cpp
+    src/app/history_model.cpp
+    src/app/history_model.h
+    src/app/tab_manager.h
+    src/app/compute_shares.cpp
+    src/app/compute_shares.h
     src/app/compute_modules.cpp
     src/app/compute_modules.h
     src/app/compute_archive.cpp
@@ -432,14 +476,37 @@ add_library(forevertas_gui STATIC
     src/app/search_controller.h
     src/app/app_settings.cpp
     src/app/app_settings.h
+    src/app/numeric_locale.h
+    src/app/gbx_file.h
+    src/app/gbx_file.cpp
     src/app/search_diagnostic.cpp
     src/app/search_diagnostic.h
     src/app/packs_directory_finder.cpp
     src/app/packs_directory_finder.h
+    src/app/dock_defaults.cpp
+    src/app/dock_defaults.h
     src/app/dock_layout.cpp
     src/app/dock_layout.h
     src/app/panel_wheel_redirector.cpp
     src/app/panel_wheel_redirector.h
+    src/app/condition_browser.cpp
+    src/app/condition_browser.h
+    src/app/edit_history.cpp
+    src/app/edit_history.h
+    src/app/help_catalog.cpp
+    src/app/help_catalog.h
+    src/app/manual_catalog.cpp
+    src/app/manual_catalog.h
+    src/app/guided_run.cpp
+    src/app/guided_run.h
+    src/app/manual_diagram.cpp
+    src/app/manual_diagram.h
+    src/app/result_table.cpp
+    src/app/result_table.h
+    src/app/script_editor.cpp
+    src/app/script_editor.h
+    src/app/unit_display.cpp
+    src/app/unit_display.h
     src/app/rolling_throughput.h
     src/app/search_worker.cpp
     src/app/search_worker.h)
@@ -450,7 +517,10 @@ find_path(FOREVERTAS_ZSTD_INCLUDE_DIR zstd.h REQUIRED)
 find_library(FOREVERTAS_ZSTD_LIBRARY NAMES zstd libzstd REQUIRED)
 target_include_directories(forevertas_gui PRIVATE "${FOREVERTAS_ZSTD_INCLUDE_DIR}")
 target_link_libraries(forevertas_gui PUBLIC "${FOREVERTAS_ZSTD_LIBRARY}")
+target_link_libraries(forevertas_gui PRIVATE ZLIB::ZLIB)   # (TAS together: inputs unpacked within a bound)
 target_sources(forevertas_gui PRIVATE src/viewer/gamepad_input.cpp src/viewer/gamepad_input.h)
+target_sources(forevertas_gui PRIVATE src/app/improvement_sound.cpp src/app/improvement_sound.h)
+target_sources(forevertas_gui PRIVATE src/app/autorestart_options.cpp src/app/autorestart_options.h)
 target_sources(forevertas_gui PRIVATE src/viewer/go_to.cpp src/viewer/go_to.h)
 target_link_libraries(forevertas_gui PUBLIC SDL3::SDL3)
 if(WIN32)
@@ -485,6 +555,11 @@ configure_file(
     cmake/SimulationDebugSources.h.in
     "${CMAKE_CURRENT_BINARY_DIR}/generated/simulation_debug_sources.h"
     @ONLY)
+# What each control does (Help panel) and the manual
+qt_add_resources(forevertas_gui "help"
+    PREFIX "/help"
+    BASE help
+    FILES help/controls.json help/manual/graphics.md help/manual/inputs.md help/manual/mcp.md help/manual/panels.md help/manual/passes.md help/manual/physics.md help/manual/results.md help/manual/searching.md help/manual/setup.md help/manual/sharing.md help/manual/start.md help/manual/tabs.md help/manual/targets.md help/manual/together.md help/manual/viewer.md help/manual/whiteboard.md)
 qt_add_resources(forevertas_gui "simulation_debug_sources"
     PREFIX "/simulation-debug"
     FILES ${FOREVERTAS_SIMULATION_DEBUG_SOURCE_FILES})
@@ -605,12 +680,6 @@ if(UNIX AND NOT APPLE AND TARGET Qt6::GuiPrivate)
         message(STATUS "Wayland pointer lock off (needs wayland-client, wayland-protocols and wayland-scanner)")
     endif()
 endif()
-# the car geometries' scene references, for the vanishing-car reports
-find_package(Qt6 QUIET COMPONENTS Quick3DPrivate)
-if(TARGET Qt6::Quick3DPrivate)
-    target_link_libraries(forevertas_gui PRIVATE Qt6::Quick3DPrivate)
-    target_compile_definitions(forevertas_gui PRIVATE FOREVERTAS_QUICK3D_PRIVATE=1)
-endif()
 if(TARGET Qt6::GuiPrivate AND TARGET Qt6::ShaderTools)
     target_compile_definitions(forevertas_gui PUBLIC
         FOREVERTAS_GPU_RAY_TRACING=1)
@@ -691,10 +760,6 @@ set_target_properties(forevertas PROPERTIES
     WIN32_EXECUTABLE TRUE)
 set_source_files_properties(qml/AppTheme.qml PROPERTIES
     QT_QML_SINGLETON_TYPE TRUE)
-set_source_files_properties(qml/DurationDisplay.qml PROPERTIES
-    QT_QML_SINGLETON_TYPE TRUE)
-set_source_files_properties(qml/SteeringDisplay.qml PROPERTIES
-    QT_QML_SINGLETON_TYPE TRUE)
 if(NOT FOREVERTAS_QML_MODULE_EXTERNAL)
 qt_add_qml_module(forevertas_qml
     PLUGIN_TARGET forevertas_qml
@@ -708,10 +773,16 @@ qt_add_qml_module(forevertas_qml
         qml/DockHeaderButton.qml
         qml/DockPanel.qml
         qml/DockSpace.qml
-        qml/DurationDisplay.qml
         qml/settings/DurationField.qml
         qml/EvaluationOverlay.qml
-        qml/EditHistory.qml
+        qml/OpenRunDialog.qml
+        qml/ShareCodeDialog.qml
+        qml/ShareCodeNotice.qml
+        qml/TabStrip.qml
+        qml/TabPreviewCard.qml
+        qml/LiveTasPanel.qml
+        qml/LiveTasCard.qml
+        qml/ThemedRadioButton.qml
         qml/FailureNotice.qml
         qml/Glass.qml
         qml/GlassMenu.qml
@@ -724,15 +795,20 @@ qt_add_qml_module(forevertas_qml
         qml/Main.qml
         qml/PreferencesDialog.qml
         qml/RemoteSettings.qml
-        qml/RaceControls.qml
-        qml/SearchSessionHistory.qml
-        qml/ResultFormat.js
+        qml/HistoryPanel.qml
+        qml/HistoryPreviewCard.qml
+        qml/RunOutlineView.qml
+        qml/HelpPanel.qml
+        qml/ManualWindow.qml
+        qml/GuideOverlay.qml
+        qml/LiveRunPreview.qml
+        qml/TasesPanel.qml
+        qml/TasPreviewCard.qml
         qml/ResultTable.qml
         qml/SearchInputs.qml
         qml/SimulationDebuggerPanel.qml
         qml/SliderValueField.qml
         qml/GoToField.qml
-        qml/SteeringDisplay.qml
         qml/ThemedButton.qml
         qml/ThemedCheckBox.qml
         qml/ThemedIconButton.qml
@@ -752,7 +828,6 @@ qt_add_qml_module(forevertas_qml
         qml/settings/ExistingEventPerturbationSettings.qml
         qml/settings/PreciseFinishTimeEvaluationSettings.qml
         qml/settings/CheckpointTimeEvaluationSettings.qml
-        qml/settings/InfoTip.qml
         qml/settings/InputDeletionSettings.qml
         qml/settings/InputInsertionSettings.qml
         qml/settings/ModifierComposition.qml
@@ -1086,6 +1161,13 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME forevertas-condition-catalog COMMAND forevertas-condition-catalog-tests)
 
+    add_executable(forevertas-share-code-tests tests/share_code_tests.cpp)
+    target_link_libraries(forevertas-share-code-tests PRIVATE forevertas_core)
+    if(FOREVERTAS_WARNING_OPTIONS)
+        target_compile_options(forevertas-share-code-tests PRIVATE ${FOREVERTAS_WARNING_OPTIONS})
+    endif()
+    add_test(NAME forevertas-share-code COMMAND forevertas-share-code-tests)
+
     add_executable(forevertas-gate-entry-tests tests/gate_entry_tests.cpp)
     target_link_libraries(forevertas-gate-entry-tests PRIVATE forevertas_core)
     if(FOREVERTAS_WARNING_OPTIONS)
@@ -1099,6 +1181,16 @@ if(BUILD_TESTING)
         target_compile_options(forevertas-go-to-tests PRIVATE ${FOREVERTAS_WARNING_OPTIONS})
     endif()
     add_test(NAME forevertas-go-to COMMAND forevertas-go-to-tests)
+
+    # The improvement sound: when it plays, and what it plays (SDL's disk
+    # audio driver writes it to a file)
+    add_executable(forevertas-improvement-sound-tests tests/improvement_sound_tests.cpp)
+    target_link_libraries(forevertas-improvement-sound-tests PRIVATE forevertas_gui)
+    if(FOREVERTAS_WARNING_OPTIONS)
+        target_compile_options(forevertas-improvement-sound-tests PRIVATE ${FOREVERTAS_WARNING_OPTIONS})
+    endif()
+    add_test(NAME forevertas-improvement-sound COMMAND forevertas-improvement-sound-tests)
+    set_tests_properties(forevertas-improvement-sound PROPERTIES TIMEOUT 30)
 
     # the vanishing car's cause (needs a display: run under xvfb-run when there is one)
     add_executable(forevertas-geometry-return-tests tests/geometry_return_tests.cpp)
@@ -1114,6 +1206,13 @@ if(BUILD_TESTING)
             ENVIRONMENT "QT_QPA_PLATFORM=xcb;QSG_RHI_BACKEND=opengl;LIBGL_ALWAYS_SOFTWARE=1;__GLX_VENDOR_LIBRARY_NAME=mesa"
             TIMEOUT 60)
     endif()
+
+    add_executable(forevertas-share-variant-tests tests/share_variant_tests.cpp)
+    target_link_libraries(forevertas-share-variant-tests PRIVATE forevertas_gui Qt6::Core)
+    if(FOREVERTAS_WARNING_OPTIONS)
+        target_compile_options(forevertas-share-variant-tests PRIVATE ${FOREVERTAS_WARNING_OPTIONS})
+    endif()
+    add_test(NAME forevertas-share-variant COMMAND forevertas-share-variant-tests)
 
     add_executable(forevertas-dock-layout-tests tests/dock_layout_tests.cpp)
     target_link_libraries(forevertas-dock-layout-tests PRIVATE forevertas_gui)
@@ -1137,6 +1236,13 @@ if(BUILD_TESTING)
         forevertas_gui)
     if(FOREVERTAS_WARNING_OPTIONS)
         target_compile_options(forevertas-search-lab PRIVATE
+            ${FOREVERTAS_WARNING_OPTIONS})
+    endif()
+    # Manual: run-code sizes on replays.
+    add_executable(forevertas-share-code-lab tests/share_code_lab.cpp)
+    target_link_libraries(forevertas-share-code-lab PRIVATE forevertas_core)
+    if(FOREVERTAS_WARNING_OPTIONS)
+        target_compile_options(forevertas-share-code-lab PRIVATE
             ${FOREVERTAS_WARNING_OPTIONS})
     endif()
     add_executable(forevertas-search-strategy-comparison
@@ -1238,11 +1344,14 @@ if(BUILD_TESTING)
     set_tests_properties(forevertas-qml-smoke PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QSG_RHI_BACKEND=software")
 
+    # Linux installs take Qt from the system (the AppImage bundles it): the
+    # installed app runs on the Qt this build used.
     add_test(NAME forevertas-install-smoke
         COMMAND "${CMAKE_COMMAND}"
             -DFOREVERTAS_BUILD_DIR=${CMAKE_CURRENT_BINARY_DIR}
             -DFOREVERTAS_STAGE_DIR=${CMAKE_CURRENT_BINARY_DIR}/install-smoke
             -DFOREVERTAS_CONFIG=$<CONFIG>
+            -DFOREVERTAS_QT_LIBRARY_DIR=$<TARGET_FILE_DIR:Qt6::Core>
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/install_smoke.cmake)
 
     set(FOREVERTAS_TEST_PACK_DIRECTORY "" CACHE PATH
@@ -1287,6 +1396,20 @@ if(BUILD_TESTING)
         add_test(NAME forevertas-search-smoke
                  COMMAND forevertas-search-smoke
                      ${FOREVERTAS_SEARCH_SMOKE_ARGUMENTS})
+        # A sample of replays (several environments) for run codes; the
+        # test replay alone by default.
+        set(FOREVERTAS_TEST_SHARE_REPLAYS "${FOREVERTAS_TEST_REPLAY}" CACHE STRING
+            "Replays (a ;-list) the run-code test rebuilds and replays")
+        add_executable(forevertas-share-run-tests tests/share_run_tests.cpp)
+        target_link_libraries(forevertas-share-run-tests PRIVATE forevertas_core)
+        if(FOREVERTAS_WARNING_OPTIONS)
+            target_compile_options(forevertas-share-run-tests PRIVATE
+                ${FOREVERTAS_WARNING_OPTIONS})
+        endif()
+        add_test(NAME forevertas-share-run
+                 COMMAND forevertas-share-run-tests
+                     "${FOREVERTAS_TEST_PACK_DIRECTORY}" ${FOREVERTAS_TEST_SHARE_REPLAYS})
+        set_tests_properties(forevertas-share-run PROPERTIES TIMEOUT 60)
         add_test(NAME forevertas-finish-export
                  COMMAND forevertas-search-smoke --finish-export-only
                      "${FOREVERTAS_TEST_PACK_DIRECTORY}" "${FOREVERTAS_TEST_REPLAY}")
@@ -1384,6 +1507,15 @@ if(BUILD_TESTING)
                      "${FOREVERTAS_TEST_REPLAY}")
         set_tests_properties(forevertas-controller-lifecycle PROPERTIES
             RESOURCE_LOCK controller-settings)
+        # Autorestart: the restart goal, the first-valid timer, the chosen
+        # results folder and file names
+        add_test(NAME forevertas-autorestart-options
+                 COMMAND forevertas-controller-tests
+                     --autorestart-options
+                     "${FOREVERTAS_TEST_PACK_DIRECTORY}"
+                     "${FOREVERTAS_TEST_REPLAY}")
+        set_tests_properties(forevertas-autorestart-options PROPERTIES
+            RESOURCE_LOCK controller-settings TIMEOUT 60)
 
         add_executable(forevertas-render-scene-data-smoke
             tests/render_scene_data_smoke.cpp)
@@ -1437,6 +1569,93 @@ if(BUILD_TESTING)
                  "${FOREVERTAS_TEST_PACK_DIRECTORY}" "${FOREVERTAS_TEST_REPLAY}")
         set_tests_properties(forevertas-live-race PROPERTIES
             ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 180)
+        # The comparison car (File > Compare with a replay)
+        add_executable(forevertas-comparison-car-tests tests/comparison_car_tests.cpp)
+        target_link_libraries(forevertas-comparison-car-tests PRIVATE forevertas_gui Qt6::Gui)
+        if(FOREVERTAS_WARNING_OPTIONS)
+            target_compile_options(forevertas-comparison-car-tests PRIVATE ${FOREVERTAS_WARNING_OPTIONS})
+        endif()
+        add_test(NAME forevertas-comparison-car COMMAND forevertas-comparison-car-tests
+                 "${FOREVERTAS_TEST_PACK_DIRECTORY}" "${FOREVERTAS_TEST_REPLAY}")
+        set_tests_properties(forevertas-comparison-car PROPERTIES
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 60)
+        # Tabs, TASes, maps (docs/TABS.md)
+        add_executable(forevertas-tabs-tests tests/tabs_tests.cpp)
+        target_link_libraries(forevertas-tabs-tests PRIVATE forevertas_gui Qt6::Gui)
+        if(FOREVERTAS_WARNING_OPTIONS)
+            target_compile_options(forevertas-tabs-tests PRIVATE ${FOREVERTAS_WARNING_OPTIONS})
+        endif()
+        # Run codes and settings codes: copy, paste, built-in setups, the seed
+        add_executable(forevertas-share-codes-tests tests/share_codes_tests.cpp)
+        target_link_libraries(forevertas-share-codes-tests PRIVATE forevertas_gui Qt6::Gui Qt6::Test)
+        if(FOREVERTAS_WARNING_OPTIONS)
+            target_compile_options(forevertas-share-codes-tests PRIVATE ${FOREVERTAS_WARNING_OPTIONS})
+        endif()
+        add_test(NAME forevertas-share-codes COMMAND forevertas-share-codes-tests)
+        set_tests_properties(forevertas-share-codes PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 60)
+        # a map and its lap race variant: two maps
+        add_test(NAME forevertas-share-codes-variant COMMAND forevertas-share-codes-tests --variant
+                 "${FOREVERTAS_TEST_PACK_DIRECTORY}" "${FOREVERTAS_TEST_REPLAY}")
+        set_tests_properties(forevertas-share-codes-variant PROPERTIES
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 60)
+        # each built-in setup finds something on a real map (a few seconds of CPU search)
+        add_executable(forevertas-built-in-setups-tests tests/built_in_setups_tests.cpp)
+        target_link_libraries(forevertas-built-in-setups-tests PRIVATE forevertas_gui Qt6::Gui)
+        if(FOREVERTAS_WARNING_OPTIONS)
+            target_compile_options(forevertas-built-in-setups-tests PRIVATE ${FOREVERTAS_WARNING_OPTIONS})
+        endif()
+        foreach(setup start-trick finish-time speed-box checkpoint-distance uberbug nose-down)
+            add_test(NAME forevertas-built-in-setup-${setup} COMMAND forevertas-built-in-setups-tests
+                     "${FOREVERTAS_TEST_PACK_DIRECTORY}" "${FOREVERTAS_TEST_REPLAY}" ${setup} 20)
+            set_tests_properties(forevertas-built-in-setup-${setup} PROPERTIES
+                ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 60)
+        endforeach()
+        # a replay whose race starts from a validation seed of its own
+        set(FOREVERTAS_TEST_SEEDED_REPLAY "" CACHE FILEPATH
+            "A replay with a validation seed, for the run code test of the window's API")
+        if(FOREVERTAS_TEST_SEEDED_REPLAY)
+            add_test(NAME forevertas-share-codes-map COMMAND forevertas-share-codes-tests
+                     "${FOREVERTAS_TEST_PACK_DIRECTORY}" "${FOREVERTAS_TEST_SEEDED_REPLAY}")
+            set_tests_properties(forevertas-share-codes-map PROPERTIES
+                ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 60)
+        endif()
+        add_test(NAME forevertas-tabs COMMAND forevertas-tabs-tests)
+        add_test(NAME forevertas-tabs-map COMMAND forevertas-tabs-tests
+                 "${FOREVERTAS_TEST_PACK_DIRECTORY}" "${FOREVERTAS_TEST_REPLAY}")
+        set_tests_properties(forevertas-tabs forevertas-tabs-map PROPERTIES
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 60)
+        # History and TASes panels: the History rows of a map (docs/TABS.md)
+        add_executable(forevertas-history-tests tests/history_model_tests.cpp)
+        target_link_libraries(forevertas-history-tests PRIVATE forevertas_gui Qt6::Gui Qt6::Qml Qt6::Quick
+            Qt6::QuickControls2 Qt6::Widgets)
+        target_compile_definitions(forevertas-history-tests PRIVATE
+            FOREVERTAS_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+        if(FOREVERTAS_WARNING_OPTIONS)
+            target_compile_options(forevertas-history-tests PRIVATE ${FOREVERTAS_WARNING_OPTIONS})
+        endif()
+        add_test(NAME forevertas-history COMMAND forevertas-history-tests)
+        set_tests_properties(forevertas-history PROPERTIES
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QSG_RHI_BACKEND=software" TIMEOUT 60)
+        # Tabs searching at once share the computer equally
+        add_executable(forevertas-compute-shares-tests tests/compute_shares_tests.cpp)
+        target_link_libraries(forevertas-compute-shares-tests PRIVATE forevertas_gui Qt6::Gui)
+        if(FOREVERTAS_WARNING_OPTIONS)
+            target_compile_options(forevertas-compute-shares-tests PRIVATE ${FOREVERTAS_WARNING_OPTIONS})
+        endif()
+        add_test(NAME forevertas-compute-shares COMMAND forevertas-compute-shares-tests)
+        add_test(NAME forevertas-compute-shares-cpu COMMAND forevertas-compute-shares-tests
+                 "${FOREVERTAS_TEST_PACK_DIRECTORY}" "${FOREVERTAS_TEST_REPLAY}" cpu)
+        add_test(NAME forevertas-compute-shares-restarts COMMAND forevertas-compute-shares-tests
+                 "${FOREVERTAS_TEST_PACK_DIRECTORY}" "${FOREVERTAS_TEST_REPLAY}" restarts)
+        set_tests_properties(forevertas-compute-shares forevertas-compute-shares-cpu
+                             forevertas-compute-shares-restarts PROPERTIES
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 60 RESOURCE_LOCK cpu-share)
+        if(FOREVERTAS_ENABLE_CUDA)
+            add_test(NAME forevertas-compute-shares-cuda COMMAND forevertas-compute-shares-tests
+                     "${FOREVERTAS_TEST_PACK_DIRECTORY}" "${FOREVERTAS_TEST_REPLAY}" cuda)
+            set_tests_properties(forevertas-compute-shares-cuda PROPERTIES
+                ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 60 LABELS "cuda" RESOURCE_LOCK cuda)
+        endif()
         add_executable(forevertas-live-retention-tests tests/live_retention_tests.cpp)
         target_link_libraries(forevertas-live-retention-tests PRIVATE forevertas_gui Qt6::Gui)
         if(FOREVERTAS_WARNING_OPTIONS)
@@ -1701,6 +1920,25 @@ if(BUILD_TESTING)
                  COMMAND forevertas-remote-tests
                      "${FOREVERTAS_TEST_PACK_DIRECTORY}" "${FOREVERTAS_TEST_REPLAY}")
         set_tests_properties(forevertas-remote PROPERTIES TIMEOUT 60)
+        # TAS together (docs/REMOTE.md): windows in sessions on a relay run here (`wrangler dev` in relay/;
+        # skipped until `npm install` there)
+        add_executable(forevertas-together-tests tests/together_tests.cpp)
+        target_link_libraries(forevertas-together-tests PRIVATE forevertas_gui Qt6::Core Qt6::Network Qt6::WebSockets)
+        target_compile_definitions(forevertas-together-tests PRIVATE FOREVERTAS_VERSION="${PROJECT_VERSION}")
+        if(FOREVERTAS_WARNING_OPTIONS)
+            target_compile_options(forevertas-together-tests PRIVATE ${FOREVERTAS_WARNING_OPTIONS})
+        endif()
+        foreach(mode fanout throttle reconnect limits lending rows resume untrusted)
+            add_test(NAME forevertas-together-${mode}
+                     COMMAND forevertas-together-tests "${CMAKE_CURRENT_SOURCE_DIR}/relay" ${mode})
+            set_tests_properties(forevertas-together-${mode} PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+        endforeach()
+        if(FOREVERTAS_TEST_PACK_DIRECTORY AND FOREVERTAS_TEST_REPLAY)
+            add_test(NAME forevertas-together-link
+                     COMMAND forevertas-together-tests "${CMAKE_CURRENT_SOURCE_DIR}/relay" link
+                         "${FOREVERTAS_TEST_PACK_DIRECTORY}" "${FOREVERTAS_TEST_REPLAY}")
+            set_tests_properties(forevertas-together-link PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+        endif()
 
         add_executable(forevertas-mcp-tests tests/mcp_tests.cpp)
         target_link_libraries(forevertas-mcp-tests PRIVATE
@@ -1740,31 +1978,25 @@ if(BUILD_TESTING)
             target_link_libraries(forevertas-ui-capture PRIVATE dbghelp version psapi dxgi)
         endif()
         target_link_libraries(forevertas-ui-capture PRIVATE forevertas_gui Qt6::Gui Qt6::Qml Qt6::Quick Qt6::Quick3D
-            Qt6::QuickControls2 Qt6::Widgets)
+            Qt6::QuickControls2 Qt6::Widgets Qt6::Test)
         # The Export dialog's video export, by hand on a platform: forevertas-video-export PACKS REPLAY OUT.mp4 [W H FPS]
         add_executable(forevertas-video-export tests/video_export_test.cpp)
         target_link_libraries(forevertas-video-export PRIVATE forevertas_gui Qt6::Gui Qt6::Widgets)
-        # The vanishing car, hunted: forevertas-car-stress PACKS REPLAY OUT_DIR [STEPS [SEED]] (under a display)
-        add_executable(forevertas-car-stress tests/car_stress.cpp)
-        # the car geometries' scene references (a Qt Quick 3D reference count)
-        find_package(Qt6 QUIET COMPONENTS Quick3DPrivate)
-        if(TARGET Qt6::Quick3DPrivate)
-            target_link_libraries(forevertas-car-stress PRIVATE Qt6::Quick3DPrivate)
-            target_compile_definitions(forevertas-car-stress PRIVATE FOREVERTAS_QUICK3D_PRIVATE=1)
-        endif()
-        qt_add_resources(forevertas-car-stress "module-screen-material-stress" PREFIX "/materials"
-            BASE "${CMAKE_CURRENT_SOURCE_DIR}/shaders" FILES shaders/module_screen.frag)
-        qt_add_resources(forevertas-car-stress "environment-textures-stress" PREFIX "/environment"
-            BASE "${CMAKE_CURRENT_SOURCE_DIR}/assets/environment" FILES ${FOREVERTAS_ENVIRONMENT_TEXTURES})
-        qt_add_resources(forevertas-car-stress "replacement-materials-stress" PREFIX "/materials"
-            BASE "${CMAKE_CURRENT_SOURCE_DIR}/assets/materials" FILES ${FOREVERTAS_REPLACEMENT_TEXTURES})
-        qt_add_resources(forevertas-car-stress "lucide-icons-stress" PREFIX "/icons"
-            BASE "${CMAKE_CURRENT_SOURCE_DIR}/assets/icons" FILES ${FOREVERTAS_LUCIDE_ICONS})
-        qt_add_shaders(forevertas-car-stress "glass-shaders-stress" PREFIX "/glass"
-            FILES shaders/ambient.frag shaders/glass.frag shaders/gloss.frag)
-        target_compile_definitions(forevertas-car-stress PRIVATE FOREVERTAS_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
-        target_link_libraries(forevertas-car-stress PRIVATE forevertas_gui Qt6::Gui Qt6::Qml Qt6::Quick Qt6::Quick3D
-            Qt6::QuickControls2 Qt6::Widgets)
+        # Autorestart soak, by hand: forevertas-restart-soak PACKS REPLAY BACKEND SECONDS [ATTEMPTS [approximate]]
+        add_executable(forevertas-restart-soak tests/restart_soak.cpp)
+        target_link_libraries(forevertas-restart-soak PRIVATE forevertas_gui Qt6::Gui)
+        # The export in its own process, with a fake render module: a crash in it leaves the app running
+        add_library(forevertas-fake-render-module MODULE tests/fake_render_module.cpp)
+        target_include_directories(forevertas-fake-render-module PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        set_target_properties(forevertas-fake-render-module PROPERTIES PREFIX "")
+        add_executable(forevertas-video-export-process-tests tests/video_export_process_tests.cpp)
+        target_link_libraries(forevertas-video-export-process-tests PRIVATE forevertas_gui Qt6::Gui)
+        target_compile_definitions(forevertas-video-export-process-tests PRIVATE
+            FOREVERTAS_FAKE_RENDER_MODULE="$<TARGET_FILE:forevertas-fake-render-module>")
+        add_dependencies(forevertas-video-export-process-tests forevertas-fake-render-module)
+        add_test(NAME forevertas-video-export-process COMMAND forevertas-video-export-process-tests)
+        set_tests_properties(forevertas-video-export-process PROPERTIES
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 60)
         add_test(NAME forevertas-pass-management-qml
                  COMMAND forevertas-viewer-qml-smoke
                      "${FOREVERTAS_TEST_PACK_DIRECTORY}"

@@ -1,5 +1,6 @@
 #include "app/search_controller.h"
 #include "app/remote/remote_search.h"
+#include "app/app_preferences.h"
 #include "app/app_settings.h"
 #include "diagnostics/diagnostics_log.h"
 
@@ -15,6 +16,7 @@
 #include "mutations/input_event_formatter.h"
 #include "mutations/replay_input_script.h"
 #include "searches/algorithm_registry.h"
+#include "searches/option_settings_utils.h"
 #include "time_format.h"
 #include "speed_format.h"
 
@@ -22,56 +24,80 @@
 
 #include <QApplication>
 #include <QColor>
+#include <QDesktopServices>
+#include <QJsonArray>
+#include <QUrl>
 #include <QCoreApplication>
 #include <QDir>
 #include <QDebug>
 #include <QFileInfo>
 #include <QPalette>
+#include <QPointer>
 #include <QRandomGenerator>
 #include <QRegularExpression>
 #include <QThread>
 #include <QTimer>
 
 #include <algorithm>
+#include <cstdlib>
 #include <chrono>
 #include <limits>
+#include <mutex>
 #include <utility>
 
 namespace forevertas::app {
 namespace {
 
-// The backend Approximate physics runs on: the one the twin's GPU engine is built for.
-constexpr char kPacksDirectoryKey[] = "paths/packsDirectory";
-constexpr char kReplayPathKey[] = "paths/replayPath";
-constexpr char kBaseInputScriptKey[] = "inputs/baseScript";
-constexpr char kSimulationBackendKey[] = "selection/simulationBackend";
+// A search's number, counted over every tab and every run of the app (its
+// log lines say "search N", its History session's searchId).
+constexpr char kLastSearchNumberKey[] = "search/lastNumber";
+
+std::uint64_t NextSearchNumber() {
+    static std::mutex lock;
+    static std::uint64_t last = 0u;
+    static bool read = false;
+    const std::lock_guard<std::mutex> hold(lock);
+    AppSettings &settings = AppSettings::Instance();
+    if (!read) {
+        last = settings.value(QLatin1String(kLastSearchNumberKey)).toULongLong();
+        read = true;
+    }
+    settings.setValue(QLatin1String(kLastSearchNumberKey), QVariant::fromValue<qulonglong>(++last));
+    return last;
+}
+
+// The box of a box target that was never placed: at the map's origin.
+bool BoxUnplaced(const OptionSettings &settings) {
+    for (const char *const key : {"centerX", "centerY", "centerZ"}) {
+        const auto value = settings.find(key);
+        if (value == settings.end() || ParseFiniteDouble(value->second).value_or(1.0) != 0.0) return false;
+    }
+    return true;
+}
+
+// A tab's setup (SetupStore): its keys.
+constexpr char kSimulationBackendKey[] = "physics/backend";
+constexpr char kApproximatePhysicsKey[] = "physics/approximate";
+constexpr char kCudaCardEnabledKey[] = "physics/cudaCard";
+constexpr char kHipCardEnabledKey[] = "physics/hipCard";
 constexpr char kSimulationHorizonKey[] = "search/simulationHorizonMs";
 constexpr char kPreviewExtentKey[] = "viewer/previewExtentMs";
 constexpr char kConditionScriptKey[] = "search/conditionScript";
-constexpr char kCpuWorkerCountKey[] = "backends/cpu/workerCount";
-constexpr char kCudaParallelSampleCountKey[] =
-        "backends/cuda/parallelSampleCount";
-constexpr char kHipParallelSampleCountKey[] =
-        "backends/hip/parallelSampleCount";
-constexpr char kCudaCalibrationEnabledKey[] =
-        "backends/cuda/calibrationEnabled";
-constexpr char kHipCalibrationEnabledKey[] =
-        "backends/hip/calibrationEnabled";
-constexpr char kApproximatePhysicsKey[] = "backends/cuda/approximatePhysics";
-constexpr char kCudaCardEnabledKey[] = "backends/cuda/cardEnabled";
-constexpr char kHipCardEnabledKey[] = "backends/hip/cardEnabled";
 // the backend id of "GPU" (an NVIDIA and an AMD card, a box per card)
 constexpr char kGpusBackendId[] = "gpus";
 constexpr char kRandomizeSeedsOnStartKey[] =
         "search/randomizeSeedsOnStart";
+constexpr char kAutoRestartGoalEnabledKey[] = "search/autoRestartGoalEnabled";
+constexpr char kAutoRestartGoalColumnKey[] = "search/autoRestartGoalColumn";
+constexpr char kAutoRestartGoalKey[] = "search/autoRestartGoal";
+constexpr char kAutoRestartFromFirstValidKey[] = "search/autoRestartFromFirstValid";
 constexpr char kAutoRestartModeKey[] = "search/autoRestartMode";
 constexpr char kAutoRestartDurationKey[] = "search/autoRestartDuration";
 constexpr char kAutoRestartAttemptsKey[] = "search/autoRestartAttempts";
-constexpr char kDrawTargetsThroughBlocksKey[] =
-        "viewer/drawTargetsThroughBlocks";
-constexpr char kTargetMouseEditingLockedKey[] = "viewer/targetMouseEditingLocked";
-constexpr char kViewerVisibleKey[] = "viewer/visible";
-std::atomic_bool gAutomaticPacksSearchScheduled{false};
+
+AppPreferences &Preferences() {
+    return AppPreferences::Instance();
+}
 
 std::optional<std::chrono::seconds> ParseRestartDuration(
         const QString &value) {
@@ -97,49 +123,6 @@ std::optional<std::chrono::seconds> ParseRestartDuration(
             : std::nullopt;
 }
 
-void ApplyApplicationPalette() {
-    auto *const application =
-            qobject_cast<QApplication *>(QCoreApplication::instance());
-    if (application == nullptr) {
-        return;
-    }
-
-    QPalette palette;
-    const QColor window(QStringLiteral("#171a18"));
-    const QColor surface(QStringLiteral("#292e2a"));
-    const QColor alternate(QStringLiteral("#242925"));
-    const QColor control(QStringLiteral("#343a35"));
-    const QColor text(QStringLiteral("#f0f3ef"));
-    const QColor muted(QStringLiteral("#aeb8b0"));
-    const QColor accent(QStringLiteral("#45b778"));
-    const QColor accentText(QStringLiteral("#101411"));
-    const QColor disabledSurface(QStringLiteral("#252925"));
-    const QColor disabledText(QStringLiteral("#737b74"));
-    const QColor tooltip(QStringLiteral("#141a17"));
-    const QColor tooltipText(QStringLiteral("#f0f3ef"));
-
-    palette.setColor(QPalette::Window, window);
-    palette.setColor(QPalette::WindowText, text);
-    palette.setColor(QPalette::Base, surface);
-    palette.setColor(QPalette::AlternateBase, alternate);
-    palette.setColor(QPalette::Text, text);
-    palette.setColor(QPalette::Button, control);
-    palette.setColor(QPalette::ButtonText, text);
-    palette.setColor(QPalette::BrightText, text);
-    palette.setColor(QPalette::Highlight, accent);
-    palette.setColor(QPalette::HighlightedText, accentText);
-    palette.setColor(QPalette::ToolTipBase, tooltip);
-    palette.setColor(QPalette::ToolTipText, tooltipText);
-    palette.setColor(QPalette::PlaceholderText, muted);
-    palette.setColor(QPalette::Disabled, QPalette::WindowText, disabledText);
-    palette.setColor(QPalette::Disabled, QPalette::Text, disabledText);
-    palette.setColor(QPalette::Disabled, QPalette::Button, disabledSurface);
-    palette.setColor(QPalette::Disabled, QPalette::ButtonText, disabledText);
-    palette.setColor(
-            QPalette::Disabled, QPalette::HighlightedText, disabledText);
-    application->setPalette(palette);
-}
-
 struct ReplayInputExtractionResult {
     QString script;
     QString error;
@@ -163,9 +146,6 @@ ReplayInputExtractionResult ExtractReplayInputScript(
     return result;
 }
 
-QString StoredValue(const char *key, const QString &fallback) {
-    return AppSettings::Instance().value(QLatin1String(key), fallback).toString();
-}
 
 QString BackendId(PhysicsBackend backend) {
     const std::string_view id = PhysicsBackendId(backend);
@@ -176,28 +156,35 @@ QString BackendId(PhysicsBackend backend) {
 
 SearchController::SearchController(QObject *parent)
     : QObject(parent),
-      cuboidTargets_(configuration_.evaluationTargetSettingsFor(
+      ownSetup_(std::make_unique<SetupStore>()),
+      ownTas_(std::make_unique<Tas>(Tas::NewId())),
+      setup_(ownSetup_.get()),
+      tas_(ownTas_.get()),
+      configuration_(*setup_),
+      cuboidTargets_(*setup_, configuration_.evaluationTargetSettingsFor(
               QString::fromLatin1(kVolumeEntryEvaluationId))),
-      customVolumeTargets_(configuration_.evaluationTargetSettingsFor(
+      customVolumeTargets_(*setup_, configuration_.evaluationTargetSettingsFor(
               QString::fromLatin1(kCustomVolumeEntryEvaluationId))),
-      poseTargets_(configuration_.evaluationTargetSettingsFor(
+      poseTargets_(*setup_, configuration_.evaluationTargetSettingsFor(
               QString::fromLatin1(kPoseTargetEvaluationId))) {
-    initialize(nullptr);
+    initialize();
 }
 
-SearchController::SearchController(const QStringList &packsSearchPatterns,
-                                   QObject *parent)
+SearchController::SearchController(SetupStore *setup, Tas *tas, QObject *parent)
     : QObject(parent),
-      cuboidTargets_(configuration_.evaluationTargetSettingsFor(
+      setup_(setup),
+      tas_(tas),
+      configuration_(*setup_),
+      cuboidTargets_(*setup_, configuration_.evaluationTargetSettingsFor(
               QString::fromLatin1(kVolumeEntryEvaluationId))),
-      customVolumeTargets_(configuration_.evaluationTargetSettingsFor(
+      customVolumeTargets_(*setup_, configuration_.evaluationTargetSettingsFor(
               QString::fromLatin1(kCustomVolumeEntryEvaluationId))),
-      poseTargets_(configuration_.evaluationTargetSettingsFor(
+      poseTargets_(*setup_, configuration_.evaluationTargetSettingsFor(
               QString::fromLatin1(kPoseTargetEvaluationId))) {
-    initialize(&packsSearchPatterns);
+    initialize();
 }
 
-void SearchController::initialize(const QStringList *packsSearchPatterns) {
+void SearchController::initialize() {
     connect(this, &SearchController::modifierPassesChanged,
             this, &SearchController::requiredSimulationHorizonMsChanged);
     connect(this, &SearchController::evaluationTargetSettingsChanged,
@@ -208,6 +195,7 @@ void SearchController::initialize(const QStringList *packsSearchPatterns) {
             &CuboidTargetModel::selectedTargetChanged,
             this,
             &SearchController::synchronizeSelectedCuboid);
+
     connect(&customVolumeTargets_,
             &CustomVolumeTargetModel::selectedTargetChanged,
             this,
@@ -220,102 +208,22 @@ void SearchController::initialize(const QStringList *packsSearchPatterns) {
             &PoseTargetModel::selectedTargetChanged,
             this,
             &SearchController::synchronizeSelectedPoseTarget);
-    packsDirectory_ = StoredValue(kPacksDirectoryKey, {});
-    replayPath_ = StoredValue(kReplayPathKey, {});
-    baseInputScript_ = StoredValue(kBaseInputScriptKey, {});
-    InputScriptParseResult parsed =
-            ParseInputScript(baseInputScript_.toStdString());
-    parsedBaseInputCommands_ = std::move(parsed.commands);
-    if (parsed.error) {
-        baseInputScriptError_ = QString::fromStdString(*parsed.error);
-    }
-    inputScriptPersistTimer_ = new QTimer(this);
-    inputScriptPersistTimer_->setSingleShot(true);
-    inputScriptPersistTimer_->setInterval(350);
-    connect(inputScriptPersistTimer_, &QTimer::timeout, this, [this]() {
-        persist(kBaseInputScriptKey, baseInputScript_);
+    AppPreferences &preferences = Preferences();
+    connect(&preferences, &AppPreferences::searchPreferencesChanged, this,
+            &SearchController::refreshValidation);
+    connect(&preferences, &AppPreferences::packsDirectoryChanged, this, [this] {
+        emit replayInputStateChanged();
+        refreshSessions();
     });
-    cudaParallelSampleCount_ = StoredValue(
-            kCudaParallelSampleCountKey,
-            QString::number(kDefaultCudaParallelSampleCount));
-    simulationHorizonMs_ = StoredValue(
-            kSimulationHorizonKey,
-            QString::number(kDefaultSimulationHorizonMs));
-    conditionScript_ = StoredValue(kConditionScriptKey, {});
-    if (!AppSettings::Instance().contains(QLatin1String(kSimulationHorizonKey))) {
-        AppSettings::Instance().setValue(
-                QLatin1String(kSimulationHorizonKey),
-                simulationHorizonMs_);
-    }
-    // The preview extent starts at the search end once, then only changes
-    // when the user edits it.
-    previewExtentMs_ = StoredValue(kPreviewExtentKey, simulationHorizonMs_);
-    if (!AppSettings::Instance().contains(QLatin1String(kPreviewExtentKey))) {
-        AppSettings::Instance().setValue(QLatin1String(kPreviewExtentKey), previewExtentMs_);
-    }
-    cpuWorkerCount_ = StoredValue(
-            kCpuWorkerCountKey,
-            QString::number(DefaultCpuWorkerCount()));
-    cudaCalibrationEnabled_ = AppSettings::Instance()
-            .value(QLatin1String(kCudaCalibrationEnabledKey), false)
-            .toBool();
-    hipParallelSampleCount_ = StoredValue(
-            kHipParallelSampleCountKey,
-            QString::number(kDefaultCudaParallelSampleCount));
-    hipCalibrationEnabled_ = AppSettings::Instance()
-            .value(QLatin1String(kHipCalibrationEnabledKey), false)
-            .toBool();
-    // CUDA fast mode is gone; so is its switch's saved state.
-    AppSettings::Instance().remove(QStringLiteral("backends/cuda/sessionSpecializationEnabled"));
-    approximatePhysics_ = AppSettings::Instance()
-            .value(QLatin1String(kApproximatePhysicsKey), false)
-            .toBool();
-    readComputeBackends();
-    // The Vulkan backend is gone; so are its saved settings.
-    AppSettings::Instance().remove(QStringLiteral("backends/vulkan"));
-    AppSettings &settings = AppSettings::Instance();
-    randomizeSeedsOnStart_ = settings
-            .value(QLatin1String(kRandomizeSeedsOnStartKey), true)
-            .toBool();
-    autoRestartMode_ = settings.value(
-            QLatin1String(kAutoRestartModeKey), QStringLiteral("off"))
-            .toString();
-    autoRestartDuration_ = settings.value(
-            QLatin1String(kAutoRestartDurationKey),
-            QStringLiteral("00:05:00")).toString();
-    autoRestartAttempts_ = settings.value(
-            QLatin1String(kAutoRestartAttemptsKey),
-            QStringLiteral("1000")).toString();
-    if (!settings.contains(QLatin1String(kRandomizeSeedsOnStartKey))) {
-        settings.setValue(
-                QLatin1String(kRandomizeSeedsOnStartKey), true);
-    }
-    drawTargetsThroughBlocks_ = settings
-            .value(QLatin1String(kDrawTargetsThroughBlocksKey), false)
-            .toBool();
-    targetMouseEditingLocked_ = settings.value(QLatin1String(kTargetMouseEditingLockedKey), false).toBool();
-    ApplyApplicationPalette();
-    viewerVisible_ = settings.value(QLatin1String(kViewerVisibleKey), true).toBool();
-    cudaCardEnabled_ = settings.value(QLatin1String(kCudaCardEnabledKey), true).toBool();
-    hipCardEnabled_ = settings.value(QLatin1String(kHipCardEnabledKey), true).toBool();
-    const QString storedBackend = StoredValue(
-            kSimulationBackendKey,
-            BackendId(PhysicsBackend::Reference));
-    const std::optional<PhysicsBackend> parsedBackend =
-            ParsePhysicsBackend(storedBackend.toStdString());
-    // a GPU backend whose module is not installed (yet): Reference until it is
-    simulationBackend_ = parsedBackend && ComputeModules::Instance().Has(*parsedBackend)
-            ? *parsedBackend : PhysicsBackend::Reference;
-    // both cards: "GPU", whichever of the two was chosen
-    if (multipleGpus() && (storedBackend == QLatin1String(kGpusBackendId) ||
-                           (parsedBackend && IsGpuBackend(*parsedBackend)))) {
-        setGpusChosen(true);
-    } else if (!parsedBackend && storedBackend != QLatin1String(kGpusBackendId)) {
-        AppSettings::Instance().setValue(
-                QLatin1String(kSimulationBackendKey),
-                BackendId(simulationBackend_));
-    }
-    scheduleAutoDetectPacksDirectory(packsSearchPatterns);
+    connect(&preferences, &AppPreferences::computeBackendsChanged, this,
+            &SearchController::refreshComputeBackends);
+    connect(&preferences, &AppPreferences::resultsSavingChanged, this, [this] {
+        // History lists the sessions saved in the new folder
+        if (!running_) refreshSessions();
+    });
+    loadSetup();
+    connectTas();
+    parseBaseInputScript();
     synchronizeSelectedCuboid();
     synchronizeSelectedCustomVolume();
     synchronizeSelectedPoseTarget();
@@ -323,29 +231,152 @@ void SearchController::initialize(const QStringList *packsSearchPatterns) {
     refreshSessions();
 }
 
-SearchController::~SearchController() {
-    if (inputScriptPersistTimer_ != nullptr) {
-        inputScriptPersistTimer_->stop();
+// The setup's own values (the configuration and target models read theirs).
+void SearchController::loadSetup() {
+    const SetupStore &setup = *setup_;
+    simulationHorizonMs_ = setup.value(QLatin1String(kSimulationHorizonKey),
+                                       QString::number(kDefaultSimulationHorizonMs)).toString();
+    // The preview extent starts at the search end, then only changes when
+    // the user edits it.
+    previewExtentMs_ = setup.value(QLatin1String(kPreviewExtentKey), simulationHorizonMs_).toString();
+    conditionScript_ = setup.value(QLatin1String(kConditionScriptKey)).toString();
+    approximatePhysics_ = setup.value(QLatin1String(kApproximatePhysicsKey), false).toBool();
+    randomizeSeedsOnStart_ = setup.value(QLatin1String(kRandomizeSeedsOnStartKey), true).toBool();
+    autoRestartMode_ = setup.value(QLatin1String(kAutoRestartModeKey), QStringLiteral("off")).toString();
+    autoRestartDuration_ =
+            setup.value(QLatin1String(kAutoRestartDurationKey), QStringLiteral("00:05:00")).toString();
+    autoRestartAttempts_ =
+            setup.value(QLatin1String(kAutoRestartAttemptsKey), QStringLiteral("1000")).toString();
+    autoRestartGoalEnabled_ = setup.value(QLatin1String(kAutoRestartGoalEnabledKey), false).toBool();
+    autoRestartGoalColumn_ = setup.value(QLatin1String(kAutoRestartGoalColumnKey), 0).toInt();
+    autoRestartGoal_ = setup.value(QLatin1String(kAutoRestartGoalKey)).toString();
+    autoRestartFromFirstValid_ = setup.value(QLatin1String(kAutoRestartFromFirstValidKey), false).toBool();
+    cudaCardEnabled_ = setup.value(QLatin1String(kCudaCardEnabledKey), true).toBool();
+    hipCardEnabled_ = setup.value(QLatin1String(kHipCardEnabledKey), true).toBool();
+    const QString storedBackend = setup.value(QLatin1String(kSimulationBackendKey),
+                                              BackendId(PhysicsBackend::Reference)).toString();
+    const std::optional<PhysicsBackend> parsedBackend =
+            ParsePhysicsBackend(storedBackend.toStdString());
+    // a GPU backend whose module is not installed (yet): Reference until it is
+    gpusMode_ = false;
+    simulationBackend_ = parsedBackend && ComputeModules::Instance().Has(*parsedBackend)
+            ? *parsedBackend : PhysicsBackend::Reference;
+    // both cards: "GPU", whichever of the two was chosen
+    if (Preferences().multipleGpus() && (storedBackend == QLatin1String(kGpusBackendId) ||
+                                         (parsedBackend && IsGpuBackend(*parsedBackend)))) {
+        setGpusChosen(true);
     }
-    persist(kBaseInputScriptKey, baseInputScript_);
-    AppSettings::Instance().sync();
+}
+
+void SearchController::reloadSetup() {
+    if (running_) return;
+    configuration_.reload();
+    loadSetup();
+    cuboidTargets_.reload(configuration_.evaluationTargetSettingsFor(
+            QString::fromLatin1(kVolumeEntryEvaluationId)));
+    customVolumeTargets_.reload(configuration_.evaluationTargetSettingsFor(
+            QString::fromLatin1(kCustomVolumeEntryEvaluationId)));
+    poseTargets_.reload(configuration_.evaluationTargetSettingsFor(
+            QString::fromLatin1(kPoseTargetEvaluationId)));
+    synchronizeSelectedCuboid();
+    synchronizeSelectedCustomVolume();
+    synchronizeSelectedPoseTarget();
+    ++windowChainRevision_;
+    emit simulationBackendIdChanged();
+    emit gpuCardsChanged();
+    emit approximatePhysicsChanged();
+    emit simulationHorizonMsChanged();
+    emit previewExtentMsChanged();
+    emit conditionScriptChanged();
+    emit randomizeSeedsOnStartChanged();
+    emit autoRestartChanged();
+    emit searchAlgorithmIdChanged();
+    emit searchAlgorithmSettingsChanged();
+    emit modifierPassesChanged();
+    emit windowChainsChanged();
+    emit evaluationTargetIdChanged();
+    emit evaluationTargetSettingsChanged();
+    refreshValidation();
+}
+
+void SearchController::connectTas() {
+    connect(tas_, &Tas::baseChanged, this, &SearchController::onTasBaseChanged);
+    connect(tas_, &Tas::mapChanged, this, [this] {
+        // only the key of the same file's map (identifyMap): its History
+        // (a running search's shows already)
+        if (applyingMapKey_) {
+            if (!running_) refreshSessions();
+            return;
+        }
+        diagnostics::Log("replay: %s", qUtf8Printable(tas_->scenarioPath()));
+        emit replayPathChanged();
+        emit replayInputStateChanged();
+        refreshValidation();
+        refreshSessions();
+    });
+}
+
+bool SearchController::setTas(Tas *tas) {
+    if (tas == nullptr || tas == tas_) return tas == tas_;
+    if (running_ || extractingReplayInputs_ || evaluatingBase()) return false;
+    disconnect(tas_, nullptr, this, nullptr);
+    tas_ = tas;
+    if (ownTas_ && ownTas_.get() != tas) ownTas_.reset();
+    connectTas();
+    baseInputScriptUndoHistory_.clear();
+    parseBaseInputScript();
+    emit tasChanged();
+    emit replayPathChanged();
+    emit baseInputScriptChanged();
+    emit replayInputStateChanged();
+    refreshValidation();
+    refreshSessions();
+    return true;
+}
+
+void SearchController::setTab(const QString &id, const QString &name) {
+    tabId_ = id;
+    tabName_ = name;
+}
+
+void SearchController::parseBaseInputScript() {
+    InputScriptParseResult parsed = ParseInputScript(tas_->baseScript().toStdString());
+    parsedBaseInputCommands_ = std::move(parsed.commands);
+    baseInputScriptError_ = parsed.error ? QString::fromStdString(*parsed.error) : QString{};
+}
+
+void SearchController::onTasBaseChanged(int, const QString &) {
+    parseBaseInputScript();
+    emit baseInputScriptChanged();
+    emit searchBaseChanged();
+    refreshValidation();
+}
+
+bool SearchController::searchBaseBehind() const {
+    return running_ && searchBaseRevision_ >= 0 && searchBaseRevision_ != tas_->baseRevision();
+}
+
+void SearchController::setSearchBaseRevision(int revision) {
+    if (searchBaseRevision_ == revision) return;
+    searchBaseRevision_ = revision;
+    if (revision >= 0) tas_->noteSearched(revision);
+    emit searchBaseChanged();
+}
+
+SearchController::~SearchController() {
     waitForWorker();
 }
 
 QString SearchController::packsDirectory() const {
-    return packsDirectory_;
-}
-
-QString SearchController::autoDetectedPacksDirectory() const {
-    return autoDetectedPacksDirectory_;
+    return Preferences().packsDirectory();
 }
 
 QString SearchController::replayPath() const {
-    return replayPath_;
+    return tas_->scenarioPath();
 }
 
 QString SearchController::baseInputScript() const {
-    return baseInputScript_;
+    return tas_->baseScript();
 }
 
 QString SearchController::baseInputScriptError() const {
@@ -361,8 +392,8 @@ bool SearchController::extractingReplayInputs() const {
 }
 
 bool SearchController::canExtractReplayInputs() const {
-    const QFileInfo packsInfo(packsDirectory_);
-    const QFileInfo replayInfo(replayPath_);
+    const QFileInfo packsInfo(packsDirectory());
+    const QFileInfo replayInfo(replayPath());
     return !shuttingDown_ && !running_ && !extractingReplayInputs_ && !evaluatingBase() &&
             packsInfo.isDir() && packsInfo.isReadable() &&
             replayInfo.isFile() && replayInfo.isReadable() &&
@@ -375,67 +406,16 @@ QString SearchController::replayInputStatusText() const {
     return replayInputStatusText_;
 }
 
-void SearchController::readComputeBackends() {
-    // GPU backends: compiled in (developer builds) or a module installed
-    // for this computer's GPU.
-    ComputeModules &modules = ComputeModules::Instance();
-    const compute::GpuStatus cuda = modules.Status(PhysicsBackend::Cuda);
-    cudaAvailable_ = modules.Has(PhysicsBackend::Cuda) && cuda.ready;
-    cudaApproximate_ = cudaAvailable_ && cuda.approximate;
-    if (!modules.Has(PhysicsBackend::Cuda)) {
-        cudaStatusText_ = QStringLiteral(
-                "CUDA is not installed. ForeverTAS installs it when it finds "
-                "an NVIDIA graphics card. Choose Optimized CPU.");
-    } else if (cuda.ready) {
-        cudaStatusText_ = QStringLiteral("CUDA ready: %1 (compute capability %2.%3).")
-                .arg(QString::fromStdString(cuda.deviceName))
-                .arg(cuda.computeMajor)
-                .arg(cuda.computeMinor);
-    } else {
-        cudaStatusText_ = QStringLiteral(
-                "CUDA cannot run on this computer. It needs an NVIDIA "
-                "graphics card with an up-to-date driver. Choose Optimized "
-                "CPU, or update the driver and restart ForeverTAS. "
-                "(Driver message: %1)")
-                                  .arg(QString::fromStdString(cuda.diagnostic));
-    }
-    const compute::GpuStatus hip = modules.Status(PhysicsBackend::Hip);
-    hipAvailable_ = modules.Has(PhysicsBackend::Hip) && hip.ready;
-    hipApproximate_ = hipAvailable_ && hip.approximate;
-    if (!modules.Has(PhysicsBackend::Hip)) {
-        hipStatusText_ = QStringLiteral(
-                "HIP is not installed. ForeverTAS installs it when it finds "
-                "an AMD Radeon RX 7000 or 9000 graphics card. Choose "
-                "Optimized CPU.");
-    } else if (hip.ready) {
-        hipStatusText_ = QStringLiteral("HIP ready: %1")
-                .arg(QString::fromStdString(hip.deviceName));
-    } else {
-        hipStatusText_ = QStringLiteral(
-                "HIP cannot run on this computer. It needs a "
-                "compatible graphics card with an up-to-date driver. "
-                "Choose Optimized CPU, or update the driver and "
-                "restart ForeverTAS. (Driver message: %1)")
-                .arg(QString::fromStdString(hip.diagnostic));
-    }
-    cudaCardName_ = cuda.ready && !cuda.deviceName.empty() ? QString::fromStdString(cuda.deviceName)
-                                                           : QStringLiteral("NVIDIA graphics card");
-    hipCardName_ = hip.ready && !hip.deviceName.empty() ? QString::fromStdString(hip.deviceName)
-                                                        : QStringLiteral("AMD graphics card");
-    diagnostics::Log("backend CUDA: %s", qUtf8Printable(cudaStatusText_));
-    diagnostics::Log("backend HIP: %s", qUtf8Printable(hipStatusText_));
-}
-
 void SearchController::refreshComputeBackends() {
-    readComputeBackends();
     // back to the GPU backend chosen before its module was installed
-    const QString storedId = StoredValue(kSimulationBackendKey, BackendId(PhysicsBackend::Reference));
+    const QString storedId = setup_->value(QLatin1String(kSimulationBackendKey),
+                                           BackendId(PhysicsBackend::Reference)).toString();
     const std::optional<PhysicsBackend> stored = ParsePhysicsBackend(storedId.toStdString());
-    if (multipleGpus() && !gpusChosen() &&
+    if (Preferences().multipleGpus() && !gpusChosen() &&
         (storedId == QLatin1String(kGpusBackendId) || (stored && IsGpuBackend(*stored)))) {
         setGpusChosen(true);
         emit simulationBackendIdChanged();
-    } else if (!multipleGpus() && gpusMode_) {
+    } else if (!Preferences().multipleGpus() && gpusMode_) {
         setGpusChosen(false);
         emit simulationBackendIdChanged();
     } else if (stored && IsGpuBackend(*stored) && simulationBackend_ != *stored &&
@@ -448,32 +428,21 @@ void SearchController::refreshComputeBackends() {
     refreshValidation();
 }
 
-bool SearchController::multipleGpus() const {
-    return ComputeModules::Instance().Has(PhysicsBackend::Cuda) &&
-            ComputeModules::Instance().Has(PhysicsBackend::Hip);
-}
-
 void SearchController::setRemoteSearch(remote::RemoteSearch *remoteSearch) {
+    if (remoteSearch_ == remoteSearch) return;
+    if (remoteSearch_ != nullptr) disconnect(remoteSearch_, nullptr, this, nullptr);
     remoteSearch_ = remoteSearch;
-    if (remoteSearch_ == nullptr) return;
-    connect(remoteSearch_, &remote::RemoteSearch::devicesChanged, this, &SearchController::refreshValidation);
-    // lent machines use this window's Packs, and wait while this computer searches on its GPU
-    const auto lending = [this] {
-        remoteSearch_->setPacksDirectory(packsDirectory_);
-        remoteSearch_->setLocalGpuBusy(running() && IsGpuBackend(simulationBackend_));
-    };
-    connect(this, &SearchController::packsDirectoryChanged, remoteSearch_, lending);
-    connect(this, &SearchController::runningChanged, remoteSearch_, lending);
-    lending();
+    if (remoteSearch_ != nullptr)
+        connect(remoteSearch_, &remote::RemoteSearch::devicesChanged, this, &SearchController::refreshValidation);
     refreshValidation();
 }
 
 bool SearchController::gpusChosen() const {
-    return gpusMode_ && multipleGpus();
+    return gpusMode_ && Preferences().multipleGpus();
 }
 
 void SearchController::setGpusChosen(bool chosen) {
-    gpusMode_ = chosen && multipleGpus();
+    gpusMode_ = chosen && Preferences().multipleGpus();
     if (gpusMode_) {
         // the first ticked card's backend runs the request (the other joins it)
         simulationBackend_ = cudaCardEnabled_ || !hipCardEnabled_ ? PhysicsBackend::Cuda
@@ -484,14 +453,6 @@ void SearchController::setGpusChosen(bool chosen) {
                 : ComputeModules::Instance().Has(PhysicsBackend::Hip)              ? PhysicsBackend::Hip
                                                                                    : PhysicsBackend::Reference;
     }
-}
-
-QString SearchController::cudaCardName() const {
-    return cudaCardName_;
-}
-
-QString SearchController::hipCardName() const {
-    return hipCardName_;
 }
 
 bool SearchController::cudaCardEnabled() const {
@@ -505,7 +466,7 @@ bool SearchController::hipCardEnabled() const {
 void SearchController::setCudaCardEnabled(bool value) {
     if (cudaCardEnabled_ == value) return;
     cudaCardEnabled_ = value;
-    AppSettings::Instance().setValue(QLatin1String(kCudaCardEnabledKey), value);
+    persist(kCudaCardEnabledKey, value);
     diagnostics::Log("settings: CUDA card %s", value ? "on" : "off");
     if (gpusChosen()) setGpusChosen(true);
     emit gpuCardsChanged();
@@ -515,7 +476,7 @@ void SearchController::setCudaCardEnabled(bool value) {
 void SearchController::setHipCardEnabled(bool value) {
     if (hipCardEnabled_ == value) return;
     hipCardEnabled_ = value;
-    AppSettings::Instance().setValue(QLatin1String(kHipCardEnabledKey), value);
+    persist(kHipCardEnabledKey, value);
     diagnostics::Log("settings: HIP card %s", value ? "on" : "off");
     if (gpusChosen()) setGpusChosen(true);
     emit gpuCardsChanged();
@@ -549,7 +510,7 @@ QVariantList SearchController::simulationBackendOptions() const {
                              "Runs independent optimized CPU simulations "
                              "across multiple worker threads")}},
     };
-    if (multipleGpus()) {
+    if (Preferences().multipleGpus()) {
         options.push_back(QVariantMap{
                 {QStringLiteral("id"), QString::fromLatin1(kGpusBackendId)},
                 {QStringLiteral("label"), QStringLiteral("GPU")},
@@ -562,12 +523,12 @@ QVariantList SearchController::simulationBackendOptions() const {
              BackendId(PhysicsBackend::Cuda)},
             {QStringLiteral("label"), QStringLiteral("CUDA")},
             {QStringLiteral("description"),
-             QStringLiteral("NVIDIA CUDA for Stadium; compute capability 5.0+")}});
+             QStringLiteral("NVIDIA CUDA; compute capability 5.0+")}});
     if (ComputeModules::Instance().Has(PhysicsBackend::Hip)) options.push_back(QVariantMap{
             {QStringLiteral("id"), BackendId(PhysicsBackend::Hip)},
             {QStringLiteral("label"), QStringLiteral("HIP")},
             {QStringLiteral("description"),
-             QStringLiteral("HIP Compute for Stadium on compatible GPUs")}});
+             QStringLiteral("HIP Compute on compatible GPUs")}});
     return options;
 }
 
@@ -631,87 +592,22 @@ QString SearchController::conditionScript() const {
     return conditionScript_;
 }
 
-QString SearchController::cpuWorkerCount() const {
-    return cpuWorkerCount_;
-}
-
-QString SearchController::cudaParallelSampleCount() const {
-    return cudaParallelSampleCount_;
-}
-
-QString SearchController::hipParallelSampleCount() const {
-    return hipParallelSampleCount_;
-}
-
-bool SearchController::cudaCalibrationEnabled() const {
-    return cudaCalibrationEnabled_;
-}
-
-bool SearchController::hipCalibrationEnabled() const {
-    return hipCalibrationEnabled_;
-}
-
 bool SearchController::approximatePhysics() const {
     return approximatePhysics_;
 }
 
-bool SearchController::approximatePhysicsAvailable() const {
-    // the twin's GPU engine is in the CUDA module, or the HIP one
-    return cudaApproximate_ || hipApproximate_;
-}
-
-bool SearchController::approximatePhysicsCpuAvailable() const {
-#if FOREVERVALIDATOR_HAS_TWIN
-    return true;
-#else
-    return false;
-#endif
-}
-
 bool SearchController::approximatePhysicsOnGpu() const {
     if (gpusChosen()) {
-        return (cudaCardEnabled_ || hipCardEnabled_) && (!cudaCardEnabled_ || cudaApproximate_) &&
-                (!hipCardEnabled_ || hipApproximate_);
+        return (cudaCardEnabled_ || hipCardEnabled_) &&
+                (!cudaCardEnabled_ || Preferences().cudaApproximate()) &&
+                (!hipCardEnabled_ || Preferences().hipApproximate());
     }
-    return (simulationBackend_ == PhysicsBackend::Cuda && cudaApproximate_) ||
-            (simulationBackend_ == PhysicsBackend::Hip && hipApproximate_);
-}
-
-bool SearchController::cudaAvailable() const {
-    return cudaAvailable_;
-}
-
-bool SearchController::hipAvailable() const {
-    return hipAvailable_;
-}
-
-QString SearchController::cudaStatusText() const {
-    return cudaStatusText_;
-}
-
-QString SearchController::hipStatusText() const {
-    return hipStatusText_;
+    return (simulationBackend_ == PhysicsBackend::Cuda && Preferences().cudaApproximate()) ||
+            (simulationBackend_ == PhysicsBackend::Hip && Preferences().hipApproximate());
 }
 
 bool SearchController::randomizeSeedsOnStart() const {
     return randomizeSeedsOnStart_;
-}
-
-bool SearchController::drawTargetsThroughBlocks() const {
-    return drawTargetsThroughBlocks_;
-}
-
-bool SearchController::viewerVisible() const { return viewerVisible_; }
-
-void SearchController::setViewerVisible(bool value) {
-    if (viewerVisible_ == value) return;
-    viewerVisible_ = value;
-    AppSettings::Instance().setValue(QLatin1String(kViewerVisibleKey), value);
-    emit viewerVisibleChanged();
-}
-
-bool SearchController::targetMouseEditingLocked() const {
-    return targetMouseEditingLocked_;
 }
 
 QVariantList SearchController::searchAlgorithmOptions() const {
@@ -881,7 +777,7 @@ QString SearchController::validationMessage() const {
 
 QVariantList SearchController::conditionReference() const {
     QVariantList result;
-    const auto append = [&](const auto &entry, const QString &insertion, bool needsPointTarget) {
+    const auto append = [&](const auto &entry, const QString &insertion, bool needsPointTarget, bool telemetryOnly) {
         QStringList aliases;
         for (const auto &alias : entry.aliases) aliases.push_back(QString::fromStdString(alias));
         result.push_back(QVariantMap{
@@ -892,10 +788,11 @@ QVariantList SearchController::conditionReference() const {
             {QStringLiteral("description"), QString::fromStdString(entry.description)},
             {QStringLiteral("insertion"), insertion},
             {QStringLiteral("conditionsOnly"), entry.conditionsOnly},
-            {QStringLiteral("needsPointTarget"), needsPointTarget}});
+            {QStringLiteral("needsPointTarget"), needsPointTarget},
+            {QStringLiteral("telemetryOnly"), telemetryOnly}});
     };
-    for (const auto &entry : ConditionSymbols()) append(entry, QString::fromStdString(entry.name), false);
-    for (const auto &entry : ConditionFunctions()) append(entry, QString::fromStdString(entry.example), entry.needsPointTarget);
+    for (const auto &entry : ConditionSymbols()) append(entry, QString::fromStdString(entry.name), false, entry.telemetryOnly);
+    for (const auto &entry : ConditionFunctions()) append(entry, QString::fromStdString(entry.example), entry.needsPointTarget, false);
     return result;
 }
 
@@ -947,6 +844,108 @@ QString SearchController::autoRestartAttempts() const {
     return autoRestartAttempts_;
 }
 
+void SearchController::setAutoRestartGoalEnabled(bool value) {
+    if (autoRestartGoalEnabled_ == value) return;
+    autoRestartGoalEnabled_ = value;
+    persist(kAutoRestartGoalEnabledKey, value);
+    emit autoRestartChanged();
+    refreshValidation();
+}
+
+void SearchController::setAutoRestartGoalColumn(int value) {
+    if (autoRestartGoalColumn_ == value) return;
+    autoRestartGoalColumn_ = value;
+    persist(kAutoRestartGoalColumnKey, value);
+    emit autoRestartChanged();
+    refreshValidation();
+}
+
+void SearchController::setAutoRestartGoal(const QString &value) {
+    if (autoRestartGoal_ == value) return;
+    autoRestartGoal_ = value;
+    persist(kAutoRestartGoalKey, value);
+    emit autoRestartChanged();
+    refreshValidation();
+}
+
+void SearchController::setAutoRestartFromFirstValid(bool value) {
+    if (autoRestartFromFirstValid_ == value) return;
+    autoRestartFromFirstValid_ = value;
+    persist(kAutoRestartFromFirstValidKey, value);
+    emit autoRestartChanged();
+}
+
+QVariantList SearchController::restartGoalColumns() const {
+    OptionSettings settings;
+    const QVariantMap values = configuration_.evaluationTargetSettings();
+    for (auto entry = values.cbegin(); entry != values.cend(); ++entry)
+        settings[entry.key().toStdString()] = entry.value().toString().toStdString();
+    const QVariantList columns = SearchSessionStore::TargetColumns(
+            configuration_.evaluationTargetId().toStdString(), settings);
+    QVariantList usable;
+    for (qsizetype index = 0; index < columns.size(); ++index) {
+        const QVariantMap column = columns.at(index).toMap();
+        const QString better = column.value(QStringLiteral("better")).toString();
+        if (better.isEmpty()) continue;
+        const QString kind = column.value(QStringLiteral("kind")).toString();
+        const QString unit = kind == QLatin1String("speed") ? QStringLiteral("km/h")
+                : kind == QLatin1String("time") || kind == QLatin1String("finishTime") ? QStringLiteral("s")
+                : kind == QLatin1String("distance") ? QStringLiteral("m") : QString();
+        usable.append(QVariantMap{{QStringLiteral("index"), static_cast<int>(index)},
+                                  {QStringLiteral("label"), column.value(QStringLiteral("label"))},
+                                  {QStringLiteral("kind"), kind},
+                                  {QStringLiteral("better"), better},
+                                  {QStringLiteral("unit"), unit}});
+    }
+    return usable;
+}
+
+std::optional<RestartGoal> SearchController::restartGoal(QString *error) const {
+    if (!autoRestartGoalEnabled_) return std::nullopt;
+    const QVariantList columns = restartGoalColumns();
+    if (columns.isEmpty()) {
+        if (error != nullptr) *error = QStringLiteral("This target has no result to reach.");
+        return std::nullopt;
+    }
+    QVariantMap column = columns.front().toMap();
+    for (const QVariant &entry : columns) {
+        if (entry.toMap().value(QStringLiteral("index")).toInt() == autoRestartGoalColumn_) column = entry.toMap();
+    }
+    const auto value = ParseRestartGoal(column.value(QStringLiteral("kind")).toString(), autoRestartGoal_);
+    if (!value) {
+        if (error != nullptr)
+            *error = QStringLiteral("The %1 to reach is not a number.")
+                             .arg(column.value(QStringLiteral("label")).toString().toLower());
+        return std::nullopt;
+    }
+    return RestartGoal{column.value(QStringLiteral("index")).toInt(), *value,
+                       column.value(QStringLiteral("better")).toString() == QLatin1String("higher")};
+}
+
+void SearchController::openResultsFolder() {
+    QString folder = selectedSessionDirectory_;
+    if (folder.isEmpty() || !QFileInfo(folder).isDir()) {
+        folder = SearchSessionStore::Root();
+        QDir().mkpath(folder);
+    }
+    QDesktopServices::openUrl(QUrl::fromLocalFile(folder));
+}
+
+QString SearchController::resultFileNameExample(const QString &pattern) const {
+    QJsonArray metrics;
+    const QVariantList all = SearchSessionStore::TargetColumns(
+            configuration_.evaluationTargetId().toStdString(), {});
+    for (const QVariant &column : all) {
+        const QString kind = column.toMap().value(QStringLiteral("kind")).toString();
+        metrics.append(kind == QLatin1String("speed") ? 86.4
+                       : kind == QLatin1String("time") ? 23450.0
+                       : kind == QLatin1String("finishTime") ? 23450000000.0
+                       : kind == QLatin1String("distance") ? 1.25 : 42.0);
+    }
+    return ResultFileStem(pattern, QStringLiteral("A01-Race"), 12, QDateTime::currentDateTime(),
+                          QJsonArray::fromVariantList(all), metrics) + QStringLiteral(".txt");
+}
+
 QVariantList SearchController::sessionOptions() const {
     return sessionOptions_;
 }
@@ -992,16 +991,16 @@ void SearchController::setAutoRestartAttempts(const QString &value) {
 }
 
 void SearchController::setReplayPath(const QString &value) {
-    if (replayPath_ == value) {
+    if (tas_->scenarioPath() == value) return;
+    // A saved TAS keeps its map: another file opens in a TAS of its own
+    // (TabManager). A TAS not saved yet takes the file, its map found by
+    // refreshSessions.
+    if (tas_->stored()) {
+        diagnostics::Log("replay: %s refused: the TAS %s has a map",
+                         qUtf8Printable(value), qUtf8Printable(tas_->name()));
         return;
     }
-    replayPath_ = value;
-    diagnostics::Log("replay: %s", qUtf8Printable(value));
-    persist(kReplayPathKey, value);
-    emit replayPathChanged();
-    emit replayInputStateChanged();
-    refreshValidation();
-    refreshSessions();
+    tas_->setMap(value, {}, {});
 }
 
 void SearchController::setBaseInputScript(const QString &value) {
@@ -1010,7 +1009,7 @@ void SearchController::setBaseInputScript(const QString &value) {
 
 void SearchController::applyBaseInputScript(const QString &value,
                                             bool recordUndo) {
-    if (baseInputScript_ == value) {
+    if (tas_->baseScript() == value) {
         return;
     }
     if (recordUndo) {
@@ -1019,19 +1018,9 @@ void SearchController::applyBaseInputScript(const QString &value,
             baseInputScriptUndoHistory_.erase(
                     baseInputScriptUndoHistory_.begin());
         }
-        baseInputScriptUndoHistory_.push_back(baseInputScript_);
+        baseInputScriptUndoHistory_.push_back(tas_->baseScript());
     }
-    baseInputScript_ = value;
-    InputScriptParseResult parsed = ParseInputScript(value.toStdString());
-    parsedBaseInputCommands_ = std::move(parsed.commands);
-    baseInputScriptError_ = parsed.error
-            ? QString::fromStdString(*parsed.error)
-            : QString{};
-    if (inputScriptPersistTimer_ != nullptr) {
-        inputScriptPersistTimer_->start();
-    }
-    emit baseInputScriptChanged();
-    refreshValidation();
+    tas_->setBase(value, {QStringLiteral("edit"), tabId_, tabName_, {}, {}});
 }
 
 bool SearchController::undoBaseInputScript() {
@@ -1044,6 +1033,24 @@ bool SearchController::undoBaseInputScript() {
     return true;
 }
 
+void SearchController::keepInputs(const QString &script, const QVariantMap &source) {
+    if (script.trimmed().isEmpty() || tas_->baseScript() == script) return;
+    constexpr std::size_t MaximumUndoEntries = 100u;
+    if (baseInputScriptUndoHistory_.size() == MaximumUndoEntries)
+        baseInputScriptUndoHistory_.erase(baseInputScriptUndoHistory_.begin());
+    baseInputScriptUndoHistory_.push_back(tas_->baseScript());
+    diagnostics::Log("TAS %s: a result kept as the base", qUtf8Printable(tas_->name()));
+    // the search's best: which History row it is (its session and restart)
+    QVariantMap from = source;
+    if (from.value(QStringLiteral("search")).toString() == QLatin1String("best") &&
+        !from.contains(QStringLiteral("session")) && !searchSessionDirectory_.isEmpty() &&
+        liveRow_.contains(QStringLiteral("restart"))) {
+        from.insert(QStringLiteral("session"), searchSessionDirectory_);
+        from.insert(QStringLiteral("restart"), liveRow_.value(QStringLiteral("restart")).toLongLong());
+    }
+    tas_->setBase(script, {QStringLiteral("keep"), tabId_, tabName_, from, {}});
+}
+
 void SearchController::setSearchAlgorithmId(const QString &value) {
     if (!configuration_.setSearchAlgorithmId(value)) return;
     emit searchAlgorithmIdChanged();
@@ -1053,7 +1060,7 @@ void SearchController::setSearchAlgorithmId(const QString &value) {
 
 void SearchController::setSimulationBackendId(const QString &value) {
     if (value == QLatin1String(kGpusBackendId)) {
-        if (!multipleGpus() || gpusChosen()) return;
+        if (!Preferences().multipleGpus() || gpusChosen()) return;
         setGpusChosen(true);
         diagnostics::Log("settings: physics backend %s", qUtf8Printable(value));
         persist(kSimulationBackendKey, value);
@@ -1106,65 +1113,13 @@ void SearchController::setConditionScript(const QString &value) {
     refreshValidation();
 }
 
-void SearchController::setCpuWorkerCount(const QString &value) {
-    if (cpuWorkerCount_ == value) {
-        return;
-    }
-    cpuWorkerCount_ = value;
-    persist(kCpuWorkerCountKey, value);
-    emit cpuWorkerCountChanged();
-    refreshValidation();
-}
-
-void SearchController::setCudaParallelSampleCount(const QString &value) {
-    if (cudaParallelSampleCount_ == value) {
-        return;
-    }
-    cudaParallelSampleCount_ = value;
-    persist(kCudaParallelSampleCountKey, value);
-    emit cudaParallelSampleCountChanged();
-    refreshValidation();
-}
-
-void SearchController::setHipParallelSampleCount(const QString &value) {
-    if (hipParallelSampleCount_ == value) {
-        return;
-    }
-    hipParallelSampleCount_ = value;
-    persist(kHipParallelSampleCountKey, value);
-    emit hipParallelSampleCountChanged();
-    refreshValidation();
-}
-
-void SearchController::setCudaCalibrationEnabled(bool value) {
-    if (cudaCalibrationEnabled_ == value) {
-        return;
-    }
-    cudaCalibrationEnabled_ = value;
-    AppSettings::Instance().setValue(
-            QLatin1String(kCudaCalibrationEnabledKey), value);
-    emit cudaCalibrationEnabledChanged();
-    refreshValidation();
-}
-
-void SearchController::setHipCalibrationEnabled(bool value) {
-    if (hipCalibrationEnabled_ == value) {
-        return;
-    }
-    hipCalibrationEnabled_ = value;
-    AppSettings::Instance().setValue(
-            QLatin1String(kHipCalibrationEnabledKey), value);
-    emit hipCalibrationEnabledChanged();
-    refreshValidation();
-}
-
 void SearchController::setApproximatePhysics(bool value) {
     if (approximatePhysics_ == value) {
         return;
     }
     approximatePhysics_ = value;
     diagnostics::Log("settings: %s physics", value ? "approximate" : "exact");
-    AppSettings::Instance().setValue(QLatin1String(kApproximatePhysicsKey), value);
+    persist(kApproximatePhysicsKey, value);
     emit approximatePhysicsChanged();
 }
 
@@ -1173,26 +1128,8 @@ void SearchController::setRandomizeSeedsOnStart(bool value) {
         return;
     }
     randomizeSeedsOnStart_ = value;
-    AppSettings::Instance().setValue(
-            QLatin1String(kRandomizeSeedsOnStartKey), value);
+    persist(kRandomizeSeedsOnStartKey, value);
     emit randomizeSeedsOnStartChanged();
-}
-
-void SearchController::setDrawTargetsThroughBlocks(bool value) {
-    if (drawTargetsThroughBlocks_ == value) {
-        return;
-    }
-    drawTargetsThroughBlocks_ = value;
-    AppSettings::Instance().setValue(
-            QLatin1String(kDrawTargetsThroughBlocksKey), value);
-    emit drawTargetsThroughBlocksChanged();
-}
-
-void SearchController::setTargetMouseEditingLocked(bool value) {
-    if (targetMouseEditingLocked_ == value) return;
-    targetMouseEditingLocked_ = value;
-    AppSettings::Instance().setValue(QLatin1String(kTargetMouseEditingLockedKey), value);
-    emit targetMouseEditingLockedChanged();
 }
 
 void SearchController::setEvaluationTargetId(const QString &value) {
@@ -1300,9 +1237,7 @@ QVariantMap SearchController::windowChain(const QString &key) const {
                 key.mid(5).toInt()));
     }
     return NormalizedChain(
-            AppSettings::Instance()
-                    .value(StoredChainKey(key, configuration_.evaluationTargetId()))
-                    .toMap());
+            setup_->value(StoredChainKey(key, configuration_.evaluationTargetId())).toMap());
 }
 
 void SearchController::setWindowChain(const QString &key, const QString &color,
@@ -1313,8 +1248,7 @@ void SearchController::setWindowChain(const QString &key, const QString &color,
         configuration_.setModifierPassChain(key.mid(5).toInt(), chain);
         emit modifierPassesChanged();
     } else {
-        AppSettings::Instance().setValue(
-                StoredChainKey(key, configuration_.evaluationTargetId()), chain);
+        setup_->setValue(StoredChainKey(key, configuration_.evaluationTargetId()), chain);
     }
     ++windowChainRevision_;
     emit windowChainsChanged();
@@ -1360,7 +1294,7 @@ std::optional<SearchController::ChainWindow> SearchController::chainWindow(
 
 void SearchController::applyChainWindow(const QString &key,
                                         const ChainWindow &window) {
-    // "Until horizon" ends at Search end.
+    // "Until search end" ends at Search end.
     const QString end = window.endMode == QStringLiteral("horizon")
             ? simulationHorizonMs_ : window.end;
     if (key == QStringLiteral("searchEnd")) {
@@ -1590,46 +1524,8 @@ void SearchController::focusSelectedPoseTarget() {
             QVector3D(4.0F, 2.5F, 7.0F));
 }
 
-void SearchController::setPacksDirectory(const QString &value) {
-    clearAutoDetectedPacksDirectory();
-    if (packsDirectory_ == value) {
-        return;
-    }
-    packsDirectory_ = value;
-    diagnostics::Log("packs folder: %s", qUtf8Printable(value));
-    persist(kPacksDirectoryKey, value);
-    emit packsDirectoryChanged();
-    emit replayInputStateChanged();
-    refreshValidation();
-    refreshSessions();
-}
-
-bool SearchController::browseForPacksDirectory() {
-    const QFileInfo current(packsDirectory_.isEmpty()
-                                    ? autoDetectedPacksDirectory_
-                                    : packsDirectory_);
-    const QString initialDirectory = current.isDir()
-            ? current.absoluteFilePath()
-            : QDir::homePath();
-    const QString selected = OpenSystemDirectoryDialog(
-            QStringLiteral("Select Packs directory"), initialDirectory);
-    if (selected.isEmpty()) {
-        return false;
-    }
-    setPacksDirectory(selected);
-    return true;
-}
-
-void SearchController::applyAutoDetectedPacksDirectory() {
-    if (autoDetectedPacksDirectory_.isEmpty()) {
-        return;
-    }
-    const QString detected = autoDetectedPacksDirectory_;
-    setPacksDirectory(detected);
-}
-
 bool SearchController::browseForReplay() {
-    const QFileInfo current(replayPath_);
+    const QFileInfo current(replayPath());
     const QString initialPath = current.isFile()
             ? current.absoluteFilePath()
             : QDir::homePath();
@@ -1642,35 +1538,25 @@ bool SearchController::browseForReplay() {
     return true;
 }
 
-QVariant SearchController::uiSetting(const QString &key,
-                                     const QVariant &fallback) const {
-    return AppSettings::Instance().value(QStringLiteral("ui/") + key, fallback);
+QString SearchController::chooseReplayFile() {
+    const QFileInfo current(replayPath());
+    return OpenSystemFileDialog(QStringLiteral("Select replay or challenge"),
+                                current.isFile() ? current.absoluteFilePath() : QDir::homePath());
 }
 
-void SearchController::setUiSetting(const QString &key,
-                                    const QVariant &value) {
-    AppSettings::Instance().setValue(QStringLiteral("ui/") + key, value);
-}
-
-bool SearchController::keyboardIsAzerty() const {
-    return KeyboardLettersAreAzerty();
-}
-
-QString SearchController::formatCompactNumber(double value) const {
-    return FormatCompactNumber(value);
-}
-
-QString SearchController::formatSpeed(double metersPerSecond) const {
-    return QString::fromStdString(FormatDisplaySpeed(metersPerSecond));
+QString SearchController::chooseComparisonReplay() {
+    const QFileInfo current(replayPath());
+    return OpenSystemFileDialog(QStringLiteral("Compare with a replay"),
+                                current.isFile() ? current.absolutePath() : QDir::homePath());
 }
 
 void SearchController::extractReplayInputs() {
     if (!canExtractReplayInputs() || inputExtractionThread_ != nullptr) {
         return;
     }
-    const QString packsDirectory = QFileInfo(packsDirectory_)
+    const QString packsDirectory = QFileInfo(this->packsDirectory())
             .absoluteFilePath();
-    const QString replayPath = QFileInfo(replayPath_).absoluteFilePath();
+    const QString replayPath = QFileInfo(this->replayPath()).absoluteFilePath();
     setExtractingReplayInputs(true);
     setReplayInputStatusText(QStringLiteral("Extracting replay inputs..."));
 
@@ -1685,10 +1571,10 @@ void SearchController::extractReplayInputs() {
                          replayPath,
                          result = std::move(result)]() mutable {
                             if (packsDirectory !=
-                                        QFileInfo(packsDirectory_)
+                                        QFileInfo(this->packsDirectory())
                                                 .absoluteFilePath() ||
                                 replayPath !=
-                                        QFileInfo(replayPath_)
+                                        QFileInfo(this->replayPath())
                                                 .absoluteFilePath()) {
                                 setReplayInputStatusText(QStringLiteral(
                                         "Replay selection changed; extracted "
@@ -1707,7 +1593,10 @@ void SearchController::extractReplayInputs() {
                                                  qUtf8Printable(result.error));
                                 emit replayInputStateChanged();
                             } else {
-                                setBaseInputScript(result.script);
+                                baseInputScriptUndoHistory_.push_back(tas_->baseScript());
+                                tas_->setBase(result.script,
+                                              {QStringLiteral("replay"), tabId_, tabName_,
+                                               {{QStringLiteral("replay"), replayPath}}, {}});
                                 setReplayInputStatusText(
                                         QStringLiteral(
                                                 "Replay inputs extracted"));
@@ -1762,7 +1651,8 @@ void SearchController::startSearch() {
     setLiveMetrics({}, {}, {}, false);
     lastCompletion_.reset();
     setProgress(true, 0.0);
-    diagnostics::Log("search %llu: start", static_cast<unsigned long long>(searchSerial_ + 1u));
+    searchSerial_ = NextSearchNumber();
+    diagnostics::Log("search %llu: start", static_cast<unsigned long long>(searchSerial_));
     setStatusText(QStringLiteral("Starting search..."));
     setStopping(false);
     setRunning(true);
@@ -1779,19 +1669,30 @@ void SearchController::startSearch() {
         restartPolicy.mode = AutoRestartPolicy::Mode::Attempts;
         restartPolicy.attempts = autoRestartAttempts_.toULongLong();
     }
+    if (restartPolicy.mode != AutoRestartPolicy::Mode::Off) restartPolicy.goal = restartGoal(nullptr);
+    restartPolicy.durationFromFirstValid =
+            restartPolicy.mode == AutoRestartPolicy::Mode::Duration && autoRestartFromFirstValid_;
     restartPolicy.randomizeSeeds = randomizeSeedsOnStart_;
     QThread *const thread = new QThread(this);
     thread->setStackSize(static_cast<uint>(kSearchThreadStackBytes));
     SearchWorker *const worker = new SearchWorker(
             *validation.request,
-            ++searchSerial_,
+            searchSerial_,
             stopRequested_,
             cancellationRequested_,
             iterationPhase_,
             restartPolicy,
             validation.devices);
+    worker->setTags({tas_->id(), tas_->name(), tabId_, tabName_, 0u});
+    remoteDevices_.clear();
+    for (const SearchDevice &device : validation.devices)
+        if (!device.remote.empty()) remoteDevices_ << QString::fromStdString(device.remote);
+    worker->followBase(tas_->feed(), tas_->baseRevision());
+    if (controlHooks_) worker->setControlHooks(controlHooks_(searchSerial_, *validation.request, validation.devices));
     worker->moveToThread(thread);
     workerThread_ = thread;
+    setSearchBaseRevision(tas_->baseRevision());
+    attemptsPerSecond_ = 0.0;
 
     connect(thread, &QThread::started, worker, &SearchWorker::run);
     connect(worker,
@@ -1820,6 +1721,11 @@ void SearchController::startSearch() {
                                elapsedText,
                                true);
             });
+    connect(worker, &SearchWorker::throughputChanged, this, [this](double rate) {
+        attemptsPerSecond_ = rate;
+    });
+    connect(worker, &SearchWorker::baseRevisionChanged, this,
+            &SearchController::setSearchBaseRevision);
     connect(worker, &SearchWorker::iterationCountChanged, this,
             [this](qulonglong count) {
                 if (iterationCount_ == count) return;
@@ -1832,9 +1738,9 @@ void SearchController::startSearch() {
             [this](std::uint32_t batchSize) {
                 diagnostics::Log("search: batch size %u", batchSize);
                 if (PhysicsBackendId(simulationBackend_) == "hip") {
-                    setHipParallelSampleCount(QString::number(batchSize));
+                    Preferences().setHipParallelSampleCount(QString::number(batchSize));
                 } else {
-                    setCudaParallelSampleCount(QString::number(batchSize));
+                    Preferences().setCudaParallelSampleCount(QString::number(batchSize));
                 }
             });
     connect(worker,
@@ -1844,10 +1750,17 @@ void SearchController::startSearch() {
                 setResultText(summary);
                 setBestInputsText(inputsText);
             });
+    improvementSoundRule_.Reset();
     connect(worker, &SearchWorker::liveRowChanged, this,
             [this](const QVariantMap &row) {
                 liveRow_ = row;
                 emit liveRowChanged();
+                if (!row.isEmpty() &&
+                    improvementSoundRule_.Observe(
+                            Preferences().improvementSound(),
+                            row.value(QStringLiteral("restart")).toULongLong(),
+                            row.value(QStringLiteral("improvements")).toULongLong()))
+                    Preferences().playImprovementSound();
             });
     connect(worker,
             &SearchWorker::improvementFound,
@@ -1856,7 +1769,9 @@ void SearchController::startSearch() {
                 emit searchImprovement(std::move(improvement));
             });
     connect(worker, &SearchWorker::sessionCreated, this,
-            [this](const QString &, const QString &directory) {
+            [this](const QString &mapKey, const QString &directory) {
+                searchSessionDirectory_ = directory;
+                emit historySessionCreated(mapKey, directory);
                 sessionOptions_.append(SearchSessionStore::Session(directory));
                 selectedSessionDirectory_ = directory;
                 cycleRows_.clear();
@@ -1867,7 +1782,8 @@ void SearchController::startSearch() {
                 emit historyChanged();
             });
     connect(worker, &SearchWorker::cycleSaved, this,
-            [this](const QString &, const QString &directory, std::uint64_t restart) {
+            [this](const QString &mapKey, const QString &directory, std::uint64_t restart) {
+                emit historyRowSaved(mapKey, directory, static_cast<qint64>(restart));
                 if (directory != selectedSessionDirectory_) return;
                 if (historyHasNewer_) {
                     emit historyChanged();
@@ -1940,6 +1856,7 @@ void SearchController::startSearch() {
             iterationPhase_.reset();
             setStopping(false);
             setRunning(false);
+            setSearchBaseRevision(-1);
         }
     });
     connect(thread, &QThread::finished, thread, &QObject::deleteLater);
@@ -1974,6 +1891,11 @@ SearchController::ValidationResult SearchController::validate(bool baselineOnly)
         return {{}, QStringLiteral(
                 "Autorestart duration must be HH:MM:SS and greater than zero.")};
     }
+    if (!baselineOnly && autoRestartMode_ != QLatin1String("off")) {
+        QString goalError;
+        if (!restartGoal(&goalError) && !goalError.isEmpty())
+            return {{}, QStringLiteral("Autorestart: %1").arg(goalError)};
+    }
     if (!baselineOnly && autoRestartMode_ == QLatin1String("attempts")) {
         bool valid = false;
         const qulonglong attempts =
@@ -1986,8 +1908,10 @@ SearchController::ValidationResult SearchController::validate(bool baselineOnly)
                     "no greater than 9,007,199,254,740,991.")};
         }
     }
-    const QFileInfo packsInfo(packsDirectory_);
-    if (packsDirectory_.isEmpty()) {
+    const QString packsDirectory = this->packsDirectory();
+    const QString replayPath = this->replayPath();
+    const QFileInfo packsInfo(packsDirectory);
+    if (packsDirectory.isEmpty()) {
         return {{}, QStringLiteral("Select a Packs directory.")};
     }
     if (!packsInfo.exists() || !packsInfo.isDir() ||
@@ -1996,8 +1920,8 @@ SearchController::ValidationResult SearchController::validate(bool baselineOnly)
                             "The Packs path must be a readable directory.")};
     }
 
-    const QFileInfo replayInfo(replayPath_);
-    if (replayPath_.isEmpty()) {
+    const QFileInfo replayInfo(replayPath);
+    if (replayPath.isEmpty()) {
         return {{}, QStringLiteral("Select a replay or challenge file.")};
     }
     if (!replayInfo.exists() || !replayInfo.isFile() ||
@@ -2044,30 +1968,33 @@ SearchController::ValidationResult SearchController::validate(bool baselineOnly)
                                     searchRegistration->displayName))};
         }
     }
+    // A box never placed sits at the map's origin, outside the map.
+    if (configuration.evaluationTarget.id == kVolumeEntryEvaluationId && BoxUnplaced(configuration.evaluationTarget.settings)) {
+        return {{}, QStringLiteral("Place the box first: in the Target panel, Move to > Car puts it where "
+                                   "the car is; then move and size it.")};
+    }
     // The Gates target has no GPU or twin version.
     if (!baselineOnly && configuration.evaluationTarget.id == kGateEntryEvaluationId &&
         (IsGpuBackend(simulationBackend_) || approximatePhysics_ ||
-         (remoteSearch_ != nullptr && !remoteSearch_->devices().empty()))) {
+         (remoteSearch_ != nullptr && !remoteSearch_->devices(tas_ != nullptr ? tas_->mapKey() : QString()).empty()))) {
         return {{}, QStringLiteral("The Gates target runs on the CPU backends with exact physics: "
-                                   "choose Optimized CPU, Multi-threaded CPU or Reference, and turn "
+                                   "choose CPU Optimized, CPU Multi-threaded or Reference, and turn "
                                    "Approximate physics off.")};
     }
     ConditionVariables conditionVariables;
     if (configuration.evaluationTarget.id == kPointTargetEvaluationId) {
         const OptionSettings &settings =
                 configuration.evaluationTarget.settings;
-        try {
-            conditionVariables.emplace(
-                    "bf_target_point",
-                    ConditionVariable{
-                            std::stod(settings.at("x")),
-                            std::stod(settings.at("y")),
-                            std::stod(settings.at("z")),
-                            true});
-        } catch (...) {
+        const auto coordinate = [&](const char *key) -> std::optional<double> {
+            const auto value = settings.find(key);
+            return value != settings.end() ? ParseFiniteDouble(value->second) : std::nullopt;
+        };
+        const std::optional<double> x = coordinate("x"), y = coordinate("y"), z = coordinate("z");
+        if (!x || !y || !z) {
             return {{}, QStringLiteral(
                                 "Point target cannot be exposed to the condition script.")};
         }
+        conditionVariables.emplace("bf_target_point", ConditionVariable{*x, *y, *z, true});
     }
     ConditionCompileResult condition = CompileConditionScript(
             conditionScript_.toStdString(), conditionVariables);
@@ -2077,7 +2004,7 @@ SearchController::ValidationResult SearchController::validate(bool baselineOnly)
     if (configuration.evaluationTarget.id == kTimeEvaluationId && !condition.program) {
         return {{}, QStringLiteral(
                 "The Time target needs at least one condition. Add one under "
-                "Conditions on the Search tab.")};
+                "Conditions in the Search panel.")};
     }
     if (!baseInputScriptError_.isEmpty()) {
         return {{}, baseInputScriptError_};
@@ -2086,11 +2013,8 @@ SearchController::ValidationResult SearchController::validate(bool baselineOnly)
     std::uint32_t parallelSampleCount = 1u;
     bool calibrateCudaParallelSampleCount = false;
     if (!baselineOnly && simulationBackend_ == PhysicsBackend::MultiThreadedCpu) {
-        bool parsed = false;
-        const QString trimmed = cpuWorkerCount_.trimmed();
-        const uint value = trimmed.toUInt(&parsed);
-        if (!parsed || trimmed != cpuWorkerCount_ || value == 0u ||
-            value > kMaximumCpuWorkerCount) {
+        const std::optional<std::uint32_t> value = Preferences().cpuThreads();
+        if (!value) {
             return {
                     {},
                     QStringLiteral(
@@ -2098,7 +2022,7 @@ SearchController::ValidationResult SearchController::validate(bool baselineOnly)
                             "between 1 and %1.")
                             .arg(kMaximumCpuWorkerCount)};
         }
-        parallelSampleCount = value;
+        parallelSampleCount = *value;
     }
     std::vector<SearchDevice> devices;
     if (!baselineOnly && IsGpuBackend(simulationBackend_)) {
@@ -2117,13 +2041,14 @@ SearchController::ValidationResult SearchController::validate(bool baselineOnly)
         }
     }
     // Machines that joined the room (docs/REMOTE.md): devices too, beside this computer's GPUs, or alone
-    // when this computer searches on a CPU backend.
+    // when this computer searches on a CPU backend. (Those lent in a TAS together session: on its map only.)
     const std::vector<SearchDevice> remoteDevices =
-            !baselineOnly && remoteSearch_ != nullptr ? remoteSearch_->devices() : std::vector<SearchDevice>{};
+            !baselineOnly && remoteSearch_ != nullptr ? remoteSearch_->devices(tas_ != nullptr ? tas_->mapKey() : QString())
+                                                      : std::vector<SearchDevice>{};
     // on a CPU backend this computer's CPU searches beside them, one device on all its threads (approximate
     // physics on the CPU needs two: one rebuilds)
     const bool localCpu = !remoteDevices.empty() && !IsGpuBackend(simulationBackend_) &&
-            (!approximatePhysics_ || (approximatePhysicsCpuAvailable() && parallelSampleCount >= 2u));
+            (!approximatePhysics_ || (Preferences().approximatePhysicsCpuAvailable() && parallelSampleCount >= 2u));
     if (localCpu) devices.push_back(SearchDevice{simulationBackend_, parallelSampleCount, false, {}});
     devices.insert(devices.end(), remoteDevices.begin(), remoteDevices.end());
     if (!devices.empty()) {
@@ -2135,7 +2060,7 @@ SearchController::ValidationResult SearchController::validate(bool baselineOnly)
 
     // Approximate physics: the twin on the GPU, or on every multi-threaded CPU
     // worker but the one that rebuilds.
-    const bool approximateOnCpu = approximatePhysicsCpuAvailable() &&
+    const bool approximateOnCpu = Preferences().approximatePhysicsCpuAvailable() &&
             simulationBackend_ == PhysicsBackend::MultiThreadedCpu &&
             parallelSampleCount >= 2u;
     const bool approximate = !baselineOnly && approximatePhysics_ &&
@@ -2156,17 +2081,22 @@ SearchController::ValidationResult SearchController::validate(bool baselineOnly)
     request.baseInputCommands = parsedBaseInputCommands_;
     request.simulationHorizonMs = simulationHorizonMs;
     request.condition = std::move(condition.program);
+    // a map rebuilt from a run code: the run's seed, for this computer's
+    // searches and the room's and group's machines alike
+    request.validationSeed = validationSeed();
     return {std::move(request), {}, std::move(devices)};
 }
 
 QString SearchController::deviceSettings(PhysicsBackend backend, SearchDevice *device) const {
     const bool cuda = backend == PhysicsBackend::Cuda;
-    if (!(cuda ? cudaAvailable_ : hipAvailable_)) return cuda ? cudaStatusText_ : hipStatusText_;
+    const AppPreferences &preferences = Preferences();
+    if (!(cuda ? preferences.cudaAvailable() : preferences.hipAvailable()))
+        return cuda ? preferences.cudaStatusText() : preferences.hipStatusText();
     device->backend = backend;
-    device->calibrate = cuda ? cudaCalibrationEnabled_ : hipCalibrationEnabled_;
+    device->calibrate = cuda ? preferences.cudaCalibrationEnabled() : preferences.hipCalibrationEnabled();
     device->parallelSampleCount = 1u;
     if (!device->calibrate) {
-        const QString &text = cuda ? cudaParallelSampleCount_ : hipParallelSampleCount_;
+        const QString text = cuda ? preferences.cudaParallelSampleCount() : preferences.hipParallelSampleCount();
         bool parsed = false;
         const QString trimmed = text.trimmed();
         const uint value = trimmed.toUInt(&parsed);
@@ -2198,8 +2128,8 @@ void SearchController::refreshSessions() {
     historySelectionExplicit_ = false;
     selectedCycleRestart_ = -1;
     emit searchSessionReset();
-    if (!QFileInfo(packsDirectory_).isDir() ||
-        !QFileInfo(replayPath_).isFile()) {
+    if (!QFileInfo(packsDirectory()).isDir() ||
+        !QFileInfo(replayPath()).isFile()) {
         sessionOptions_.clear();
         cycleRows_.clear();
         selectedSessionDirectory_.clear();
@@ -2208,10 +2138,18 @@ void SearchController::refreshSessions() {
         return;
     }
     try {
-        SearchRequest request{
-                packsDirectory_.toUtf8().toStdString(),
-                replayPath_.toUtf8().toStdString()};
-        const QString mapKey = SearchSessionStore::Identify(request).mapKey;
+        QString mapKey = tas_->mapKey();
+        if (mapKey.isEmpty()) {
+            // a file of a TAS not saved yet: its map, found once (no
+            // sessions to show until then)
+            identifyMap();
+            sessionOptions_.clear();
+            cycleRows_.clear();
+            selectedSessionDirectory_.clear();
+            selectedInputsText_.clear();
+            emit historyChanged();
+            return;
+        }
         sessionOptions_ = SearchSessionStore::SessionsForMap(mapKey);
         if (sessionOptions_.isEmpty()) {
             selectedSessionDirectory_.clear();
@@ -2228,6 +2166,38 @@ void SearchController::refreshSessions() {
         selectedInputsText_.clear();
         emit historyChanged();
     }
+}
+
+void SearchController::identifyMap() {
+    // off this thread: it loads the whole map (seconds on a large one)
+    const QString packs = packsDirectory();
+    const QString replay = replayPath();
+    if (identifyingMap_ == packs + QLatin1Char('\n') + replay) return;
+    identifyingMap_ = packs + QLatin1Char('\n') + replay;
+    QPointer<SearchController> self(this);
+    QThread *const thread = QThread::create([self, packs, replay] {
+        std::optional<SearchSessionLocation> map;
+        try {
+            map = SearchSessionStore::Identify(SearchRequest{packs.toUtf8().toStdString(),
+                                                             replay.toUtf8().toStdString()});
+        } catch (const std::exception &failure) {
+            diagnostics::Log("history: the map of %s: %s", qUtf8Printable(replay), failure.what());
+        }
+        QMetaObject::invokeMethod(qApp, [self, packs, replay, map] {
+            if (self == nullptr) return;
+            self->identifyingMap_.clear();
+            // still that file, its map still unknown
+            if (!map || self->packsDirectory() != packs || self->replayPath() != replay ||
+                !self->tas_->mapKey().isEmpty()) {
+                return;
+            }
+            self->applyingMapKey_ = true;
+            self->tas_->setMap(self->tas_->scenarioPath(), map->mapKey, map->mapName);
+            self->applyingMapKey_ = false;
+        }, Qt::QueuedConnection);
+    });
+    connect(thread, &QThread::finished, thread, &QObject::deleteLater);
+    thread->start();
 }
 
 void SearchController::selectSession(int index) {
@@ -2260,6 +2230,32 @@ void SearchController::selectCycle(int index) {
     selectedInputsText_ = SearchSessionStore::Inputs(
             selectedSessionDirectory_, fileName);
     emit historyChanged();
+}
+
+bool SearchController::selectHistoryRow(const QString &sessionDirectory, qint64 restart) {
+    if (sessionDirectory.isEmpty() || restart < 0) return false;
+    const QVariantMap row = SearchSessionStore::Cycle(sessionDirectory, static_cast<std::uint64_t>(restart));
+    if (row.isEmpty()) return false;
+    const QString inputs = SearchSessionStore::Inputs(sessionDirectory,
+                                                      row.value(QStringLiteral("inputFile")).toString());
+    if (inputs.isEmpty()) return false;
+    if (sessionDirectory != selectedSessionDirectory_) {
+        // the session's page, when the row is in it (MCP lists it)
+        const bool listed = std::any_of(sessionOptions_.cbegin(), sessionOptions_.cend(), [&](const QVariant &option) {
+            return option.toMap().value(QStringLiteral("directory")).toString() == sessionDirectory;
+        });
+        if (!listed) sessionOptions_.append(SearchSessionStore::Session(sessionDirectory));
+        selectedSessionDirectory_ = sessionDirectory;
+        auto page = SearchSessionStore::ReadCyclePage(sessionDirectory);
+        cycleRows_ = std::move(page.rows);
+        historyHasOlder_ = page.hasOlder;
+        historyHasNewer_ = page.hasNewer;
+    }
+    historySelectionExplicit_ = true;
+    selectedCycleRestart_ = restart;
+    selectedInputsText_ = inputs;
+    emit historyChanged();
+    return true;
 }
 
 void SearchController::changeCyclePage(bool older) {
@@ -2397,79 +2393,8 @@ void SearchController::setProgress(bool indeterminate, double value) {
     emit progressChanged();
 }
 
-void SearchController::scheduleAutoDetectPacksDirectory(
-        const QStringList *packsSearchPatterns) {
-    if (autoDetectionScheduled_ || !packsDirectory_.trimmed().isEmpty()) {
-        return;
-    }
-    if (packsSearchPatterns == nullptr &&
-        gAutomaticPacksSearchScheduled.exchange(
-                true, std::memory_order_relaxed)) {
-        return;
-    }
-    autoDetectionScheduled_ = true;
-    const std::optional<QStringList> patterns = packsSearchPatterns == nullptr
-            ? std::nullopt
-            : std::optional<QStringList>(*packsSearchPatterns);
-
-    QTimer::singleShot(0, this, [this, patterns]() {
-        if (shuttingDown_ || !packsDirectory_.trimmed().isEmpty() ||
-            autoDetectionThread_ != nullptr) {
-            return;
-        }
-
-        QThread *const thread = QThread::create([this, patterns]() {
-            const QString detected = patterns
-                    ? FindInstalledPacksDirectory(*patterns)
-                    : FindInstalledPacksDirectory();
-            QMetaObject::invokeMethod(
-                    this,
-                    [this, detected]() {
-                        publishAutoDetectedPacksDirectory(detected);
-                    },
-                    Qt::QueuedConnection);
-        });
-        autoDetectionThread_ = thread;
-        connect(
-                thread,
-                &QThread::finished,
-                this,
-                [this, thread]() {
-                    if (autoDetectionThread_ == thread) {
-                        autoDetectionThread_ = nullptr;
-                    }
-                    thread->deleteLater();
-                },
-                Qt::QueuedConnection);
-        thread->start();
-    });
-}
-
-void SearchController::publishAutoDetectedPacksDirectory(
-        const QString &detected) {
-    if (detected.isEmpty() || !packsDirectory_.trimmed().isEmpty()) {
-        return;
-    }
-    autoDetectedPacksDirectory_ = detected;
-    emit autoDetectedPacksDirectoryChanged();
-}
-
-void SearchController::clearAutoDetectedPacksDirectory() {
-    if (autoDetectedPacksDirectory_.isEmpty()) {
-        return;
-    }
-    autoDetectedPacksDirectory_.clear();
-    emit autoDetectedPacksDirectoryChanged();
-}
-
-void SearchController::persist(const char *key, const QString &value) {
-    AppSettings::Instance().setValue(QLatin1String(key), value);
-}
-
-void SearchController::flushSettings() {
-    if (inputScriptPersistTimer_ != nullptr) inputScriptPersistTimer_->stop();
-    persist(kBaseInputScriptKey, baseInputScript_);
-    AppSettings::Instance().sync();
+void SearchController::persist(const char *key, const QVariant &value) {
+    setup_->setValue(QLatin1String(key), value);
 }
 
 void SearchController::requestShutdown() {
@@ -2478,7 +2403,7 @@ void SearchController::requestShutdown() {
     cancelBaseEvaluation();
     if (stopRequested_) stopRequested_->store(true, std::memory_order_relaxed);
     if (cancellationRequested_) cancellationRequested_->store(true, std::memory_order_relaxed);
-    for (auto thread : {workerThread_, autoDetectionThread_, inputExtractionThread_, baselineEvaluationThread_})
+    for (auto thread : {workerThread_, inputExtractionThread_, baselineEvaluationThread_})
         if (thread != nullptr) thread->requestInterruption();
     emit canStartChanged();
     emit baseEvaluationChanged();
@@ -2486,7 +2411,7 @@ void SearchController::requestShutdown() {
 }
 
 bool SearchController::shutdownReady() const {
-    for (const auto thread : {workerThread_, autoDetectionThread_, inputExtractionThread_, baselineEvaluationThread_})
+    for (const auto thread : {workerThread_, inputExtractionThread_, baselineEvaluationThread_})
         if (thread != nullptr && thread->isRunning()) return false;
     return true;
 }
@@ -2498,12 +2423,6 @@ void SearchController::waitForWorker() {
         baselineEvaluationThread_->wait();
         delete baselineEvaluationThread_;
         baselineEvaluationThread_ = nullptr;
-    }
-    if (autoDetectionThread_ != nullptr) {
-        disconnect(autoDetectionThread_, nullptr, this, nullptr);
-        autoDetectionThread_->wait();
-        delete autoDetectionThread_;
-        autoDetectionThread_ = nullptr;
     }
     if (inputExtractionThread_ != nullptr) {
         disconnect(inputExtractionThread_, nullptr, this, nullptr);

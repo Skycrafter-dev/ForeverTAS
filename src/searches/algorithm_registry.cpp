@@ -218,7 +218,7 @@ const std::vector<ModifierRegistration> &ModifierRegistry() {
              &CreateRandomSteeringMutator},
             {kExistingEventPerturbationModifierId,
              {},
-             "Existing-event perturbation",
+             "Input changes",
              "ExistingEventPerturbationSettings.qml",
              DefaultExistingEventPerturbationSettings(),
              {},

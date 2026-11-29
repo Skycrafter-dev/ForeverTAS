@@ -21,6 +21,9 @@ namespace forevertas::viewer {
 struct RenderModuleLibrary {
     bool loaded = false;
     QString label;
+    // FTRM_API_VERSION of the module: 2 draws into the window's OpenGL
+    // framebuffer (render), 3 shares frames drawn on its own device.
+    int version = 0;
     FtrmCreateFunction create = nullptr;
     FtrmPrepareFunction prepare = nullptr;
     FtrmUploadFunction upload = nullptr;
@@ -32,13 +35,40 @@ struct RenderModuleLibrary {
     FtrmExportVideoFunction exportVideo = nullptr;
     // Null for modules older than the car diagnostics.
     FtrmCarStateFunction carState = nullptr;
+    // Version 3.
+    FtrmOpenDeviceFunction openDevice = nullptr;
+    FtrmSelectDeviceFunction selectDevice = nullptr;
+    FtrmShareFramesFunction shareFrames = nullptr;
+    FtrmDrawSharedFunction drawShared = nullptr;
+    FtrmFrameReleasedFunction frameReleased = nullptr;
+    // Optional: how the prepared map is drawn, for the user.
+    FtrmDeviceNoticeFunction deviceNotice = nullptr;
+    // Optional: frames drawn on the module's device and copied to memory,
+    // for windows that do not draw with OpenGL.
+    FtrmDrawPixelsFunction drawPixels = nullptr;
+
+    bool sharesFrames() const { return version >= 3; }
 };
 
 const RenderModuleLibrary &LoadedRenderModule();
 
 // Whether this computer offers OpenGL 3.3 or newer, which the module draws
-// with. Needs the application object.
+// with, or, for a module that shares its frames, OpenGL with
+// GL_EXT_memory_object and GL_EXT_semaphore to import them; such a module
+// then opens its device. Needs the application object; call it before the
+// window's OpenGL context exists (some drivers share semaphores only with
+// contexts made after the module's device).
 bool RenderModuleOpenGlUsable();
+
+// The device OpenGL draws on here (GL_DEVICE_UUID_EXT, GL_DRIVER_UUID_EXT),
+// as RenderModuleOpenGlUsable read it, for a module that shares frames to
+// pick the same one; valid is false when unknown.
+struct RenderModuleOpenGlDevice {
+    bool valid = false;
+    unsigned char device[16] = {};
+    unsigned char driver[16] = {};
+};
+const RenderModuleOpenGlDevice &RenderModuleOpenGlDeviceIds();
 
 // Where the module keeps work worth reusing between runs.
 QString RenderModuleCacheDirectory();

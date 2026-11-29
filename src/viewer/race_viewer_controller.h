@@ -63,7 +63,24 @@ struct RaceViewerFrame {
     std::array<bool, 4> wheelHasSurface{{true, true, true, true}};
     QVector3D cameraSupportUp{0.0f, 1.0f, 0.0f};
     std::optional<std::uint32_t> stuntsScore;
+    // The rest of what the conditions' language reads (the telemetry and
+    // the condition preview read the run as a search would).
+    QVector3D angularSpeed{};
+    QVector3D localSpeed{};
+    float rpm = 0.0f;
+    float turningRate = 0.0f;
+    float turboBoostFactor = 0.0f;
+    std::int32_t gear = 0;
+    std::uint32_t turboType = 0u;
+    bool freeWheeling = false;
+    bool lateralContact = false;
+    bool sliding = false;
+    std::array<bool, 4> wheelSliding{};
+    std::array<std::uint16_t, 4> wheelSurface{};
 };
+
+// A frame as the conditions' language reads a tick.
+forevervalidator::experimental::PhysicsSandboxStateView ConditionStateOf(const RaceViewerFrame &frame);
 
 struct RaceViewerSplit {
     std::uint32_t index = 0u;
@@ -93,6 +110,22 @@ struct RaceViewerRun {
     QString sourceRunId;
 };
 
+// Another tab's run on the same map, shown as a ghost car (docs/TABS.md).
+struct RaceViewerGhost {
+    QString id;
+    QString name;
+    std::vector<RaceViewerFrame> frames;
+};
+
+// An input script's run on a map (a replay's or a Challenge.Gbx, with the
+// seed a rebuilt map needs), simulated as the comparison car is: a frame a
+// tick until the finish, or a few seconds after the last input, or limitMs.
+// Empty with *error set when it cannot be. Blocking: off the UI thread.
+std::vector<RaceViewerFrame> SimulateRunFrames(const QString &packsDirectory, const QString &scenarioPath,
+                                               std::optional<std::uint32_t> validationSeed,
+                                               const QString &inputScript, std::uint64_t limitMs,
+                                               QString *mapKey = nullptr, QString *error = nullptr);
+
 struct RaceViewerMeshBuffers {
     QByteArray filled;
     QByteArray wire;
@@ -104,6 +137,7 @@ struct RaceViewerLoadResult {
     QString error;
     QString packsDirectory;
     QString replayPath;
+    std::optional<std::uint32_t> validationSeed;
     QString mapKey;
     QString mapName;
     RaceViewerMeshBuffers track;
@@ -126,8 +160,12 @@ struct RaceViewerLoadResult {
     std::int64_t materialCount = 0;
     std::int64_t diagnosticCount = 0;
     std::shared_ptr<ManualDriveRuntime> manualRuntime;
+    // the input preview's own simulation, ready (a copy of the map's)
+    std::shared_ptr<ManualDriveRuntime> previewRuntime;
     std::shared_ptr<const RaceCameraResources> cameraResources;
     PhysicsBackend backend = PhysicsBackend::OptimizedCpu;
+    // The map as every viewer showing it shares it (kept while one does).
+    std::shared_ptr<const void> sharedScene;
 };
 
 struct RaceViewerInputPreviewResult {
@@ -183,6 +221,10 @@ class RaceViewerController final : public QObject {
     Q_PROPERTY(int improvementCarCount READ improvementCarCount
                        NOTIFY trajectoriesChanged)
     Q_PROPERTY(qint64 runCount READ runCount NOTIFY runsChanged)
+    // The comparison car: another replay's run on this map, shown as a car
+    // of its own beside the runs ("" when there is none).
+    Q_PROPERTY(QString comparisonName READ comparisonName NOTIFY comparisonChanged)
+    Q_PROPERTY(bool comparisonLoading READ comparisonLoading NOTIFY comparisonChanged)
     Q_PROPERTY(QString selectedRunId READ selectedRunId WRITE setSelectedRunId
                        NOTIFY selectedRunChanged)
     Q_PROPERTY(int selectedRunIndex READ selectedRunIndex NOTIFY
@@ -288,6 +330,7 @@ class RaceViewerController final : public QObject {
                        whiteboard CONSTANT)
     Q_PROPERTY(forevertas::viewer::SimulationDebuggerModel *simulationDebugger READ
                        simulationDebugger CONSTANT)
+    Q_PROPERTY(bool active READ active NOTIFY activeChanged)
 
 public:
     explicit RaceViewerController(QObject *parent = nullptr);
@@ -297,10 +340,6 @@ public:
     QQuick3DGeometry *trackWireGeometry();
     QQuick3DGeometry *ellipsoidFilledGeometry();
     QQuick3DGeometry *selectedEllipsoidFilledGeometry();
-    // For the vanishing-car reports: whether the selected car's geometry is
-    // in the scene (Qt counts the models using it; at 0 it leaves the scene
-    // and no car using it is drawn), with its count.
-    Q_INVOKABLE QString carGeometryState();
     QVariantList ellipsoidFilledGeometries() const;
     QQuick3DGeometry *ellipsoidWireGeometry();
     WhiteboardModel *whiteboard();
@@ -311,6 +350,10 @@ public:
     // checkpoint when negative), as the Distance target measures it.
     // The selected run's whole input timeline, in race time order.
     std::vector<SandboxInputEvent> selectedRunInputs() const;
+    // An input script's events as the loaded map plays them (its fixed
+    // inputs, steering keys as analog); none without a map or when it does
+    // not read.
+    std::vector<SandboxInputEvent> scriptInputEvents(const QString &script) const;
     Q_INVOKABLE double distanceToTrigger(const QString &target, int slot,
                                          const QVector3D &position,
                                          const QQuaternion &rotation) const;
@@ -320,6 +363,12 @@ public:
     QVariantList trajectoryPaths() const;
     quint64 visualStyleRevision() const;
     Q_INVOKABLE QVariantMap visualStyle(const QString &id) const;
+    // A look as drawn: the saved one over `defaults` ({visible,
+    // throughBlocks, color, width, opacity, linePattern}; unset: visible,
+    // not through blocks, width 2, opacity 1, solid). QML passes
+    // visualStyleRevision so its bindings follow the looks.
+    Q_INVOKABLE QVariantMap visualStyleOr(const QString &id, const QVariantMap &defaults,
+                                          quint64 revision = 0) const;
     Q_INVOKABLE QVariantMap visualStylesSnapshot() const;
     Q_INVOKABLE void restoreVisualStyles(const QVariantMap &styles);
     Q_INVOKABLE void setVisualStyle(const QString &id,
@@ -342,11 +391,34 @@ public:
     QQuaternion carRotation() const;
     QVector3D carVelocity() const;
     QVector3D carHeading() const;
-    Q_INVOKABLE QVariantList selectedRunSamples() const;
-    Q_INVOKABLE QVariantList projectSelectedRunSamples(
+    // The selected run for the target overlays (EvaluationOverlay.qml),
+    // without handing JavaScript every frame (runs reach hundreds of
+    // thousands; a loop over them per mouse move froze the window): its
+    // time span ([first, last] ms; [] without frames), the sample at a time
+    // ({timeMs, position, stuntsScore}, between frames interpolated; null
+    // outside the span), its frames in [minimum, maximum] and the first after
+    // (what crosses `maximum`) ({timeMs,
+    // position, rotation, velocity, checkpointsCollected, raceCompleted,
+    // finishTimeMs?, stuntsScore?}), when it finished (-1: it did not).
+    Q_INVOKABLE QVariantList selectedRunTimeSpan() const;
+    // (for C++ readers: none without a selected run)
+    const std::vector<RaceViewerFrame> &selectedRunFrames() const;
+    Q_INVOKABLE QVariant selectedRunSampleAt(double timeMs) const;
+    Q_INVOKABLE QVariantList selectedRunSamples(double minimum, double maximum) const;
+    Q_INVOKABLE double selectedRunFinishTime() const;
+    // The selected run seen from a camera (unscaled, vertical field of view;
+    // points nearer than clipNear hidden): its frames in [minimum, maximum]
+    // as screen paths (a hidden frame breaks one; points within half a
+    // pixel of the last merged), and the point along them nearest
+    // `position`: {time (ms, on the 10 ms grid; -1: none), distance (px)}.
+    Q_INVOKABLE QVariantList projectedSelectedRunPaths(
             const QVector3D &cameraPosition, const QQuaternion &cameraRotation,
-            double fieldOfView, double width, double height,
-            double clipNear) const;
+            double fieldOfView, double width, double height, double clipNear,
+            double minimum, double maximum) const;
+    Q_INVOKABLE QVariantMap nearestProjectedSelectedRunSample(
+            const QVector3D &cameraPosition, const QQuaternion &cameraRotation,
+            double fieldOfView, double width, double height, double clipNear,
+            const QPointF &position, double minimum, double maximum) const;
     Q_INVOKABLE QQuick3DGeometry *timeRangeGeometry(
             const QString &id, const QString &runId,
             qint64 minimumMs, qint64 maximumMs, bool dashed);
@@ -495,7 +567,32 @@ public slots:
     Q_INVOKABLE void stopSimulationDebugger();
     Q_INVOKABLE void setManualInput(const QString &input, bool active);
     Q_INVOKABLE void setGamepadInput(int steering, bool accelerate, bool brake);
-    GamepadInput *gamepad() { return &gamepad_; }
+    GamepadInput *gamepad();
+    // The tab shown (docs/TABS.md): its viewer drives the whiteboards and
+    // takes the gamepad; a viewer in the background pauses and lets go.
+    bool active() const { return active_; }
+    void setActive(bool value);
+    // The map loaded (MapIdentity's key), empty before.
+    QString loadedMapKey() const { return loadedMapKey_; }
+    // The run this tab shows as a ghost in the others: its search's latest
+    // best, else the best kept, else its base inputs' run.
+    std::vector<RaceViewerFrame> ghostFrames() const;
+    // The other tabs' runs as ghost cars (runs "ghost:<id>"), replacing the
+    // last ones; none: no ghosts.
+    void setGhosts(std::vector<RaceViewerGhost> ghosts);
+    // A small picture of the tab's runs (the tab's preview card): seen from
+    // above, the base inputs' run ("base") and the search's latest best
+    // ("best"), each at most maxPoints points as x, z, x, z..., and the
+    // map's bounds ("min", "max": [x, z]).
+    Q_INVOKABLE QVariantMap runOutline(int maxPoints) const;
+    // A run's inputs ("best", "preview"...) as an input script, empty
+    // without such a run.
+    Q_INVOKABLE QString runInputScript(const QString &runId) const;
+    // Any inputs' run on this map seen from above (History rows, other
+    // TASes' bases), worked out off this thread on a simulation of its own:
+    // inputsOutlined(key, points) follows, points as runOutline's (empty
+    // when they do not run). While one runs, only the latest request waits.
+    Q_INVOKABLE void outlineInputs(const QString &key, const QString &script, int maxPoints);
     Q_INVOKABLE void releaseManualInputs();
     Q_INVOKABLE QString currentInputScript() const;
     Q_INVOKABLE bool hasTrajectoryForRun(const QString &runId) const;
@@ -504,10 +601,25 @@ public slots:
                                                 bool visible);
     Q_INVOKABLE bool hasPreviewTrajectories() const;
     // True when this map is fully loaded, however its paths are spelled.
+    // Loaded with the validation seed set by setValidationSeed too.
     Q_INVOKABLE bool isMapLoaded(const QString &packsDirectory,
                                  const QString &replayPath) const;
+    // The race's validation seed for the maps loaded from now on, when the
+    // map file does not carry the run's (a map rebuilt from a run code; the
+    // car's start depends on it). Unset: the file's own. The viewer's
+    // simulations (preview, driving, rebuilt runs, the simulation debugger)
+    // start from it.
+    void setValidationSeed(std::optional<std::uint32_t> seed);
+    std::optional<std::uint32_t> validationSeed() const { return validationSeed_; }
+    std::optional<std::uint32_t> loadedValidationSeed() const { return loadedValidationSeed_; }
     void clearSearchResults();
     Q_INVOKABLE void refreshInputPreview();
+    // Plays a replay of the loaded map (a world record, say) and shows its
+    // run as the comparison car; one at a time.
+    Q_INVOKABLE void loadComparison(const QString &replayPath);
+    Q_INVOKABLE void removeComparison();
+    QString comparisonName() const;
+    bool comparisonLoading() const { return comparisonThread_ != nullptr; }
     Q_INVOKABLE void focusInputPreview();
     // The base inputs' run shown at the same time (a drive ended, its attempt
     // kept), whatever run was watched: after an edit of the base inputs.
@@ -549,6 +661,7 @@ signals:
     void runsChanged();
     void selectedRunChanged();
     void trajectoriesChanged();
+    void inputsOutlined(const QString &key, const QVariantList &points);
     void visualStylesChanged();
     void previewInputScriptChanged();
     void previewingHistoryChanged();
@@ -556,6 +669,8 @@ signals:
     void cameraPresetChanged();
     void cameraChanged();
     void telemetryScriptChanged();
+    void comparisonChanged();
+    void activeChanged();
 
 private:
     void applySearchRun(const QString &packsDirectory, const QString &replayPath,
@@ -567,7 +682,8 @@ private:
                          RaceViewerLoadResult result);
     void beginMapLoad(const QString &packsDirectory,
                       const QString &replayPath,
-                      PhysicsBackend backend);
+                      PhysicsBackend backend,
+                      std::optional<std::uint32_t> validationSeed);
     void applyPendingRunIfReady();
     bool applyPendingImprovementsIfReady();
     bool upsertImprovementPreview(
@@ -587,11 +703,14 @@ private:
     void startStoredRunRebuilds();
     void cancelStoredRunRebuilds();
     void waitForStoredRunWorker();
+    void waitForOutlineWorker();
     void startInputPreviewBuild();
+    // `partial`: the run as far as simulated so far (more comes).
     void applyInputPreviewResult(
             std::uint64_t previewSerial,
             std::uint64_t loadSerial,
-            RaceViewerInputPreviewResult result);
+            RaceViewerInputPreviewResult result,
+            bool partial = false);
     void cancelInputPreviewBuild();
     void waitForInputPreviewWorker();
     void clearInputPreview();
@@ -646,7 +765,6 @@ private:
     void waitForWorker();
     void updatePose();
     void updateCarCamera();
-    void logSelectedCar(const RaceViewerRun *run);
     void advancePlayback();
     void advanceManualDrive();
     void appendSimulationDebuggerFrame(const QVariantMap &frame);
@@ -660,7 +778,7 @@ private:
 
     RaceGeometry trackFilledGeometry_;
     RaceGeometry trackWireGeometry_;
-    WhiteboardModel whiteboard_;
+    bool active_ = true;
     std::vector<std::unique_ptr<RaceGeometry>> visualGeometries_;
     std::shared_ptr<const RayTracingSceneData> rayTracingScene_;
     std::vector<StaticVisualBatch> rayTracingSourceBatches_;
@@ -673,6 +791,7 @@ private:
         QString packsDirectory;
         QString replayPath;
         PhysicsBackend backend = PhysicsBackend::OptimizedCpu;
+        std::optional<std::uint32_t> validationSeed;
     };
     struct PendingRun {
         QString packsDirectory;
@@ -718,7 +837,6 @@ private:
     QVariantList visualBatches_;
     QVariantList visualMaterials_;
     QVariantList trajectoryPaths_;
-    QVariantMap visualStyles_;
     quint64 visualStyleRevision_ = 0;
     RaceGeometry inputPreviewGeometry_;
     RaceGeometry bestTrajectoryGeometry_;
@@ -737,6 +855,24 @@ private:
         quint64 runRevision = 0;
     };
     std::map<QString, TimeRangeCacheState> timeRangeCacheStates_;
+    // The selected run's frames on screen for the last camera asked (NaN:
+    // hidden), and what they were projected for.
+    struct ProjectedRun {
+        QVector3D cameraPosition;
+        QQuaternion cameraRotation;
+        double fieldOfView = 0.0;
+        double width = 0.0;
+        double height = 0.0;
+        double clipNear = 0.0;
+        const RaceViewerFrame *frames = nullptr;
+        std::size_t frameCount = 0;
+        quint64 runRevision = 0;
+        std::vector<QPointF> points;
+    };
+    mutable ProjectedRun projectedRun_;
+    const std::vector<QPointF> &projectSelectedRun(
+            const QVector3D &cameraPosition, const QQuaternion &cameraRotation,
+            double fieldOfView, double width, double height, double clipNear) const;
     quint64 runGeometryRevision_ = 0;
     quint64 bestRunRevision_ = 0;
     QVector3D carPosition_{};
@@ -750,16 +886,13 @@ private:
     QVariantList carCameras_;
     // The car camera is the driver's view (the selected car is hidden).
     bool carCameraInternal_ = false;
-    QString telemetryScript_;
     QString statusText_ = QStringLiteral("No map loaded");
     QVariantMap statusFailure_;
     QString selectedRunId_;
-    // What the log last heard about the selected car (updatePose).
-    QString loggedSelectedRunId_;
-    std::size_t loggedRunCount_ = 0;
-    bool loggedPoseInvalid_ = false;
     QString loadedPacksDirectory_;
     QString loadedReplayPath_;
+    std::optional<std::uint32_t> loadedValidationSeed_;
+    std::optional<std::uint32_t> validationSeed_;
     QString previewInputScript_;
     bool previewingHistory_ = false;
     bool selectNextInputPreview_ = false;
@@ -825,7 +958,6 @@ private:
     bool gamepadBrake_ = false;
     int gamepadSteering_ = 0;
     int appliedAnalogSteering_ = 0;
-    GamepadInput gamepad_;
     QTimer playbackTimer_;
     QElapsedTimer playbackClock_;
     QTimer manualDriveTimer_;
@@ -838,6 +970,36 @@ private:
     QThread *workerThread_ = nullptr;
     QThread *inputPreviewThread_ = nullptr;
     QThread *storedRunThread_ = nullptr;
+    // outlineInputs: its thread, its simulation (of the map loaded then),
+    // the request waiting
+    struct OutlineRequest {
+        QString key;
+        QString script;
+        int maxPoints = 160;
+    };
+    QThread *outlineThread_ = nullptr;
+    std::shared_ptr<ManualDriveRuntime> outlineRuntime_;
+    std::uint64_t outlineRuntimeSerial_ = 0;
+    std::optional<OutlineRequest> pendingOutline_;
+    void startOutline();
+    // The comparison car's run, kept across reloads of its map.
+    struct Comparison {
+        QString replayPath;
+        QString mapKey;
+        QString name;
+        std::vector<RaceViewerFrame> frames;
+    };
+    std::optional<Comparison> comparison_;
+    QThread *comparisonThread_ = nullptr;
+    std::uint64_t comparisonSerial_ = 0u;
+    QString loadedMapKey_;
+    QString loadedMapName_;
+    // The loaded map's shared scene (other tabs on the map load it from there).
+    std::shared_ptr<const void> sharedScene_;
+    RaceGeometry comparisonTrajectoryGeometry_;
+    // The comparison's run and trajectory among the runs (after a load).
+    void showComparison(bool announce);
+    void waitForComparisonWorker();
     std::uint64_t loadSerial_ = 0u;
     std::uint64_t inputPreviewSerial_ = 0u;
     std::uint64_t storedRunSerial_ = 0u;

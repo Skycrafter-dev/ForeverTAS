@@ -1,6 +1,7 @@
 #include "viewer/whiteboard_model.h"
 #include "app/app_settings.h"
 
+#include "viewer/map_identity.h"
 #include "viewer/whiteboard_canvas_item.h"
 
 #include <QBuffer>
@@ -364,6 +365,16 @@ void WhiteboardModel::setMapIdentity(const QString &key,
     mapName_ = normalizedName;
     if (keyChanged) {
         selectedBoardIndex_ = -1;
+        // drawings saved by 0.3 are filed under the map's old key: they move to this one
+        const QString legacyKey = LegacyMapKey(mapKey_);
+        bool adopted = false;
+        for (Board &board : boards_) {
+            if (!legacyKey.isEmpty() && board.mapKey == legacyKey) {
+                board.mapKey = mapKey_;
+                adopted = true;
+            }
+        }
+        if (adopted) persistBoards();
     }
 
     if (keyChanged) {

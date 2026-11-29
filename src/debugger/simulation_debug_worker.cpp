@@ -154,8 +154,9 @@ int main(int argc, char **argv) {
     using namespace forevervalidator;
     using namespace forevervalidator::experimental;
 
-    if (argc != 5) {
-        PrintError("worker requires a Packs directory, replay path, Simulation horizon, and input script");
+    if (argc != 5 && argc != 6) {
+        PrintError("worker requires a Packs directory, replay path, Simulation horizon, and input script, "
+                   "then optionally the race's validation seed");
         return 2;
     }
 
@@ -193,6 +194,8 @@ int main(int argc, char **argv) {
         options.tickDurationMs = 10u;
         options.timelineMode = PhysicsSandboxTimelineMode::Canonical;
         options.simulationHorizonMs = simulationHorizonMs;
+        // a map rebuilt from a run code: the run's seed (where the car starts)
+        if (argc == 6) options.validationSeed = static_cast<std::uint32_t>(std::stoul(argv[5]));
         PhysicsSandbox sandbox =
                 Require(CreatePhysicsSandbox(std::move(source), options),
                         "creating reference sandbox failed");

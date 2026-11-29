@@ -1,5 +1,5 @@
 #include "app/pose_target_model.h"
-#include "app/app_settings.h"
+#include "app/setup_store.h"
 
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -44,9 +44,9 @@ bool FiniteRotation(const QQuaternion &rotation) {
 
 }  // namespace
 
-PoseTargetModel::PoseTargetModel(const QVariantMap &legacySettings,
+PoseTargetModel::PoseTargetModel(SetupStore &store, const QVariantMap &legacySettings,
                                  QObject *parent)
-    : QObject(parent) {
+    : QObject(parent), store_(store) {
     load(legacySettings);
 }
 
@@ -445,7 +445,7 @@ QString PoseTargetModel::nextDefaultName() const {
 
 void PoseTargetModel::load(const QVariantMap &legacySettings) {
     const QJsonDocument document = QJsonDocument::fromJson(
-            AppSettings::Instance().value(QLatin1String(kPoseTargetsKey)).toByteArray());
+            store_.value(QLatin1String(kPoseTargetsKey)).toByteArray());
     QString selectedId;
     QSet<QString> loadedIds;
     if (document.isObject()) {
@@ -561,7 +561,7 @@ void PoseTargetModel::persist() const {
                          target.pitchDegrees,
                          target.rollDegrees}}});
     }
-    AppSettings::Instance().setValue(
+    store_.setValue(
             QLatin1String(kPoseTargetsKey),
             QJsonDocument(QJsonObject{
                     {QStringLiteral("version"), kVersion},
@@ -574,6 +574,13 @@ void PoseTargetModel::persist() const {
 void PoseTargetModel::notifyTargetChanged(int index) {
     emit targetsChanged();
     if (index == selectedIndex_) emit selectedTargetChanged();
+}
+
+void PoseTargetModel::reload(const QVariantMap &legacySettings) {
+    targets_.clear();
+    load(legacySettings);
+    emit targetsChanged();
+    emit selectedTargetChanged();
 }
 
 }  // namespace forevertas::app

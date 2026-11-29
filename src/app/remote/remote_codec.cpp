@@ -121,6 +121,9 @@ QJsonObject EncodeRequest(const SearchRequest &request) {
                        {"baseInputs", commands},
                        {"approximate", request.approximatePhysics},
                        {"horizonMs", static_cast<double>(request.simulationHorizonMs)}};
+    if (request.validationSeed) {
+        object.insert("validationSeed", static_cast<double>(*request.validationSeed));
+    }
     if (request.condition) {
         QJsonArray instructions;
         for (const PhysicsSandboxCudaConditionInstruction &instruction : request.condition->cuda.instructions) {
@@ -161,6 +164,9 @@ SearchRequest DecodeRequest(const QJsonObject &object, const std::string &packDi
     }
     request.approximatePhysics = object.value("approximate").toBool();
     request.simulationHorizonMs = static_cast<std::uint32_t>(object.value("horizonMs").toDouble());
+    if (object.contains("validationSeed")) {
+        request.validationSeed = static_cast<std::uint32_t>(object.value("validationSeed").toDouble());
+    }
     if (object.contains("condition")) {
         const QJsonObject condition = object.value("condition").toObject();
         ConditionProgram program;
@@ -186,8 +192,7 @@ QJsonObject EncodeShare(const SearchRunControl &control) {
     QJsonObject object{{"offset", U64(control.iterationIndexOffset)},
                        {"stride", U64(control.iterationIndexStride)},
                        {"improvementTimelines", control.sampleImprovementTimelines},
-                       {"bestTimeline", control.sampleBestTimeline},
-                       {"attempts", static_cast<bool>(control.attemptCompleted)}};
+                       {"bestTimeline", control.sampleBestTimeline}};
     if (control.iterationLimit) object.insert("limit", U64(*control.iterationLimit));
     if (control.evaluationEndTimeLimitMs)
         object.insert("evaluationEndLimitMs", QString::number(*control.evaluationEndTimeLimitMs));

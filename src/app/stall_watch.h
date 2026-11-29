@@ -5,9 +5,11 @@ namespace forevertas::app {
 
 // The UI freeze watch: a thread pings the calling (GUI) thread every 25 ms;
 // while it does not answer for more than 40 ms, the watch samples where it
-// is (its stack, every 10 ms). A freeze over 100 ms goes to the log with its
-// length and the functions it spent its time in, so a "it lags when..."
-// report comes with its cause. Costs a queued call every 25 ms otherwise.
+// is (its stack, every 10 ms; at most 150 samples, spread over a longer
+// freeze). A freeze over 100 ms goes to the log with its length and the
+// functions it spent its time in, so a "it lags when..." report comes with
+// its cause. Costs a queued call every 25 ms otherwise. Started before the
+// window loads, it also covers the start up to the first events.
 void StartStallWatch();
 void StopStallWatch();
 

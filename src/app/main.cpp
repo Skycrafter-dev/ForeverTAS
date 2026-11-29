@@ -1,20 +1,24 @@
-#include "app/search_controller.h"
+#include "app/app_preferences.h"
+#include "app/tab_manager.h"
+#include "app/together_link.h"
+#include "app/tas_library.h"
 #include "app/app_settings.h"
 #include "app/compute_check.h"
 #include "app/diagnostics_startup.h"
 #include "app/stall_watch.h"
 #include "diagnostics/diagnostics_log.h"
-#include "app/input_preview_binding.h"
 #include "app/mcp_bridge.h"
 #include "app/mcp_protocol.h"
 #include "app/mcp_relay.h"
 #include "app/remote/remote_search.h"
 #include "app/remote/remote_worker.h"
 #include "app/update_controller.h"
+#include "app/numeric_locale.h"
 #include "app/shutdown_controller.h"
 #include "viewer/race_timeline_item.h"
 #include "viewer/race_viewer_controller.h"
 #include "viewer/render_module_library.h"
+#include "viewer/video_export_process.h"
 
 #include <QApplication>
 #include <QCoreApplication>
@@ -44,19 +48,39 @@ int main(int argc, char **argv) {
     }
     if (argc >= 2 && QString::fromLocal8Bit(argv[1]) == QStringLiteral("--check-compute-module")) {
         QCoreApplication checker(argc, argv);
+        forevertas::app::UseDecimalPointNumbers();
         return forevertas::app::CheckComputeModule(argc, argv);
     }
     // A release's In-game render module: found and loaded by this app, with what it calls
     if (argc == 2 && QString::fromLocal8Bit(argv[1]) == QStringLiteral("--check-render-module")) {
         QCoreApplication checker(argc, argv);
+        forevertas::app::UseDecimalPointNumbers();
         const forevertas::viewer::RenderModuleLibrary &module = forevertas::viewer::LoadedRenderModule();
-        if (!module.loaded || module.create == nullptr || module.render == nullptr || module.carState == nullptr) {
+        // (A version 3 module draws on its own device and shares its frames.)
+        const bool draws = module.sharesFrames() ? module.drawShared != nullptr : module.render != nullptr;
+        if (!module.loaded || module.create == nullptr || !draws || module.carState == nullptr) {
             std::cerr << "the render module is missing, cannot be loaded, or is older than this app\n";
             return 1;
         }
-        std::cout << "render module: " << module.label.toStdString()
+        std::cout << "render module: " << module.label.toStdString() << ", API " << module.version
                   << (module.exportVideo != nullptr ? ", video export" : "") << '\n';
         return 0;
+    }
+    // The Export dialog's video, made in a process of its own (see
+    // viewer/video_export_process.h): a crash there leaves the window open.
+    if (argc == 3 && QString::fromLocal8Bit(argv[1]) ==
+                             QLatin1String(forevertas::viewer::kVideoExportArgument)) {
+        QGuiApplication exporter(argc, argv);
+        QCoreApplication::setOrganizationName(QStringLiteral("ForeverTAS"));
+        QCoreApplication::setOrganizationDomain(QStringLiteral("forevertas.local"));
+        QCoreApplication::setApplicationName(QStringLiteral("ForeverTAS"));
+        QCoreApplication::setApplicationVersion(QStringLiteral(FOREVERTAS_VERSION));
+        forevertas::app::StartDiagnostics(QStringLiteral("VideoExport"));
+        const int exitCode = forevertas::viewer::RunVideoExport(QString::fromLocal8Bit(argv[2]));
+        forevertas::diagnostics::Log("closed (%d)", exitCode);
+        forevertas::app::FinishDiagnostics();
+        // (no teardown: the driver's, after the file is written, cannot change it)
+        std::_Exit(exitCode);
     }
 #if defined(Q_OS_LINUX)
     if (argc == 4 && QString::fromLocal8Bit(argv[1]) ==
@@ -83,6 +107,7 @@ int main(int argc, char **argv) {
 #endif
     QQuickStyle::setStyle(QStringLiteral("Basic"));
     QApplication application(argc, argv);
+    forevertas::app::UseDecimalPointNumbers();
     QCoreApplication::setOrganizationName(QStringLiteral("ForeverTAS"));
     QCoreApplication::setOrganizationDomain(
             QStringLiteral("forevertas.local"));
@@ -102,15 +127,21 @@ int main(int argc, char **argv) {
     presence.setStaleLockTime(0);
     static_cast<void>(presence.tryLock(200));
 
-    forevertas::app::SearchController controller;
+    forevertas::app::AppPreferences &preferences = forevertas::app::AppPreferences::Instance();
     forevertas::app::LogLoadedGpuRuntimes();
     forevertas::app::UpdateController updates;
-    forevertas::viewer::RaceViewerController viewer;
+    // Freezes in the log from here: the start, up to the first events, too.
+    if (!smokeTest) forevertas::app::StartStallWatch();
+    // The TASes, and the tabs as they were left (their searches stopped).
+    forevertas::app::TasLibrary tases;
+    forevertas::app::TabManager tabs(tases);
+    tabs.restore();
+    preferences.detectPacksDirectory();
     forevertas::app::ShutdownController shutdown(
-            [&] { controller.requestShutdown(); viewer.requestShutdown(); updates.cancelDownload(); },
-            [&] { return controller.shutdownReady() && viewer.shutdownReady() &&
+            [&] { tabs.requestShutdown(); updates.cancelDownload(); },
+            [&] { return tabs.shutdownReady() &&
                          QThreadPool::globalInstance()->activeThreadCount() == 0; },
-            [&] { controller.flushSettings(); },
+            [&] { tabs.flush(); forevertas::app::AppSettings::Instance().sync(); },
             [] {
                 forevertas::app::AppSettings::Instance().shutDown();
                 forevertas::app::StopStallWatch();
@@ -118,59 +149,33 @@ int main(int argc, char **argv) {
                 forevertas::app::FinishDiagnostics();
                 std::_Exit(EXIT_SUCCESS);
             });
-    forevertas::app::BindInputPreview(controller, viewer);
-    QObject::connect(&controller, &forevertas::app::SearchController::searchStarted,
-                     &viewer, &forevertas::viewer::RaceViewerController::beginSearchPreview);
-    QObject::connect(&controller, &forevertas::app::SearchController::runningChanged,
-                     &viewer, [&]() {
-        if (!controller.running()) viewer.endSearchPreview();
-    });
-    QObject::connect(
-            &controller,
-            &forevertas::app::SearchController::searchImprovement,
-            &viewer,
-            [&viewer](forevertas::app::SearchImprovementPtr improvement) {
-                viewer.addSearchImprovement(
-                        improvement->packsDirectory,
-                        improvement->replayPath,
-                        improvement->timeline,
-                        improvement->simulationBackendId,
-                        improvement->searchId,
-                        improvement->improvementNumber,
-                        improvement->restartNumber,
-                        improvement->generatedAt);
-            });
-    QObject::connect(
-            &controller,
-            &forevertas::app::SearchController::searchCompleted,
-            &viewer,
-            [&viewer](forevertas::app::SearchCompletionPtr completion) {
-                viewer.completeSearchPreview(std::move(completion));
-            });
     forevertas::viewer::RegisterRaceViewerQmlTypes();
-    // A render module draws with OpenGL inside the window's own frame.
+    // A render module draws with OpenGL inside the window's own frame, or
+    // shares frames that the window's OpenGL imports.
     if (forevertas::viewer::LoadedRenderModule().loaded &&
         forevertas::viewer::RenderModuleOpenGlUsable()) {
         forevertas::diagnostics::Log("render module loaded: the window draws with OpenGL");
         QQuickWindow::setGraphicsApi(QSGRendererInterface::OpenGL);
     }
+    // Other machines searching for this one (docs/REMOTE.md): off until a room is opened
+    forevertas::app::remote::RemoteSearch remote;
+    tabs.setRemoteSearch(&remote);
+    // TAS together (docs/REMOTE.md): a session on the relay, tied to the tabs
+    forevertas::app::TogetherLink together(tabs, &remote);
+    // (declared after what the window reads, so the window goes first)
     QQmlApplicationEngine engine;
     // MCP: off unless turned on in Preferences, or for this session when an
     // MCP client started the window (--enable-mcp).
-    // Other machines searching for this one (docs/REMOTE.md): off until a room is opened
-    forevertas::app::remote::RemoteSearch remote;
-    controller.setRemoteSearch(&remote);
-    forevertas::app::McpBridge mcp(controller, &engine,
+    forevertas::app::McpBridge mcp(tabs, &engine,
                                    application.arguments().contains(QStringLiteral("--enable-mcp")) &&
                                            !smokeTest);
     engine.addImportPath(QCoreApplication::applicationDirPath() +
                          QStringLiteral("/qml"));
     engine.setInitialProperties({
             {QStringLiteral("shutdown"), QVariant::fromValue(static_cast<QObject *>(&shutdown))},
-            {QStringLiteral("controller"),
-             QVariant::fromValue(static_cast<QObject *>(&controller))},
-            {QStringLiteral("viewer"),
-             QVariant::fromValue(static_cast<QObject *>(&viewer))},
+            {QStringLiteral("tabs"),
+             QVariant::fromValue(static_cast<QObject *>(&tabs))},
+
             {QStringLiteral("updater"),
              QVariant::fromValue(static_cast<QObject *>(&updates))},
             {QStringLiteral("logs"),
@@ -178,7 +183,9 @@ int main(int argc, char **argv) {
             {QStringLiteral("mcp"),
              QVariant::fromValue(static_cast<QObject *>(&mcp))},
             {QStringLiteral("remote"),
-             QVariant::fromValue(static_cast<QObject *>(&remote))}});
+             QVariant::fromValue(static_cast<QObject *>(&remote))},
+            {QStringLiteral("together"),
+             QVariant::fromValue(static_cast<QObject *>(&together))}});
     QObject::connect(
             &engine,
             &QQmlApplicationEngine::objectCreationFailed,
@@ -191,7 +198,6 @@ int main(int argc, char **argv) {
     forevertas::app::LogQmlSetup(engine);
     forevertas::app::WatchWindow(
             qobject_cast<QQuickWindow *>(engine.rootObjects().value(0)));
-    if (!smokeTest) forevertas::app::StartStallWatch();
 
     if (smokeTest) {
         QTimer::singleShot(100, &application, [&]() {
@@ -207,7 +213,8 @@ int main(int argc, char **argv) {
             const QVariant rows = inspector != nullptr
                     ? inspector->property("rows") : QVariant{};
             const bool valid = inspector != nullptr && renderMode != nullptr &&
-                    rows.value<QJSValue>().toVariant().toList().size() >= 5 &&
+                    (rows.typeId() == qMetaTypeId<QJSValue>() ? rows.value<QJSValue>().toVariant().toList()
+                                                               : rows.toList()).size() >= 5 &&
                     renderMode->property("currentValue").toString() ==
                             QStringLiteral("textured") &&
                     QSslSocket::supportsSsl();
@@ -217,7 +224,7 @@ int main(int argc, char **argv) {
         });
     } else {
         QObject::connect(&updates, &forevertas::app::UpdateController::computeModulesChanged,
-                         &controller, &forevertas::app::SearchController::refreshComputeBackends);
+                         &preferences, &forevertas::app::AppPreferences::refreshComputeBackends);
         QTimer::singleShot(0, &updates,
                            &forevertas::app::UpdateController::checkForUpdates);
         QTimer::singleShot(0, &updates,

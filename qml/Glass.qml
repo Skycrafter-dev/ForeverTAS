@@ -75,7 +75,8 @@ Item {
         property real dispersion: root.dispersion
         property real frost: root.frost * AppTheme.blur
         property real saturation: root.saturation
-        property vector4d tint: Qt.vector4d(root.tint.r, root.tint.g, root.tint.b, root.tintAmount)
+        property vector4d tint: Qt.vector4d(root.tint.r, root.tint.g, root.tint.b,
+                                            AppTheme.solidPanels ? 1 : root.tintAmount)
         property real lightAngle: -2.05
         property real specular: root.specular
         property real shadowAlpha: root.effectiveShadowAlpha
@@ -96,7 +97,7 @@ Item {
         visible: !root.shaded
         anchors.fill: parent
         radius: Math.min(root.radius, width / 2, height / 2)
-        color: Qt.rgba(0.07, 0.09, 0.08, 0.92)
+        color: Qt.rgba(0.07, 0.09, 0.08, AppTheme.solidPanels ? 1 : 0.92)
         border.width: 1
         border.color: Qt.rgba(1, 1, 1, 0.14)
     }

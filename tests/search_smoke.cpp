@@ -2022,10 +2022,11 @@ int main(int argc, char **argv) {
     const bool hipSegmentsOnly = argc == 4 && std::string_view(argv[1]) == "--hip-segments-smoke";
     const bool finishExportOnly = argc == 4 && std::string_view(argv[1]) == "--finish-export-only";
     const bool multiThreadedOnly = argc == 4 && std::string_view(argv[1]) == "--multi-threaded-cpu-only";
+    const bool scriptedTargetOnly = argc == 4 && std::string_view(argv[1]) == "--scripted-target-only";
     const bool inputAfterHorizonOnly =
             argc == 4 &&
             std::string_view(argv[1]) == "--input-after-horizon-only";
-    if ((!inputAfterHorizonOnly && !finishExportOnly && !multiThreadedOnly && !gpuSegmentsOnly && !hipSegmentsOnly && argc != 3 && argc != 5) ||
+    if ((!inputAfterHorizonOnly && !finishExportOnly && !multiThreadedOnly && !scriptedTargetOnly && !gpuSegmentsOnly && !hipSegmentsOnly && argc != 3 && argc != 5) ||
         (inputAfterHorizonOnly && argc != 4)) {
         std::cerr << "expected Packs directory, replay path, and optional "
                      "paired replay/challenge paths\n";
@@ -2051,6 +2052,7 @@ int main(int argc, char **argv) {
         }
         if (finishExportOnly) return CheckFinishExport(argv[2], argv[3]) ? 0 : 1;
         if (multiThreadedOnly) return CheckMultiThreadedCpuBackend(argv[2], argv[3]) ? 0 : 1;
+        if (scriptedTargetOnly) return CheckScriptedTargetIntegration(argv[2], argv[3]) ? 0 : 1;
         if (inputAfterHorizonOnly) {
             return CheckInputAfterHorizonAccepted(argv[2], argv[3])
                     ? 0

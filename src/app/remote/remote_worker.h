@@ -88,6 +88,7 @@ private:
     QJsonObject lends_;
     QJsonObject packs_;
     QWebSocket *socket_ = nullptr;
+    QUrl address_;   // where it connects (a lent machine's says whose it is)
     int lastCloseCode_ = 0;
     MachineDesk *desk_ = nullptr;
     bool busy_ = false;

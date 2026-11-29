@@ -1,4 +1,5 @@
 import QtQuick
+import ForeverTAS.Viewer 1.0
 import QtQuick.Controls
 import QtQuick.Layouts
 import ".." as ThemeControls
@@ -13,6 +14,18 @@ ColumnLayout {
     readonly property var targets: controller.poseTargets
     readonly property var selected: targets.selectedTarget
     readonly property var settings: controller.evaluationTargetSettings
+    // The Car buttons also set the time window to the car's moment.
+    property bool carSetsTime:
+        !!controller && String(Preferences.uiSetting("poseCarSetsTime", false)) === "true"
+
+    function copyCarTime() {
+        if (!root.carSetsTime)
+            return
+        const now = String(root.viewer.currentTick * root.viewer.tickDurationMs)
+        root.controller.setEvaluationTargetSetting("maxTimeMode", "fixed")
+        root.controller.setEvaluationTargetSetting("minTimeMs", now)
+        root.controller.setEvaluationTargetSetting("maxTimeMs", now)
+    }
 
     Layout.fillWidth: true
     spacing: 8
@@ -116,6 +129,7 @@ ColumnLayout {
             onClicked: {
                 const position = root.viewer.carPosition
                 root.targets.moveSelectedPositionTo(position.x, position.y, position.z)
+                root.copyCarTime()
             }
         }
 
@@ -136,7 +150,22 @@ ColumnLayout {
             text: qsTr("Car")
             enabled: !root.controller.running
                      && root.viewer && root.viewer.loaded
-            onClicked: root.targets.turnSelectedTo(root.viewer.carRotation)
+            onClicked: {
+                root.targets.turnSelectedTo(root.viewer.carRotation)
+                root.copyCarTime()
+            }
+        }
+
+        ThemeControls.ThemedCheckBox {
+            objectName: "poseTargetCarSetsTimeCheckBox"
+            Layout.columnSpan: 3
+            Layout.fillWidth: true
+            text: qsTr("Car also sets the time window")
+            checked: root.carSetsTime
+            onToggled: {
+                root.carSetsTime = checked
+                Preferences.setUiSetting("poseCarSetsTime", checked)
+            }
         }
     }
 
@@ -229,6 +258,8 @@ ColumnLayout {
     }
 
     SettingSlider {
+
+        helpId: "pose-target.rotationWeightPercent"
         sliderObjectName: "rotationWeightSlider"
         label: qsTr("Rotation weight (%)")
         value: root.settings["rotationWeightPercent"] ?? ""

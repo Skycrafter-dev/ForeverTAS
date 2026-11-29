@@ -52,13 +52,13 @@ Explanation Explain(const QString &details) {
     if (details.contains(QLatin1String("parity error"))) {
         return {QStringLiteral("gpu-parity"),
                 QStringLiteral("The GPU and the CPU got different results for the same inputs."),
-                QStringLiteral("This is a bug in the GPU physics, so the result was not used. Choose Optimized CPU as the physics backend for this search, and please report the problem with the details.")};
+                QStringLiteral("This is a bug in the GPU physics, so the result was not used. Choose CPU Optimized as the physics backend for this search, and please report the problem with the details.")};
     }
     if (ContainsAny(details, {"cudaErrorLaunchTimeout", "hipErrorLaunchTimeOut",
                               "launch timed out"})) {
         return {QStringLiteral("gpu-time-limit"),
                 QStringLiteral("The graphics card took too long on one step."),
-                QStringLiteral("The graphics card also draws your screen, so the system stops GPU work that runs too long. Turn on \"Calibrate for maximum throughput\", or lower \"Parallel samples at a time\". If it still happens, choose Optimized CPU.")};
+                QStringLiteral("The graphics card also draws your screen, so the system stops GPU work that runs too long. Turn on \"Calibrate for maximum throughput\", or lower \"Parallel samples at a time\". If it still happens, choose CPU Optimized.")};
     }
     const bool gpuText = ContainsAny(details, {"CUDA", "HIP", "GPU"});
     if (ContainsAny(details, {"memory headroom", "CUDA free memory", "GPU memory limits",
@@ -67,7 +67,7 @@ Explanation Explain(const QString &details) {
          !details.contains(QLatin1String("host allocation failed")))) {
         return {QStringLiteral("gpu-memory"),
                 QStringLiteral("The graphics card does not have enough free memory."),
-                QStringLiteral("Close other programs that use the graphics card, such as games, browsers or video players. You can also lower \"Parallel samples at a time\", or choose Optimized CPU.")};
+                QStringLiteral("Close other programs that use the graphics card, such as games, browsers or video players. You can also lower \"Parallel samples at a time\", or choose CPU Optimized.")};
     }
     if (ContainsAny(details, {"bad_alloc", "allocation failed", "could not allocate"},
                     Qt::CaseInsensitive)) {
@@ -78,18 +78,18 @@ Explanation Explain(const QString &details) {
     if (details.contains(QLatin1String("unsupported_physics_transition"))) {
         return {QStringLiteral("gpu-physics"),
                 QStringLiteral("The run reached physics that the GPU does not support yet."),
-                QStringLiteral("This can happen with water, dirt slides, burnouts, donuts or unusual collisions. Choose Optimized CPU as the physics backend for this search.")};
+                QStringLiteral("This can happen with water, dirt slides, burnouts, donuts or unusual collisions. Choose CPU Optimized as the physics backend for this search.")};
     }
     if (details.contains(QLatin1String("capacity_exceeded"))) {
         return {QStringLiteral("gpu-capacity"),
                 QStringLiteral("An attempt needed more room than the GPU search has."),
-                QStringLiteral("Lower the input density or the insertion counts, or choose Optimized CPU as the physics backend.")};
+                QStringLiteral("Lower the input density or the insertion counts, or choose CPU Optimized as the physics backend.")};
     }
     if (ContainsAny(details, {"simulation scope is unsupported",
                               "supports only certified map and vehicle"})) {
         return {QStringLiteral("gpu-map"),
                 QStringLiteral("GPU physics cannot simulate this map."),
-                QStringLiteral("GPU physics supports Stadium maps, and Desert maps with the Desert car. Choose Optimized CPU as the physics backend for other maps.")};
+                QStringLiteral("Choose CPU Optimized as the physics backend for this map.")};
     }
     if (ContainsAny(details, {"search prerequisites are not ready", "support is not compiled",
                               "unavailable in a CPU-only build", "selected GPU backend is not compiled",
@@ -97,13 +97,13 @@ Explanation Explain(const QString &details) {
                               "sandbox simulation could not start"})) {
         return {QStringLiteral("gpu-unavailable"),
                 QStringLiteral("The graphics card backend could not start."),
-                QStringLiteral("Update the graphics driver and restart ForeverTAS, or choose Optimized CPU as the physics backend.")};
+                QStringLiteral("Update the graphics driver and restart ForeverTAS, or choose CPU Optimized as the physics backend.")};
     }
     if (ContainsAny(details, {"cudaError", "CUDA error", "hipError", "HIP error",
                               "device_failure", "search batch status: unknown"})) {
         return {QStringLiteral("gpu-error"),
                 QStringLiteral("The graphics card reported an error."),
-                QStringLiteral("Restart ForeverTAS and try again. If it happens again, update the graphics driver or choose Optimized CPU, and report the problem with the details.")};
+                QStringLiteral("Restart ForeverTAS and try again. If it happens again, update the graphics driver or choose CPU Optimized, and report the problem with the details.")};
     }
     if (StartsWithAny(details, {"unsupported "}, Qt::CaseInsensitive) ||
         ContainsAny(details, {"backend is not available", "backend is not supported",
@@ -114,7 +114,7 @@ Explanation Explain(const QString &details) {
                               "smooth-steering weight table is too large"})) {
         return {QStringLiteral("capability"),
                 QStringLiteral("The selected physics backend cannot run this setup."),
-                QStringLiteral("Choose Optimized CPU as the physics backend, or change the target or modifier named in the details.")};
+                QStringLiteral("Choose CPU Optimized as the physics backend, or change the target or modifier named in the details.")};
     }
     if (ContainsAny(details, {"-event limit", "-command limit", "128 MiB limit"})) {
         return {QStringLiteral("limits"),
@@ -164,7 +164,7 @@ Explanation Explain(const QString &details) {
                               "visual scene could not be built", "map collision scene"})) {
         return {QStringLiteral("map"),
                 QStringLiteral("The map could not be loaded."),
-                QStringLiteral("Check that the map opens in the game and that \"Packs directory\" belongs to the same game. If a graphics card backend is selected, try Optimized CPU.")};
+                QStringLiteral("Check that the map opens in the game and that \"Packs directory\" belongs to the same game. If a graphics card backend is selected, try CPU Optimized.")};
     }
     if (!details.contains(QLatin1String("deterministic execution mode is unavailable")) &&
         (StartsWithAny(details, {"decoding ", "reading replay", "reading cached replay",
@@ -177,6 +177,11 @@ Explanation Explain(const QString &details) {
         return {QStringLiteral("input"),
                 QStringLiteral("The replay or map file could not be read."),
                 QStringLiteral("Check that the file still exists and plays in the game. If it does, keep the file and report the problem with the details.")};
+    }
+    if (details.contains(QLatin1String("has nothing to change"))) {
+        return {QStringLiteral("nothing-to-change"),
+                QStringLiteral("The passes have nothing to change."),
+                QStringLiteral("No pass changes the base inputs between its start and end times. Random steering, for one, only changes steering that is already there. Add inputs in that time, add a pass that inserts inputs, or move the pass's times.")};
     }
     if (StartsWithAny(details, {"invalid ", "configuration "}, Qt::CaseInsensitive) ||
         ContainsAny(details, {"unknown search algorithm", "unknown evaluation target",

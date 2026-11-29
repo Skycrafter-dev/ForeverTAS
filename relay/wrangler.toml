@@ -1,5 +1,5 @@
 # The remote-searching relay (docs/REMOTE.md): rooms where a ForeverTAS window
-# and its machines meet, and groups. Deployed at forevertas.tmtas.exchange.
+# and its machines meet, groups, and TAS together sessions. Deployed at forevertas.tmtas.exchange.
 name = "forevertas-relay"
 main = "src/index.ts"
 compatibility_date = "2025-09-01"
@@ -30,6 +30,14 @@ class_name = "Shard"
 [[migrations]]
 tag = "v3"
 new_sqlite_classes = ["Shard"]
+
+[[durable_objects.bindings]]
+name = "TOGETHER"
+class_name = "Together"
+
+[[migrations]]
+tag = "v4"
+new_sqlite_classes = ["Together"]
 
 # per address (Workers rate limiting: periods of 10 or 60 s)
 [[ratelimits]]

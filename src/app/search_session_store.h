@@ -10,6 +10,16 @@
 
 namespace forevertas::app {
 
+// Whose a search is, saved with its session (docs/TABS.md): the TAS it
+// searched for and the tab it ran in.
+struct SearchTags {
+    QString tasId;
+    QString tasName;
+    QString tabId;
+    QString tabName;
+    std::uint64_t searchId = 0u;
+};
+
 struct SearchSessionLocation {
     QString mapKey;
     QString mapName;
@@ -29,26 +39,47 @@ public:
     // The running restart's best as a table row (Cycle's keys, plus running,
     // improvements and lastImprovementMs).
     static QVariantMap LiveRow(const SearchRequest &request, std::uint64_t restart,
-                               const SearchLiveUpdate &live);
+                               const SearchLiveUpdate &live, int baseRevision = -1,
+                               const SearchLiveUpdate *base = nullptr);
     static CyclePage ReadCyclePage(const QString &directory,
                                   std::optional<std::uint64_t> anchor = {}, bool older = true);
     static SearchSessionLocation Create(const SearchRequest &request,
+                                        const SearchTags &tags = {},
                                         const QString &root = {});
+    // The folder of a map's results and TASes under the results folder:
+    // the one already there for mapKey, else a new one named after the map.
+    static QString MapDirectory(const QString &mapKey, const QString &mapName,
+                                const QString &root = {});
     static SearchSessionLocation Identify(const SearchRequest &request);
     static QVariantList SessionsForMap(const QString &mapKey,
                                        const QString &root = {});
     static QVariantList Cycles(const QString &directory);
     static QString Inputs(const QString &directory,
                           const QString &fileName);
+    // baseRevision: the TAS's base revision the restart searched from (-1:
+    // not known); base: the base inputs' own result in that restart (saved
+    // as "base": {score, metrics, objectiveScores}, what History's gain is
+    // from), nullptr when the base had none.
     static void SaveCycle(const SearchSessionLocation &session,
                           const SearchRequest &request,
                           std::uint64_t restartNumber,
-                          const SearchResult &result);
+                          const SearchResult &result,
+                          int baseRevision = -1,
+                          const SearchLiveUpdate *base = nullptr);
     static void SaveAbortedCycle(const SearchSessionLocation &session,
                                  const SearchRequest &request,
                                  std::uint64_t restartNumber,
-                                 const SearchLiveUpdate &result);
+                                 const SearchLiveUpdate &result,
+                                 int baseRevision = -1,
+                                 const SearchLiveUpdate *base = nullptr);
+    // Where results are saved: the given root, else FOREVERTAS_AUTORESTARTS_ROOT,
+    // else the chosen folder (kResultsFolderKey), else Documents.
     static QString Root(const QString &overrideRoot = {});
+    static QString DefaultRoot();
+    static constexpr char kResultsFolderKey[] = "search/resultsFolder";
+    static constexpr char kResultFileNameKey[] = "search/resultFileName";
+    // A target's result columns (label, kind, better), as saved with each restart.
+    static QVariantList TargetColumns(const std::string &targetId, const OptionSettings &settings);
 };
 
 }  // namespace forevertas::app

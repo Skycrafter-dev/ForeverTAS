@@ -34,8 +34,6 @@ QString GroupOfInvite(const QString &invite);
 // "client" its WebSocket with the member's credentials.
 QUrl GroupUrl(const QString &group, const QString &action, const Member &member);
 
-// A group request (create, join, invite, leave: POST with the member's
-// credentials and `body`; status: GET): its answer, or why it failed.
 // How this ForeverTAS lends a computer to a group: `app --worker lent --packs
 // PACKS`, on Linux inside bubblewrap when it is installed (the system
 // read-only, /tmp and the home folder empty but for the Packs, the GPU modules
@@ -58,6 +56,8 @@ LendCommand LenderCommand(const QString &app, const QString &packs, const QStrin
 // nothing to do (Linux: LenderCommand's bubblewrap), false.
 bool SandboxLender(QProcess *process, QStringList readable, QString *why);
 
+// A group request (create, join, invite, leave: POST with the member's
+// credentials and `body`; status, sessions: GET): its answer, or why it failed.
 using GroupReply = std::function<void(const QJsonObject &answer, const QString &error)>;
 void GroupRequest(QNetworkAccessManager *network, const QString &group, const QString &action,
                   const Member &member, QJsonObject body, GroupReply reply);

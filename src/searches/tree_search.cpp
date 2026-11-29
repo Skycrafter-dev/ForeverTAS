@@ -1,4 +1,5 @@
 #include "searches/tree_search.h"
+#include "searches/compute_turns.h"
 
 #include "mutations/input_event_utils.h"
 #include "physics_backend.h"
@@ -1116,12 +1117,26 @@ SearchResult TreeSearchRun::Execute() {
     drawOffset_ = attemptIndex_;
     source_ = SearchWinnerSource::Mutation;
     mutationBaselineInputs_ = originalBaselineInputs_;
+    // Draws that change nothing the target sees make no attempt: when none
+    // of many in a row does, the passes have nothing to change (random
+    // steering with no steering in its window, for one).
+    constexpr std::uint32_t kEmptyTreesBeforeRefusal = 1000u;
+    std::uint32_t emptyTrees = 0u;
     while (!StopRequested(control) &&
            !IterationLimitReached(control, iterations_)) {
+        if (!WaitForCpuTurn(control)) break;
         BeginIteration(control);
         const std::vector<PhysicsSandboxInputEvent> previousBase =
                 mutationBaselineInputs_;
-        if (!RunTree()) continue;
+        if (!RunTree()) {
+            if (++emptyTrees >= kEmptyTreesBeforeRefusal) {
+                throw std::invalid_argument(
+                        "tree search has nothing to change: no pass changes the base "
+                        "inputs inside the search window");
+            }
+            continue;
+        }
+        emptyTrees = 0u;
         RecordTreeOutcome(settings_.autoPromoteBest
                 ? !SameInputs(previousBase, mutationBaselineInputs_)
                 : improvedInTree_);
@@ -1130,8 +1145,7 @@ SearchResult TreeSearchRun::Execute() {
     CheckCancellation(control);
     ReportLive(true);
     if (!best_.evaluation || !best_.snapshot) {
-        throw std::runtime_error(
-                "no iteration satisfied the selected evaluation target");
+        throw NoEligibleEvaluation();
     }
     const PhysicsSandboxStateView restored = Require(
             sandbox_.RestoreState(*best_.snapshot),

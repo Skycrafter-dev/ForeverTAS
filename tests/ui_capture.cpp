@@ -5,16 +5,45 @@
 //
 // States (each one PNG, applied in order, cumulative): vertical, horizontal
 // (the Inputs timeline across), headers-off, headers-on, scrub (the timeline
-// a second in).
+// a second in), and for the tabs: tab-open:REPLAY (a new tab, a new TAS),
+// tab-duplicate, tab-rename:NAME, tab-switch:N, tab-hover:N (its preview
+// card), tab-search:N / tab-stop:N, ghosts:on / ghosts:off; and for TAS
+// together (a relay at FOREVERTAS_RELAY, e.g. `wrangler dev` in relay/):
+// together-start (a session on the shown tab's map, the Live TAS panel
+// shown), together-guest:NAME (someone joins: two TASes, one searching, a
+// History row, where they are), together-hover:NAME (the card of their first
+// TAS), together-lend:NAME (lending them this computer), together-away:NAME
+// (their connection drops and stays down), together-drop (this window's
+// connection drops: shot at once), together-follow:NAME,
+// together-join-from:FILE (joins the invite another capture writes to FILE;
+// FT_CAPTURE_LENDER_APP: the app lent machines run); for the History
+// and TASes panels: history-data (TASes, a second tab, searches with
+// restarts: History rows of three TASes), hover:OBJECT and click:OBJECT (the
+// pointer on an item, e.g. historyRow_2, tasRow_1), key:OBJECT:down|up|end;
+// paste:FILE (the file's text pasted: the code's dialog once read and checked).
+// input-check: keys and mouse through the window as the platform delivers
+// them (Ctrl+T, Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+W, middle click, double
+// click rename, dragging a tab, Ctrl+V of a code), each "ok" or "FAILED".
 #include "app/app_settings.h"
 #include "app/diagnostics_startup.h"
-#include "app/input_preview_binding.h"
+#include "app/app_preferences.h"
 #include "app/search_controller.h"
+#include "app/tab_manager.h"
+#include "app/tas_library.h"
+#include "app/together_link.h"
+#include "app/remote/remote_search.h"
+#include "app/share_codes.h"
+#include "app/share_variant.h"
+#include "share/share_code.h"
 #include "app/search_session_store.h"
+#include "app/tas.h"
+#include "history_fixture.h"
 #include "viewer/race_timeline_item.h"
 #include "viewer/race_viewer_controller.h"
 
 #include <QApplication>
+#include <QDateTime>
+#include <QJsonObject>
 #include <QDir>
 #include <QGuiApplication>
 #include <QFile>
@@ -25,15 +54,23 @@
 #include <QMouseEvent>
 #include <QQuickItem>
 #include <QQuickWindow>
+#include <QQmlContext>
+#include <QQmlExpression>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QTimer>
+#include <QKeyEvent>
+#include <QClipboard>
+#include <QTest>
 #include <QWheelEvent>
 
 #include <algorithm>
 #include <cstdio>
 #include <functional>
 #include <iostream>
+#include <memory>
+#include <string>
+#include <vector>
 
 namespace {
 
@@ -64,23 +101,39 @@ int main(int argc, char **argv) {
     QApplication application(argc, argv);
     QCoreApplication::setOrganizationName(QStringLiteral("ForeverTASTests"));
     QCoreApplication::setApplicationName(QStringLiteral("UiCapture"));
+    // (as the app: machines lent to it check they run the same version)
+    QCoreApplication::setApplicationVersion(QStringLiteral(FOREVERTAS_VERSION));
     QStandardPaths::setTestModeEnabled(true);
     forevertas::app::AppSettings::Instance().clear();
+    // the tabs and TASes of this capture only
+    const QString results = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) +
+            QStringLiteral("/capture-results");
+    QDir(results).removeRecursively();
+    qputenv("FOREVERTAS_AUTORESTARTS_ROOT", results.toUtf8());
 
-    forevertas::app::SearchController controller;
-    forevertas::viewer::RaceViewerController viewer;
-    forevertas::app::BindInputPreview(controller, viewer);
+    forevertas::app::TasLibrary tases;
+    forevertas::app::TabManager tabs(tases);
+    tabs.restore();
+    forevertas::app::SearchController &controller = *tabs.current()->controller();
+    forevertas::viewer::RaceViewerController &viewer = *tabs.current()->viewer();
     forevertas::viewer::RegisterRaceViewerQmlTypes();
-    // The log (Help > Check the car writes to it): next to the screenshots.
+    // The log: next to the screenshots.
     forevertas::app::StartDiagnostics();
     forevertas::app::DiagnosticsLogs logs;
+    forevertas::app::remote::RemoteSearch remote;
+    // (lending in TAS together: the lent machine is the app, not this program)
+    if (!qEnvironmentVariableIsEmpty("FT_CAPTURE_LENDER_APP")) remote.setLenderApp(qEnvironmentVariable("FT_CAPTURE_LENDER_APP"));
+    tabs.setRemoteSearch(&remote);
+    forevertas::app::TogetherLink together(tabs, &remote);
+    std::vector<std::unique_ptr<forevertas::app::remote::TogetherSession>> guests;
     QQmlApplicationEngine engine;
     QObject::connect(&engine, &QQmlApplicationEngine::warnings, [](const QList<QQmlError> &warnings) {
         for (const QQmlError &warning : warnings) std::cerr << warning.toString().toStdString() << '\n';
     });
-    engine.setInitialProperties({{QStringLiteral("controller"), QVariant::fromValue(static_cast<QObject *>(&controller))},
-                                 {QStringLiteral("viewer"), QVariant::fromValue(static_cast<QObject *>(&viewer))},
-                                 {QStringLiteral("logs"), QVariant::fromValue(static_cast<QObject *>(&logs))}});
+    engine.setInitialProperties({{QStringLiteral("tabs"), QVariant::fromValue(static_cast<QObject *>(&tabs))},
+                                 {QStringLiteral("logs"), QVariant::fromValue(static_cast<QObject *>(&logs))},
+                                 {QStringLiteral("remote"), QVariant::fromValue(static_cast<QObject *>(&remote))},
+                                 {QStringLiteral("together"), QVariant::fromValue(static_cast<QObject *>(&together))}});
     engine.load(QUrl::fromLocalFile(QStringLiteral(FOREVERTAS_SOURCE_DIR "/qml/Main.qml")));
     if (engine.rootObjects().isEmpty()) {
         std::cerr << "failed to create Main.qml\n";
@@ -89,8 +142,11 @@ int main(int argc, char **argv) {
     auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().front());
     if (window == nullptr) return 1;
     window->resize(1600, 900);
+    // a capture killed before leaves the "did not close normally" notice
+    if (QObject *notice = window->findChild<QObject *>(QStringLiteral("previousSessionDialog")))
+        QTimer::singleShot(200, notice, [notice] { QMetaObject::invokeMethod(notice, "close"); });
 
-    controller.setPacksDirectory(QString::fromLocal8Bit(argv[1]));
+    forevertas::app::AppPreferences::Instance().setPacksDirectory(QString::fromLocal8Bit(argv[1]));
     // FT_CAPTURE_SESSIONS=N: N saved sessions for this map in History
     if (const int sessions = qEnvironmentVariableIntValue("FT_CAPTURE_SESSIONS"); sessions > 0) {
         forevertas::SearchRequest request{argv[1], argv[2]};
@@ -120,9 +176,12 @@ int main(int argc, char **argv) {
         if (state == "horizontal" || state == "vertical") {
             if (timeline) timeline->setProperty("horizontal", state == "horizontal");
         } else if (state == "headers-off" || state == "headers-on") {
-            if (dockSpace)
-                QMetaObject::invokeMethod(dockSpace, "setAllHeadersShown",
-                                          Q_ARG(QVariant, state == "headers-on"));
+            // every panel's header
+            for (QQuickItem *item : dockSpace ? dockSpace->findChildren<QQuickItem *>() : QList<QQuickItem *>()) {
+                if (item->property("isDockPanel").toBool())
+                    QMetaObject::invokeMethod(dockSpace, "setHeaderShown", Q_ARG(QVariant, item->property("panelId")),
+                                              Q_ARG(QVariant, state == "headers-on"));
+            }
         } else if (state.startsWith("hide:") || state.startsWith("show:")) {
             // one panel's header; where its content and frame go while it slides
             QQuickItem *panel = nullptr;
@@ -177,33 +236,12 @@ int main(int argc, char **argv) {
                                           Q_ARG(QRectF, QRectF(r[0].toDouble(), r[1].toDouble(),
                                                                r[2].toDouble(), r[3].toDouble())));
             }
-        } else if (state == "check-car") {
-            // Help > Check the car; its answer
-            QMetaObject::invokeMethod(window, "checkCar");
-            QObject *dialog = window->findChild<QObject *>(QStringLiteral("carCheckDialog"));
-            WaitUntil([&] { return dialog && dialog->property("opened").toBool(); }, 20000);
-            std::cout << "check-car: " << (dialog ? dialog->property("message").toString().toStdString() : "?")
-                      << '\n';
-            if (dialog) QMetaObject::invokeMethod(dialog, "close");
-        } else if (state.startsWith("car-style:")) {
-            // car-style:hidden or car-style:shown for the selected car
-            viewer.setVisualStyle(QStringLiteral("car:") + viewer.selectedRunStyleId(),
-                                  QStringLiteral("visible"), state.endsWith("shown"));
-        } else if (state == "module-car") {
-            // the In-game view's car against the time shown
-            QObject *module = window->findChild<QObject *>(QStringLiteral("moduleRenderView"));
-            QVariantMap car;
-            if (module) QMetaObject::invokeMethod(module, "carState", Q_RETURN_ARG(QVariantMap, car));
-            std::cout << "module-car: frame time " << car.value("raceTimeMs").toDouble() << " ms, frames "
-                      << car.value("frames").toUInt() << ", shown " << car.value("shown").toBool()
-                      << "; viewer time " << viewer.property("presentationTimeMs").toDouble() << " ms\n";
-            continue;
         } else if (state.startsWith("cuboid-drag")) {
             // cuboid-drag[:through|:raster]: a box ahead of the car, selected;
             // its Z resize handle (across the view) dragged 80 px with the
             // mouse; did it change?
             if (state.endsWith(":raster") || state.endsWith(":through"))
-                controller.setDrawTargetsThroughBlocks(state.endsWith(":through"));
+                forevertas::app::AppPreferences::Instance().setDrawTargetsThroughBlocks(state.endsWith(":through"));
             auto *boxes = controller.cuboidTargets();
             const QVector3D car = viewer.property("carPosition").value<QVector3D>();
             if (boxes->count() == 0) boxes->addTarget(car.x(), car.y(), car.z());
@@ -485,41 +523,6 @@ int main(int argc, char **argv) {
                           << '\n';
             }
             continue;
-        } else if (state == "sessions-open" || state == "sessions-wheel") {
-            // the History session list clicked open; then the wheel turned
-            // up over it (to older sessions): how much of the list shows and whether it scrolls
-            auto *combo = window->findChild<QQuickItem *>(QStringLiteral("sessionSelector"));
-            if (combo == nullptr || !combo->isVisible()) { std::cout << state.toStdString() << ": no session list\n"; ++failures; continue; }
-            auto *list = window->findChild<QQuickItem *>(QStringLiteral("sessionSelectorPopupList"));
-            if (state == "sessions-open") {
-                const QPointF at = combo->mapToScene(QPointF(combo->width() / 2, combo->height() / 2));
-                for (const QEvent::Type type : {QEvent::MouseButtonPress, QEvent::MouseButtonRelease}) {
-                    QMouseEvent event(type, at, at, window->mapToGlobal(at), Qt::LeftButton,
-                                      type == QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton, Qt::NoModifier);
-                    QCoreApplication::sendEvent(window, &event);
-                }
-                Wait(600);
-                list = window->findChild<QQuickItem *>(QStringLiteral("sessionSelectorPopupList"));
-            } else if (list != nullptr) {
-                const QPointF at = list->mapToScene(QPointF(list->width() / 2, list->height() / 2));
-                const double before = list->property("contentY").toDouble();
-                for (int notch = 0; notch < 5; ++notch) {
-                    QWheelEvent event(at, window->mapToGlobal(at), QPoint(), QPoint(0, 120), Qt::NoButton,
-                                      Qt::NoModifier, Qt::NoScrollPhase, false);
-                    QCoreApplication::sendEvent(window, &event);
-                    Wait(60);
-                }
-                Wait(1500);
-                std::cout << "sessions-wheel: list scrolled " << before << " -> "
-                          << list->property("contentY").toDouble() << '\n';
-            }
-            if (list == nullptr || !list->isVisible()) { std::cout << state.toStdString() << ": list not open\n"; ++failures; continue; }
-            const QPointF top = list->mapToScene(QPointF(0, 0));
-            const QPointF field = combo->mapToScene(QPointF(0, 0));
-            std::cout << state.toStdString() << ": " << combo->property("count").toInt() << " sessions, list "
-                      << list->height() << " px tall of " << list->property("contentHeight").toDouble()
-                      << " px, opens " << (top.y() < field.y() ? "above" : "below") << " the field (list y "
-                      << top.y() << ", field y " << field.y() << ", window " << window->height() << ")\n";
         } else if (state == "timeline-overshoot") {
             // the arrow held, dragged 3000 px past the run's end, then 100 px
             // back: time should come back from the end at once
@@ -553,6 +556,58 @@ int main(int argc, char **argv) {
             Wait(200);
             std::cout << "timeline-overshoot: end " << viewer.property("durationMs").toLongLong() << " ms, at the end "
                       << atEnd << " ms, 100 px back " << back << " ms\n";
+        } else if (state.startsWith("qml:")) {
+            // qml:EXPRESSION run in the window (open a dialog, set a look...)
+            QQmlExpression expression(qmlContext(window), window, state.mid(4));
+            expression.evaluate();
+            if (expression.hasError()) {
+                std::cerr << state.toStdString() << ": " << expression.error().toString().toStdString() << '\n';
+                ++failures;
+                continue;
+            }
+        } else if (state.startsWith("set:")) {
+            // set:OBJECT:PROPERTY:VALUE on the first object of that name (true,
+            // false, a number or text)
+            const QStringList parts = state.split(':');
+            QObject *object = window->findChild<QObject *>(parts.value(1));
+            // items a Repeater made are found through the item tree
+            std::function<QQuickItem *(QQuickItem *)> visual = [&](QQuickItem *item) -> QQuickItem * {
+                if (item->objectName() == parts.value(1)) return item;
+                for (QQuickItem *child : item->childItems())
+                    if (QQuickItem *found = visual(child)) return found;
+                return nullptr;
+            };
+            if (object == nullptr) object = visual(window->contentItem());
+            if (object == nullptr) { std::cerr << "no " << parts.value(1).toStdString() << '\n'; ++failures; continue; }
+            const QString text = parts.mid(3).join(':');
+            bool number = false;
+            const double value = text.toDouble(&number);
+            object->setProperty(parts.value(2).toUtf8().constData(),
+                                text == QLatin1String("true") || text == QLatin1String("false")
+                                        ? QVariant(text == QLatin1String("true"))
+                                        : number ? QVariant(value) : QVariant(text));
+        } else if (state.startsWith("panel:")) {
+            // panel:ID shown (its tab chosen)
+            QObject *layout = dockSpace ? dockSpace->property("layout").value<QObject *>() : nullptr;
+            QString group;
+            if (layout) {
+                QMetaObject::invokeMethod(layout, "setOpen", Q_ARG(QString, state.mid(6)), Q_ARG(bool, true));
+                QMetaObject::invokeMethod(layout, "groupOf", Q_RETURN_ARG(QString, group), Q_ARG(QString, state.mid(6)));
+                QMetaObject::invokeMethod(layout, "setCurrent", Q_ARG(QString, group), Q_ARG(QString, state.mid(6)));
+            }
+        } else if (state.startsWith("scroll:")) {
+            // scroll:OBJECT:Y scrolls that scroll view's content to Y
+            const QStringList parts = state.split(':');
+            QObject *scroll = window->findChild<QObject *>(parts.value(1));
+            QObject *flick = scroll ? scroll->property("contentItem").value<QObject *>() : nullptr;
+            if (flick == nullptr) { std::cerr << "no scroll view " << parts.value(1).toStdString() << '\n'; ++failures; continue; }
+            flick->setProperty("contentY", parts.value(2).toDouble());
+        } else if (state.startsWith("compare:")) {
+            // compare:REPLAY adds that replay's run as the comparison car
+            viewer.loadComparison(state.mid(8));
+            WaitUntil([&] { return !viewer.comparisonLoading(); }, 30000);
+            std::cout << "compare: " << viewer.comparisonName().toStdString() << " ("
+                      << viewer.statusText().toStdString() << ")\n";
         } else if (state.startsWith("wait:")) {
             Wait(state.mid(5).toInt());
             continue;
@@ -561,22 +616,416 @@ int main(int argc, char **argv) {
             continue;
         } else if (state.startsWith("render:")) {
             window->setProperty("renderMode", state.mid(7));
-        } else if (state == "car-parts:hidden" || state == "car-parts:shown") {
-            // the car drawn or not while everything about it stays: what the
-            // car probe must catch
-            for (QObject *model : window->findChildren<QObject *>()) {
-                if (model->objectName() == QLatin1String("selectedRunCarFilledModel"))
-                    model->setProperty("visible", state.endsWith("shown"));
-            }
         } else if (state == "scrub") {
             viewer.setTimeMs(1000);
+        } else if (state == "ghosts:on" || state == "ghosts:off") {
+            // Graphics: the other tabs on the map as ghost cars
+            forevertas::app::AppPreferences::Instance().setTabGhosts(state == "ghosts:on");
+        } else if (state == "rss") {
+            // the process's memory now (Linux), after a moment to settle
+            Wait(1500);
+            QFile status(QStringLiteral("/proc/self/status"));
+            if (status.open(QIODevice::ReadOnly)) {
+                for (const QByteArray &line : status.readAll().split('\n')) {
+                    if (line.startsWith("VmRSS")) std::cout << "rss: " << tabs.count() << " tabs, " << line.simplified().toStdString() << '\n';
+                }
+            }
+            continue;
+        } else if (state.startsWith("tab-open:")) {
+            // a replay in a new tab, as a new TAS
+            QVariantMap plan;
+            QString reason;
+            const auto ready = QObject::connect(&tabs, &forevertas::app::TabManager::openReady,
+                                                [&](const QVariantMap &value) { plan = value; });
+            const auto failed = QObject::connect(&tabs, &forevertas::app::TabManager::openFailed,
+                                                 [&](const QString &, const QString &why) { reason = why; });
+            tabs.prepareOpen(state.mid(9));
+            WaitUntil([&] { return !plan.isEmpty() || !reason.isEmpty(); }, 30000);
+            QObject::disconnect(ready);
+            QObject::disconnect(failed);
+            if (plan.isEmpty()) {
+                std::cerr << "tab-open failed: " << reason.toStdString() << '\n';
+                ++failures;
+                continue;
+            }
+            // the window asks which TAS and which tab: a new TAS, a new tab
+            QObject *dialog = window->findChild<QObject *>(QStringLiteral("openRunDialog"));
+            if (dialog != nullptr && dialog->property("opened").toBool()) {
+                Wait(400);
+                const QString shot = directory + "/" + QString::number(i - 3) + "-open-dialog.png";
+                window->grabWindow().save(shot);
+                std::cout << shot.toStdString() << '\n';
+                QMetaObject::invokeMethod(dialog, "accept");
+            } else {
+                tabs.openPrepared(plan, QStringLiteral("new"), true);
+            }
+            WaitUntil([&] { return tabs.current()->viewer()->loaded() && tabs.current()->viewer()->runCount() > 0; },
+                      30000);
+            std::cout << "tab-open: " << tabs.count() << " tabs, now " << tabs.current()->name().toStdString()
+                      << '\n';
+        } else if (state == "together-start") {
+            together.start(QStringLiteral("Saturday TAS"), QString());
+            if (!WaitUntil([&] { return together.mapReady(); }, 20000)) {
+                std::cerr << "together-start: " << together.problem().toStdString() << '\n';
+                ++failures;
+                continue;
+            }
+            QObject *layout = dockSpace ? dockSpace->property("layout").value<QObject *>() : nullptr;
+            if (layout) QMetaObject::invokeMethod(layout, "setOpen", Q_ARG(QString, QStringLiteral("liveTas")), Q_ARG(bool, true));
+            std::cout << "together-start: " << together.session()->invite().toStdString() << std::endl;
+        } else if (state.startsWith("together-guest:")) {
+            // someone joins: their TASes (one searching, from this tab's run), a History row, where they are
+            auto guest = std::make_unique<forevertas::app::remote::TogetherSession>();
+            const QString name = state.mid(15);
+            guest->setMember({QStringLiteral("capture-%1-member").arg(name), QStringLiteral("capture-%1-secret-0123456789").arg(name), name});
+            forevertas::share::ShareSettings settings;
+            settings.search = forevertas::OptionConfiguration{controller.searchAlgorithmId().toStdString(), {}};
+            const QString code = QString::fromStdString(forevertas::share::EncodeSettingsCode(settings).text);
+            forevertas::app::remote::TogetherTas line;
+            line.id = name + QStringLiteral("-1");
+            line.name = guests.empty() ? QStringLiteral("Nosebug line") : QStringLiteral("Wide entry");
+            line.result = guests.empty() ? QStringLiteral("Speed 431.20 km/h") : QStringLiteral("Speed 428.05 km/h");
+            // (their own line: this run's inputs up to a moment, then nothing)
+            line.inputs = forevertas::app::CutInputScript(controller.baseInputScript(), guests.empty() ? 1500 : 2600);
+            line.settingsCode = code;
+            line.searching = true;
+            line.attempts = guests.empty() ? 1840000 : 312000;
+            line.attemptsPerSecond = guests.empty() ? 52000 : 18500;
+            forevertas::app::remote::TogetherTas other;
+            other.id = name + QStringLiteral("-2");
+            other.name = QStringLiteral("Safe finish");
+            other.inputs = controller.baseInputScript();
+            other.settingsCode = code;
+            other.attempts = 90000;
+            guest->setTases({line, other});
+            guest->addHistory({QStringLiteral("s1:4"), line.id, line.result, QStringLiteral("+0.84 km/h"),
+                               QStringLiteral("Tab 1, restart 4"), QDateTime::currentMSecsSinceEpoch() - 125000, 3});
+            guest->setPosition({line.id, guests.empty() ? 7420 : 12980, QJsonObject{{"preset", 2}}});
+            guest->join(together.session()->invite());
+            WaitUntil([&] { return guest->status() == forevertas::app::remote::TogetherSession::Status::Connected; }, 10000);
+            guests.push_back(std::move(guest));
+            WaitUntil([&] { return together.session()->tases()->rowCount() >= static_cast<int>(2 * guests.size()); }, 10000);
+            std::cout << "together-guest: " << name.toStdString() << ", " << together.session()->people()->rowCount()
+                      << " people\n";
+        } else if (state.startsWith("together-hover:") || state.startsWith("together-lend:")) {
+            const bool hover = state.startsWith("together-hover:");
+            const QString name = state.mid(hover ? 15 : 14);
+            QQuickItem *target = nullptr;
+            std::function<void(QQuickItem *)> look = [&](QQuickItem *item) {
+                const QString object = item->objectName();
+                if (target == nullptr && item->isVisible() &&
+                    object.startsWith(QStringLiteral("tas_") + name + QLatin1Char('_')))
+                    target = item;
+                for (QQuickItem *child : item->childItems()) look(child);
+            };
+            if (hover) look(window->contentItem());
+            if (hover && target == nullptr) { std::cerr << "no " << state.toStdString() << '\n'; ++failures; continue; }
+            if (hover) {
+                const QPointF centre = target->mapToScene(QPointF(target->width() / 3, target->height() / 2));
+                QMouseEvent move(QEvent::MouseMove, centre, centre, Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+                QCoreApplication::sendEvent(window, &move);
+            } else {
+                auto *people = static_cast<forevertas::app::remote::TogetherListModel *>(together.session()->people());
+                for (int row = 0; row < people->count(); ++row)
+                    if (people->get(row).value("name") == name)
+                        together.session()->lendTo(people->get(row).value("id").toString(), true);
+            }
+            Wait(800);
+        } else if (state.startsWith("together-join-from:")) {
+            // joins the invite another window writes to a file (both windows load at once): its map, once built
+            QString invite;
+            WaitUntil([&] {
+                QFile file(state.mid(19));
+                if (file.open(QIODevice::ReadOnly)) invite = QString::fromUtf8(file.readAll()).trimmed();
+                return !invite.isEmpty();
+            }, 40000);
+            together.join(invite);
+            if (!WaitUntil([&] { return together.mapReady(); }, 20000)) {
+                std::cerr << "together-join-from: " << together.problem().toStdString() << '\n';
+                ++failures;
+                continue;
+            }
+            std::cout << "together-join-from: " << invite.toStdString() << std::endl;
+        } else if (state.startsWith("together-away:")) {
+            // someone's connection drops and stays down (their window gone without leaving): away for the others
+            const QString name = state.mid(14);
+            const auto found = std::find_if(guests.begin(), guests.end(), [&](const auto &guest) {
+                return guest->yourName() == name;
+            });
+            if (found == guests.end()) { std::cerr << "no guest " << name.toStdString() << '\n'; ++failures; continue; }
+            const QString id = (*found)->you();
+            guests.erase(found);
+            WaitUntil([&] {
+                auto *people = static_cast<forevertas::app::remote::TogetherListModel *>(together.session()->people());
+                return people->row(id).value(QStringLiteral("away")).toBool();
+            }, 10000);
+        } else if (state == "together-drop") {
+            // this window's connection drops: shown at once (it connects again within a second)
+            together.session()->dropConnection();
+            Wait(250);
+            const QString path = directory + "/" + QString::number(i - 3) + "-together-drop.png";
+            if (!window->grabWindow().save(path)) ++failures;
+            std::cout << path.toStdString() << '\n';
+            continue;
+        } else if (state.startsWith("together-follow:")) {
+            auto *people = static_cast<forevertas::app::remote::TogetherListModel *>(together.session()->people());
+            for (int row = 0; row < people->count(); ++row)
+                if (people->get(row).value("name") == state.mid(16)) together.setFollowing(people->get(row).value("id").toString());
+        } else if (state == "tab-duplicate") {
+            tabs.duplicateTab(tabs.currentIndex());
+            WaitUntil([&] { return tabs.current()->viewer()->loaded() && tabs.current()->viewer()->runCount() > 0; },
+                      30000);
+        } else if (state.startsWith("tab-rename:")) {
+            tabs.renameTab(tabs.currentIndex(), state.mid(11));
+        } else if (state.startsWith("tab-switch:")) {
+            QElapsedTimer clock;
+            clock.start();
+            tabs.setCurrentIndex(state.mid(11).toInt());
+            const qint64 switched = clock.nsecsElapsed();
+            // the next frame drawn with the new tab
+            QEventLoop frame;
+            QObject::connect(window, &QQuickWindow::frameSwapped, &frame, &QEventLoop::quit);
+            QTimer::singleShot(2000, &frame, &QEventLoop::quit);
+            frame.exec();
+            std::cout << "tab-switch: " << switched / 1e6 << " ms to switch, " << clock.nsecsElapsed() / 1e6
+                      << " ms to the first frame (" << tabs.current()->name().toStdString() << ")\n";
+        } else if (state == "history-data") {
+            // TASes on this map, a second tab, and their searches' rows
+            forevertas::app::Tas *const main = tabs.current()->tas();
+            if (main == nullptr || !main->stored()) { std::cerr << "history-data: no TAS\n"; ++failures; continue; }
+            main->setName(QStringLiteral("Wall line"));
+            const QString base = main->baseScript();
+            const QStringList lines = base.split('\n', Qt::SkipEmptyParts);
+            // inputs a little off the base: cut after a share of the lines
+            const auto variant = [&lines](double share) {
+                return lines.mid(0, std::max<qsizetype>(1, static_cast<qsizetype>(lines.size() * share))).join('\n') + '\n';
+            };
+            const QString mainTab = tabs.current()->id();
+            const QString late = tabs.branchTas(main->id(), 4000, QStringLiteral("Late brake"), true);
+            WaitUntil([&] { return tabs.current()->viewer()->loaded(); }, 30000);
+            tabs.renameTab(tabs.currentIndex(), QStringLiteral("Late brake, tree"));
+            const QString lateTab = tabs.current()->id();
+            const QString cut = tabs.newTasFromStart(main->id(), QStringLiteral("Corner cut"), false);
+            tabs.openTas(late, false);
+            using forevertas::tests::FixtureSession;
+            const auto session = [&](const QString &tasId, const QString &tabId, const QString &tabName, qint64 ago) {
+                FixtureSession values;
+                values.mapKey = main->mapKey();
+                values.mapName = main->mapName();
+                values.tasId = tasId;
+                values.tasName = tabs.findTas(tasId)->name();
+                values.tabId = tabId;
+                values.tabName = tabName;
+                values.createdMsAgo = ago;
+                values.packsDirectory = QString::fromLocal8Bit(argv[1]);
+                values.replayPath = QString::fromLocal8Bit(argv[2]);
+                return values;
+            };
+            FixtureSession a = session(main->id(), mainTab, QStringLiteral("Wall line"), 7200000);
+            a.restarts = {{0, 141.204311, 140.982144, 1, 1840000, 120000, variant(0.9), 7000000},
+                          {1, 140.982144, 140.982144, 1, 1790000, 120000, base, 6880000},
+                          {2, 141.877065, 140.982144, 1, 1920000, 120000, variant(0.8), 6760000},
+                          {3, 141.330902, 140.982144, 1, 1860000, 120000, variant(0.7), 6640000}};
+            const QString keptSession = forevertas::tests::WriteSession(a);
+            FixtureSession b = session(main->id(), mainTab, QStringLiteral("Wall line"), 3600000);
+            b.searchName = QStringLiteral("Tree search");
+            b.passes = {QStringLiteral("Input perturbation"), QStringLiteral("Steering smoothing")};
+            b.approximate = true;
+            b.backend = QStringLiteral("cuda");
+            b.restarts = {{0, 142.310577, 141.877065, 2, 48200000, 300000, variant(0.85), 3300000},
+                          {1, 141.877065, 141.877065, 2, 47900000, 300000, variant(0.8), 3000000}};
+            forevertas::tests::WriteSession(b);
+            FixtureSession c = session(late, lateTab, QStringLiteral("Late brake, tree"), 1800000);
+            c.restarts = {{0, 139.004512, 138.512007, 1, 960000, 60000, variant(0.6), 1700000},
+                          {1, 139.411870, 138.512007, 1, 990000, 60000, variant(0.65), 1600000},
+                          {2, 138.512007, 138.512007, 1, 1010000, 60000, variant(0.5), 1500000}};
+            forevertas::tests::WriteSession(c);
+            FixtureSession d = session(cut, QStringLiteral("closed"), QStringLiteral("Corner cut"), 900000);
+            d.target = QStringLiteral("finish");
+            d.restarts = {{0, 24.53e9, 24.61e9, 1, 400000, 30000, variant(0.95), 800000},
+                          {1, 24.58e9, 24.61e9, 1, 410000, 30000, variant(0.9), 700000}};
+            forevertas::tests::WriteSession(d);
+            // one row kept into Wall line
+            tabs.setCurrentIndex(tabs.indexOf(mainTab));
+            tabs.history()->reload();
+            tabs.current()->controller()->selectHistoryRow(keptSession, 2);
+            tabs.current()->controller()->keepInputs(tabs.current()->controller()->selectedInputsText(),
+                                                     {{QStringLiteral("session"), keptSession},
+                                                      {QStringLiteral("restart"), 2}});
+            WaitUntil([&] { return tabs.current()->viewer()->loaded(); }, 30000);
+            std::cout << "history-data: " << tabs.count() << " tabs, " << tabs.history()->totalCount() << " rows\n";
+        } else if (state.startsWith("hover:") || state.startsWith("click:") || state.startsWith("key:")) {
+            const QStringList parts = state.split(':');
+            QQuickItem *target = nullptr;
+            std::function<void(QQuickItem *)> look = [&](QQuickItem *item) {
+                if (target == nullptr && item->objectName() == parts.value(1) && item->isVisible()) target = item;
+                for (QQuickItem *child : item->childItems()) look(child);
+            };
+            look(window->contentItem());
+            if (target == nullptr) { std::cerr << "no " << parts.value(1).toStdString() << '\n'; ++failures; continue; }
+            const QPointF centre = target->mapToScene(QPointF(std::min(target->width() / 2, 60.0), target->height() / 2));
+            if (parts.value(0) == "key") {
+                target->forceActiveFocus();
+                const int key = parts.value(2) == "down" ? Qt::Key_Down : parts.value(2) == "up" ? Qt::Key_Up : Qt::Key_End;
+                QKeyEvent press(QEvent::KeyPress, key, Qt::NoModifier);
+                QCoreApplication::sendEvent(window, &press);
+                QKeyEvent release(QEvent::KeyRelease, key, Qt::NoModifier);
+                QCoreApplication::sendEvent(window, &release);
+            } else {
+                QMouseEvent move(QEvent::MouseMove, centre, centre, Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+                QCoreApplication::sendEvent(window, &move);
+                if (parts.value(0) == "click") {
+                    for (const QEvent::Type type : {QEvent::MouseButtonPress, QEvent::MouseButtonRelease}) {
+                        QMouseEvent event(type, centre, centre, window->mapToGlobal(centre), Qt::LeftButton,
+                                          type == QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton, Qt::NoModifier);
+                        QCoreApplication::sendEvent(window, &event);
+                    }
+                }
+            }
+            Wait(parts.value(0) == "hover" ? 1500 : 400);
+        } else if (state == "input-check") {
+            // the platform's event path (QTest through the window): shortcuts,
+            // double clicks and drags as real keys and mice give them
+            window->requestActivate();
+            WaitUntil([&] { return QGuiApplication::focusWindow() == window; }, 3000);
+            const auto report = [&](const char *what, bool ok, const QString &detail = {}) {
+                std::cout << "input-check: " << what << ": " << (ok ? "ok" : "FAILED")
+                          << (detail.isEmpty() ? "" : " (" + detail.toStdString() + ")") << '\n';
+                if (!ok) ++failures;
+            };
+            const auto find = [&](const QString &name) {
+                QQuickItem *found = nullptr;
+                std::function<void(QQuickItem *)> look = [&](QQuickItem *item) {
+                    if (found == nullptr && item->objectName() == name && item->isVisible()) found = item;
+                    for (QQuickItem *child : item->childItems()) look(child);
+                };
+                look(window->contentItem());
+                return found;
+            };
+            const auto centre = [](QQuickItem *item) {
+                return item->mapToScene(QPointF(item->width() / 2, item->height() / 2)).toPoint();
+            };
+            const auto names = [&] {
+                QStringList list;
+                for (int index = 0; index < tabs.count(); ++index) list << tabs.tabAt(index)->name();
+                return list.join(", ");
+            };
+            const int before = tabs.count();
+            QTest::keyClick(window, Qt::Key_T, Qt::ControlModifier);
+            Wait(400);
+            report("Ctrl+T opens a tab", tabs.count() == before + 1, names());
+            const int opened = tabs.currentIndex();
+            QTest::keyClick(window, Qt::Key_Tab, Qt::ControlModifier);
+            Wait(400);
+            report("Ctrl+Tab shows the next tab", tabs.currentIndex() == (opened + 1) % tabs.count(),
+                   QString::number(tabs.currentIndex()));
+            QTest::keyClick(window, Qt::Key_Backtab, Qt::ControlModifier | Qt::ShiftModifier);
+            Wait(400);
+            report("Ctrl+Shift+Tab shows the previous tab", tabs.currentIndex() == opened,
+                   QString::number(tabs.currentIndex()));
+            QTest::keyClick(window, Qt::Key_W, Qt::ControlModifier);
+            Wait(400);
+            report("Ctrl+W closes the shown tab", tabs.count() == before, names());
+            QTest::keyClick(window, Qt::Key_T, Qt::ControlModifier);
+            Wait(600);
+            if (QQuickItem *tab = find(QStringLiteral("tab_%1").arg(tabs.currentIndex()))) {
+                QTest::mouseClick(window, Qt::MiddleButton, Qt::NoModifier, centre(tab));
+                Wait(400);
+            }
+            report("middle click closes a tab", tabs.count() == before, names());
+            // double click: rename
+            if (QQuickItem *tab = find(QStringLiteral("tab_0"))) {
+                QTest::mouseDClick(window, Qt::LeftButton, Qt::NoModifier, centre(tab));
+                Wait(400);
+                QQuickItem *field = find(QStringLiteral("tabRenameField"));
+                report("double click opens the name field", field != nullptr);
+                for (const char character : std::string("Renamed by keys")) QTest::keyClick(window, character);
+                QTest::keyClick(window, Qt::Key_Return);
+                Wait(400);
+            }
+            report("typing a name and Enter renames", tabs.tabAt(0)->name() == QStringLiteral("Renamed by keys"), names());
+            // drag the first tab past the second
+            if (tabs.count() >= 2) {
+                const QString first = tabs.tabAt(0)->id();
+                QQuickItem *from = find(QStringLiteral("tab_0"));
+                QQuickItem *to = find(QStringLiteral("tab_1"));
+                if (from != nullptr && to != nullptr) {
+                    const QPoint start = centre(from);
+                    const QPoint end = centre(to) + QPoint(static_cast<int>(to->width() / 4), 0);
+                    QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, start);
+                    for (int step = 1; step <= 12; ++step) {
+                        QTest::mouseMove(window, start + (end - start) * step / 12);
+                        Wait(20);
+                    }
+                    QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, end);
+                    Wait(400);
+                }
+                report("dragging a tab moves it", tabs.tabAt(1)->id() == first, names());
+            }
+            // Ctrl+V: a settings code opens its window; a damaged code says why
+            QObject *dialog = window->findChild<QObject *>(QStringLiteral("shareCodeDialog"));
+            QGuiApplication::clipboard()->setText(static_cast<forevertas::app::ShareCodes *>(tabs.shareCodes())->settingsCodeOfTab(tabs.currentIndex()));
+            {
+                QQuickItem *focus = window->activeFocusItem();
+                std::cout << "input-check: focus before Ctrl+V: "
+                          << (focus ? focus->metaObject()->className() : "none") << " "
+                          << (focus ? focus->objectName().toStdString() : "") << ", clipboard "
+                          << QGuiApplication::clipboard()->text().size() << " characters\n";
+            }
+            QTest::keyClick(window, Qt::Key_V, Qt::ControlModifier);
+            WaitUntil([&] { return dialog != nullptr && dialog->property("opened").toBool(); }, 2000);
+            report("Ctrl+V reads a settings code", dialog != nullptr && dialog->property("opened").toBool());
+            const QString shot = directory + "/" + QString::number(i - 3) + "-pasted-settings.png";
+            window->grabWindow().save(shot);
+            std::cout << shot.toStdString() << '\n';
+            if (dialog != nullptr) QMetaObject::invokeMethod(dialog, "close");
+            Wait(300);
+            QString code = static_cast<forevertas::app::ShareCodes *>(tabs.shareCodes())->settingsCodeOfTab(tabs.currentIndex());
+            code[code.size() / 2] = QLatin1Char('Q');
+            QGuiApplication::clipboard()->setText(code);
+            QTest::keyClick(window, Qt::Key_V, Qt::ControlModifier);
+            Wait(500);
+            QObject *notice = window->findChild<QObject *>(QStringLiteral("shareCodeNotice"));
+            report("Ctrl+V of a damaged code says why", notice != nullptr && notice->property("opened").toBool(),
+                   notice != nullptr ? notice->property("text").toString() : QString());
+        } else if (state.startsWith("tab-hover:")) {
+            QQuickItem *tab = nullptr;
+            std::function<void(QQuickItem *)> look = [&](QQuickItem *item) {
+                if (item->objectName() == QStringLiteral("tab_") + state.mid(10)) tab = item;
+                for (QQuickItem *child : item->childItems()) look(child);
+            };
+            look(window->contentItem());
+            if (tab == nullptr) { std::cerr << "no tab " << state.mid(10).toStdString() << '\n'; ++failures; continue; }
+            const QPointF centre = tab->mapToScene(QPointF(tab->width() / 2, tab->height() / 2));
+            QMouseEvent move(QEvent::MouseMove, centre, centre, Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(window, &move);
+            Wait(1200);
+        } else if (state.startsWith("paste:")) {
+            // a file's text read as a pasted code: its dialog, once read (and checked)
+            QFile file(state.mid(6));
+            file.open(QIODevice::ReadOnly);
+            auto *codes = qobject_cast<forevertas::app::ShareCodes *>(tabs.shareCodes());
+            codes->readText(QString::fromUtf8(file.readAll()), QStringLiteral("clipboard"));
+            WaitUntil([&] {
+                return !codes->reading() &&
+                        codes->pending().value(QStringLiteral("check")).toMap().value(QStringLiteral("state")) !=
+                                QStringLiteral("checking");
+            }, 30000);
+        } else if (state.startsWith("tab-search:") || state.startsWith("tab-stop:")) {
+            const bool start = state.startsWith("tab-search:");
+            auto *session = tabs.tabAt(state.mid(start ? 11 : 9).toInt());
+            if (session == nullptr) { ++failures; continue; }
+            if (start) session->controller()->startSearch();
+            else session->controller()->stopSearch();
+            WaitUntil([&] { return session->controller()->running() == start; }, 20000);
+            if (start) Wait(3000);
         } else {
             std::cerr << "unknown state " << state.toStdString() << '\n';
             ++failures;
             continue;
         }
         Wait(2000);
-        const QString path = directory + "/" + QString::number(i - 3) + "-" + state + ".png";
+        const QString path = directory + "/" + QString::number(i - 3) + "-" + QString(state).replace('/', '_') + ".png";
         if (!window->grabWindow().save(path)) ++failures;
         std::cout << path.toStdString() << '\n';
     }

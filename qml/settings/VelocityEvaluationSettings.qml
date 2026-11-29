@@ -26,6 +26,8 @@ ColumnLayout {
     }
 
     SettingCombo {
+
+        helpId: "velocity.mode"
         comboObjectName: "velocityModeCombo"
         label: qsTr("Velocity objective")
         options: [
@@ -39,6 +41,8 @@ ColumnLayout {
     }
 
     SettingSwitch {
+
+        helpId: "velocity.alignmentEnabled"
         label: qsTr("Require direction alignment")
         checked: (parent.settings["alignmentEnabled"] ?? "false")
                  === "true"
@@ -49,6 +53,8 @@ ColumnLayout {
     }
 
     SettingCombo {
+
+        helpId: "velocity.directionMode"
         comboObjectName: "velocityDirectionModeCombo"
         label: qsTr("Direction")
         options: [
@@ -171,6 +177,8 @@ ColumnLayout {
     }
 
     SettingSlider {
+
+        helpId: "velocity.minAlignmentPercent"
         sliderObjectName: "minimumAlignmentSlider"
         label: qsTr("Minimum alignment (%)")
         value: parent.settings["minAlignmentPercent"] ?? ""

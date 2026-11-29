@@ -1,4 +1,5 @@
 #include "searches/basic_brute_force_search.h"
+#include "searches/compute_turns.h"
 #include "diagnostics/diagnostics_log.h"
 #include "searches/gpu_segment_escalation.h"
 
@@ -866,7 +867,7 @@ SearchResult RunGpuBasicBruteForce(
         const auto headroom = std::max<std::uint64_t>(512ull * 1024 * 1024,
                 initialLimits.totalMemoryBytes / 100 * 15);
         if (initialLimits.freeMemoryBytes <= headroom)
-            throw std::runtime_error("GPU search rejected before probe: insufficient memory headroom; reduce GPU memory use or choose Optimized CPU");
+            throw std::runtime_error("GPU search rejected before probe: insufficient memory headroom; reduce GPU memory use or choose CPU Optimized");
     }
     PhysicsSandboxCudaSearchConfiguration configuration;
     configuration.maximumBatchSize = initialBatchSize;
@@ -953,11 +954,16 @@ SearchResult RunGpuBasicBruteForce(
     diagnostics::Log("gpu session: creating, batches up to %u%s",
                      configuration.maximumBatchSize,
                      context.approximatePhysics ? ", approximate physics" : "");
+    const auto sessionStarted = std::chrono::steady_clock::now();
     session.emplace(Require(
             CreatePhysicsSandboxCudaSearchSession(
                     context.sandbox, configuration),
             "creating resident GPU search session"));
-    diagnostics::Log("gpu session: created");
+    const std::string setupTimes = session->SetupTimes();
+    diagnostics::Log("gpu session: created in %lld ms%s%s",
+                     static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - sessionStarted).count()),
+                     setupTimes.empty() ? "" : ": ", setupTimes.c_str());
     loggedGpuBatches = 0u;
     std::optional<CudaBatchCalibrator> calibrator;
     CudaCalibrationSafetyPlanner calibrationSafety;
@@ -1224,21 +1230,25 @@ SearchResult RunGpuBasicBruteForce(
 
     CheckCancellation(context.control);
     ReportProgress(context.control, SearchProgressStage::Baseline, 0u);
-    const auto baselineStarted = std::chrono::steady_clock::now();
     const auto cancelSubmission = [&]() {
         return context.control != nullptr &&
                 context.control->cancellationRequested && context.control->cancellationRequested();
     };
+    // the baseline is a batch on the device too: in the search's turn
+    DeviceTurn baselineTurn(context.control, CandidateBackend(context), true);
+    const auto baselineStarted = std::chrono::steady_clock::now();
     PhysicsSandboxCudaSearchBatch baseline = Require(
             session->EvaluateBaseline(
                     cancelSubmission),
             "evaluating GPU baseline");
+    const auto baselineDone = std::chrono::steady_clock::now();
+    baselineTurn.release();
     ReportCudaBatchProfile(
             "baseline",
             baseline,
             timelineTickCount,
-            std::chrono::steady_clock::now() - baselineStarted);
-    const auto baselineElapsed = std::chrono::steady_clock::now() - baselineStarted;
+            baselineDone - baselineStarted);
+    const auto baselineElapsed = baselineDone - baselineStarted;
     calibrationSafety.Observe(CudaCalibrationProfile(baseline, sessionCapacity));
     if (calibrator) {
         // From the device's resident threads (one wave), the baseline's single candidate as the latency.
@@ -1268,11 +1278,12 @@ SearchResult RunGpuBasicBruteForce(
                 queryLimits());
         if (!decision.safe)
             throw std::runtime_error("Manual GPU safety probe rejected: " + decision.reason +
-                    "; choose one parallel sample or Optimized CPU");
+                    "; choose one parallel sample or CPU Optimized");
         auto probeConfiguration = configuration;
         probeConfiguration.maximumBatchSize = 2u;
         auto probe = Require(CreatePhysicsSandboxCudaSearchSession(context.sandbox, probeConfiguration),
                              "creating bounded manual GPU safety probe");
+        const DeviceTurn probeTurn(context.control, CandidateBackend(context), true);
         const auto probeBaseline = Require(probe.EvaluateBaseline(cancelSubmission),
                                            "evaluating manual GPU safety probe baseline");
         if (probeBaseline.cancelled) throw SearchCancelled();
@@ -1329,9 +1340,11 @@ SearchResult RunGpuBasicBruteForce(
                                  : CreatePhysicsSandboxCudaSearchSession(
                                            context.sandbox, configuration),
                         "creating GPU search session from a shared best"));
+                DeviceTurn adoptedTurn(context.control, CandidateBackend(context), true);
                 const PhysicsSandboxCudaSearchBatch adopted = Require(
                         session->EvaluateBaseline(cancelSubmission),
                         "evaluating another GPU's best");
+                adoptedTurn.release();
                 if (adopted.cancelled) throw SearchCancelled();
                 evaluatorCalls += adopted.evaluatorCalls;
                 mutationBaseline = std::move(*shared);
@@ -1363,7 +1376,7 @@ SearchResult RunGpuBasicBruteForce(
                 if (!calibrator)
                     throw std::runtime_error("Manual GPU batch rejected before allocation/dispatch (" +
                             std::to_string(batchSize) + " samples): " + decision.reason +
-                            "; reduce parallel samples, shorten the horizon, or use Optimized CPU");
+                            "; reduce parallel samples, shorten the horizon, or use CPU Optimized");
                 ReportRejectedCudaCalibrationBatch(
                         batchSize, decision);
                 if (calibrator->Complete()) {
@@ -1458,6 +1471,9 @@ SearchResult RunGpuBasicBruteForce(
                     std::numeric_limits<std::uint64_t>::max() -
                     iterationIndex + 1u);
         }
+        // its turn on the device, shared with the other tabs' searches
+        DeviceTurn turn(context.control, CandidateBackend(context));
+        if (!turn.taken()) break;
         const auto batchStarted = std::chrono::steady_clock::now();
         BeginIteration(context.control);
         PhysicsSandboxCudaSearchBatch batch = Require(
@@ -1468,6 +1484,7 @@ SearchResult RunGpuBasicBruteForce(
                 "executing GPU search batch");
         const auto batchElapsed =
                 std::chrono::steady_clock::now() - batchStarted;
+        turn.release();
         ReportCudaBatchProfile(
                 "mutations", batch, timelineTickCount, batchElapsed);
         std::optional<CudaCalibrationSafetyDecision>
@@ -2095,6 +2112,7 @@ SearchResult BasicBruteForceSearch::Run(
     std::uint64_t claimedNext = 0u, claimedEnd = 0u;
     while (!StopRequested(context.control) &&
            !IterationLimitReached(context.control, iterations)) {
+        if (!WaitForCpuTurn(context.control)) break;
         BeginIteration(context.control);
         if (claiming) {
             if (claimedNext == claimedEnd) {

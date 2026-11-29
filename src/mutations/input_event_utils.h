@@ -30,6 +30,12 @@ std::int64_t AlignInputTime(std::int64_t timeMs,
 AnalogInputState SaturateAnalogInputState(std::int64_t value);
 bool SameInputEvent(const SandboxInputEvent &left,
                     const SandboxInputEvent &right);
+// The fixed events, then each other event not already there, in time order
+// (the fixed first among events of one time). Linear in the events: runs
+// can have hundreds of thousands.
+std::vector<SandboxInputEvent> MergeInputEvents(
+        std::vector<SandboxInputEvent> fixed,
+        std::vector<SandboxInputEvent> others);
 void NormalizeInputEvents(std::vector<SandboxInputEvent> &events,
                           std::uint32_t tickDurationMs);
 void ConvertKeyboardSteeringToAnalog(

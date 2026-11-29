@@ -1,4 +1,5 @@
 import QtQuick
+import ForeverTAS.Viewer 1.0
 import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Shapes
@@ -17,18 +18,13 @@ Item {
     readonly property real evaluationMaximum: settings.maxTimeMode === "horizon"
         ? Number(controller.simulationHorizonMs) : Number(settings.maxTimeMs)
     onEvaluationMaximumChanged: Qt.callLater(refreshSummary)
-    readonly property var samples: {
-        const selected = viewer.selectedRunId
-        const runs = viewer.runOptions
-        // Materialize once: repeatedly indexing a QVariantList from JavaScript
-        // wraps its maps and vectors again on every access.
-        return viewer.selectedRunSamples().map(sample => ({
-            timeMs: Number(sample.timeMs), position: sample.position,
-            rotation: sample.rotation, velocity: sample.velocity,
-            checkpointsCollected: sample.checkpointsCollected,
-            raceCompleted: sample.raceCompleted,
-            finishTimeMs: sample.finishTimeMs, stuntsScore: sample.stuntsScore
-        }))
+    // The selected run's time span, [first, last] ms ([] without a run).
+    // Its frames stay in C++ (viewer.selectedRunSampleAt and the like): runs
+    // reach hundreds of thousands of frames, too many to hand JavaScript.
+    readonly property var runSpan: {
+        viewer.selectedRunId
+        viewer.runOptions
+        return viewer.selectedRunTimeSpan()
     }
     readonly property var selectedPose: controller.poseTargets.selectedTarget
     readonly property var selectedCustom:
@@ -36,7 +32,7 @@ Item {
     property var dragPreview: null
     property var summary: ({ label: "", event: null })
     // A drag may emit many setting changes before the next rendered frame.
-    onSamplesChanged: {
+    onRunSpanChanged: {
         Qt.callLater(refreshSummary)
         projectionDirty = true
     }
@@ -99,7 +95,7 @@ Item {
         if (Number.isFinite(score))
             context["target.score"] = score
         if (targetId === "stunt-points" && Number.isFinite(deadline))
-            context["stunt.deadline"] = deadline
+            context["target.deadline"] = deadline / 1000
         return context
     }
     readonly property var requestedProjectionFrame: {
@@ -118,33 +114,17 @@ Item {
             root.projectionFrame = root.requestedProjectionFrame
         }
     }
-    readonly property var screenSamples: {
-        const cameraFrame = projectionFrame
-        const runSamples = samples
-        if (!cameraFrame)
-            return []
-        return viewer.projectSelectedRunSamples(
-            cameraFrame[0], cameraFrame[1], cameraFrame[2],
-            cameraFrame[3], cameraFrame[4], cameraFrame[5])
-            .map(sample => ({timeMs: Number(sample.timeMs),
-                             point: sample.point ?? null}))
-    }
     readonly property var velocityVisual: calculateVelocityVisual()
     readonly property var passColors: ["#b782df", "#f09d6c", "#69bde7",
                                       "#cf7db2", "#8bc46f", "#e4c15d",
                                       "#8e9fe5", "#da7b78", "#60c6b2",
                                       "#c793e6", "#d7ad70", "#9cc96a"]
     function style(id, color, width) {
-        const revision = viewer.visualStyleRevision
-        const saved = viewer.visualStyle(id)
-        return { visible: saved.visible ?? true,
-                 throughBlocks: saved.throughBlocks ?? true,
-                 color: saved.color ?? color,
-                 width: saved.width ?? width,
-                 opacity: saved.opacity ?? (id === "evaluation:window"
-                                             ? 0.55 : 1),
-                 linePattern: saved.linePattern
-                     ?? (id === "condition:threshold" ? "dash" : "solid") }
+        return viewer.visualStyleOr(id, {
+            throughBlocks: true, color: color, width: width,
+            opacity: id === "evaluation:window" ? 0.55 : 1,
+            linePattern: id === "condition:threshold" ? "dash" : "solid"
+        }, viewer.visualStyleRevision)
     }
     function stroke(style) {
         const color = Qt.lighter(style.color, 1)
@@ -200,6 +180,17 @@ Item {
     }
 
     objectName: "evaluationRaceOverlay"
+
+    TargetReadout {
+        id: readout
+        viewer: root.viewer
+    }
+
+    // the summary's times and speeds in the units chosen
+    Connections {
+        target: DurationDisplay
+        function onUnitChanged() { Qt.callLater(root.refreshSummary) }
+    }
     visible: viewer.loaded && !suppressed
     clip: true
     z: 2.8
@@ -209,8 +200,7 @@ Item {
     }
 
     function pointTarget() {
-        return Qt.vector3d(Number(settings.x), Number(settings.y),
-                           Number(settings.z))
+        return readout.point(settings)
     }
 
     // The Velocity target can aim at a point instead of a fixed direction;
@@ -222,417 +212,35 @@ Item {
 
     // The velocity direction seen from a car position.
     function directionFrom(position) {
-        if (!velocityTowardsPoint)
-            return direction()
-        const point = pointTarget()
-        const x = point.x - position.x
-        const y = point.y - position.y
-        const z = point.z - position.z
-        const length = Math.hypot(x, y, z)
-        return length > 1e-9 ? Qt.vector3d(x / length, y / length, z / length)
-                             : Qt.vector3d(0, 0, 0)
+        return readout.direction(settings, position)
     }
 
     // The pose target's error as the search scores it: distance and angle,
     // each axis weighted (pose_target_evaluator.cpp).
-    function poseError(position, rotation) {
-        const target = selectedPose
-        const weight = key => {
-            const value = Number(settings[key])
-            return Number.isFinite(value) ? value / 100 : 1
-        }
-        const dx = position.x - target.position.x
-        const dy = position.y - target.position.y
-        const dz = position.z - target.position.z
-        const positionError = Math.sqrt(weight("weightX") * dx * dx
-                                        + weight("weightY") * dy * dy
-                                        + weight("weightZ") * dz * dz)
-        // conjugate(target) * car, as a rotation vector in the target's axes.
-        const t = target.rotation, c = rotation
-        const ax = -t.x, ay = -t.y, az = -t.z, aw = t.scalar
-        let x = aw * c.x + ax * c.scalar + ay * c.z - az * c.y
-        let y = aw * c.y - ax * c.z + ay * c.scalar + az * c.x
-        let z = aw * c.z + ax * c.y - ay * c.x + az * c.scalar
-        let w = aw * c.scalar - ax * c.x - ay * c.y - az * c.z
-        if (w < 0) { x = -x; y = -y; z = -z; w = -w }
-        const sine = Math.hypot(x, y, z)
-        const angle = sine > 1e-12 ? 2 * Math.atan2(sine, w) : 0
-        const scale = sine > 1e-12 ? angle / sine : 0
-        const rotationError = Math.sqrt(
-            weight("weightPitch") * (x * scale) ** 2
-            + weight("weightYaw") * (y * scale) ** 2
-            + weight("weightRoll") * (z * scale) ** 2)
-        const balance = Number(settings.rotationWeightPercent) / 100
-        return { score: (1 - balance) * positionError + balance * rotationError,
-                 position: positionError, rotation: rotationError }
-    }
-
-    function direction() {
-        const x = Number(settings.directionX)
-        const y = Number(settings.directionY)
-        const z = Number(settings.directionZ)
-        const length = Math.hypot(x, y, z)
-        return length > 0 ? Qt.vector3d(x / length, y / length, z / length)
-                          : Qt.vector3d(1, 0, 0)
-    }
-
-    function dot(a, b) {
-        return a.x * b.x + a.y * b.y + a.z * b.z
-    }
-
-    function insideWindow(time) {
-        return time >= Number(settings.minTimeMs)
-               && time <= evaluationMaximum
-    }
-
     function sampleAt(time) {
-        if (!Number.isFinite(time) || !samples.length || time < samples[0].timeMs
-            || time > samples[samples.length - 1].timeMs)
-            return null
-        let low = 0
-        let high = samples.length - 1
-        while (low < high) {
-            const middle = Math.floor((low + high) / 2)
-            if (samples[middle].timeMs < time)
-                low = middle + 1
-            else
-                high = middle
-        }
-        if (low === 0)
-            return samples[0]
-        const before = samples[low - 1]
-        const after = samples[low]
-        const portion = after.timeMs === before.timeMs ? 0
-            : Math.max(0, Math.min(1,
-                (time - before.timeMs) / (after.timeMs - before.timeMs)))
-        return {
-            timeMs: time,
-            position: Qt.vector3d(
-                before.position.x + (after.position.x
-                    - before.position.x) * portion,
-                before.position.y + (after.position.y
-                    - before.position.y) * portion,
-                before.position.z + (after.position.z
-                    - before.position.z) * portion),
-            stuntsScore: portion < 1 ? before.stuntsScore : after.stuntsScore
-        }
+        runSpan
+        return viewer.selectedRunSampleAt(time) ?? null
     }
 
-    function cuboidEntry(a, b, box) {
-        const center = box.center
-        const size = box.size
-        if (!center || !size)
-            return -1
-        let enter = 0
-        let leave = 1
-        for (const axis of ["x", "y", "z"]) {
-            const minimum = center[axis] - size[axis] / 2
-            const maximum = center[axis] + size[axis] / 2
-            const delta = b[axis] - a[axis]
-            if (Math.abs(delta) <= 1e-12) {
-                if (a[axis] < minimum || a[axis] > maximum)
-                    return -1
-                continue
-            }
-            let near = (minimum - a[axis]) / delta
-            let far = (maximum - a[axis]) / delta
-            if (near > far) [near, far] = [far, near]
-            enter = Math.max(enter, near)
-            leave = Math.min(leave, far)
-            if (enter > leave)
-                return -1
-        }
-        return enter
-    }
-
-    function projectCustom(position, shape) {
-        const origin = shape.origin
-        if (shape.plane === "xy")
-            return { u: position.x - origin.x,
-                     v: position.y - origin.y,
-                     n: position.z - origin.z }
-        if (shape.plane === "yz")
-            return { u: position.y - origin.y,
-                     v: position.z - origin.z,
-                     n: position.x - origin.x }
-        return { u: position.x - origin.x,
-                 v: position.z - origin.z,
-                 n: position.y - origin.y }
-    }
-
-    function polygonContains(point, vertices) {
-        let inside = false
-        for (let i = 0, j = vertices.length - 1;
-             i < vertices.length; j = i++) {
-            const a = vertices[j]
-            const b = vertices[i]
-            const ax = Number(a.u), ay = Number(a.v)
-            const bx = Number(b.u), by = Number(b.v)
-            const cross = (point.u - ax) * (by - ay)
-                        - (point.v - ay) * (bx - ax)
-            if (Math.abs(cross) <= 1e-9
-                && point.u >= Math.min(ax, bx) - 1e-9
-                && point.u <= Math.max(ax, bx) + 1e-9
-                && point.v >= Math.min(ay, by) - 1e-9
-                && point.v <= Math.max(ay, by) + 1e-9)
-                return true
-            if ((ay > point.v) !== (by > point.v)
-                && point.u < (bx - ax) * (point.v - ay)
-                             / (by - ay) + ax)
-                inside = !inside
-        }
-        return inside
-    }
-
-    function customContains(position, shape) {
-        if (!shape.valid || !shape.vertices || shape.vertices.length < 3)
-            return false
-        const point = projectCustom(position, shape)
-        return point.n >= 0 && point.n <= Number(shape.depth)
-               && polygonContains(point, shape.vertices)
-    }
-
-    function customEntry(a, b, shape) {
-        if (!shape.valid || !shape.vertices || shape.vertices.length < 3)
-            return -1
-        const first = projectCustom(a, shape)
-        const last = projectCustom(b, shape)
-        const candidates = [0, 1]
-        const dn = last.n - first.n
-        if (Math.abs(dn) > 1e-12) {
-            candidates.push(-first.n / dn)
-            candidates.push((Number(shape.depth) - first.n) / dn)
-        }
-        const pu = last.u - first.u, pv = last.v - first.v
-        const vertices = shape.vertices
-        for (let i = 0; i < vertices.length; ++i) {
-            const a2 = vertices[i]
-            const b2 = vertices[(i + 1) % vertices.length]
-            const au = Number(a2.u), av = Number(a2.v)
-            const eu = Number(b2.u) - au
-            const ev = Number(b2.v) - av
-            const denominator = pu * ev - pv * eu
-            if (Math.abs(denominator) <= 1e-12)
-                continue
-            const ou = au - first.u, ov = av - first.v
-            const fraction = (ou * ev - ov * eu) / denominator
-            const edgeFraction = (ou * pv - ov * pu) / denominator
-            if (edgeFraction >= -1e-9 && edgeFraction <= 1 + 1e-9)
-                candidates.push(fraction)
-        }
-        const sorted = candidates.filter(t => t >= -1e-9 && t <= 1 + 1e-9)
-                                 .map(t => Math.max(0, Math.min(1, t)))
-                                 .sort((a, b) => a - b)
-        for (let i = 0; i < sorted.length; ++i) {
-            const t = sorted[i]
-            const at = fraction => Qt.vector3d(
-                a.x + (b.x - a.x) * fraction,
-                a.y + (b.y - a.y) * fraction,
-                a.z + (b.z - a.z) * fraction)
-            if (customContains(at(t), shape)
-                || (i + 1 < sorted.length
-                    && customContains(at((t + sorted[i + 1]) / 2), shape)))
-                return t
-        }
-        return -1
+    // What the target reads out (TargetReadout: the run's frames stay in C++).
+    function targetRequest() {
+        return { targetId: targetId, settings: settings,
+                 evaluationMaximum: evaluationMaximum,
+                 evaluationStartMs: controller.evaluationStartMs(),
+                 horizonMs: Number(controller.simulationHorizonMs),
+                 pose: selectedPose,
+                 cuboid: controller.cuboidTargets.selectedTarget,
+                 custom: selectedCustom }
     }
 
     function calculateSummary() {
-        const frames = samples
-        const id = targetId
-        const config = settings
-        if (!frames.length)
-            return { label: qsTr("No run sampled yet"), event: null }
-        let best = null
-        let score = id === "velocity" ? -Infinity : Infinity
-        if (id === "point-target" || id === "velocity"
-            || id === "pose-target") {
-            const target = id === "point-target" ? pointTarget()
-                         : selectedPose.position
-            const axis = direction()
-            for (const frame of frames) {
-                if (!insideWindow(frame.timeMs))
-                    continue
-                let value = 0
-                if (id === "point-target") {
-                    value = distance(frame.position, target)
-                } else if (id === "velocity") {
-                    const axis = directionFrom(frame.position)
-                    const speed = Math.hypot(frame.velocity.x,
-                                             frame.velocity.y,
-                                             frame.velocity.z)
-                    const alignment = speed > 1e-12
-                            ? dot(frame.velocity, axis) / speed : 0
-                    if ((config.mode === "projected"
-                         || config.alignmentEnabled === "true")
-                        && alignment < Number(config.minAlignmentPercent)
-                                       / 100)
-                        continue
-                    value = config.mode === "projected"
-                            ? dot(frame.velocity, axis) : speed
-                } else {
-                    value = poseError(frame.position, frame.rotation).score
-                }
-                if (id === "velocity" ? value > score : value < score) {
-                    score = value
-                    best = frame
-                }
-            }
-            if (!best)
-                return { label: qsTr("No eligible sample"), event: null }
-            const valueText = id === "velocity" ? controller.formatSpeed(score)
-                : score.toFixed(2) + (id === "point-target" ? " m" : "")
-            return {
-                label: qsTr("Best: %1 at %2")
-                    .arg(valueText).arg(DurationDisplay.text(best.timeMs)),
-                event: best,
-                score: score
-            }
-        }
-        if (id === "stunt-points") {
-            const at = sampleAt(Number(config.targetTimeMs))
-            return {
-                label: at && at.stuntsScore !== undefined
-                    ? qsTr("Deadline: %1 points at %2")
-                        .arg(at.stuntsScore).arg(DurationDisplay.text(config.targetTimeMs))
-                    : qsTr("Stunt score unavailable for this run"),
-                event: at
-            }
-        }
-        if (id === "precise-finish-time") {
-            for (const frame of frames) {
-                if (frame.raceCompleted || frame.finishTimeMs !== undefined) {
-                    const time = frame.finishTimeMs ?? frame.timeMs
-                    return { label: qsTr("Finish: %1").arg(DurationDisplay.text(time)),
-                             event: sampleAt(time) }
-                }
-            }
-            return { label: qsTr("Finish not reached"), event: null }
-        }
-        if (id === "distance-target") {
-            const finish = (config.eventType ?? "checkpoint") === "finish"
-            const slot = Number(config.checkpointSlot ?? -1)
-            let closest = null
-            let gap = Infinity
-            for (const frame of frames) {
-                if (!insideWindow(frame.timeMs))
-                    continue
-                const distance = viewer.distanceToTrigger(
-                    finish ? "finish" : "checkpoint", slot,
-                    frame.position, frame.rotation)
-                if (distance < gap) {
-                    gap = distance
-                    closest = frame
-                }
-                if (gap <= 0)
-                    break
-            }
-            if (!closest)
-                return { label: qsTr("No eligible sample"), event: null }
-            if (gap <= 0)
-                return { label: qsTr("Reached at %1")
-                                    .arg(DurationDisplay.text(closest.timeMs)),
-                         event: closest }
-            return { label: qsTr("Closest: %1 m at %2").arg(gap.toFixed(2))
-                                .arg(DurationDisplay.text(closest.timeMs)),
-                     event: closest, score: gap }
-        }
-        if (id === "volume-entry-time"
-            || id === "custom-volume-entry-time") {
-            const custom = id === "custom-volume-entry-time"
-            const shape = custom ? selectedCustom
-                                 : controller.cuboidTargets.selectedTarget
-            const contains = position => custom
-                ? customContains(position, shape)
-                : cuboidEntry(position, position, shape) >= 0
-            // As the search judges it: from the earliest input a pass may
-            // change (on a multilap, the lap being worked on), to the horizon.
-            const start = Math.max(0, controller.evaluationStartMs())
-            const end = Number(controller.simulationHorizonMs)
-            const first = frames.findIndex(frame => frame.timeMs >= start)
-            if (first < 0)
-                return { label: qsTr("Target not entered"), event: null }
-            // Fastest entry needs the car seen entering.
-            const bySpeed = (config.measure ?? "time") === "speed"
-            if (!bySpeed && contains(frames[first].position))
-                return { label: qsTr("Entry: %1").arg(DurationDisplay.text(frames[first].timeMs)),
-                         event: frames[first] }
-            for (let index = first + 1; index < frames.length; ++index) {
-                const before = frames[index - 1]
-                const after = frames[index]
-                if (before.timeMs >= end)
-                    break
-                if (contains(before.position))
-                    continue
-                const fraction = custom
-                    ? customEntry(before.position, after.position, shape)
-                    : cuboidEntry(before.position, after.position, shape)
-                if (fraction >= 0) {
-                    const time = before.timeMs
-                        + fraction * (after.timeMs - before.timeMs)
-                    if (bySpeed) {
-                        const v = Qt.vector3d(
-                            before.velocity.x + (after.velocity.x - before.velocity.x) * fraction,
-                            before.velocity.y + (after.velocity.y - before.velocity.y) * fraction,
-                            before.velocity.z + (after.velocity.z - before.velocity.z) * fraction)
-                        return { label: qsTr("Entry: %1 at %2")
-                                            .arg(controller.formatSpeed(v.length()))
-                                            .arg(DurationDisplay.text(time)),
-                                 event: sampleAt(time) }
-                    }
-                    return { label: qsTr("Entry: %1")
-                                        .arg(DurationDisplay.text(time)),
-                             event: sampleAt(time) }
-                }
-            }
-            return { label: qsTr("Target not entered"), event: null }
-        }
-        return { label: "", event: null }
+        runSpan
+        return readout.summary(targetRequest())
     }
 
     function calculateCurrent() {
-        const position = viewer.carPosition
-        if (targetId === "point-target")
-            return qsTr("Now: %1 m from target")
-                .arg(distance(position, pointTarget()).toFixed(2))
-        if (targetId === "velocity") {
-            const velocity = viewer.carVelocity
-            const speed = Math.hypot(velocity.x, velocity.y, velocity.z)
-            const projected = dot(velocity, directionFrom(position))
-            const alignment = speed > 1e-12
-                ? 100 * projected / speed : 0
-            const active = (settings.mode === "projected"
-                            || settings.alignmentEnabled === "true")
-                           && alignment < Number(settings.minAlignmentPercent)
-            const projectedMode = settings.mode === "projected"
-            return qsTr("Now: %1%2 · %3% aligned%4")
-                .arg(controller.formatSpeed(projectedMode ? projected : speed))
-                .arg(projectedMode ? qsTr(" projected") : "").arg(alignment.toFixed(0))
-                .arg(active ? qsTr(" · below threshold") : "")
-        }
-        if (targetId === "distance-target") {
-            const finish = (settings.eventType ?? "checkpoint") === "finish"
-            const distance = viewer.distanceToTrigger(
-                finish ? "finish" : "checkpoint",
-                Number(settings.checkpointSlot ?? -1),
-                position, viewer.carRotation)
-            return Number.isFinite(distance)
-                ? qsTr("Now: %1 m from the target").arg(distance.toFixed(2))
-                : qsTr("This map has no such target")
-        }
-        if (targetId === "pose-target" && selectedPose.position) {
-            const error = poseError(position, viewer.carRotation)
-            return qsTr("Now: %1 m · %2° · score %3")
-                .arg(error.position.toFixed(2))
-                .arg((error.rotation * 180 / Math.PI).toFixed(1))
-                .arg(error.score.toFixed(2))
-        }
-        if (targetId === "stunt-points") {
-            const at = sampleAt(viewer.timeMs)
-            return at && at.stuntsScore !== undefined
-                ? qsTr("Now: %1 points").arg(at.stuntsScore) : ""
-        }
-        return ""
+        return readout.now(targetRequest(), viewer.carPosition,
+                           viewer.carRotation, viewer.carVelocity)
     }
 
     function projected(position) {
@@ -664,38 +272,15 @@ Item {
         return [circle]
     }
 
+    // The run's frames in [minimum, maximum] on screen.
     function windowPaths(minimum, maximum) {
-        if (!Number.isFinite(minimum) || !Number.isFinite(maximum)
-            || maximum <= minimum)
+        const cameraFrame = projectionFrame
+        runSpan
+        if (!cameraFrame)
             return []
-        const paths = []
-        let current = []
-        const frames = screenSamples
-        let low = 0
-        let high = frames.length
-        while (low < high) {
-            const middle = Math.floor((low + high) / 2)
-            if (frames[middle].timeMs < minimum)
-                low = middle + 1
-            else
-                high = middle
-        }
-        for (let index = low; index < frames.length; ++index) {
-            const frame = frames[index]
-            if (frame.timeMs > maximum)
-                break
-            const point = frame.point
-            if (!point) {
-                if (current.length > 1)
-                    paths.push(current)
-                current = []
-                continue
-            }
-            current.push(point)
-        }
-        if (current.length > 1)
-            paths.push(current)
-        return paths
+        return viewer.projectedSelectedRunPaths(
+            cameraFrame[0], cameraFrame[1], cameraFrame[2],
+            cameraFrame[3], cameraFrame[4], cameraFrame[5], minimum, maximum)
     }
 
     function windowMarkerPaths(minimum, maximum, radius) {
@@ -827,46 +412,16 @@ Item {
             ? dragPreview.time : Number(settings.targetTimeMs)
     }
 
+    // The point along the run on screen nearest a position, in [minimum,
+    // maximum]: {time, distance}.
     function nearestProjectedSample(position, minimum, maximum) {
-        let bestTime = -1
-        let bestDistance = Infinity
-        let previous = null
-        for (const frame of screenSamples) {
-            if (frame.timeMs < minimum || frame.timeMs > maximum
-                || !frame.point) {
-                previous = null
-                continue
-            }
-            const point = frame.point
-            let fraction = 0
-            if (previous) {
-                const dx = point.x - previous.point.x
-                const dy = point.y - previous.point.y
-                const lengthSquared = dx * dx + dy * dy
-                if (lengthSquared > 0)
-                    fraction = Math.max(0, Math.min(1,
-                        ((position.x - previous.point.x) * dx
-                         + (position.y - previous.point.y) * dy)
-                        / lengthSquared))
-            }
-            const x = previous
-                ? previous.point.x + (point.x - previous.point.x) * fraction
-                : point.x
-            const y = previous
-                ? previous.point.y + (point.y - previous.point.y) * fraction
-                : point.y
-            const squared = (position.x - x) ** 2
-                          + (position.y - y) ** 2
-            if (squared < bestDistance) {
-                bestDistance = squared
-                bestTime = previous
-                    ? previous.timeMs + (frame.timeMs - previous.timeMs)
-                        * fraction : frame.timeMs
-            }
-            previous = frame
-        }
-        return { time: bestTime < 0 ? -1 : Math.round(bestTime / 10) * 10,
-                 distance: Math.sqrt(bestDistance) }
+        const cameraFrame = projectionFrame
+        if (!cameraFrame)
+            return { time: -1, distance: Infinity }
+        return viewer.nearestProjectedSelectedRunSample(
+            cameraFrame[0], cameraFrame[1], cameraFrame[2],
+            cameraFrame[3], cameraFrame[4], cameraFrame[5],
+            Qt.point(position.x, position.y), minimum, maximum)
     }
 
     function handleStyle(handle) {
@@ -892,12 +447,12 @@ Item {
     }
 
     function targetDragLocked(hit) {
-        return controller.targetMouseEditingLocked
+        return Preferences.targetMouseEditingLocked
             && (hit.kind === "evaluation" || hit.kind === "stunt")
     }
 
     function dragCandidates(position) {
-        if (controller.running || !samples.length)
+        if (controller.running || !runSpan.length)
             return []
         if (nearestProjectedSample(position, -Infinity, Infinity).distance > 25)
             return []
@@ -965,8 +520,8 @@ Item {
         if (!hit || time < 0 || controller.running || targetDragLocked(hit))
             return
         time = Math.round(time / 10) * 10
-        const start = Math.ceil(samples[0].timeMs / 10) * 10
-        const end = Math.floor(samples[samples.length - 1].timeMs / 10) * 10
+        const start = Math.ceil(runSpan[0] / 10) * 10
+        const end = Math.floor(runSpan[1] / 10) * 10
         if (hit.endpoint === "range") {
             const delta = Math.max(start - hit.minimum,
                 Math.min(end - hit.maximum, time - hit.time))
@@ -1043,15 +598,15 @@ Item {
         if (!hit || !dragPreview)
             return ""
         if (hit.kind === "horizon")
-            return qsTr("Simulation horizon: %1").arg(DurationDisplay.text(dragPreview.time))
+            return qsTr("Simulation horizon: %1").arg(DurationDisplay.text(dragPreview.time, DurationDisplay.unit))
         if (hit.kind === "stunt")
-            return qsTr("Stunt deadline: %1").arg(DurationDisplay.text(dragPreview.time))
+            return qsTr("Stunt deadline: %1").arg(DurationDisplay.text(dragPreview.time, DurationDisplay.unit))
         const title = hit.kind === "evaluation"
             ? qsTr("Evaluation window")
             : qsTr("Pass %1").arg(hit.index + 1)
         return qsTr("%1: %2 - %3")
-            .arg(title).arg(DurationDisplay.text(dragPreview.minimum))
-            .arg(DurationDisplay.text(dragPreview.maximum))
+            .arg(title).arg(DurationDisplay.text(dragPreview.minimum, DurationDisplay.unit))
+            .arg(DurationDisplay.text(dragPreview.maximum, DurationDisplay.unit))
     }
 
     function dragHint(hit) {
@@ -1341,9 +896,10 @@ Item {
 
 
     // Checkpoint map slots and the finish, over their triggers, while the
-    // Distance target is picked; the targeted one stands out.
+    // Distance target is picked; the targeted one stands out. (Graphics >
+    // Overlays > Checkpoint numbers turns them off.)
     Repeater {
-        model: root.targetId === "distance-target" && !root.suppressed
+        model: root.targetId === "distance-target" && !root.suppressed && Preferences.checkpointNumbers
                ? root.viewer.checkpointTriggers : []
         Label {
             required property var modelData

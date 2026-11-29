@@ -153,6 +153,19 @@ struct SearchRunControl {
     // Several devices on one search: the search's best so far (a group's
     // machines learn it, whichever device found it).
     std::function<std::optional<SearchLiveUpdate>()> searchBest;
+    // Several searches at once on this computer (one a tab, docs/TABS.md):
+    // the turns each takes on what it shares with the others. cpuTurn:
+    // before each attempt on a CPU thread (worker: the thread's index among
+    // the search's, cpuWorkerIndex), true when it may run, false when it did
+    // not get its turn within wait (the caller checks stop and cancellation,
+    // then asks again). deviceTurn: before each batch on a device (a GPU, or
+    // the CPU threads Approximate physics runs a batch on), the same way;
+    // deviceTurnDone after the batch, run or not.
+    std::function<bool(std::uint32_t worker, std::chrono::milliseconds wait)> cpuTurn;
+    std::function<bool(forevervalidator::SimulationBackend device, std::chrono::milliseconds wait)>
+            deviceTurn;
+    std::function<void(forevervalidator::SimulationBackend device)> deviceTurnDone;
+    std::uint32_t cpuWorkerIndex = 0u;
     std::optional<std::uint64_t> iterationLimit;
     std::optional<std::int64_t> evaluationEndTimeLimitMs;
     std::uint64_t iterationIndexOffset = 0u;

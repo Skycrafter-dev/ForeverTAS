@@ -124,6 +124,13 @@ void main()
     float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
     col = mix(vec3(luma), col, saturation);
     col = mix(col, tint.rgb, tint.a);
+    // Over a bright race view (sky, white blocks) the glass darkens more,
+    // so the light text on it stays readable: brightness above the knee is
+    // compressed.
+    float lit = dot(col, vec3(0.2126, 0.7152, 0.0722));
+    const float knee = 0.25;
+    if (lit > knee)
+        col *= (knee + (lit - knee) * 0.28) / lit;
     col += lift * 0.035;
 
     // Lighting on the rim.

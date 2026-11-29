@@ -1,5 +1,5 @@
 #include "app/cuboid_target_model.h"
-#include "app/app_settings.h"
+#include "app/setup_store.h"
 
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -47,9 +47,9 @@ QString Number(double value) {
 
 }  // namespace
 
-CuboidTargetModel::CuboidTargetModel(const QVariantMap &legacySettings,
+CuboidTargetModel::CuboidTargetModel(SetupStore &store, const QVariantMap &legacySettings,
                                      QObject *parent)
-    : QAbstractListModel(parent) {
+    : QAbstractListModel(parent), store_(store) {
     persistenceTimer_.setSingleShot(true);
     persistenceTimer_.setInterval(150);
     connect(&persistenceTimer_, &QTimer::timeout,
@@ -439,7 +439,7 @@ QString CuboidTargetModel::nextDefaultName() const {
 }
 
 void CuboidTargetModel::load(const QVariantMap &legacySettings) {
-    const QByteArray encoded = AppSettings::Instance()
+    const QByteArray encoded = store_
             .value(QLatin1String(kCuboidTargetsKey))
             .toByteArray();
     const QJsonDocument document = QJsonDocument::fromJson(encoded);
@@ -566,7 +566,7 @@ void CuboidTargetModel::persist() {
             selectedIndex_ >= 0 && selectedIndex_ < count()
             ? targets_[static_cast<std::size_t>(selectedIndex_)].id
             : QString{};
-    AppSettings::Instance().setValue(
+    store_.setValue(
             QLatin1String(kCuboidTargetsKey),
             QJsonDocument(QJsonObject{
                     {QStringLiteral("version"), kPersistenceVersion},
@@ -582,6 +582,16 @@ void CuboidTargetModel::schedulePersist() {
 void CuboidTargetModel::notifyTargetChanged(int index) {
     emit dataChanged(this->index(index), this->index(index));
     if (index == selectedIndex_) emit selectedTargetChanged();
+}
+
+void CuboidTargetModel::reload(const QVariantMap &legacySettings) {
+    persistenceTimer_.stop();
+    beginResetModel();
+    targets_.clear();
+    load(legacySettings);
+    endResetModel();
+    emit targetsChanged();
+    emit selectedTargetChanged();
 }
 
 }  // namespace forevertas::app

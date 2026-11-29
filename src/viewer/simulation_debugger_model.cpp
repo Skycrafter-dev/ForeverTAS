@@ -154,7 +154,7 @@ SimulationDebuggerModel::SimulationDebuggerModel(QObject *parent)
                                 0, this,
                                 &SimulationDebuggerModel::beginPendingSession);
                     } else {
-                        QFile::remove(inputScriptPath_);
+                        if (!inputScriptPath_.isEmpty()) QFile::remove(inputScriptPath_);
                         inputScriptPath_.clear();
                     }
                     return;
@@ -164,7 +164,7 @@ SimulationDebuggerModel::SimulationDebuggerModel(QObject *parent)
                 }
                 setRunning(false);
                 active_ = false;
-                QFile::remove(inputScriptPath_);
+                if (!inputScriptPath_.isEmpty()) QFile::remove(inputScriptPath_);
                 inputScriptPath_.clear();
                 cancelStep();
                 clearExecutionLocation();
@@ -188,7 +188,7 @@ SimulationDebuggerModel::~SimulationDebuggerModel() {
         debugger_.disconnect(this);
         debugger_.kill();
     }
-    QFile::remove(inputScriptPath_);
+    if (!inputScriptPath_.isEmpty()) QFile::remove(inputScriptPath_);
 }
 
 bool SimulationDebuggerModel::validWatchPath(const QString &path) {
@@ -240,6 +240,18 @@ void SimulationDebuggerModel::saveWatches() {
         persisted.append(QJsonObject{{"id", row.value("id").toString()}, {"expression", row.value("expression").toString()}});
     }
     app::AppSettings::Instance().setValue(QStringLiteral("simulationDebugger/watchesV1"), QJsonDocument(persisted).toJson(QJsonDocument::Compact));
+}
+
+void SimulationDebuggerModel::reloadSaved() {
+    if (active_) return;
+    watches_.clear();
+    loadWatches();
+    refreshWatches();
+    if (!sources_.empty()) {
+        for (SourceFile &source : sources_) source.breakpoints.clear();
+        restoreBreakpoints();
+        emit selectionChanged();
+    }
 }
 
 void SimulationDebuggerModel::loadWatches() {
@@ -737,7 +749,8 @@ void SimulationDebuggerModel::configure(const QString &backendName) {
 bool SimulationDebuggerModel::startSession(const QString &packsDirectory,
                                            const QString &replayPath,
                                            qint64 simulationHorizonMs,
-                                           const QString &inputScript) {
+                                           const QString &inputScript,
+                                           qint64 validationSeed) {
     if (packsDirectory.trimmed().isEmpty() || replayPath.trimmed().isEmpty()) {
         setStatus(QStringLiteral("Load a map and Packs directory before "
                                  "starting native source debugging."));
@@ -747,6 +760,7 @@ bool SimulationDebuggerModel::startSession(const QString &packsDirectory,
     pendingReplayPath_ = QDir::toNativeSeparators(replayPath);
     pendingInputScript_ = inputScript;
     pendingSimulationHorizonMs_ = simulationHorizonMs;
+    pendingValidationSeed_ = validationSeed;
     pendingStart_ = true;
     if (preparing_) {
         setStatus(
@@ -777,7 +791,8 @@ void SimulationDebuggerModel::beginPendingSession() {
     packsDirectory_ = pendingPacksDirectory_;
     replayPath_ = pendingReplayPath_;
     simulationHorizonMs_ = pendingSimulationHorizonMs_;
-    QFile::remove(inputScriptPath_);
+    validationSeed_ = pendingValidationSeed_;
+    if (!inputScriptPath_.isEmpty()) QFile::remove(inputScriptPath_);
     QTemporaryFile inputFile(
             QDir::tempPath() +
             QStringLiteral("/forevertas-debug-input-XXXXXX.txt"));
@@ -889,7 +904,7 @@ void SimulationDebuggerModel::stopSessionProcess(bool keepPendingStart) {
         });
     } else {
         stopping_ = false;
-        QFile::remove(inputScriptPath_);
+        if (!inputScriptPath_.isEmpty()) QFile::remove(inputScriptPath_);
         inputScriptPath_.clear();
     }
     if (wasActive) {
@@ -1903,11 +1918,14 @@ void SimulationDebuggerModel::consumeDebuggerPrompts() {
                 queueCommand(
                         CommandKind::Setting,
                         QStringLiteral(
-                                "settings set -- target.run-args %1 %2 %3 %4")
+                                "settings set -- target.run-args %1 %2 %3 %4%5")
                                 .arg(quoteDebuggerArgument(packsDirectory_))
                                 .arg(quoteDebuggerArgument(replayPath_))
                                 .arg(simulationHorizonMs_)
-                                .arg(quoteDebuggerArgument(inputScriptPath_)));
+                                .arg(quoteDebuggerArgument(inputScriptPath_))
+                                .arg(validationSeed_ >= 0
+                                             ? QStringLiteral(" %1").arg(validationSeed_)
+                                             : QString()));
                 queueCommand(
                         CommandKind::Setting,
                         QStringLiteral(

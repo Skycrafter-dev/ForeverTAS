@@ -198,7 +198,9 @@ Vec ClosestOnTriangle(Vec p, const Triangle &t) {
         return t.b + (t.c - t.b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
     }
     const double denominator = 1.0 / (va + vb + vc);
-    return t.a + ab * (vb * denominator) + ac * (vc * denominator);
+    // Summed as the GPU table's query sums it (around_walls_table.h): a
+    // last bit apart flips a sweep that grazes a wall.
+    return t.a + (ab * (vb * denominator) + ac * (vc * denominator));
 }
 
 double PointTriangleDistance(Vec p, const Triangle &t) {

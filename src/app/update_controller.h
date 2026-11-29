@@ -70,6 +70,7 @@ private:
     void setError(const QString &message);
     void setComputeStatus(const QString &status);
     void fetchCatalog(const QUrl &url, std::function<void(std::optional<UpdateCatalog>)> done);
+    void findComputeModules();
     void installModule(const ComputeModuleRelease &module);
     void installNextModule();
 
@@ -80,6 +81,7 @@ private:
     QVector<ComputeModuleRelease> m_pendingModules;
     std::optional<UpdateCatalog> m_catalog;
     UpdateHardware m_hardware;
+    bool m_detectingHardware = false;
     QString m_errorMessage;
     QString m_computeStatus;
     bool m_supported = false;

@@ -45,7 +45,14 @@ only ever use a window that is already open.
 `get_input_script`/`set_input_script`, `use_best_as_base`, `simulate`,
 `configure_search`, `evaluate_base`, `start_search`/`wait_for_search`/
 `stop_search`, `get_best_result`, `get_search_history`, `save_input_script`
-and `capture_window`.
+`capture_window` and `list_tabs`.
+
+Tools work on a tab (see [TABS.md](TABS.md)): the tab shown, or the one a
+tool names with `tab` (a tab's id or its name, as `list_tabs` gives them). A
+tab is a window onto a TAS with its own search settings; `use_best_as_base`
+keeps the result as the TAS's base, in every tab on it. `load_scenario` on a
+tab that already has a TAS opens the file as a new TAS in that tab (refused
+while it searches; the tab shown stays shown). A waiting tool whose tab closes ends with an error.
 
 `simulate` runs scripts on its own copy of the physics (Optimized CPU), never
 changing what the window shows: one script with telemetry and an optional CSV,

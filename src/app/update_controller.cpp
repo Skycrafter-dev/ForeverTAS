@@ -8,8 +8,10 @@
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QFutureWatcher>
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QProcess>
@@ -17,6 +19,7 @@
 #include <QStandardPaths>
 #include <QThread>
 #include <QVersionNumber>
+#include <QtConcurrentRun>
 
 #include <cstdio>
 
@@ -121,7 +124,7 @@ private:
 };
 
 UpdateController::UpdateController(QObject *parent)
-    : QObject(parent), m_hardware(DetectUpdateHardware()) {
+    : QObject(parent) {
 #if defined(Q_OS_WIN)
     m_supported = QFileInfo::exists(QCoreApplication::applicationDirPath() +
                                    QStringLiteral("/.forevertas-installed"));
@@ -209,10 +212,33 @@ void UpdateController::installComputeModule() {
     // not for developer builds with CUDA/HIP built in, or modules from elsewhere
     if (m_moduleDownload || compute::LocalHas(PhysicsBackend::Cuda) ||
         compute::LocalHas(PhysicsBackend::Hip) ||
-        !qEnvironmentVariable("FOREVERTAS_COMPUTE_DIR").isEmpty() ||
-        (m_hardware.nvidiaComputeCapability < 50 && !m_hardware.amdRadeonRx7000Or9000)) {
+        !qEnvironmentVariable("FOREVERTAS_COMPUTE_DIR").isEmpty() || m_detectingHardware) {
         return;
     }
+    // which graphics cards: asked off the window's thread (a driver can take
+    // long to answer), the rest goes on here
+    m_detectingHardware = true;
+    auto *const watcher = new QFutureWatcher<UpdateHardware>(this);
+    connect(watcher, &QFutureWatcher<UpdateHardware>::finished, this, [this, watcher]() {
+        watcher->deleteLater();
+        m_detectingHardware = false;
+        m_hardware = watcher->result();
+        if (m_hardware.nvidiaComputeCapability < 50 && !m_hardware.amdRadeonRx7000Or9000) {
+            diagnostics::Log("GPU module: no NVIDIA (compute capability 5.0 or later) or AMD RX 7000/9000 card");
+            return;
+        }
+        findComputeModules();
+    });
+    watcher->setFuture(QtConcurrent::run([]() {
+        QElapsedTimer timer;
+        timer.start();
+        UpdateHardware hardware = DetectUpdateHardware();
+        diagnostics::Log("GPU module: graphics cards checked in %lld ms", static_cast<long long>(timer.elapsed()));
+        return hardware;
+    }));
+}
+
+void UpdateController::findComputeModules() {
     // this version's catalog: its modules are made for this exact app
     const QUrl url(QStringLiteral("https://github.com/Skycrafter-dev/ForeverTAS/releases/download/v%1/updates.json")
                            .arg(QCoreApplication::applicationVersion()));

@@ -1,7 +1,10 @@
 #ifndef FOREVERTAS_APP_SEARCH_WORKER_H
 #define FOREVERTAS_APP_SEARCH_WORKER_H
 
+#include "app/autorestart_options.h"
 #include "app/search_completion.h"
+#include "app/search_session_store.h"
+#include "app/tas.h"
 #include "searches/search_runner.h"
 
 #include <QObject>
@@ -9,6 +12,7 @@
 #include <QString>
 
 #include <atomic>
+#include <functional>
 #include <chrono>
 #include <memory>
 #include <string_view>
@@ -21,6 +25,10 @@ struct AutoRestartPolicy {
     std::chrono::seconds duration{0};
     std::uint64_t attempts = 0;
     bool randomizeSeeds = false;
+    // Also restart as soon as the restart's best reaches this.
+    std::optional<RestartGoal> goal;
+    // Duration: counted from the restart's first valid run, not its start.
+    bool durationFromFirstValid = false;
 };
 
 QString SearchStageStatus(SearchProgressStage stage,
@@ -43,6 +51,18 @@ public:
                  AutoRestartPolicy restartPolicy = {},
                  std::vector<SearchDevice> devices = {});
 
+    // Whose search it is (saved with its session).
+    void setTags(SearchTags tags) { tags_ = std::move(tags); }
+    // The TAS's base: each restart after the first searches from its
+    // latest revision (docs/TABS.md); baseRevision: the request's.
+    void followBase(std::shared_ptr<TasBaseFeed> feed, int baseRevision) {
+        baseFeed_ = std::move(feed);
+        baseRevision_ = baseRevision;
+    }
+    // Several searches at once (docs/TABS.md): the turns this one takes on
+    // the processor's threads and the graphics cards.
+    void setControlHooks(std::function<void(SearchRunControl &)> hooks) { hooks_ = std::move(hooks); }
+
 public slots:
     void run();
 
@@ -53,6 +73,10 @@ signals:
                         const QString &throughputText,
                         const QString &elapsedText);
     void iterationCountChanged(qulonglong count);
+    // Attempts per second, as the metrics show it.
+    void throughputChanged(double attemptsPerSecond);
+    // A restart searches from this revision of the TAS's base.
+    void baseRevisionChanged(int revision);
     void cudaBatchSizeChanged(std::uint32_t batchSize);
     void bestChanged(const QString &summary, const QString &inputsText);
     // The running restart's best as a History row (SearchSessionStore::LiveRow).
@@ -78,6 +102,13 @@ private:
     AutoRestartPolicy restartPolicy_;
     // several GPUs on the search (two or more), or none: the request's backend
     std::vector<SearchDevice> devices_;
+    SearchTags tags_;
+    std::shared_ptr<TasBaseFeed> baseFeed_;
+    int baseRevision_ = -1;
+    std::function<void(SearchRunControl &)> hooks_;
+    // The latest base when it changed since the restart before; false when
+    // it did not (or its inputs do not parse: the restart keeps the last).
+    bool adoptLatestBase();
 };
 
 }  // namespace forevertas::app

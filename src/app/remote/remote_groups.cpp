@@ -71,7 +71,7 @@ QUrl GroupUrl(const QString &group, const QString &action, const Member &member)
     const QUrl relay = RelayUrl();
     QUrl url = relay.resolved(QUrl(QStringLiteral("/groups/%1/%2").arg(group, action)));
     if (action == QLatin1String("worker") || action == QLatin1String("client") ||
-        action == QLatin1String("status")) {
+        action == QLatin1String("status") || action == QLatin1String("sessions")) {
         QUrlQuery query;
         query.addQueryItem(QStringLiteral("member"), member.id);
         query.addQueryItem(QStringLiteral("secret"), member.secret);
@@ -304,7 +304,7 @@ bool SandboxLender(QProcess *, QStringList, QString *why) {
 void GroupRequest(QNetworkAccessManager *network, const QString &group, const QString &action,
                   const Member &member, QJsonObject body, GroupReply reply) {
     QNetworkReply *pending = nullptr;
-    if (action == QLatin1String("status")) {
+    if (action == QLatin1String("status") || action == QLatin1String("sessions")) {
         pending = network->get(QNetworkRequest(GroupUrl(group, action, member)));
     } else {
         body.insert(QStringLiteral("member"), member.id);

@@ -68,9 +68,26 @@ struct ScalarExpressionCompileResult {
     std::optional<std::string> error;
 };
 
+// The car's yaw, pitch and roll in radians, from its rotation quaternion, as
+// the conditions read car.yaw, car.pitch and car.roll.
+struct ConditionCarAngles {
+    double yaw = 0.0;
+    double pitch = 0.0;
+    double roll = 0.0;
+};
+ConditionCarAngles CarAnglesFromRotation(float x, float y, float z, float w);
+
 ScalarExpressionCompileResult CompileScalarExpression(
         const std::string &source,
         const ConditionVariables &variables = {});
+
+// One value of the telemetry (in its braces): an expression of the
+// conditions' language or a comparison (1 when it holds), where the
+// telemetry-only names (ConditionSymbol::telemetryOnly) read `telemetry`
+// (by their names; a missing one is unavailable).
+ScalarExpressionCompileResult CompileTelemetryExpression(
+        const std::string &source,
+        const ConditionVariables &telemetry);
 
 ConditionCompileResult CompileConditionScript(
         const std::string &source,

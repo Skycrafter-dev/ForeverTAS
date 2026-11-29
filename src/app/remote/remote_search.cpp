@@ -35,6 +35,34 @@ RemoteHub *GroupHub(const QString &id, bool make) {
 }
 
 const QString kGroupDevice = QStringLiteral("group:");
+const QString kSessionDevice = QStringLiteral("session:");
+const QString kRoomLending = QStringLiteral("room:");
+
+// A hub's workers as devices (each GPU one, its CPU one on every thread it lends), but those unused.
+void AddWorkerDevices(std::vector<SearchDevice> &devices, const RemoteHub &hub, const QString &prefix,
+                      const QSet<QString> &unused) {
+    for (const QString &id : hub.workers()) {
+        const QJsonObject hello = hub.workerHello(id);
+        for (const QJsonValue &value : hello.value("gpus").toArray()) {
+            const QString backendName = value.toObject().value("backend").toString();
+            const auto backend = ParsePhysicsBackend(backendName.toStdString());
+            if (!backend || unused.contains(id + QLatin1Char('/') + backendName)) continue;
+            SearchDevice device;
+            device.remote = (prefix + id).toStdString();
+            device.backend = *backend;
+            device.calibrate = true;
+            device.parallelSampleCount = 1u;
+            devices.push_back(device);
+        }
+        const int threads = hello.value("cpu").toObject().value("threads").toInt();
+        if (threads <= 0 || unused.contains(id + QStringLiteral("/cpu"))) continue;
+        SearchDevice device;
+        device.remote = (prefix + id).toStdString();
+        device.backend = threads > 1 ? PhysicsBackend::MultiThreadedCpu : PhysicsBackend::OptimizedCpu;
+        device.parallelSampleCount = static_cast<std::uint32_t>(threads);
+        devices.push_back(device);
+    }
+}
 
 }  // namespace
 
@@ -46,6 +74,8 @@ RemoteSearch::RemoteSearch(QObject *parent) : QObject(parent) {
             if (hub == nullptr) throw std::runtime_error("remote: that group is not connected");
             return hub->runOnGroup(request, control);
         }
+        if (device.startsWith(kSessionDevice))
+            return sessionHub_.runOnWorker(device.mid(kSessionDevice.size()), request, control);
         return hub_.runOnWorker(device, request, control);
     });
     connect(&hub_, &RemoteHub::roomChanged, this, [this](const QString &code) {
@@ -67,6 +97,29 @@ RemoteSearch::RemoteSearch(QObject *parent) : QObject(parent) {
         emit changed();
         emit devicesChanged();
     });
+    connect(&sessionHub_, &RemoteHub::roomChanged, this, [this](const QString &code) {
+        if (code.isEmpty()) {
+            if (sessionClosing_) {
+                // closed on purpose: a new room if one is wanted by now (a new code: the old one no longer works)
+                sessionClosing_ = false;
+                if (sessionOpen_) sessionHub_.openRoom();
+            } else {
+                sessionOpen_ = false;   // (it ended by itself: TogetherSession opens another)
+            }
+        } else if (!sessionOpen_) {
+            // (opened while it was no longer wanted)
+            sessionClosing_ = true;
+            sessionHub_.closeRoom();
+        }
+        emit sessionRoomChanged();
+        emit devicesChanged();
+    });
+    connect(&sessionHub_, &RemoteHub::roomFailed, this, [this](const QString &why) {
+        diagnostics::Log("together: no room for the people lending here: %s", qUtf8Printable(why));
+        sessionOpen_ = false;
+        emit sessionRoomChanged();
+    });
+    connect(&sessionHub_, &RemoteHub::workersChanged, this, &RemoteSearch::devicesChanged);
     load();
     statusTimer_.setInterval(60 * 1000);
     connect(&statusTimer_, &QTimer::timeout, this, &RemoteSearch::refreshGroups);
@@ -98,6 +151,28 @@ void RemoteSearch::setOpen(bool open) {
         status_.clear();
     }
     emit changed();
+}
+
+void RemoteSearch::setSessionRoomOpen(bool open) {
+    if (open == sessionOpen_) return;
+    sessionOpen_ = open;
+    if (!open) {
+        if (sessionHub_.roomActive() && !sessionHub_.roomCode().isEmpty()) {
+            sessionClosing_ = true;
+            sessionHub_.closeRoom();
+        }
+        // (one still opening closes once open)
+    } else if (!sessionHub_.roomActive()) {
+        sessionHub_.openRoom();
+    }
+    // (else it opens once the one closing has closed)
+    emit sessionRoomChanged();
+}
+
+void RemoteSearch::setSessionMapKey(const QString &mapKey) {
+    if (mapKey == sessionMapKey_) return;
+    sessionMapKey_ = mapKey;
+    emit devicesChanged();
 }
 
 QVariantList RemoteSearch::workers() const {
@@ -140,26 +215,11 @@ void RemoteSearch::setUsed(const QString &id, bool used) {
     emit devicesChanged();
 }
 
-std::vector<SearchDevice> RemoteSearch::devices() const {
+std::vector<SearchDevice> RemoteSearch::devices(const QString &mapKey) const {
     std::vector<SearchDevice> devices;
-    for (const QVariant &value : workers()) {
-        const QVariantMap worker = value.toMap();
-        if (!worker.value("used").toBool()) continue;
-        SearchDevice device;
-        device.remote = worker.value("id").toString().toStdString();
-        const int threads = worker.value("threads").toInt();
-        if (threads > 0) {   // its CPU, on every thread it lends
-            device.backend = threads > 1 ? PhysicsBackend::MultiThreadedCpu : PhysicsBackend::OptimizedCpu;
-            device.parallelSampleCount = static_cast<std::uint32_t>(threads);
-        } else {
-            const auto backend = ParsePhysicsBackend(worker.value("backend").toString().toStdString());
-            if (!backend) continue;
-            device.backend = *backend;
-            device.calibrate = true;
-            device.parallelSampleCount = 1u;
-        }
-        devices.push_back(device);
-    }
+    AddWorkerDevices(devices, hub_, QString(), unused_);
+    // the people lending in a session: for searches on its map alone (what the session shares)
+    if (!sessionMapKey_.isEmpty() && mapKey == sessionMapKey_) AddWorkerDevices(devices, sessionHub_, kSessionDevice, {});
     // the groups searched with: each one device, whatever machines it is given
     for (const auto &[id, group] : groups_) {
         if (!group.search) continue;
@@ -487,9 +547,40 @@ void RemoteSearch::updateGroup(Joined &group) {
     updateLending();
 }
 
+void RemoteSearch::setRoomLending(const QStringList &codes, const QString &lender) {
+    if (codes == lendRooms_ && lender == roomLender_) return;
+    if (lender != roomLender_ && !lendRooms_.isEmpty()) stopLender();   // (its machines say whose they are anew)
+    lendRooms_ = codes;
+    roomLender_ = lender;
+    updateLending();
+}
+
+bool RemoteSearch::lenderRunning() const {
+    return lender_ != nullptr && lender_->state() != QProcess::NotRunning;
+}
+
+QString RemoteSearch::lendingPaused() const {
+    if (!canLend()) return tr("nothing is set to lend (Edit > Preferences > Remote)");
+    if (packsDirectory_.isEmpty() || !QDir(packsDirectory_).exists()) return tr("the Packs folder is not set");
+    if (localGpuBusy_) return tr("this computer is searching on its GPU: lending waits until that search stops");
+    return {};
+}
+
+std::map<QString, QString> RemoteSearch::sessionMachines() const {
+    std::map<QString, QString> machines;
+    for (const QString &id : sessionHub_.workers())
+        machines[id] = sessionHub_.workerHello(id).value(QStringLiteral("lender")).toString();
+    return machines;
+}
+
+QString RemoteSearch::SessionDevice(const QString &worker) {
+    return kSessionDevice + worker;
+}
+
 void RemoteSearch::updateLending() {
     QStringList wanted;
-    if (!localGpuBusy_ && QDir(packsDirectory_).exists() && canLend()) {
+    if (!localGpuBusy_ && lendingPaused().isEmpty()) {
+        for (const QString &code : lendRooms_) wanted << kRoomLending + code;   // (rooms first: as a machine's own)
         for (const auto &[id, group] : groups_)
             if (group.lend && id != QLatin1String("public")) wanted << id;
         const auto pool = groups_.find(QStringLiteral("public"));
@@ -507,7 +598,14 @@ void RemoteSearch::startLender(const QStringList &ids) {
     QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
     QStringList urls;
     for (const QString &id : ids)
-        urls << GroupUrl(id, QStringLiteral("worker"), CurrentMember()).toString(QUrl::FullyEncoded);
+        if (id.startsWith(kRoomLending)) {
+            // (a TAS together room: its machines say whose they are)
+            QUrl room = WorkerUrl(id.mid(kRoomLending.size()));
+            if (!roomLender_.isEmpty()) room.setQuery(QStringLiteral("lender=") + QString::fromLatin1(QUrl::toPercentEncoding(roomLender_)));
+            urls << room.toString(QUrl::FullyEncoded);
+        } else {
+            urls << GroupUrl(id, QStringLiteral("worker"), CurrentMember()).toString(QUrl::FullyEncoded);
+        }
     environment.insert(QStringLiteral("FOREVERTAS_WORKER_URLS"), urls.join(QLatin1Char('\n')));
     environment.insert(QStringLiteral("QT_QPA_PLATFORM"), QStringLiteral("offscreen"));
     process->setProcessEnvironment(environment);
@@ -527,6 +625,9 @@ void RemoteSearch::startLender(const QStringList &ids) {
         process->deleteLater();
         if (lender_ != process) return;
         lender_ = nullptr;
+        // the rooms it lent to have ended (a room ends with its window)
+        for (const QString &id : lentTo_)
+            if (id.startsWith(kRoomLending)) lendRooms_.removeAll(id.mid(kRoomLending.size()));
         lentTo_.clear();
         emit groupsChanged();
         // it ended by itself (the relay, the network): again a little later

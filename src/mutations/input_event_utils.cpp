@@ -48,6 +48,49 @@ bool SameInputEvent(const SandboxInputEvent &left,
            SameValue(left, right);
 }
 
+std::vector<SandboxInputEvent> MergeInputEvents(
+        std::vector<SandboxInputEvent> fixed,
+        std::vector<SandboxInputEvent> others) {
+    // Equal events share a time: only those of one time are compared.
+    const auto byTime = [](const SandboxInputEvent &left,
+                           const SandboxInputEvent &right) {
+        return left.timeMs < right.timeMs;
+    };
+    std::stable_sort(fixed.begin(), fixed.end(), byTime);
+    std::stable_sort(others.begin(), others.end(), byTime);
+    std::vector<SandboxInputEvent> result;
+    result.reserve(fixed.size() + others.size());
+    auto nextFixed = fixed.cbegin();
+    auto nextOther = others.cbegin();
+    while (nextFixed != fixed.cend() || nextOther != others.cend()) {
+        const std::int32_t time =
+                nextOther == others.cend() ||
+                                (nextFixed != fixed.cend() &&
+                                 nextFixed->timeMs <= nextOther->timeMs)
+                        ? nextFixed->timeMs
+                        : nextOther->timeMs;
+        const std::size_t sameTime = result.size();
+        for (; nextFixed != fixed.cend() && nextFixed->timeMs == time;
+             ++nextFixed) {
+            result.push_back(*nextFixed);
+        }
+        for (; nextOther != others.cend() && nextOther->timeMs == time;
+             ++nextOther) {
+            const SandboxInputEvent &event = *nextOther;
+            if (std::none_of(
+                        result.cbegin() +
+                                static_cast<std::ptrdiff_t>(sameTime),
+                        result.cend(),
+                        [&event](const SandboxInputEvent &existing) {
+                            return SameInputEvent(existing, event);
+                        })) {
+                result.push_back(event);
+            }
+        }
+    }
+    return result;
+}
+
 void NormalizeInputEvents(std::vector<SandboxInputEvent> &events,
                           std::uint32_t tickDurationMs) {
     for (SandboxInputEvent &event : events) {

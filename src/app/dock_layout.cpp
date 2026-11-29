@@ -1,5 +1,7 @@
 #include "app/dock_layout.h"
 
+#include "app/app_settings.h"
+
 #include <QJsonArray>
 #include <QJsonDocument>
 
@@ -1205,6 +1207,38 @@ bool DockLayoutModel::isFloating(const QString &group) const {
     return tree_.isFloating(group);
 }
 
+bool DockLayoutModel::isCollapsed(const QString &group) const {
+    for (const QVariant &each : groups()) {
+        const QVariantMap entry = each.toMap();
+        if (entry.value(QStringLiteral("id")).toString() == group)
+            return entry.value(QStringLiteral("collapsed")).toBool();
+    }
+    return false;
+}
+
+bool DockLayoutModel::headerShown(const QString &panel) const {
+    return !hiddenHeaders_.contains(panel);
+}
+
+void DockLayoutModel::setHeaderShown(const QString &panel, bool shown) {
+    if (headerShown(panel) == shown) return;
+    if (shown) hiddenHeaders_.removeAll(panel);
+    else hiddenHeaders_.push_back(panel);
+    // a list (QSettings would read a one-item list back as a plain string)
+    if (!headersKey_.isEmpty()) AppSettings::Instance().setValue(headersKey_, hiddenHeaders_.join(QLatin1Char(',')));
+    emit headersChanged();
+}
+
+void DockLayoutModel::setHeadersKey(const QString &key) {
+    if (headersKey_ == key) return;
+    headersKey_ = key;
+    if (!key.isEmpty()) {
+        const QString saved = AppSettings::Instance().value(key, QString()).toString();
+        hiddenHeaders_ = saved.split(QLatin1Char(','), Qt::SkipEmptyParts);
+    }
+    emit headersChanged();
+}
+
 DockPanelState DockLayoutModel::panelState(const QString &panel) const {
     const auto it = panels_.constFind(panel);
     DockPanelState state;
@@ -1529,9 +1563,115 @@ QString DockLayoutModel::endDrag(const QRectF &floatingRect) {
     drag_.reset();
     previewTarget_.clear();
     previewSide_.clear();
+    dropTargets_.clear();
+    hoverTarget_ = QStringLiteral("-");
+    hitKey_.clear();
+    emit dropTargetsChanged();
     emit draggingChanged();
     changed();
     return tree_.groupOf(group.tabs.first());
+}
+
+QVariantMap DockLayoutModel::dragGrip(const QRectF &frame, bool floating, bool singleTab,
+                                      const QPointF &press) const {
+    const qreal width = floating && !singleTab ? frame.width() : std::min(frame.width(), area_.width() * 0.55);
+    const qreal height = floating && !singleTab ? frame.height() : std::min(frame.height(), area_.height() * 0.7);
+    const QPointF grab(std::max<qreal>(16, std::min(press.x() - frame.x(), width - 60)),
+                       std::max<qreal>(8, std::min(press.y() - frame.y(), headerHeight_ - 8)));
+    return {{QStringLiteral("size"), QSizeF(width, height)}, {QStringLiteral("grabOffset"), grab}};
+}
+
+QRectF DockLayoutModel::dragTo(const QPointF &pointer, const QPointF &grabOffset, const QSizeF &size,
+                               const QSizeF &space, qreal edgeReach) {
+    const QRectF rect(pointer - grabOffset, size);
+    // the group under the pointer (the top one), else the race view
+    QVariantMap over;
+    const QVariantList all = groups();
+    for (auto entry = all.crbegin(); entry != all.crend(); ++entry) {
+        const QVariantMap group = entry->toMap();
+        const QRectF bounds(group.value(QStringLiteral("x")).toReal(), group.value(QStringLiteral("y")).toReal(),
+                            group.value(QStringLiteral("width")).toReal(), group.value(QStringLiteral("height")).toReal());
+        if (pointer.x() >= bounds.left() && pointer.x() <= bounds.right() && pointer.y() >= bounds.top() &&
+            pointer.y() <= bounds.bottom()) {
+            over = group;
+            break;
+        }
+    }
+    const QRectF middle = center();
+    const QString key = !over.isEmpty() ? over.value(QStringLiteral("id")).toString()
+                      : pointer.x() >= middle.left() && pointer.x() <= middle.right() &&
+                                pointer.y() >= middle.top() && pointer.y() <= middle.bottom()
+                              ? QStringLiteral("center") : QString();
+    if (key != hoverTarget_ || dropTargets_.isEmpty()) {
+        hoverTarget_ = key;
+        // targets 38 px across, 44 px apart
+        static constexpr qreal kSize = 38;
+        static constexpr qreal kStep = 44;
+        const auto target = [](const QString &target, const QString &side, qreal x, qreal y, bool edge = false) {
+            QVariantMap made{{QStringLiteral("target"), target}, {QStringLiteral("side"), side},
+                             {QStringLiteral("x"), x}, {QStringLiteral("y"), y}, {QStringLiteral("size"), kSize}};
+            if (edge) made.insert(QStringLiteral("edge"), true);
+            return made;
+        };
+        QVariantList targets;
+        if (!over.isEmpty() || key == QStringLiteral("center")) {
+            const QRectF bounds = over.isEmpty() ? middle
+                    : QRectF(over.value(QStringLiteral("x")).toReal(), over.value(QStringLiteral("y")).toReal(),
+                             over.value(QStringLiteral("width")).toReal(), over.value(QStringLiteral("height")).toReal());
+            const QPointF c = bounds.center();
+            if (over.isEmpty() || !over.value(QStringLiteral("floating")).toBool()) {
+                targets.push_back(target(key, QStringLiteral("left"), c.x() - kStep, c.y()));
+                targets.push_back(target(key, QStringLiteral("right"), c.x() + kStep, c.y()));
+                targets.push_back(target(key, QStringLiteral("top"), c.x(), c.y() - kStep));
+                targets.push_back(target(key, QStringLiteral("bottom"), c.x(), c.y() + kStep));
+            }
+            if (!over.isEmpty()) targets.push_back(target(key, QStringLiteral("center"), c.x(), c.y()));
+        }
+        const QRectF &a = area_;
+        targets.push_back(target({}, QStringLiteral("left"), a.x() + 26, a.y() + a.height() / 2, true));
+        targets.push_back(target({}, QStringLiteral("right"), a.x() + a.width() - 26, a.y() + a.height() / 2, true));
+        targets.push_back(target({}, QStringLiteral("top"), a.x() + a.width() / 2, a.y() + 26, true));
+        targets.push_back(target({}, QStringLiteral("bottom"), a.x() + a.width() / 2, a.y() + a.height() - 26, true));
+        dropTargets_ = targets;
+        emit dropTargetsChanged();
+    }
+    QVariantMap hit;
+    for (const QVariant &value : std::as_const(dropTargets_)) {
+        const QVariantMap target = value.toMap();
+        const qreal reach = target.value(QStringLiteral("size")).toReal() / 2 + 6;
+        if (std::abs(pointer.x() - target.value(QStringLiteral("x")).toReal()) <= reach &&
+            std::abs(pointer.y() - target.value(QStringLiteral("y")).toReal()) <= reach) {
+            hit = target;
+        }
+    }
+    // Pushing the pointer against a window edge docks there too: the edge
+    // targets can be hard to reach past a large panel.
+    if (hit.isEmpty()) {
+        const QString side = pointer.x() <= edgeReach ? QStringLiteral("left")
+                           : pointer.x() >= space.width() - edgeReach ? QStringLiteral("right")
+                           : pointer.y() <= edgeReach ? QStringLiteral("top")
+                           : pointer.y() >= space.height() - edgeReach ? QStringLiteral("bottom") : QString();
+        for (const QVariant &value : std::as_const(dropTargets_)) {
+            const QVariantMap target = value.toMap();
+            if (!side.isEmpty() && target.value(QStringLiteral("edge")).toBool() &&
+                target.value(QStringLiteral("side")).toString() == side) {
+                hit = target;
+            }
+        }
+    }
+    const QString hitTarget = hit.value(QStringLiteral("target")).toString();
+    const QString hitSide = hit.value(QStringLiteral("side")).toString();
+    const QString hitKey = hit.isEmpty() ? QString() : hitTarget + QLatin1Char('|') + hitSide;
+    if (hitKey != hitKey_) {
+        hitKey_ = hitKey;
+        emit dropTargetsChanged();
+    }
+    previewDrop(hitTarget, hitSide);
+    // Never outside the window.
+    const QRectF clamped(std::max(area_.x(), std::min(area_.x() + area_.width() - rect.width(), rect.x())),
+                         std::max(area_.y(), std::min(area_.y() + area_.height() - rect.height(), rect.y())),
+                         rect.width(), rect.height());
+    return hit.isEmpty() ? snapDrag(clamped) : clamped;
 }
 
 QRectF DockLayoutModel::snapDrag(const QRectF &rect) const {

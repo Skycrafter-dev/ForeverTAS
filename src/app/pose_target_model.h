@@ -12,6 +12,8 @@
 
 namespace forevertas::app {
 
+class SetupStore;
+
 class PoseTargetModel final : public QObject {
     Q_OBJECT
 
@@ -27,8 +29,12 @@ class PoseTargetModel final : public QObject {
 
 public:
     explicit PoseTargetModel(
+            SetupStore &store,
             const QVariantMap &legacySettings = {},
             QObject *parent = nullptr);
+    // The shapes again from the setup (after it was replaced); legacySettings
+    // as for the constructor.
+    void reload(const QVariantMap &legacySettings);
 
     QVariantList targets() const;
     int count() const;
@@ -86,6 +92,7 @@ private:
     static QQuaternion Rotation(const Target &target);
     QString nextDefaultName() const;
     void load(const QVariantMap &legacySettings);
+    SetupStore &store_;
     void persist() const;
     void notifyTargetChanged(int index);
 

@@ -35,6 +35,7 @@ QMetaObject::Connection BindInputPreview(
         viewer.setPreviewInputScript(controller.baseInputScript());
         const bool hasPaths = !controller.packsDirectory().isEmpty() &&
                               !controller.replayPath().isEmpty();
+        viewer.setValidationSeed(controller.validationSeed());
         if (hasPaths && !viewer.isMapLoaded(controller.packsDirectory(),
                                             controller.replayPath())) {
             viewer.loadMap(controller.packsDirectory(), controller.replayPath());

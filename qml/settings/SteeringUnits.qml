@@ -1,5 +1,6 @@
 import QtQuick
 import ".." as ThemeControls
+import ForeverTAS.Viewer 1.0
 
 // Global steering unit preference; every steering field follows it.
 SettingCombo {
@@ -9,6 +10,6 @@ SettingCombo {
         { label: qsTr("Normalized (±1)"), value: "normalized" },
         { label: qsTr("Native (±65536)"), value: "native" }
     ]
-    value: ThemeControls.SteeringDisplay.unit
-    onSelected: value => ThemeControls.SteeringDisplay.unit = value
+    value: SteeringDisplay.unit
+    onSelected: value => SteeringDisplay.unit = value
 }

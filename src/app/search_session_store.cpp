@@ -1,4 +1,6 @@
 #include "app/search_session_store.h"
+#include "app/app_settings.h"
+#include "app/autorestart_options.h"
 #include "app/compact_number_format.h"
 
 #include "mutations/input_event_formatter.h"
@@ -76,6 +78,13 @@ QJsonObject Column(const QString &label, const char *kind, const char *better) {
     return {{"label", label}, {"kind", kind}, {"better", better}};
 }
 
+// When the best was measured: a tick, so hundredths say it all.
+QJsonObject AtColumn() {
+    QJsonObject column = Column(QStringLiteral("At"), "time", "");
+    column.insert("decimals", 2);
+    return column;
+}
+
 // A target's result columns: the label, how the value is shown ("speed" m/s,
 // "time" ms, "finishTime" ns, "distance" m, "number", "integer") and which way
 // is better ("lower", "higher", or "" for a column that only says when).
@@ -85,7 +94,7 @@ QJsonArray ColumnsFor(const std::string &targetId, const OptionSettings &setting
         const auto found = settings.find(key);
         return found == settings.end() ? std::string() : found->second;
     };
-    const QJsonObject at = Column(QStringLiteral("At"), "time", "");
+    const QJsonObject at = AtColumn();
     if (targetId == kScriptedTargetEvaluationId) {
         QJsonArray columns;
         const QStringList lines = QString::fromStdString(setting("script"))
@@ -99,6 +108,7 @@ QJsonArray ColumnsFor(const std::string &targetId, const OptionSettings &setting
             column.insert("objective", columns.size());
             columns.append(column);
         }
+        columns.append(at);
         return columns;
     }
     if (targetId == kVelocityEvaluationId) {
@@ -183,7 +193,14 @@ QJsonArray Metrics(const SearchRequest &request,
                    const Result &result) {
     QJsonArray metrics;
     if (request.evaluationTarget.id == kScriptedTargetEvaluationId) {
-        for (double value : result.metricValues) metrics.append(value);
+        // one value per objective column (none yet: empty), then At
+        const qsizetype objectives = Columns(request).size() - 1;
+        for (double value : result.metricValues) {
+            if (metrics.size() < objectives) metrics.append(value);
+        }
+        while (metrics.size() < objectives) metrics.append(QJsonValue());
+        metrics.append(result.metricValues.empty() ? QJsonValue()
+                                                   : QJsonValue(result.bestEvaluationTimeMs));
         return metrics;
     }
     if (request.evaluationTarget.id == kDistanceTargetEvaluationId) {
@@ -228,16 +245,34 @@ QString SearchSessionStore::Root(const QString &overrideRoot) {
     if (!environmentRoot.isEmpty()) {
         return environmentRoot;
     }
+    const QString chosen = AppSettings::Instance().value(QLatin1String(kResultsFolderKey)).toString();
+    return chosen.isEmpty() ? DefaultRoot() : chosen;
+}
+
+QString SearchSessionStore::DefaultRoot() {
     return QStandardPaths::writableLocation(
                    QStandardPaths::DocumentsLocation) +
             QStringLiteral("/ForeverTAS/Scripts/Autorestarts");
 }
 
+QVariantList SearchSessionStore::TargetColumns(const std::string &targetId, const OptionSettings &settings) {
+    return ColumnsFor(targetId, settings).toVariantList();
+}
+
+QString SearchSessionStore::MapDirectory(const QString &mapKey, const QString &mapName,
+                                         const QString &root) {
+    const QString base = Root(root);
+    const QString suffix = QLatin1Char('-') + mapKey.right(16);
+    for (const QFileInfo &entry : QDir(base).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+        if (entry.fileName().endsWith(suffix)) return entry.absoluteFilePath();
+    }
+    return base + '/' + SafeMapName(mapName) + suffix;
+}
+
 SearchSessionLocation SearchSessionStore::Create(
-        const SearchRequest &request, const QString &root) {
+        const SearchRequest &request, const SearchTags &tags, const QString &root) {
     SearchSessionLocation location = Identify(request);
-    const QString mapDirectory = Root(root) + '/' +
-            SafeMapName(location.mapName) + '-' + location.mapKey.right(16);
+    const QString mapDirectory = MapDirectory(location.mapKey, location.mapName, root);
     const QString sessionId = QDateTime::currentDateTimeUtc().toString(
             QStringLiteral("yyyyMMdd-HHmmss-zzz")) + '-' +
             QUuid::createUuid().toString(QUuid::WithoutBraces);
@@ -262,6 +297,31 @@ SearchSessionLocation SearchSessionStore::Create(
                          {"approximate", request.approximatePhysics},
                          {"createdUtc", QDateTime::currentDateTimeUtc()
                                                 .toString(Qt::ISODateWithMs)}};
+    // what searched, in words (History shows it with each row)
+    if (const SearchAlgorithmRegistration *search = FindSearchAlgorithm(request.searchAlgorithm.id))
+        metadata.insert("searchName", QString::fromStdString(search->displayName));
+    if (const EvaluationTargetRegistration *target = FindEvaluationTarget(request.evaluationTarget.id))
+        metadata.insert("targetName", QString::fromStdString(target->displayName));
+    QJsonArray passes;
+    for (const OptionConfiguration &modifier : request.modifiers) {
+        const ModifierRegistration *registration = FindModifier(modifier.id);
+        passes.append(registration != nullptr ? QString::fromStdString(registration->displayName)
+                                              : QString::fromStdString(modifier.id));
+    }
+    metadata.insert("passes", passes);
+    metadata.insert("backend", QString::fromLatin1(PhysicsBackendId(request.backend).data(),
+                                                   static_cast<qsizetype>(PhysicsBackendId(request.backend).size())));
+    if (!tags.tasId.isEmpty()) {
+        metadata.insert("tasId", tags.tasId);
+        metadata.insert("tasName", tags.tasName);
+    }
+    if (!tags.tabId.isEmpty()) {
+        metadata.insert("tabId", tags.tabId);
+        metadata.insert("tabName", tags.tabName);
+    }
+    if (tags.searchId != 0u) metadata.insert("searchId", static_cast<qint64>(tags.searchId));
+    // a map rebuilt from a run code: the seed its runs start from
+    if (request.validationSeed) metadata.insert("validationSeed", static_cast<qint64>(*request.validationSeed));
     AtomicWrite(location.directory + QStringLiteral("/session.json"),
                 QJsonDocument(metadata).toJson());
     return location;
@@ -284,6 +344,7 @@ SearchSessionLocation SearchSessionStore::Identify(
     options.tickDurationMs = kSearchTickDurationMs;
     options.timelineMode = PhysicsSandboxTimelineMode::Canonical;
     options.simulationHorizonMs = request.simulationHorizonMs;
+    options.validationSeed = request.validationSeed;
     PhysicsSandbox sandbox = Require(
             CreatePhysicsSandbox(std::move(source), options),
             "creating session sandbox");
@@ -291,7 +352,7 @@ SearchSessionLocation SearchSessionStore::Identify(
             "loading replay for session");
     const QString mapName = QString::fromUtf8(Require(
             sandbox.ReadMapName(), "reading map name"));
-    const QString mapKey = viewer::CollisionSceneKey(Require(
+    const QString mapKey = viewer::MapKey(Require(
             sandbox.ReadScene(), "reading map collision scene"));
     return {mapKey, mapName, {}};
 }
@@ -304,9 +365,12 @@ QJsonObject CycleMetadata(const SearchRequest &request,
                           std::uint64_t restartNumber,
                           const Result &result,
                           bool aborted,
-                          const QString &inputName) {
+                          const QString &inputName,
+                          int baseRevision = -1,
+                          const SearchLiveUpdate *base = nullptr) {
     QJsonObject metadata{
             {"format", 1},
+            {"savedUtc", QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)},
             {"aborted", aborted},
             {"restart", static_cast<qint64>(restartNumber)},
             {"attempts", static_cast<qint64>(result.iterations)},
@@ -325,6 +389,13 @@ QJsonObject CycleMetadata(const SearchRequest &request,
             {"metrics", Metrics(request, result)},
             {"objectiveScores", ObjectiveScores(result)},
             {"columns", Columns(request)}};
+    if (baseRevision >= 0) metadata.insert("baseRevision", baseRevision);
+    // the base inputs' own result in this restart: what the gain is from
+    if (base != nullptr) {
+        metadata.insert("base", QJsonObject{{"score", base->bestScore},
+                                            {"metrics", Metrics(request, *base)},
+                                            {"objectiveScores", ObjectiveScores(*base)}});
+    }
     if (result.approximate) {
         metadata.insert("approximate", QJsonObject{
                 {"score", result.approximate->score},
@@ -381,11 +452,21 @@ void SaveCycleResult(
         const SearchRequest &request,
         std::uint64_t restartNumber,
         const Result &result,
-        bool aborted) {
+        bool aborted,
+        int baseRevision,
+        const SearchLiveUpdate *base) {
     const QString stem = QStringLiteral("restart-%1")
                                  .arg(static_cast<qulonglong>(restartNumber),
                                       6, 10, QLatin1Char('0'));
-    const QString inputName = stem + QStringLiteral(".txt");
+    // the inputs under the chosen name; " (2)", " (3)"... when it is taken
+    const QString inputStem = ResultFileStem(
+            AppSettings::Instance().value(QLatin1String(SearchSessionStore::kResultFileNameKey)).toString(),
+            session.mapName, restartNumber,
+                                             QDateTime::currentDateTime(), Columns(request),
+                                             Metrics(request, result));
+    QString inputName = inputStem + QStringLiteral(".txt");
+    for (int copy = 2; inputStem != stem && QFileInfo::exists(session.directory + '/' + inputName); ++copy)
+        inputName = QStringLiteral("%1 (%2).txt").arg(inputStem).arg(copy);
     const QString metadataPath = session.directory + '/' + stem +
             QStringLiteral(".json");
     const QString inputPath = session.directory + '/' + inputName;
@@ -396,7 +477,8 @@ void SaveCycleResult(
             result.bestInputs, request.evaluationTarget.id, result.bestState);
     AtomicWrite(inputPath, QByteArray(inputScript.data(),
                                       static_cast<qsizetype>(inputScript.size())));
-    const QJsonObject metadata = CycleMetadata(request, restartNumber, result, aborted, inputName);
+    const QJsonObject metadata =
+            CycleMetadata(request, restartNumber, result, aborted, inputName, baseRevision, base);
     AtomicWrite(metadataPath, QJsonDocument(metadata).toJson());
 }
 
@@ -405,20 +487,26 @@ void SaveCycleResult(
 void SearchSessionStore::SaveCycle(const SearchSessionLocation &session,
                                    const SearchRequest &request,
                                    std::uint64_t restartNumber,
-                                   const SearchResult &result) {
-    SaveCycleResult(session, request, restartNumber, result, false);
+                                   const SearchResult &result,
+                                   int baseRevision,
+                                   const SearchLiveUpdate *base) {
+    SaveCycleResult(session, request, restartNumber, result, false, baseRevision, base);
 }
 
 void SearchSessionStore::SaveAbortedCycle(const SearchSessionLocation &session,
                                           const SearchRequest &request,
                                           std::uint64_t restartNumber,
-                                          const SearchLiveUpdate &result) {
-    SaveCycleResult(session, request, restartNumber, result, true);
+                                          const SearchLiveUpdate &result,
+                                          int baseRevision,
+                                          const SearchLiveUpdate *base) {
+    SaveCycleResult(session, request, restartNumber, result, true, baseRevision, base);
 }
 
 QVariantList SearchSessionStore::SessionsForMap(
         const QString &mapKey, const QString &root) {
     QVariantList sessions;
+    // History saved by 0.3 is filed under its key for the map
+    const QString legacyKey = viewer::LegacyMapKey(mapKey);
     const QDir base(Root(root));
     for (const QFileInfo &map : base.entryInfoList(
                  QDir::Dirs | QDir::NoDotAndDotDot)) {
@@ -428,7 +516,8 @@ QVariantList SearchSessionStore::SessionsForMap(
                      QDir::Time | QDir::Reversed)) {
             const QJsonObject metadata = ReadObject(
                     entry.absoluteFilePath() + QStringLiteral("/session.json"));
-            if (metadata.value("mapKey").toString() != mapKey ||
+            const QString sessionKey = metadata.value("mapKey").toString();
+            if ((sessionKey != mapKey && (legacyKey.isEmpty() || sessionKey != legacyKey)) ||
                 !QDirIterator(entry.absoluteFilePath(), {QStringLiteral("restart-*.json")},
                               QDir::Files).hasNext()) continue;
             sessions.append(Session(entry.absoluteFilePath()));
@@ -466,11 +555,26 @@ QVariantMap SearchSessionStore::Session(const QString &directory) {
     }
     if (!target.isEmpty()) parts.append(target);
     if (metadata.value("approximate").toBool()) parts.append(QStringLiteral("Approximate"));
+    if (!metadata.value("tasName").toString().isEmpty())
+        parts.append(QStringLiteral("TAS %1").arg(metadata.value("tasName").toString()));
     return {{"directory", directory}, {"label", parts.join(QStringLiteral(" \u00b7 "))},
             {"packsDirectory", metadata.value("packsDirectory").toString()},
             {"replayPath", metadata.value("replayPath").toString()},
             {"horizonMs", metadata.value("horizonMs").toInt()},
-            {"targetId", metadata.value("targetId").toString()}};
+            {"targetId", metadata.value("targetId").toString()},
+            {"tasId", metadata.value("tasId").toString()},
+            {"tasName", metadata.value("tasName").toString()},
+            {"tabId", metadata.value("tabId").toString()},
+            {"tabName", metadata.value("tabName").toString()},
+            {"searchId", metadata.value("searchId").toInteger()},
+            {"mapKey", metadata.value("mapKey").toString()},
+            {"targetLabel", target},
+            {"targetName", metadata.value("targetName").toString()},
+            {"searchName", metadata.value("searchName").toString()},
+            {"passes", metadata.value("passes").toArray().toVariantList()},
+            {"backend", metadata.value("backend").toString()},
+            {"approximate", metadata.value("approximate").toBool()},
+            {"createdUtc", metadata.value("createdUtc").toString()}};
 }
 
 QVariantMap SearchSessionStore::Cycle(const QString &directory, std::uint64_t restart) {
@@ -482,8 +586,10 @@ QVariantMap SearchSessionStore::Cycle(const QString &directory, std::uint64_t re
 
 QVariantMap SearchSessionStore::LiveRow(const SearchRequest &request,
                                         std::uint64_t restart,
-                                        const SearchLiveUpdate &live) {
-    QVariantMap row = RowFromMetadata(CycleMetadata(request, restart, live, false, {}));
+                                        const SearchLiveUpdate &live,
+                                        int baseRevision,
+                                        const SearchLiveUpdate *base) {
+    QVariantMap row = RowFromMetadata(CycleMetadata(request, restart, live, false, {}, baseRevision, base));
     row.insert(QStringLiteral("running"), true);
     row.insert(QStringLiteral("improvements"),
                static_cast<qulonglong>(live.mutationImprovementCount));

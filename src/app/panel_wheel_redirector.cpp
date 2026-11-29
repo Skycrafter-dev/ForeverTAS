@@ -87,6 +87,13 @@ QQuickItem *TopmostItemAt(QQuickItem *item, const QPointF &scenePosition) {
         if (QQuickItem *const deeper = TopmostItemAt(child, scenePosition)) {
             return deeper;
         }
+        // A drop area only takes drags, and an overlay that says so
+        // (pointerTransparent: the guided run's) nothing: the wheel goes
+        // through them to what is under them, unless something they show
+        // covers it.
+        if (child->inherits("QQuickDropArea") || child->property("pointerTransparent").toBool()) {
+            continue;
+        }
         if (child->contains(child->mapFromScene(scenePosition))) {
             return child;
         }
