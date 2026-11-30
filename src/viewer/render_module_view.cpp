@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -217,8 +218,14 @@ struct SharedFramesGl {
 // Whether the module's frames reach the window through memory: it does not
 // draw with OpenGL (Direct3D on Windows when OpenGL cannot import them), or
 // FOREVERTAS_MODULE_PIXELS=1 asks for it.
+// Set once a shared frame reached OpenGL empty (seen on Windows with an
+// NVIDIA RTX 4060: every imported pixel reads 0 0 0 0 although the module
+// draws): from then on the frames are copied through memory.
+static std::atomic<bool> sharedFramesEmpty{false};
+
 bool RenderModuleCopiesFrames(QQuickWindow *window) {
     if (LoadedRenderModule().drawPixels == nullptr) return false;
+    if (sharedFramesEmpty.load()) return true;
     if (qEnvironmentVariableIntValue("FOREVERTAS_MODULE_PIXELS") != 0) return true;
     return window != nullptr && window->rendererInterface() != nullptr &&
             window->rendererInterface()->graphicsApi() != QSGRendererInterface::OpenGL;
@@ -253,12 +260,27 @@ public:
             library.destroy(module_);
         }
         texture_.reset();
-        delete rhiTexture_;
+        // (a texture from createTextureFromRhiTexture went with texture_)
+        if (!textureOwnsRhiTexture_) delete rhiTexture_;
     }
 
     QSGTexture *texture() const override { return texture_.get(); }
 
     // --- Called in sync, with the GUI thread blocked.
+
+    // Render thread: the module shown goes before the next one is made. The
+    // render module cannot release a module while another lives: its
+    // ftrm_release crashed (or hung) in vkDestroyDevice when a map was
+    // opened with the In-game view on.
+    void dropModule() {
+        if (module_ == nullptr) return;
+        const RenderModuleLibrary &library = LoadedRenderModule();
+        QOpenGLContext *const context = QOpenGLContext::currentContext();
+        if (!pixels_ && context != nullptr) deleteSharedFrames(context->extraFunctions());
+        library.release(module_);
+        library.destroy(module_);
+        module_ = nullptr;
+    }
 
     void takeModule(FtrmModule *module, quint64 source) {
         if (incoming_ != nullptr) {
@@ -295,6 +317,19 @@ public:
     // --- Called on the render thread.
 
     void render() {
+        if (switchToPixels_) {
+            switchToPixels_ = false;
+            QOpenGLContext *const context = QOpenGLContext::currentContext();
+            if (context != nullptr) {
+                QOpenGLExtraFunctions *const gl = context->extraFunctions();
+                deleteSharedFrames(gl);
+                deleteFramebuffers(gl);
+            }
+            pixels_ = true;
+            if (!size_.isEmpty()) resizeTexture(size_);
+            dirty_ = true;
+            diagnostics::Log("render module: frames copied through memory");
+        }
         if (pixels_) {
             renderPixels();
             return;
@@ -504,12 +539,36 @@ private:
         gl->glDisable(GL_SCISSOR_TEST);
         const int width = size_.width();
         const int height = size_.height();
+        // The first frame tells whether OpenGL sees what the module drew.
+        if (!sharedFrameChecked_) {
+            sharedFrameChecked_ = true;
+            if (LoadedRenderModule().drawPixels != nullptr && SharedFrameEmpty(gl, width, height)) {
+                diagnostics::Log("render module: the shared frames reach OpenGL empty: "
+                                 "they are copied through memory instead");
+                sharedFramesEmpty.store(true);
+                switchToPixels_ = true;
+            }
+        }
         gl->glBlitFramebuffer(0, 0, width, height, 0, height, width, 0,
                               GL_COLOR_BUFFER_BIT, GL_NEAREST);
         sharedGl_.signalSemaphore(slot.released, 0, nullptr, 1, &slot.texture, &layout);
         gl->glFlush();
         library.frameReleased(module_, index);
         return true;
+    }
+
+    // Whether the frame bound for reading is empty: every sampled pixel 0 0 0 0
+    // (a drawn frame is opaque).
+    static bool SharedFrameEmpty(QOpenGLExtraFunctions *gl, int width, int height) {
+        const int points[][2] = {{width / 2, height / 2}, {width / 4, height / 4},
+                                 {3 * width / 4, height / 4}, {width / 4, 3 * height / 4},
+                                 {3 * width / 4, 3 * height / 4}};
+        for (const auto &point : points) {
+            unsigned char pixel[4] = {0, 0, 0, 0};
+            gl->glReadPixels(point[0], point[1], 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+            if (pixel[0] != 0 || pixel[1] != 0 || pixel[2] != 0 || pixel[3] != 0) return false;
+        }
+        return gl->glGetError() == GL_NO_ERROR;
     }
 
     // The module's frames at the texture's size, imported.
@@ -593,12 +652,17 @@ private:
             delete texture;
             return;
         }
-        // The scene graph may still draw the old one this frame.
-        if (rhiTexture_ != nullptr) {
+        // The scene graph may still draw the old one this frame. A texture
+        // made by createTextureFromRhiTexture owns its QRhiTexture and frees
+        // it when texture_ is replaced below: freeing it here too was a
+        // double free (heap corruption in QRhi::endFrame on resizing the
+        // window, e.g. going fullscreen, with frames copied through memory).
+        if (rhiTexture_ != nullptr && !textureOwnsRhiTexture_) {
             rhiTexture_->deleteLater();
         }
         rhiTexture_ = texture;
         size_ = size;
+        textureOwnsRhiTexture_ = pixels_;
         texture_.reset(pixels_ ? window_->createTextureFromRhiTexture(texture)
                                : QNativeInterface::QSGOpenGLTexture::fromNative(
                                          static_cast<GLuint>(texture->nativeTexture().object), window_,
@@ -694,6 +758,8 @@ private:
 
     QSize size_;
     QRhiTexture *rhiTexture_ = nullptr;
+    // texture_ owns rhiTexture_ (createTextureFromRhiTexture)
+    bool textureOwnsRhiTexture_ = false;
     std::unique_ptr<QSGTexture> texture_;
     GLuint textureFramebuffer_ = 0u;
     GLuint drawFramebuffer_ = 0u;
@@ -716,8 +782,12 @@ private:
     GLuint sharedFramebuffer_ = 0u;
 
     // Frames copied through memory (renderPixels).
-    const bool pixels_;
+    // Copied through memory (ftrm_draw_pixels) rather than shared; set once
+    // shared frames turn out empty.
+    bool pixels_;
+    bool switchToPixels_ = false;
     QImage pixelsImage_;
+    bool sharedFrameChecked_ = false;
 };
 
 namespace {
@@ -731,6 +801,22 @@ public:
 
 private:
     RenderModuleRenderer *renderer_;
+};
+
+// On the render thread: releases the renderer's module, then lets the view
+// go on loading.
+class ModuleRelease : public QRunnable {
+public:
+    ModuleRelease(RenderModuleRenderer *renderer, RenderModuleView *view)
+        : renderer_(renderer), view_(view) {}
+    void run() override {
+        renderer_->dropModule();
+        QMetaObject::invokeMethod(view_.data(), "moduleReleased", Qt::QueuedConnection);
+    }
+
+private:
+    RenderModuleRenderer *renderer_;
+    QPointer<RenderModuleView> view_;
 };
 
 }  // namespace
@@ -1082,6 +1168,20 @@ void RenderModuleView::startLoad() {
                      "computer's graphics driver does not offer."));
         return;
     }
+    // The module shown goes first (RenderModuleRenderer::dropModule).
+    if (renderer_ != nullptr && window() != nullptr && window()->isExposed() &&
+        !moduleReleased_) {
+        if (!releasing_) {
+            releasing_ = true;
+            setReady(false);
+            window()->scheduleRenderJob(
+                    new ModuleRelease(renderer_, this),
+                    QQuickWindow::BeforeSynchronizingStage);
+            window()->update();
+        }
+        return;
+    }
+    moduleReleased_ = false;
     const quint64 source = source_;
     loadingSource_ = source;
     setReady(false);
@@ -1126,6 +1226,12 @@ void RenderModuleView::startLoad() {
     });
     loader_->setObjectName(QStringLiteral("RenderModuleLoad"));
     loader_->start();
+}
+
+void RenderModuleView::moduleReleased() {
+    releasing_ = false;
+    moduleReleased_ = true;
+    startLoad();
 }
 
 void RenderModuleView::loadPrepared(FtrmModule *module, const QString &error,

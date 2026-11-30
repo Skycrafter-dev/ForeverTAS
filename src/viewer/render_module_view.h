@@ -142,6 +142,8 @@ protected:
     void releaseResources() override;
 
 private:
+    // The render thread released the module shown (see startLoad).
+    Q_INVOKABLE void moduleReleased();
     void startLoad();
     void loadPrepared(FtrmModule *module, const QString &error,
                       quint64 source);
@@ -191,6 +193,9 @@ private:
     // Prepared on the loader, handed to the render thread in sync.
     FtrmModule *prepared_ = nullptr;
     quint64 preparedSource_ = 0;
+    // Releasing the module shown before the next one is made.
+    bool releasing_ = false;
+    bool moduleReleased_ = false;
 
     std::vector<FtrmControl> controls_;
     quint64 controlsRevision_ = 1;
