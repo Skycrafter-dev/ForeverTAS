@@ -260,7 +260,8 @@ public:
             library.destroy(module_);
         }
         texture_.reset();
-        delete rhiTexture_;
+        // (a texture from createTextureFromRhiTexture went with texture_)
+        if (!textureOwnsRhiTexture_) delete rhiTexture_;
     }
 
     QSGTexture *texture() const override { return texture_.get(); }
@@ -651,12 +652,17 @@ private:
             delete texture;
             return;
         }
-        // The scene graph may still draw the old one this frame.
-        if (rhiTexture_ != nullptr) {
+        // The scene graph may still draw the old one this frame. A texture
+        // made by createTextureFromRhiTexture owns its QRhiTexture and frees
+        // it when texture_ is replaced below: freeing it here too was a
+        // double free (heap corruption in QRhi::endFrame on resizing the
+        // window, e.g. going fullscreen, with frames copied through memory).
+        if (rhiTexture_ != nullptr && !textureOwnsRhiTexture_) {
             rhiTexture_->deleteLater();
         }
         rhiTexture_ = texture;
         size_ = size;
+        textureOwnsRhiTexture_ = pixels_;
         texture_.reset(pixels_ ? window_->createTextureFromRhiTexture(texture)
                                : QNativeInterface::QSGOpenGLTexture::fromNative(
                                          static_cast<GLuint>(texture->nativeTexture().object), window_,
@@ -752,6 +758,8 @@ private:
 
     QSize size_;
     QRhiTexture *rhiTexture_ = nullptr;
+    // texture_ owns rhiTexture_ (createTextureFromRhiTexture)
+    bool textureOwnsRhiTexture_ = false;
     std::unique_ptr<QSGTexture> texture_;
     GLuint textureFramebuffer_ = 0u;
     GLuint drawFramebuffer_ = 0u;
