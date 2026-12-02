@@ -122,7 +122,18 @@ ApplicationWindow {
         }
     }
 
-    property string renderMode: "textured"
+    // The render mode chosen last time (Graphics > Render), while this
+    // computer still offers it; else the best it has: In-game, Simplified
+    // (the render module's flat map), Neutral.
+    readonly property string savedRenderMode: String(Preferences.uiSetting("renderMode", ""))
+    readonly property bool savedRenderModeOffered:
+        (savedRenderMode === "module" && moduleRenderView.available)
+        || (savedRenderMode === "simplified" && flatMap.available)
+        || savedRenderMode === "neutral" || savedRenderMode === "collision"
+        || savedRenderMode === "wireframe" || savedRenderMode === "material-debug"
+    property string renderMode: savedRenderModeOffered ? savedRenderMode
+                                : moduleRenderView.available ? "module"
+                                : flatMap.available ? "simplified" : "neutral"
     ManualWindow {}
     GuideOverlay {}
 
@@ -135,12 +146,9 @@ ApplicationWindow {
         viewer: window.viewer
     }
     property bool codeEditorExpanded: false
-    readonly property bool rayTracingEnabled:
-        renderMode === "textured-rt"
-    // The map's own textures; a render module's mode shows them too until
-    // its first frame.
-    readonly property bool texturedMap: renderMode === "textured"
-                                        || renderMode === "module"
+    // In-game draws the map; until its first frame, and for the depth that
+    // hides what is behind the map, the Simplified map stands in.
+    readonly property bool flatMapShown: renderMode === "simplified" || renderMode === "module"
     readonly property bool moduleMapShown: renderMode === "module"
                                            && moduleRenderView.ready
     // The render module draws the selected run's car as the game does,
@@ -148,8 +156,7 @@ ApplicationWindow {
     property bool moduleGameCar: String(Preferences.uiSetting(
                                      "moduleGameCar", true)) !== "false"
     readonly property bool moduleCarShown: moduleMapShown && moduleGameCar
-    readonly property real measuredFps: rayTracingEnabled
-        ? rayTracingTrajectoryOverlay.renderStats.fps : rasterMapView.renderStats.fps
+    readonly property real measuredFps: rasterMapView.renderStats.fps
     readonly property var settingsWheelRedirectorObject:
         settingsWheelRedirector
 
@@ -159,7 +166,10 @@ ApplicationWindow {
         controller: window.controller
         viewer: window.viewer
         renderMode: window.renderMode
-        onRenderModeRequested: mode => window.renderMode = mode
+        onRenderModeRequested: mode => {
+            window.renderMode = mode
+            Preferences.setUiSetting("renderMode", mode)
+        }
     }
 
     // a new base script into its editor (unless it is being typed)
@@ -633,7 +643,9 @@ ApplicationWindow {
                 id: telemetryScriptErrorLabel
                 objectName: "telemetryScriptErrorLabel"
                 Layout.fillWidth: true
-                visible: text.length > 0
+                Layout.preferredHeight: 2 * font.pixelSize * 1.4   // its place kept, empty or not
+                elide: Text.ElideRight
+                maximumLineCount: 2
                 text: window.viewer.telemetryScriptError(
                           telemetryScriptEditor.text)
                 color: AppTheme.error
@@ -651,11 +663,9 @@ ApplicationWindow {
 
             Rectangle {
                 Layout.fillWidth: true
-                Layout.minimumHeight: 42
-                Layout.preferredHeight: Math.min(
-                                            120,
-                                            telemetryScriptPreview
-                                                .implicitHeight + 18)
+                // fixed: the dialog is centred, so a preview growing with
+                // its text would move the editor under the mouse
+                Layout.preferredHeight: 120
                 color: AppTheme.viewerOverlay
                 border.width: 1
                 border.color: AppTheme.viewerOverlayBorder
@@ -972,6 +982,12 @@ ApplicationWindow {
             camera.preset = window.viewer.cameraPreset
             window.together.setPosition(tas.id, window.viewer.timeMs, camera)
         }
+    }
+    // Your own hand on the race view (its camera, a click, a placement) ends
+    // following someone: else their next move would take the view back.
+    function stopFollowing() {
+        if (window.together !== null && window.together.following.length > 0)
+            window.together.following = ""
     }
     // Goes where someone is: their time on the timeline, their camera.
     function goToPosition(position) {
@@ -2436,9 +2452,7 @@ ApplicationWindow {
                 function customPlanePoint(x, y) {
                     const target =
                         window.controller.customVolumeTargets.selectedTarget
-                    const view = window.rayTracingEnabled
-                               ? rayTracingTrajectoryOverlay
-                               : rasterMapView
+                    const view = rasterMapView
                     const ray = window.framedRay(view, x, y)
                     const nearPoint = ray.origin
                     const direction = ray.direction
@@ -2580,8 +2594,7 @@ ApplicationWindow {
                             position: targetCenter
                             visible: layerStyle.visible
                                      && (cuboidScene.throughPass
-                                         ? window.rayTracingEnabled
-                                           || layerStyle.throughBlocks
+                                         ? layerStyle.throughBlocks
                                          : !layerStyle.throughBlocks)
 
                             Model {
@@ -2775,8 +2788,7 @@ ApplicationWindow {
                                    === "custom-volume-entry-time"
                             visible: layerStyle.visible
                                      && (customVolumeScene.throughPass
-                                         ? window.rayTracingEnabled
-                                           || layerStyle.throughBlocks
+                                         ? layerStyle.throughBlocks
                                          : !layerStyle.throughBlocks)
 
                             Model {
@@ -3054,8 +3066,7 @@ ApplicationWindow {
                             visible: window.viewer.loaded
                                      && layerStyle.visible
                                      && (poseScene.throughPass
-                                         ? window.rayTracingEnabled
-                                           || layerStyle.throughBlocks
+                                         ? layerStyle.throughBlocks
                                          : !layerStyle.throughBlocks)
 
                             Node {
@@ -3279,6 +3290,10 @@ ApplicationWindow {
                             && window.viewer.loaded
                     packsDirectory: window.viewer.loadedPacksDirectory
                     mapPath: window.viewer.loadedReplayPath
+                    // another replay of the map, or a tab on a map still
+                    // loaded, loads nothing
+                    mapKey: window.viewer.loadedMapKey
+                    keptMapKeys: window.tabs.mapKeys
                     viewer: window.viewer
                     raceTimeMs: window.viewer.presentationTimeMs
                     showCar: window.moduleGameCar
@@ -3298,7 +3313,6 @@ ApplicationWindow {
                     id: rasterMapView
                     objectName: "rasterMapView"
                     anchors.fill: parent
-                    visible: !window.rayTracingEnabled
                     camera: viewCamera
 
                     environment: SceneEnvironment {
@@ -3385,63 +3399,6 @@ ApplicationWindow {
                         castsShadow: false
                     }
 
-                    Instantiator {
-                        id: visualMaterialCache
-                        model: window.viewer.visualMaterials
-
-                        delegate: PrincipledMaterial {
-                            required property var modelData
-
-                            objectName: "trackVisualMaterial"
-                            Texture {
-                                id: replacementBaseMap
-                                objectName: "trackVisualBaseTexture"
-                                source: modelData.baseTexture
-                                tilingModeHorizontal: Texture.Repeat
-                                tilingModeVertical: Texture.Repeat
-                                generateMipmaps: true
-                                minFilter: Texture.Linear
-                                magFilter: Texture.Linear
-                                mipFilter: Texture.Linear
-                            }
-
-                            lighting:
-                                PrincipledMaterial.FragmentLighting
-                            baseColor: window.renderMode ===
-                                       "neutral"
-                                       ? "#aeb3af"
-                                       : (window.renderMode ===
-                                          "material-debug"
-                                          ? modelData.debugColor
-                                          : "#ffffff")
-                            baseColorMap: window.texturedMap
-                                          ? replacementBaseMap
-                                          : null
-                            roughness: window.renderMode ===
-                                       "neutral"
-                                       ? 0.74
-                                       : modelData.roughness
-                            metalness: window.renderMode ===
-                                       "neutral"
-                                       ? 0
-                                       : modelData.metalness
-                            cullMode: Material.NoCulling
-                            vertexColorsEnabled:
-                                modelData.vertexColors
-                                && window.texturedMap
-                            emissiveMap: window.texturedMap
-                                         && modelData.emissiveStrength > 0
-                                         ? replacementBaseMap
-                                         : null
-                            emissiveFactor: window.texturedMap
-                                            ? Qt.vector3d(
-                                                  modelData.emissiveStrength,
-                                                  modelData.emissiveStrength,
-                                                  modelData.emissiveStrength)
-                                            : Qt.vector3d(0, 0, 0)
-                        }
-                    }
-
                     CustomMaterial {
                         id: moduleScreenMaterial
                         objectName: "moduleScreenMaterial"
@@ -3463,34 +3420,45 @@ ApplicationWindow {
                             moduleRenderView.imageOrigin.y)
                     }
 
+                    // Simplified: the map in its textures' colours, under a
+                    // fixed light (the render module's flat map). Under
+                    // In-game it carries In-game's image (the depth that puts
+                    // runs and targets behind the map), and stands in until
+                    // In-game's first frame.
+                    FlatMap {
+                        id: flatMap
+                        packsDirectory: window.viewer.loadedPacksDirectory
+                        mapPath: window.viewer.loadedReplayPath
+                        mapKey: window.viewer.loadedMapKey
+                        keptMapKeys: window.tabs.mapKeys
+                        active: window.flatMapShown && window.viewer.loaded
+                    }
+
                     Repeater3D {
-                        model: window.viewer.visualBatches
+                        model: flatMap.meshes
 
                         delegate: Model {
                             required property var modelData
-                            readonly property int materialBindingIndex:
-                                modelData.materialBindingIndex
-                            readonly property var sharedMaterial: {
-                                const cacheSize = visualMaterialCache.count
-                                return cacheSize > 0
-                                       ? visualMaterialCache.objectAt(
-                                             materialBindingIndex)
-                                       : null
-                            }
-
-                            objectName: "trackVisualModel"
-                            visible: window.viewer.loaded
-                                     && window.texturedMap
-                                     && modelData.defaultVisible
+                            objectName: "flatMapModel"
+                            visible: window.viewer.loaded && window.flatMapShown
                             geometry: modelData.geometry
                             castsShadows: false
-
-                            // The render module's image, pixel for pixel,
-                            // so the map hides what is behind it.
-                            materials: window.moduleMapShown
-                                       ? [moduleScreenMaterial]
-                                       : sharedMaterial
-                                         ? [sharedMaterial] : []
+                            receivesShadows: false
+                            materials: window.moduleMapShown ? [moduleScreenMaterial] : [flatMaterial]
+                            property PrincipledMaterial flatMaterial: PrincipledMaterial {
+                                lighting: PrincipledMaterial.NoLighting
+                                vertexColorsEnabled: true
+                                // as the game: one side of most surfaces
+                                cullMode: modelData.doubleSided
+                                          ? Material.NoCulling
+                                          : Material.BackFaceCulling
+                                alphaMode: modelData.translucent
+                                           ? PrincipledMaterial.Blend
+                                           : PrincipledMaterial.Opaque
+                                depthDrawMode: modelData.translucent
+                                               ? Material.NeverDepthDraw
+                                               : Material.OpaqueOnlyDepthDraw
+                            }
                         }
                     }
 
@@ -3939,31 +3907,15 @@ ApplicationWindow {
                     }
                 }
 
-                GpuRayTracingView {
-                    id: gpuRayTracingView
-                    objectName: "gpuRayTracingView"
-                    anchors.fill: parent
-                    z: 1
-                    visible: window.rayTracingEnabled
-                    active: window.rayTracingEnabled && viewport.visible &&
-                            (!window.shutdown || !window.shutdown.closing)
-                            && window.viewer.loaded
-                    viewer: window.viewer
-                    cameraPosition: viewCamera.scenePosition
-                    cameraTarget: viewport.cameraTarget
-                    cameraUp: viewCamera.up
-                    fieldOfView: viewCamera.fieldOfView
-                    framing: window.framedRect
-                }
-
+                // Runs, paths and targets drawn through the map (Graphics:
+                // X-ray), over the map's view.
                 View3D {
-                    id: rayTracingTrajectoryOverlay
-                    objectName: "rayTracingTrajectoryOverlay"
+                    id: throughBlocksOverlay
+                    objectName: "throughBlocksOverlay"
                     anchors.fill: parent
                     z: 1.5
-                    camera: rayTracingOverlayCamera
-                    visible: window.viewer.loaded
-                             && (window.rayTracingEnabled || graphicsInspector.anyThroughBlocks)
+                    camera: throughBlocksCamera
+                    visible: window.viewer.loaded && graphicsInspector.anyThroughBlocks
 
                     environment: SceneEnvironment {
                         backgroundMode: SceneEnvironment.Transparent
@@ -3988,8 +3940,8 @@ ApplicationWindow {
                                              ? 0 : viewport.orbitYaw
 
                             CustomCamera {
-                                id: rayTracingOverlayCamera
-                                objectName: "rayTracingOverlayCamera"
+                                id: throughBlocksCamera
+                                objectName: "throughBlocksCamera"
                                 readonly property var dynamicClipPlanes:
                                     window.viewer.cameraClipPlanes(
                                         scenePosition,
@@ -4017,9 +3969,8 @@ ApplicationWindow {
                                                      width: 3 })
 
                             objectName:
-                                "rayTracingTrajectoryPathModel"
-                            visible: (window.rayTracingEnabled
-                                      || layerStyle.throughBlocks)
+                                "throughBlocksPathModel"
+                            visible: layerStyle.throughBlocks
                                      && layerStyle.visible
                                      && (modelData.visible ?? true)
                             geometry: modelData.geometry
@@ -4052,8 +4003,7 @@ ApplicationWindow {
                                                      opacity: 1 })
                             objectName: "throughRunCarRoot"
                             visible: layerStyle.visible
-                                     && (window.rayTracingEnabled
-                                         || layerStyle.throughBlocks)
+                                     && layerStyle.throughBlocks
                                      && !!modelData
                                      && !(modelData.selected
                                           && viewport.carCameraActive
@@ -4109,24 +4059,23 @@ ApplicationWindow {
                         objectName: "throughImprovementCarsRoot"
                         visible: window.viewer.improvementCarCount > 0
                                  && layerStyle.visible
-                                 && (window.rayTracingEnabled
-                                     || layerStyle.throughBlocks)
+                                 && layerStyle.throughBlocks
                     }
 
                     CuboidEditorScene {
-                        objectName: "rayTracingCuboidEditorScene"
+                        objectName: "throughCuboidEditorScene"
                         throughPass: true
                         interactive: viewport.targetMouseEditingAllowed
                     }
 
                     CustomVolumeEditorScene {
-                        objectName: "rayTracingCustomVolumeEditorScene"
+                        objectName: "throughCustomVolumeEditorScene"
                         throughPass: true
                         interactive: viewport.targetMouseEditingAllowed
                     }
 
                     PoseTargetEditorScene {
-                        objectName: "rayTracingPoseTargetEditorScene"
+                        objectName: "throughPoseTargetEditorScene"
                         throughPass: true
                         interactive: viewport.targetMouseEditingAllowed
                     }
@@ -4156,7 +4105,7 @@ ApplicationWindow {
                     objectName: "ghostLabels"
                     anchors.fill: parent
                     z: 1.8
-                    visible: window.viewer.loaded && !window.rayTracingEnabled
+                    visible: window.viewer.loaded
                     readonly property var ghosts: window.viewer.runPoses.filter(
                         pose => pose && String(pose.id).startsWith("ghost:") && !pose.hidden)
                     // the camera moves without telling: placed again 30 times a second
@@ -4247,6 +4196,8 @@ ApplicationWindow {
                         viewport.handleCameraPresetKey(event, true)
                         if (!event.accepted)
                             viewport.handleFreeCameraKey(event, true)
+                        if (event.accepted)
+                            window.stopFollowing()
                         if (!event.accepted)
                             raceControls.handle(event, true)
                     }
@@ -4267,6 +4218,7 @@ ApplicationWindow {
                     }
 
                     onPressed: mouse => {
+                        window.stopFollowing()
                         editHistory.beginGesture()
                         manualInputFocus.forceActiveFocus()
                         previousX = mouse.x
@@ -4296,9 +4248,8 @@ ApplicationWindow {
                                 return
                             }
                         }
-                        const view = window.rayTracingEnabled
-                                     || Preferences.drawTargetsThroughBlocks
-                                     ? rayTracingTrajectoryOverlay
+                        const view = Preferences.drawTargetsThroughBlocks
+                                     ? throughBlocksOverlay
                                      : rasterMapView
                         if (viewport.pointPlacementActive
                             && viewport.targetMouseEditingAllowed) {
@@ -4435,15 +4386,20 @@ ApplicationWindow {
                         editHistory.endGesture()
                     }
                     onWheel: wheel => {
-                        if (viewport.zoomOrbit(wheel.angleDelta.y))
+                        if (viewport.zoomOrbit(wheel.angleDelta.y)) {
                             wheel.accepted = true
+                            window.stopFollowing()
+                        }
                     }
                 }
 
                 WhiteboardOverlay {
                     id: whiteboardOverlay
                     objectName: "whiteboardOverlay"
-                    onEditGestureStarted: editHistory.beginGesture()
+                    onEditGestureStarted: {
+                        window.stopFollowing()
+                        editHistory.beginGesture()
+                    }
                     onEditGestureFinished: editHistory.endGesture()
                     anchors.fill: parent
                     z: 2.5
@@ -4757,7 +4713,7 @@ ApplicationWindow {
                     controller: window.controller
                     editHistory: editHistory
                     renderMode: window.renderMode
-                    rayTracingSupported: gpuRayTracingView.supported
+                    simplifiedAvailable: flatMap.available
                     moduleRenderLabel: moduleRenderView.available
                                        ? moduleRenderView.label : ""
                     moduleRenderStatus: moduleRenderView.status
@@ -4768,8 +4724,10 @@ ApplicationWindow {
                         window.moduleGameCar = show
                         Preferences.setUiSetting("moduleGameCar", show)
                     }
-                    rayTracingStatus: gpuRayTracingView.status
-                    onRenderModeRequested: mode => window.renderMode = mode
+                    onRenderModeRequested: mode => {
+                        window.renderMode = mode
+                        Preferences.setUiSetting("renderMode", mode)
+                    }
                 }
             }
 
@@ -4815,15 +4773,7 @@ ApplicationWindow {
                             Label {
                                 Layout.fillWidth: true
                                 text: window.viewer.loaded
-                                      ? qsTr("%1 triangles · %2 batches · %3 FPS")
-                                            .arg(Preferences.formatCompactNumber(
-                                                         window.viewer
-                                                           .visualTriangleCount))
-                                            .arg(Preferences.formatCompactNumber(
-                                                         window.viewer
-                                                           .visualBatchCount))
-                                            .arg(Math.round(
-                                                     window.measuredFps))
+                                      ? qsTr("%1 FPS").arg(Math.round(window.measuredFps))
                                       : window.viewer.statusText
                                 color: AppTheme.viewerOverlayMuted
                                 font.pixelSize: 11
@@ -4953,6 +4903,7 @@ ApplicationWindow {
                                 && window.viewer.cameraPreset === 1
                             Accessible.name: qsTr("Far car camera")
                             onClicked: {
+                                window.stopFollowing()
                                 window.viewer.cameraPreset = 1
                                 viewport.focusCurrentCar()
                                 manualInputFocus.forceActiveFocus()
@@ -4971,6 +4922,7 @@ ApplicationWindow {
                                 && window.viewer.cameraPreset === 2
                             Accessible.name: qsTr("Near car camera")
                             onClicked: {
+                                window.stopFollowing()
                                 window.viewer.cameraPreset = 2
                                 viewport.focusCurrentCar()
                                 manualInputFocus.forceActiveFocus()
@@ -4989,6 +4941,7 @@ ApplicationWindow {
                                 && window.viewer.cameraPreset === 3
                             Accessible.name: qsTr("Internal car camera")
                             onClicked: {
+                                window.stopFollowing()
                                 window.viewer.cameraPreset = 3
                                 viewport.focusCurrentCar()
                                 manualInputFocus.forceActiveFocus()

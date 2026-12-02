@@ -1,5 +1,58 @@
 # Changelog
 
+## 0.4.1
+
+### New and improved
+
+- **Simplified view:** replaces Textured: the map in its textures' colours,
+  light enough for any computer. In-game is the first choice, then
+  Simplified, then Neutral; Graphics > Render is remembered.
+- **Best car during the search:** the newest improvement of the search you
+  watch is the Best car as soon as it is found, not only when the search
+  ends.
+- **Sharp, fast MP4 export:** File > Export to MP4 has a Format: AV1 (the
+  default, the sharpest for the file size) or H.264 (plays on every device).
+  Both keep the game's detail at constant quality. AV1 is encoded by the
+  graphics card's own video encoder when its driver offers one (recent
+  NVIDIA and AMD cards), several times faster than the video plays;
+  otherwise on the processor.
+- **Searches start faster:** the map stays loaded between searches and
+  between tabs, another replay of the same map loads nothing, and each
+  graphics card keeps its calibrated batch size per setup.
+- **History:** the **At** column is back and sorts; Only this search in the
+  row details; the list keeps its place while a search runs.
+- **Build on each new best** is on by default.
+
+### Fixes
+
+- In-game was black on some NVIDIA systems; checking In-game could crash
+  ForeverTAS on some AMD drivers (the check now runs on its own).
+- In-game switched back to textures for a few frames, or longer.
+- GPU searches on the card that shows the desktop could black the screen or
+  reset the driver: each batch stays under the driver's time limit.
+- GPU searches stopped with "no room" when the card's memory ran short: they
+  go on with smaller batches, also when memory runs short mid-search.
+- After a GPU error only a restart clears, every later search failed with an
+  unexpected problem: the message now says to restart ForeverTAS.
+- Approximate physics could keep a "best" worse than the base run, and failed
+  on long runs: where it cannot follow the run, the search stops and says to
+  use exact physics.
+- After switching tabs, the passes and search settings (and the clock's race
+  time) stayed on the first tab.
+- The 0.3 search setup was lost on the first start of 0.4.
+- History jumped to its top on every update of a running search.
+- The telemetry and conditions editors jumped while selecting text.
+- TAS together: following someone undid your own camera moves, clicks and
+  drawings; any of them now stops following.
+- A remote PC with another game install failed with an unexpected problem:
+  it now says so.
+- Driving: pressing brake while holding accelerate released accelerate; keys
+  held through a restart now drive from the start.
+
+### Removed
+
+- The Textured view: Simplified replaces it.
+
 ## 0.4.0
 
 ### New and improved

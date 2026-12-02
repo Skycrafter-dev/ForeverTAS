@@ -56,6 +56,15 @@ QVariant AppSettings::value(const QString &key, const QVariant &fallback) const 
     return values_.value(Key(key), fallback);
 }
 
+QStringList AppSettings::keys(const QString &prefix) const {
+    std::lock_guard lock(mutex_);
+    load();
+    QStringList found;
+    for (auto it = values_.lowerBound(prefix); it != values_.cend() && it.key().startsWith(prefix); ++it)
+        found.push_back(it.key());
+    return found;
+}
+
 bool AppSettings::contains(const QString &key) const {
     std::lock_guard lock(mutex_);
     load();

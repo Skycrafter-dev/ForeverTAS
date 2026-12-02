@@ -1,130 +1,53 @@
-# Textured map renderer
+# Map renderer
 
-ForeverTAS reads ForeverValidator's immutable experimental render scene after a
-replay load. That scene contains shared visual meshes, final material
-references, lightweight instances, composed transforms, LOD/visibility data,
-authored block provenance and structured diagnostics. Collision geometry
-remains available through the pre-existing scene API.
+The race view draws the map one of several ways (Graphics > Render). Runs,
+trajectories, targets, drawings and the camera are the same in all of them.
 
-## Material selection
+## Render modes
 
-Some exported stadium materials have no source paths, so
-`src/viewer/material_classifier.*` primarily combines the surface-material ID
-with instance provenance: block name, purpose, component identity, component
-index, and descriptor path. Explicit semantic overrides cover turbo,
-checkpoint, start/finish, road, dirt road, grass, pool/water, signage, and
-emissive components. Path keywords remain a secondary hint for scenes that
-provide them.
+- **In-game**: the render module (ForeverTAS's own downloads) draws the map as
+  the game does, on a graphics card with Vulkan 1.2, and shares each frame
+  with the window without a copy (see `src/viewer/render_module_view.*` and
+  `src/viewer/render_module_library.*`). The car of the selected run is the
+  game's own unless Graphics > Game car for the selected run is off.
+- **Simplified**: the render module's flat map (`src/viewer/flat_map.*`): one
+  mesh per material kind, each triangle in the colour of the texels its UVs
+  cover, unlit. It loads in about a second and draws on any computer.
+- **Neutral**, **Collision**, **Wireframe** and **High Contrast**: the map's
+  collision geometry, from the simulation itself (grey, coloured by surface,
+  as lines, or with contrasting colours).
 
-The rules never load game texture pixels. They select photo-scanned CC0 PBR
-materials and purpose-built ImageGen textures under `assets/materials`; every
-source is listed in `assets/materials/PROVENANCE.md`. Turbo uses right-facing
-cyan and yellow directional arrows, checkpoints use colored bands, and
-start/finish components use a checker pattern. Concrete is a deliberately flat
-gray. Broad, horizontal surface-0 meshes attached to authored blocks are
-recognized as grass ground cover instead of inheriting the generic concrete
-fallback. This makes gameplay surfaces recognizable even when every source
-material path is empty. Dense grass-blade and grass-overlay meshes are removed
-before batching; only opaque ground surfaces remain. Asphalt, grass, dirt, and
-concrete also ignore source vertex-color tint because those channels encode
-game-specific data that can turn replacement textures pale or orange.
+In-game and Simplified come only with builds that ship the render module; the
+view starts in In-game, else Simplified, else Neutral, and remembers the mode
+chosen last while this computer offers it.
 
-Unknown materials use a conspicuous magenta replacement. Missing UV0 receives
-a deterministic X/Z projection. Asphalt and ground materials instead use a
-dominant-axis world-space projection with one texture tile every four meters.
-This replaces the tiny authored UV spans that previously reduced a 32-meter
-block to only a few sampled pixels, and keeps road centers, standalone grass,
-block borders, and grass clips at the same density. Missing normals are
-accumulated from indexed triangles; missing tangents use a stable orthogonal
-basis. Water, cube maps, render targets and complex shaders are reduced to
-deterministic replacement material parameters.
+## In-game and the 3D view
 
-## Qt Quick 3D
+ForeverTAS's own Qt Quick 3D view draws over In-game's frame: cars,
+trajectories, targets, markers. So that the map hides what is behind it, the
+flat map's meshes are drawn in that view with In-game's frame as their
+material (`shaders/module_screen.frag`), each pixel the frame's own: they add
+depth, not colour. Until In-game's first frame, the flat map shows in its own
+colours.
 
-`src/viewer/visual_scene_pipeline.*` transforms static LOD0 geometry once on
-load and batches compatible instances by replacement material, purpose, and
-vertex-color mode. Each batch becomes one indexed `QQuick3DGeometry` with
-preserved normals, tangents, UV0, UV1, colors, and material boundaries. Exact
-duplicate mesh/material/purpose/transform tuples are suppressed.
+Layers drawn through blocks (X-ray) go into a second view over the first,
+without depth from the map.
 
-The QML scene creates one `Model` per batch rather than one per source
-instance. Material classes share a `PrincipledMaterial` and the exact albedo
-asset sampled by the ray tracer. Both paths use the UVs baked by the visual
-pipeline without a second scale, the same vertex-color policy, roughness,
-metalness, emissive asset, opaque surface, and two-sided visibility. Static
-geometry is rebuilt only after a successful replay reload; playback updates car
-transforms without touching map resources. Raster image-based lighting,
-directional lights, tone mapping, mip selection, and the ray tracer's sunlight,
-shadow, and reflection model remain renderer-specific.
+## Maps kept loaded
 
-The textured viewport uses the project-owned 2:1 equirectangular panorama in
-`assets/environment/day_sky.png` as both a true Qt Quick 3D skybox and an
-image-based light probe. ACES tone mapping keeps the sunlit concrete and
-emissive surfaces below clipping, while a warm directional key and restrained
-cool fill keep the stadium readable without enabling costly map shadows. The
-environment resource and light levels are covered by the QML smoke test.
+In-game and Simplified follow the map, not its file: another replay of the same
+map, or a tab on a map still open, loads nothing. The maps of the open tabs
+stay loaded (`keptMapKeys`); others are released.
 
-ForeverValidator labels enclosing backdrop geometry with a generic
-`PhysicsSandboxRenderLayer::Background` value. Classification is based on
-purpose, shared provenance, relative bounds, and enclosure of ordinary world
-geometry; it contains no map, environment, or block-name special cases. The
-viewer omits that backdrop from normal map batches so it cannot occlude the
-real skybox. Authored blocks, ordinary environment scenery, intentional
-generated stadium objects, and `StadiumGrassClip` meshes remain world
-geometry. Dense blade layers within those clips are still omitted. Other
-clips, checkpoint/start helpers, triggers, and initial-collision geometry stay
-hidden.
-The overlap audit checks for exact duplicates, cross-purpose coincident
-transforms, and coincident conflicting materials.
+## Camera range
 
-Camera near/far planes are recalculated from camera position, orbit distance,
-and the default visible-scene bounds. There is no fixed 5000-unit minimum. The
-near plane also tracks the far plane to maintain a useful depth ratio.
-Background-layer bounds do not inflate the camera range.
-
-The viewer provides Textured, Textured (RT), Neutral, Collision, Wireframe, and
-High Contrast modes. Textured (RT) is available when the build supports GPU ray
-tracing. Collision and Wireframe continue to use the legacy collision buffers.
-
-## Real-time GPU ray tracing
-
-The Textured (RT) mode replaces the Qt Quick 3D raster viewport with a
-`QQuickRhiItem` renderer. On Qt 6.7 or newer, it uploads the final
-default-visible textured triangles, a balanced four-triangle-leaf BVH, the
-replacement-material table, a texture array, and the daytime environment map
-to QRhi resources. The compute shader casts deterministic primary rays,
-ray-traced sunlight visibility rays, and reflection rays for reflective
-materials. A fullscreen pass applies ACES tone mapping, gamma conversion, and
-edge-aware antialiasing.
-
-This is deliberately a real-time video-game renderer rather than a progressive
-offline path tracer. It has no stochastic diffuse bounce loop and no noisy
-image that must converge. Camera position and vertical field of view come from
-the Qt Quick 3D camera, while the selected replay car is the explicit look
-target. The present triangle maps the complete render texture to the viewport,
-so the selected car remains centered during orbiting and playback.
-
-QRhi does not expose hardware ray-tracing acceleration structures, so traversal
-runs in a compute shader over the project-owned BVH instead of using vendor RT
-cores. It is nevertheless real GPU ray tracing and intentionally consumes the
-GPU continuously while enabled. The feature is compiled when Qt GuiPrivate and
-ShaderTools are available with Qt 6.7 or newer. Qt 6.5 and 6.6 retain the
-complete raster renderer and omit only the Textured (RT) mode rather than
-failing configuration or startup.
+Camera near and far planes are recalculated from the camera's position, its
+orbit distance and the map's collision bounds
+(`src/viewer/camera_clip_planes.*`). The near plane follows the far plane to
+keep a useful depth ratio.
 
 ## Verification
 
-The runtime data smoke test loads a native replay through the installed pack,
-then audits the immutable public render scene rather than internal builders. It
-checks indexed visual meshes, authored UVs and normals, material ranges,
-instance transforms, provenance, shared mesh reuse, purpose bounds, overlap
-conflicts, and separation from the collision triangle stream. Renderer and
-viewer tests additionally verify semantic overrides, clip-plane calculation,
-default visibility, transformed batching, exact vertex attributes, packaged
-replacement images, shared QML material and texture objects, every render mode,
-and transactional repeated reloads.
-
-Runtime smoke validation covers a native replay without publishing that local
-debug fixture. It verifies a clean first frame, centered car framing throughout
-playback, responsive camera updates, and sustained GPU execution while ray
-tracing is enabled.
+The viewer tests load a native replay and check every render mode, the flat
+map's meshes, the In-game frame sharing (where a render module is present),
+clip-plane calculation and repeated reloads.

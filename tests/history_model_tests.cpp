@@ -278,6 +278,24 @@ void TestModel() {
     Check(only.ownerShown() && only.count() == 1 && only.totalCount() == 1 && only.othersCount() == 1,
           "only someone else's rows: the owner still shows");
     only.removeSource(&together);
+
+    // rows coming, going and moving: never a reset (a view would jump back
+    // to its top on every live update of a search)
+    int resets = 0, inserted = 0, moved = 0;
+    QObject::connect(&model, &QAbstractItemModel::modelAboutToBeReset, [&resets] { ++resets; });
+    QObject::connect(&model, &QAbstractItemModel::rowsInserted, [&inserted] { ++inserted; });
+    QObject::connect(&model, &QAbstractItemModel::layoutChanged, [&moved] { ++moved; });
+    const int before = model.count();
+    FixtureSession third = first;
+    third.createdMsAgo = 1000;
+    third.restarts = {{0, 120.0, 100.0, 1, 1000, 2000, QStringLiteral("0.00 press up\n"), 1000}};
+    WriteSession(third);
+    model.reload();
+    Settle();
+    Check(model.count() == before + 1 && inserted >= 1 && resets == 0, "a new row: inserted, no reset");
+    model.setSortKey(QStringLiteral("result"));
+    Settle();
+    Check(moved >= 1 && resets == 0 && model.count() == before + 1, "a new order: rows moved, no reset");
 }
 
 QObject *Find(QObject *root, const QString &name) {

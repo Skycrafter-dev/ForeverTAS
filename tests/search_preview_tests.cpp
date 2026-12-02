@@ -27,9 +27,10 @@ bool WaitUntil(Predicate predicate, int timeout = 60000) {
 void Drain(int milliseconds = 150) { WaitUntil([] { return false; }, milliseconds); }
 }
 
-// Search improvements only add preview trajectories; the Best car changes
-// once, when the search completes, and only takes the selection when the
-// user has not picked another run in the meantime.
+// The watched search's Best car follows its newest improvement while it runs
+// (a few times a second, not once per improvement), and the finished search's
+// Best replaces it. Either takes the selection only when the user has not
+// picked another run in the meantime.
 int main(int argc, char **argv) {
     if (argc != 3) return 2;
     QGuiApplication app(argc, argv);
@@ -85,10 +86,13 @@ int main(int argc, char **argv) {
     for (std::uint64_t i = 1; i <= 20; ++i)
         viewer.addSearchImprovement(packs, replay, timeline(static_cast<float>(i)),
                                     QStringLiteral("optimized-cpu"), 1, i);
-    Drain();
-    if (!check(viewer.runCount() == originalRuns && !viewer.hasTrajectoryForRun(QStringLiteral("best")) &&
-               viewer.hasPreviewTrajectories(),
-               "a search improvement created or moved a live best car")) return 1;
+    if (!check(WaitUntil([&] { return viewer.runCount() == originalRuns + 1; }) && viewer.hasPreviewTrajectories() &&
+                       viewer.selectedRunId() == QLatin1String("best"),
+               "the search's newest improvement is not the Best car during the search")) return 1;
+    Drain(400);
+    if (!check(bestX() == 30, "the Best car is not the newest improvement")) return 1;
+    viewer.addSearchImprovement(packs, replay, timeline(50.0f), QStringLiteral("optimized-cpu"), 1, 21);
+    if (!check(WaitUntil([&] { return bestX() == 60; }), "the Best car did not follow a later improvement")) return 1;
     viewer.completeSearchPreview(completion(1, 300));
     if (!check(WaitUntil([&] { return viewer.runCount() == originalRuns + 1; }) &&
                viewer.selectedRunId() == QLatin1String("best") && bestX() == 310,
@@ -96,6 +100,14 @@ int main(int argc, char **argv) {
 
     viewer.beginSearchPreview(2);
     viewer.setSelectedRunId(QStringLiteral("preview"));
+    viewer.addSearchImprovement(packs, replay, timeline(60.0f), QStringLiteral("optimized-cpu"), 2, 1);
+    Drain(400);
+    if (!check(viewer.selectedRunId() == QLatin1String("preview") && bestX() == 70,
+               "the live Best car stole the user's selection or did not follow")) return 1;
+    viewer.addSearchImprovement(packs, replay, timeline(70.0f), QStringLiteral("optimized-cpu"), 2, 2);
+    viewer.addSearchImprovement(packs, replay, timeline(80.0f), QStringLiteral("optimized-cpu"), 2, 1, 7);
+    Drain(400);
+    if (!check(bestX() == 90, "the Best car is not the newest restart's improvement")) return 1;
     viewer.completeSearchPreview(completion(2, 400));
     Drain();
     if (!check(viewer.selectedRunId() == QLatin1String("preview") && bestX() == 410,

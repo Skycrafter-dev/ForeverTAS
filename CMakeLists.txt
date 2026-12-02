@@ -5,7 +5,7 @@ if(CMAKE_HOST_APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Darwin")
 endif()
 
 project(ForeverTAS
-    VERSION 0.4.0
+    VERSION 0.4.1
     DESCRIPTION "Native TrackMania Nations Forever tool-assisted search tool"
     HOMEPAGE_URL "https://github.com/Skycrafter-dev/ForeverTAS"
     LANGUAGES CXX)
@@ -306,6 +306,10 @@ add_library(forevertas_core STATIC
     src/searches/option_configuration.h
     src/searches/option_settings_utils.h
     src/searches/basic_brute_force_search.cpp
+    src/searches/loaded_maps.cpp
+    src/searches/gpu_recovery.cpp
+    src/searches/gpu_recovery.h
+    src/searches/loaded_maps.h
     src/searches/basic_brute_force_search.h
     src/searches/tree_search.cpp
     src/searches/tree_search.h
@@ -361,20 +365,20 @@ add_library(forevertas_gui STATIC
     src/app/compact_number_format.h
     src/app/system_file_dialog.cpp
     src/app/system_file_dialog.h
-    src/viewer/gpu_ray_tracing_view.cpp
-    src/viewer/gpu_ray_tracing_view.h
     src/viewer/custom_volume_geometry.cpp
     src/viewer/custom_volume_geometry.h
-    src/viewer/material_classifier.cpp
-    src/viewer/material_classifier.h
     src/viewer/car_instancing.cpp
     src/viewer/car_instancing.h
+    src/viewer/camera_clip_planes.cpp
+    src/viewer/camera_clip_planes.h
     src/viewer/race_geometry.cpp
+    src/viewer/flat_map.cpp
     src/viewer/race_geometry.h
     src/viewer/render_module_api.h
     src/viewer/render_module_library.cpp
     src/viewer/render_module_library.h
     src/viewer/render_module_view.cpp
+    src/viewer/shared_frames_gl.h
     src/viewer/module_run_preview.cpp
     src/viewer/race_controls.cpp
     src/viewer/race_controls.h
@@ -389,8 +393,6 @@ add_library(forevertas_gui STATIC
     src/viewer/video_export_controller.h
     src/viewer/video_export_process.cpp
     src/viewer/video_export_process.h
-    src/viewer/ray_tracing_scene.cpp
-    src/viewer/ray_tracing_scene.h
     src/viewer/race_timeline_item.cpp
     src/viewer/pointer_lock.cpp
     src/viewer/pointer_lock.h
@@ -409,8 +411,6 @@ add_library(forevertas_gui STATIC
     src/viewer/simulation_debugger_model.h
     src/viewer/debugger_tools.cpp
     src/viewer/debugger_tools.h
-    src/viewer/visual_scene_pipeline.cpp
-    src/viewer/visual_scene_pipeline.h
     src/viewer/whiteboard_canvas_item.cpp
     src/viewer/whiteboard_canvas_item.h
     src/viewer/whiteboard_model.cpp
@@ -680,13 +680,8 @@ if(UNIX AND NOT APPLE AND TARGET Qt6::GuiPrivate)
         message(STATUS "Wayland pointer lock off (needs wayland-client, wayland-protocols and wayland-scanner)")
     endif()
 endif()
-if(TARGET Qt6::GuiPrivate AND TARGET Qt6::ShaderTools)
-    target_compile_definitions(forevertas_gui PUBLIC
-        FOREVERTAS_GPU_RAY_TRACING=1)
+if(TARGET Qt6::GuiPrivate)
     target_link_libraries(forevertas_gui PRIVATE Qt6::GuiPrivate)
-else()
-    target_compile_definitions(forevertas_gui PUBLIC
-        FOREVERTAS_GPU_RAY_TRACING=0)
 endif()
 
 qt_add_executable(forevertas
@@ -860,12 +855,6 @@ qt_add_qml_module(forevertas_qml
 # aborts (Enter in a settings field, after a search;
 # forevertas-qml-module-tests).
 set_target_properties(forevertas_qml PROPERTIES QT_QMLCACHEGEN_ARGUMENTS "--only-bytecode")
-file(GLOB FOREVERTAS_REPLACEMENT_TEXTURES CONFIGURE_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/assets/materials/*.png")
-qt_add_resources(forevertas_qml "replacement-materials"
-    PREFIX "/materials"
-    BASE "${CMAKE_CURRENT_SOURCE_DIR}/assets/materials"
-    FILES ${FOREVERTAS_REPLACEMENT_TEXTURES})
 # The map material of a render module's mode (RenderModuleView).
 qt_add_resources(forevertas_qml "module-screen-material"
     PREFIX "/materials"
@@ -889,15 +878,6 @@ qt_add_shaders(forevertas_qml "glass-shaders"
         shaders/ambient.frag
         shaders/glass.frag
         shaders/gloss.frag)
-if(TARGET Qt6::GuiPrivate AND TARGET Qt6::ShaderTools)
-    qt_add_shaders(forevertas_qml "ray-tracing-shaders"
-        PREFIX "/raytracing"
-        GLSL "310 es,430"
-        FILES
-            shaders/raytrace.comp
-            shaders/raytrace_present.vert
-            shaders/raytrace_present.frag)
-endif()
 endif()
 target_link_libraries(forevertas PRIVATE
     forevertas_gui
@@ -1534,7 +1514,6 @@ if(BUILD_TESTING)
 
         add_executable(forevertas-viewer-reload-smoke
             tests/viewer_reload_smoke.cpp)
-        add_executable(forevertas-lazy-ray-tracing-smoke tests/lazy_ray_tracing_smoke.cpp)
         add_executable(forevertas-search-preview-tests tests/search_preview_tests.cpp)
         add_executable(forevertas-car-presence-tests tests/car_presence_tests.cpp)
         target_link_libraries(forevertas-car-presence-tests PRIVATE forevertas_gui Qt6::Gui)
@@ -1725,15 +1704,6 @@ if(BUILD_TESTING)
                  COMMAND forevertas-volume-completion-tests
                      "${FOREVERTAS_TEST_PACK_DIRECTORY}" "${FOREVERTAS_TEST_REPLAY}")
         set_tests_properties(forevertas-volume-completion PROPERTIES TIMEOUT 240)
-        target_link_libraries(forevertas-lazy-ray-tracing-smoke PRIVATE forevertas_gui Qt6::Gui)
-        if(FOREVERTAS_WARNING_OPTIONS)
-            target_compile_options(forevertas-lazy-ray-tracing-smoke PRIVATE ${FOREVERTAS_WARNING_OPTIONS})
-        endif()
-        add_test(NAME forevertas-lazy-ray-tracing
-                 COMMAND forevertas-lazy-ray-tracing-smoke
-                    "${FOREVERTAS_TEST_PACK_DIRECTORY}" "${FOREVERTAS_TEST_REPLAY}")
-        set_tests_properties(forevertas-lazy-ray-tracing PROPERTIES
-            ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 180)
         target_link_libraries(forevertas-viewer-reload-smoke PRIVATE
             forevertas_gui
             Qt6::Gui)
@@ -1842,11 +1812,6 @@ if(BUILD_TESTING)
 
         add_executable(forevertas-viewer-qml-smoke
             tests/viewer_qml_smoke.cpp)
-        qt_add_resources(forevertas-viewer-qml-smoke
-            "replacement-materials-test"
-            PREFIX "/materials"
-            BASE "${CMAKE_CURRENT_SOURCE_DIR}/assets/materials"
-            FILES ${FOREVERTAS_REPLACEMENT_TEXTURES})
         qt_add_resources(forevertas-viewer-qml-smoke
             "module-screen-material-test"
             PREFIX "/materials"
@@ -1966,8 +1931,6 @@ if(BUILD_TESTING)
             BASE "${CMAKE_CURRENT_SOURCE_DIR}/shaders" FILES shaders/module_screen.frag)
         qt_add_resources(forevertas-ui-capture "environment-textures-capture" PREFIX "/environment"
             BASE "${CMAKE_CURRENT_SOURCE_DIR}/assets/environment" FILES ${FOREVERTAS_ENVIRONMENT_TEXTURES})
-        qt_add_resources(forevertas-ui-capture "replacement-materials-capture" PREFIX "/materials"
-            BASE "${CMAKE_CURRENT_SOURCE_DIR}/assets/materials" FILES ${FOREVERTAS_REPLACEMENT_TEXTURES})
         qt_add_resources(forevertas-ui-capture "lucide-icons-capture" PREFIX "/icons"
             BASE "${CMAKE_CURRENT_SOURCE_DIR}/assets/icons" FILES ${FOREVERTAS_LUCIDE_ICONS})
         qt_add_shaders(forevertas-ui-capture "glass-shaders-capture" PREFIX "/glass"
@@ -1979,7 +1942,7 @@ if(BUILD_TESTING)
         endif()
         target_link_libraries(forevertas-ui-capture PRIVATE forevertas_gui Qt6::Gui Qt6::Qml Qt6::Quick Qt6::Quick3D
             Qt6::QuickControls2 Qt6::Widgets Qt6::Test)
-        # The Export dialog's video export, by hand on a platform: forevertas-video-export PACKS REPLAY OUT.mp4 [W H FPS]
+        # The Export dialog's video export, by hand on a platform: forevertas-video-export PACKS REPLAY OUT.mp4 [W H FPS [av1|h264]]
         add_executable(forevertas-video-export tests/video_export_test.cpp)
         target_link_libraries(forevertas-video-export PRIVATE forevertas_gui Qt6::Gui Qt6::Widgets)
         # Autorestart soak, by hand: forevertas-restart-soak PACKS REPLAY BACKEND SECONDS [ATTEMPTS [approximate]]

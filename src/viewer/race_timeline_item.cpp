@@ -14,8 +14,8 @@
 #include "app/result_table.h"
 #include "app/script_editor.h"
 #include "app/unit_display.h"
-#include "viewer/gpu_ray_tracing_view.h"
 #include "viewer/module_run_preview.h"
+#include "viewer/flat_map.h"
 #include "viewer/render_module_view.h"
 #include "viewer/race_controls.h"
 #include "viewer/target_readout.h"
@@ -730,12 +730,10 @@ void RegisterRaceViewerQmlTypes() {
     static const int dockLayoutTypeId =
             qmlRegisterType<forevertas::app::DockLayoutModel>(
                     "ForeverTAS.Viewer", 1, 0, "DockLayout");
-    static const int rayTracingTypeId =
-            qmlRegisterType<GpuRayTracingView>(
-                    "ForeverTAS.Viewer", 1, 0, "GpuRayTracingView");
     static const int renderModuleTypeId =
             qmlRegisterType<RenderModuleView>(
                     "ForeverTAS.Viewer", 1, 0, "RenderModuleView");
+    static const int flatMapTypeId = qmlRegisterType<FlatMap>("ForeverTAS.Viewer", 1, 0, "FlatMap");
     static const int moduleRunPreviewTypeId =
             qmlRegisterType<ModuleRunPreview>("ForeverTAS.Viewer", 1, 0, "ModuleRunPreview");
     static const int scriptEditorTypeId =
@@ -769,8 +767,8 @@ void RegisterRaceViewerQmlTypes() {
     Q_UNUSED(timelineTypeId);
     Q_UNUSED(wheelTypeId);
     Q_UNUSED(dockLayoutTypeId);
-    Q_UNUSED(rayTracingTypeId);
     Q_UNUSED(renderModuleTypeId);
+    Q_UNUSED(flatMapTypeId);
     Q_UNUSED(moduleRunPreviewTypeId);
     Q_UNUSED(scriptEditorTypeId);
     Q_UNUSED(targetReadoutTypeId);

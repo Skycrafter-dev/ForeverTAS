@@ -246,6 +246,7 @@ QVariantList HistoryFormat::figures(const QVariantMap &row) {
     // the first column is the result itself
     for (qsizetype i = 1; i < columns.size(); ++i) {
         const QVariantMap column = columns.at(i).toMap();
+        if (column.value(QStringLiteral("label")).toString() == QLatin1String("At")) continue;  // a History column
         const QString kind = column.value(QStringLiteral("kind")).toString();
         const QString unit = ResultFormat::unit(kind);
         const QString value = ResultFormat::format(kind, At(metrics, static_cast<int>(i)), ColumnDecimals(column));

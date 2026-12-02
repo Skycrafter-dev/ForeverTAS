@@ -116,6 +116,15 @@ int main(int argc, char **argv) {
             QStringLiteral(FOREVERTAS_VERSION));
     application.setWindowIcon(
             QIcon(QStringLiteral(":/icons/forevertas.svg")));
+    // The In-game view's check of one way of sharing frames, in a process
+    // of its own (RenderModuleOpenGlUsable runs it; a graphics driver that
+    // crashes on it takes only this process down).
+    if (application.arguments().size() >= 5 &&
+        application.arguments().at(1) == QStringLiteral("--in-game-check")) {
+        return forevertas::viewer::RunRenderModuleShareCheck(application.arguments().at(2).toInt(),
+                                                             application.arguments().at(3).toInt(),
+                                                             application.arguments().at(4));
+    }
     const bool smokeTest = application.arguments().contains(
             QStringLiteral("--qml-smoke-test"));
     if (!smokeTest) forevertas::app::StartDiagnostics();
@@ -216,7 +225,7 @@ int main(int argc, char **argv) {
                     (rows.typeId() == qMetaTypeId<QJSValue>() ? rows.value<QJSValue>().toVariant().toList()
                                                                : rows.toList()).size() >= 5 &&
                     renderMode->property("currentValue").toString() ==
-                            QStringLiteral("textured") &&
+                            root->property("renderMode").toString() &&
                     QSslSocket::supportsSsl();
             if (!valid)
                 std::cerr << "Graphics inspector or TLS failed to initialize\n";

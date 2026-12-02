@@ -93,7 +93,7 @@ private:
 
     QPointer<SearchController> controller_;
     QPointer<viewer::RaceViewerController> viewer_;
-    QString renderMode_ = QStringLiteral("textured");
+    QString renderMode_ = QStringLiteral("neutral");
     std::vector<Snapshot> states_;
     int position_ = 0;
     bool restoring_ = false;

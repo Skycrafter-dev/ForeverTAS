@@ -201,8 +201,10 @@ ColumnLayout {
                         return
 
                     item.settings = passSettings
+                    // bound: the panel stays loaded when another tab's pass
+                    // of the same kind takes its place
                     if ("viewer" in item)
-                        item.viewer = root.viewer
+                        item.viewer = Qt.binding(() => root.viewer)
 
                     item.updateSetting = function(key, value) {
                         root.controller.setModifierPassSetting(

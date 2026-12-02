@@ -1,4 +1,6 @@
 #include "searches/search_runner.h"
+#include "searches/loaded_maps.h"
+#include "diagnostics/diagnostics_log.h"
 
 #include "input_timeline_time.h"
 #include "mutations/composite_input_mutator.h"
@@ -563,29 +565,35 @@ struct CachedSearchSandbox {
     std::optional<TimelineSamplingRuntime> winnerChecker;
 };
 
+// the map's settings (the race's seed too: where the car starts), and
+// which of its copies (searches running at once on one map, in several
+// tabs, each have their own)
+using SandboxCacheKey = std::tuple<std::string,
+                                   std::string,
+                                   PhysicsBackend,
+                                   std::uint32_t,
+                                   bool,
+                                   std::optional<std::uint32_t>,
+                                   std::uint32_t>;
+struct SandboxCacheEntry {
+    std::shared_ptr<CachedSearchSandbox> sandbox;
+    std::uint64_t lastUse = 0u;
+};
+std::mutex gSandboxCacheLock;
+std::map<SandboxCacheKey, SandboxCacheEntry> gSandboxCache;
+std::uint64_t gSandboxCacheUses = 0u;
+
 std::shared_ptr<CachedSearchSandbox> CachedSandboxFor(
         const SearchRequest &request) {
-    // the map's settings (the race's seed too: where the car starts), and
-    // which of its copies (searches running at once on one map, in several
-    // tabs, each have their own)
-    using Key = std::tuple<std::string,
-                           std::string,
-                           PhysicsBackend,
-                           std::uint32_t,
-                           bool,
-                           std::optional<std::uint32_t>,
-                           std::uint32_t>;
+    using Key = SandboxCacheKey;
+    using Entry = SandboxCacheEntry;
     // A loaded map is hundreds of MB: only the most recently used ones no
     // search holds stay (two: a search on two GPUs at once uses one each);
     // one no search holds goes when a newer one is needed.
     constexpr std::size_t kKept = 2u;
-    struct Entry {
-        std::shared_ptr<CachedSearchSandbox> sandbox;
-        std::uint64_t lastUse = 0u;
-    };
-    static std::mutex cacheLock;
-    static std::map<Key, Entry> cache;
-    static std::uint64_t uses = 0u;
+    auto &cacheLock = gSandboxCacheLock;
+    auto &cache = gSandboxCache;
+    auto &uses = gSandboxCacheUses;
     std::lock_guard<std::mutex> guard(cacheLock);
     // the first copy of this map no search holds, else a new one
     Key key;
@@ -616,6 +624,72 @@ std::shared_ptr<CachedSearchSandbox> CachedSandboxFor(
         cache.erase(oldest);
     }
     return found;
+}
+
+// The device and the setup (all but the seeds, which change from one
+// restart to the next): what decides a GPU batch size's speed and memory.
+std::string CalibrationKey(const SearchRequest &request) {
+    std::string key = std::to_string(static_cast<int>(request.backend)) + '\n' + request.packDirectory + '\n' +
+            request.replayPath + '\n' + std::to_string(request.simulationHorizonMs) +
+            (request.approximatePhysics ? " approximate" : "") + (request.condition ? " condition" : "");
+    const auto add = [&key](const OptionConfiguration &option) {
+        key += '\n' + option.id;
+        for (const auto &[name, value] : option.settings) {
+            if (name.find("seed") == std::string::npos && name.find("Seed") == std::string::npos)
+                key += ' ' + name + '=' + value;
+        }
+    };
+    add(request.searchAlgorithm);
+    for (const OptionConfiguration &modifier : request.modifiers) add(modifier);
+    add(request.evaluationTarget);
+    return key;
+}
+
+// Brings a cached copy of the map (CachedSandboxFor; its lock held) to the
+// race's start with the replay's inputs: loaded the first time, restored
+// after.
+void PrepareCachedSandbox(CachedSearchSandbox &cached,
+                          const SearchRequest &request,
+                          const forevervalidator::ReplayIdentity &identity,
+                          const forevervalidator::experimental::PhysicsSandboxOptions &options,
+                          const SearchRunControl *control) {
+    using namespace forevervalidator;
+    using namespace forevervalidator::experimental;
+    CheckCancellation(control);
+    if (!cached.sandbox && options.backend == SimulationBackend::OptimizedCpu &&
+        options.tickDurationMs == kSearchTickDurationMs) {
+        // a map the app has loaded already (a race view's): copied
+        std::optional<PhysicsSandbox> copy =
+                CopyLoadedMap(request.packDirectory, request.replayPath, request.validationSeed);
+        if (copy && copy->SetSimulationHorizonMs(request.simulationHorizonMs)) {
+            ReportProgress(control, SearchProgressStage::RestoringSimulation, 0u, 0u);
+            cached.replay = Require(ReadReplayFileUtf8(request.replayPath, identity), "reading cached replay");
+            cached.sandbox.emplace(std::move(*copy));
+            cached.initialState = Require(cached.sandbox->CaptureState(), "capturing copied initial state");
+            cached.initialInputs = Require(cached.sandbox->ReadInputs(), "reading copied initial inputs");
+            diagnostics::Log("search: the map is copied from the one the race view loaded");
+            return;
+        }
+    }
+    if (!cached.sandbox) {
+        ReportProgress(control, SearchProgressStage::OpeningPacksDirectory, 0u, 0u);
+        AssetSource source = Require(OpenInstalledPackDirectory(request.packDirectory),
+                                     "opening cached pack directory");
+        ReportProgress(control, SearchProgressStage::ReadingScenario, 0u, 0u);
+        cached.replay = Require(ReadReplayFileUtf8(request.replayPath, identity), "reading cached replay");
+        ReportProgress(control, SearchProgressStage::CreatingSimulation, 0u, 0u);
+        cached.sandbox.emplace(Require(CreatePhysicsSandbox(std::move(source), options),
+                                       "creating cached sandbox"));
+        ReportProgress(control, SearchProgressStage::LoadingScenario, 0u, 0u);
+        Require(cached.sandbox->LoadScenario({cached.replay.data(), cached.replay.size()}, identity),
+                "loading scenario into cached sandbox");
+        cached.initialState = Require(cached.sandbox->CaptureState(), "capturing cached initial state");
+        cached.initialInputs = Require(cached.sandbox->ReadInputs(), "reading cached initial inputs");
+    } else {
+        ReportProgress(control, SearchProgressStage::RestoringSimulation, 0u, 0u);
+        Require(cached.sandbox->RestoreState(*cached.initialState), "restoring cached initial state");
+        Require(cached.sandbox->ReplaceInputs(cached.initialInputs), "restoring cached initial inputs");
+    }
 }
 
 SearchResult RunLoadedSearch(
@@ -817,7 +891,8 @@ SearchResult RunLoadedSearch(
                     request.condition ? &*request.condition : nullptr,
                     searchStartedTimeSeconds,
                     request.approximatePhysics,
-                    ApproximateCpuThreads(request)
+                    ApproximateCpuThreads(request),
+                    CalibrationKey(request)
             });
             if (asyncImprovementSampler) {
                 const std::exception_ptr failure =
@@ -1040,28 +1115,16 @@ SearchResult RunWorkerPool(
     using namespace forevervalidator::experimental;
 
     const ReplayIdentity identity{request.replayPath};
-    ReportProgress(
-            control, SearchProgressStage::OpeningPacksDirectory, 0u, 0u);
-    AssetSource source = Require(
-            OpenInstalledPackDirectory(request.packDirectory),
-            "opening shared CPU pack directory");
-    ReportProgress(control, SearchProgressStage::ReadingScenario, 0u, 0u);
-    AssetBytes replay = Require(
-            ReadReplayFileUtf8(request.replayPath, identity),
-            "reading shared CPU replay");
-    PhysicsSandboxOptions options = CanonicalOptions(
-            request, SimulationBackend::OptimizedCpu);
-    ReportProgress(control, SearchProgressStage::CreatingSimulation, 0u, 0u);
-    PhysicsSandbox sourceSandbox = Require(
-            CreatePhysicsSandbox(std::move(source), options),
-            "creating shared CPU sandbox");
-    ReportProgress(control, SearchProgressStage::LoadingScenario, 0u, 0u);
-    Require(sourceSandbox.LoadScenario(
-                    {replay.data(), replay.size()}, identity),
-            "loading shared CPU scenario");
-    const std::vector<SandboxInputEvent> canonicalInputs = Require(
-            sourceSandbox.ReadInputs(),
-            "reading shared CPU canonical inputs");
+    // the map stays loaded from one search to the next (CachedSandboxFor)
+    SearchRequest sourceRequest = request;
+    sourceRequest.backend = PhysicsBackend::OptimizedCpu;
+    const std::shared_ptr<CachedSearchSandbox> cachedSource = CachedSandboxFor(sourceRequest);
+    std::lock_guard<std::mutex> sourceGuard(cachedSource->lock);
+    PrepareCachedSandbox(*cachedSource, sourceRequest, identity,
+                         CanonicalOptions(request, SimulationBackend::OptimizedCpu), control);
+    PhysicsSandbox &sourceSandbox = *cachedSource->sandbox;
+    const AssetBytes &replay = cachedSource->replay;
+    const std::vector<SandboxInputEvent> canonicalInputs = cachedSource->initialInputs;
     ReportProgress(
             control, SearchProgressStage::ApplyingBaselineInputs, 0u, 0u);
     Require(sourceSandbox.ReplaceInputs(BuildBaselineOrThrow(
@@ -1394,7 +1457,9 @@ SearchResult RunWorkerPool(
                     workerControl.iterationIndexStride = upstreamStride * workerCount;
                     workerControl.sampleImprovementTimelines = false;
                     workerControl.sampleBestTimeline = false;
-                    workerControl.reuseLoadedSandbox = false;
+                    // a GPU of this computer keeps its map loaded from one
+                    // search to the next (its module's CachedSandboxFor)
+                    workerControl.reuseLoadedSandbox = gpu && workerRequest.remoteDevice.empty();
 
                     const SearchAlgorithmRegistration *workerRegistration =
                             &searchRegistration;
@@ -1765,6 +1830,13 @@ SearchResult RunWorkerPool(
 
 }  // namespace
 
+void DropCachedGpuSandboxes(PhysicsBackend backend) {
+    std::lock_guard<std::mutex> guard(gSandboxCacheLock);
+    for (auto it = gSandboxCache.begin(); it != gSandboxCache.end();) {
+        it = std::get<2>(it->first) == backend ? gSandboxCache.erase(it) : std::next(it);
+    }
+}
+
 namespace {
 
 struct PreparedSearch {
@@ -1920,58 +1992,7 @@ SearchResult RunSearch(const SearchRequest &request,
         const std::shared_ptr<CachedSearchSandbox> cached =
                 CachedSandboxFor(request);
         std::lock_guard<std::mutex> guard(cached->lock);
-        CheckCancellation(control);
-        if (!cached->sandbox) {
-            ReportProgress(
-                    control,
-                    SearchProgressStage::OpeningPacksDirectory,
-                    0u,
-                    0u);
-            AssetSource source = Require(
-                    OpenInstalledPackDirectory(request.packDirectory),
-                    "opening cached pack directory");
-            ReportProgress(
-                    control, SearchProgressStage::ReadingScenario, 0u, 0u);
-            cached->replay = Require(
-                    ReadReplayFileUtf8(request.replayPath, identity),
-                    "reading cached replay");
-            ReportProgress(
-                    control,
-                    SearchProgressStage::CreatingSimulation,
-                    0u,
-                    0u);
-            cached->sandbox.emplace(Require(
-                    CreatePhysicsSandbox(std::move(source), options),
-                    "creating cached sandbox"));
-            ReportProgress(
-                    control, SearchProgressStage::LoadingScenario, 0u, 0u);
-            Require(
-                    cached->sandbox->LoadScenario(
-                            {cached->replay.data(),
-                             cached->replay.size()},
-                            identity),
-                    "loading scenario into cached sandbox");
-            cached->initialState = Require(
-                    cached->sandbox->CaptureState(),
-                    "capturing cached initial state");
-            cached->initialInputs = Require(
-                    cached->sandbox->ReadInputs(),
-                    "reading cached initial inputs");
-        } else {
-            ReportProgress(
-                    control,
-                    SearchProgressStage::RestoringSimulation,
-                    0u,
-                    0u);
-            Require(
-                    cached->sandbox->RestoreState(
-                            *cached->initialState),
-                    "restoring cached initial state");
-            Require(
-                    cached->sandbox->ReplaceInputs(
-                            cached->initialInputs),
-                    "restoring cached initial inputs");
-        }
+        PrepareCachedSandbox(*cached, request, identity, options, control);
         ReportProgress(
                 control,
                 SearchProgressStage::ApplyingBaselineInputs,

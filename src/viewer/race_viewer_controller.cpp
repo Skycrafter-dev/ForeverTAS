@@ -14,9 +14,9 @@
 #include "mutations/input_event_utils.h"
 #include "mutations/replay_input_script.h"
 #include "replay_file_io.h"
+#include "searches/loaded_maps.h"
 #include "searches/search_runner.h"
 #include "time_format.h"
-#include "viewer/material_classifier.h"
 #include "viewer/map_identity.h"
 #include "viewer/return_freed_memory.h"
 
@@ -1288,22 +1288,6 @@ RaceViewerMeshBuffers BuildTrajectoryLineMesh(
     return result;
 }
 
-QVariantMap MaterialMap(ReplacementMaterialClass materialClass) {
-    const ReplacementMaterial replacement = ReplacementFor(materialClass);
-    QVariantMap map;
-    map.insert(QStringLiteral("materialClass"),
-               MaterialClassName(materialClass));
-    map.insert(QStringLiteral("debugColor"), replacement.debugColor);
-    map.insert(QStringLiteral("baseTexture"), replacement.baseTexture);
-    map.insert(QStringLiteral("roughness"), replacement.roughness);
-    map.insert(QStringLiteral("metalness"), replacement.metalness);
-    map.insert(QStringLiteral("emissiveStrength"),
-               replacement.emissiveStrength);
-    map.insert(QStringLiteral("unknown"),
-               materialClass == ReplacementMaterialClass::Unknown);
-    return map;
-}
-
 std::vector<ViewerTriangle> UnitEllipsoidTriangles() {
     constexpr unsigned Latitudes = 12u;
     constexpr unsigned Longitudes = 20u;
@@ -1400,10 +1384,6 @@ RaceViewerLoadResult LoadMapData(const QString &packsDirectory,
         result.mapName = QString::fromUtf8(Require(
                 sandbox.ReadMapName(),
                 "reading scenario map name failed"));
-        PhysicsSandboxRenderSceneHandle renderScene = Require(
-                sandbox.ReadRenderScene(),
-                "reading visual render scene failed");
-
         std::vector<ViewerTriangle> triangles;
         triangles.reserve(scene.collisionTriangles.size());
         for (const PhysicsSandboxCollisionTriangle &triangle :
@@ -1414,80 +1394,6 @@ RaceViewerLoadResult LoadMapData(const QString &packsDirectory,
         result.track = BuildMeshBuffers(triangles, -1);
         result.triangleCount = static_cast<qint64>(triangles.size());
 
-        StaticVisualBatchResult batches =
-                BuildStaticVisualBatches(*renderScene);
-        result.materialCount =
-                static_cast<qint64>(renderScene->materials.size());
-        result.diagnosticCount +=
-                static_cast<qint64>(renderScene->diagnostics.size()) +
-                static_cast<qint64>(batches.invalidInstanceCount) +
-                static_cast<qint64>(batches.duplicateInstanceCount);
-        result.sourceVisualObjectCount =
-                static_cast<qint64>(batches.defaultVisibleInstanceCount);
-        result.sourceVisualMeshCount =
-                static_cast<qint64>(batches.sourceMeshCount);
-        result.duplicateVisualObjectCount =
-                static_cast<qint64>(batches.duplicateInstanceCount);
-        result.visualTriangleCount =
-                static_cast<qint64>(batches.defaultTriangleCount);
-        result.visualBoundsMin = batches.defaultBoundsMin;
-        result.visualBoundsMax = batches.defaultBoundsMax;
-
-        struct MaterialBindingKey {
-            ReplacementMaterialClass materialClass =
-                    ReplacementMaterialClass::Unknown;
-            bool vertexColors = false;
-        };
-        std::vector<MaterialBindingKey> materialBindings;
-        result.visualBatches = std::move(batches.batches);
-        result.visualBatchItems.reserve(result.visualBatches.size());
-        for (std::size_t batchIndex = 0u;
-             batchIndex < result.visualBatches.size(); ++batchIndex) {
-            const StaticVisualBatch &batch = result.visualBatches[batchIndex];
-            const bool applyVertexColors =
-                    batch.hasVertexColors &&
-                    ReplacementFor(batch.materialClass).applyVertexColors;
-            std::size_t materialBindingIndex = 0u;
-            for (; materialBindingIndex < materialBindings.size();
-                 ++materialBindingIndex) {
-                const MaterialBindingKey &binding =
-                        materialBindings[materialBindingIndex];
-                if (binding.materialClass == batch.materialClass &&
-                    binding.vertexColors == applyVertexColors) {
-                    break;
-                }
-            }
-            if (materialBindingIndex == materialBindings.size()) {
-                materialBindings.push_back(
-                        {batch.materialClass, applyVertexColors});
-                QVariantMap binding = MaterialMap(batch.materialClass);
-                binding.insert(QStringLiteral("vertexColors"),
-                               applyVertexColors);
-                if (batch.materialClass == ReplacementMaterialClass::Unknown) {
-                    ++result.diagnosticCount;
-                }
-                result.visualMaterials.push_back(std::move(binding));
-            }
-
-            QVariantMap item;
-            item.insert(QStringLiteral("batchIndex"),
-                        static_cast<qint64>(batchIndex));
-            item.insert(QStringLiteral("materialBindingIndex"),
-                        static_cast<qint64>(materialBindingIndex));
-            item.insert(QStringLiteral("materialClass"),
-                        MaterialClassName(batch.materialClass));
-            item.insert(QStringLiteral("defaultVisible"),
-                        batch.defaultVisible);
-            item.insert(QStringLiteral("sourceInstanceCount"),
-                        static_cast<qint64>(batch.sourceInstanceCount));
-            item.insert(QStringLiteral("triangleCount"),
-                        static_cast<qint64>(batch.triangleCount));
-            result.visualBatchItems.push_back(std::move(item));
-        }
-        if (result.sourceVisualObjectCount == 0) {
-            result.visualBoundsMin = result.track.boundsMin;
-            result.visualBoundsMax = result.track.boundsMax;
-        }
         for (const PhysicsSandboxEllipsoid &ellipsoid :
              scene.carEllipsoids) {
             QVariantMap item;
@@ -1547,6 +1453,29 @@ std::shared_ptr<ManualDriveRuntime> CopyRuntime(SharedMapScene &shared) {
                                                 shared.source->fixedInputs, shared.source->state,
                                                 shared.source->simulationHorizonMs);
 }
+
+// A search on a map a viewer shows copies the viewer's simulation of it
+// (searches/loaded_maps.h) instead of loading the map again.
+[[maybe_unused]] const bool kSearchesCopyViewerMaps = [] {
+    SetLoadedMapCopier([](const std::string &packs, const std::string &replay,
+                          std::optional<std::uint32_t> seed)
+                               -> std::optional<forevervalidator::experimental::PhysicsSandbox> {
+        const QString key = QString::fromStdString(packs) + QLatin1Char('\n') + QString::fromStdString(replay) +
+                QLatin1Char('\n') + (seed ? QString::number(*seed) : QString());
+        std::shared_ptr<SharedMapScene> shared;
+        {
+            const std::lock_guard<std::mutex> hold(gSharedMapScenesLock);
+            const auto found = gSharedMapScenes.find(key);
+            if (found != gSharedMapScenes.end()) shared = found->second.lock();
+        }
+        if (shared == nullptr || shared->source == nullptr) return std::nullopt;
+        const std::lock_guard<std::mutex> hold(shared->cloneLock);
+        auto copy = forevervalidator::experimental::ClonePhysicsSandbox(shared->source->sandbox);
+        if (!copy) return std::nullopt;
+        return std::move(copy).Value();
+    });
+    return true;
+}();
 
 // The map as LoadMapData gives it, loaded once for every viewer on it.
 RaceViewerLoadResult LoadSharedMapData(const QString &packsDirectory, const QString &replayPath,
@@ -2287,6 +2216,9 @@ RaceViewerController::RaceViewerController(QObject *parent)
             &QTimer::timeout,
             this,
             &RaceViewerController::advanceManualDrive);
+    liveBestTimer_.setSingleShot(true);
+    liveBestTimer_.setInterval(250);
+    connect(&liveBestTimer_, &QTimer::timeout, this, &RaceViewerController::showLiveBest);
     rewindTimer_.setInterval(5);
     rewindTimer_.setTimerType(Qt::PreciseTimer);
     connect(&rewindTimer_, &QTimer::timeout, this, [this]() {
@@ -2349,7 +2281,6 @@ RaceViewerController::RaceViewerController(QObject *parent)
 }
 
 RaceViewerController::~RaceViewerController() {
-    cancelRayTracingBuild();
     playbackTimer_.stop();
     manualDriveTimer_.stop();
     simulationDebugger_.stopSession();
@@ -2372,7 +2303,6 @@ void RaceViewerController::requestShutdown() {
     pendingRun_.reset();
     pendingImprovements_.clear();
     ++loadSerial_;
-    cancelRayTracingBuild();
     cancelInputPreviewBuild();
     cancelStoredRunRebuilds();
     if (comparisonThread_ != nullptr) comparisonThread_->requestInterruption();
@@ -2510,18 +2440,6 @@ double RaceViewerController::distanceToTrigger(
                                                      trigger.triangles, car));
     }
     return best;
-}
-
-QVariantList RaceViewerController::visualInstances() const {
-    return visualBatches_;
-}
-
-QVariantList RaceViewerController::visualBatches() const {
-    return visualBatches_;
-}
-
-QVariantList RaceViewerController::visualMaterials() const {
-    return visualMaterials_;
 }
 
 QVariantList RaceViewerController::trajectoryPaths() const {
@@ -3390,31 +3308,7 @@ qint64 RaceViewerController::triangleCount() const {
     return triangleCount_;
 }
 
-qint64 RaceViewerController::visualTriangleCount() const {
-    return visualTriangleCount_;
-}
-
-qint64 RaceViewerController::visualMeshCount() const {
-    return sourceVisualMeshCount_;
-}
-
-qint64 RaceViewerController::visualBatchCount() const {
-    return static_cast<qint64>(visualGeometries_.size());
-}
-
-qint64 RaceViewerController::sourceVisualObjectCount() const {
-    return sourceVisualObjectCount_;
-}
-
 qint64 RaceViewerController::shadowCount() const { return 0; }
-
-qint64 RaceViewerController::materialCount() const {
-    return materialCount_;
-}
-
-qint64 RaceViewerController::diagnosticCount() const {
-    return diagnosticCount_;
-}
 
 qint64 RaceViewerController::ellipsoidCount() const {
     return carEllipsoids_.size();
@@ -3428,53 +3322,6 @@ QVector3D RaceViewerController::sceneBoundsMin() const {
 
 QVector3D RaceViewerController::sceneBoundsMax() const {
     return sceneBoundsMax_;
-}
-
-std::shared_ptr<const RayTracingSceneData>
-RaceViewerController::rayTracingScene() const {
-    return rayTracingScene_;
-}
-
-void RaceViewerController::cancelRayTracingBuild() {
-    ++rayTracingGeneration_;
-    if (rayTracingCancelled_) rayTracingCancelled_->store(true);
-    rayTracingCancelled_.reset();
-}
-
-void RaceViewerController::requestRayTracingScene() {
-    if (shuttingDown_) return;
-    if (!loaded_ || loading_ || rayTracingScene_ || rayTracingCancelled_ ||
-        rayTracingSourceBatches_.empty()) return;
-    using Result = std::pair<std::shared_ptr<const RayTracingSceneData>, QString>;
-    auto *watcher = new QFutureWatcher<Result>(this);
-    const auto generation = rayTracingGeneration_;
-    const auto cancelled = std::make_shared<std::atomic_bool>(false);
-    rayTracingCancelled_ = cancelled;
-    connect(watcher, &QFutureWatcher<Result>::finished, this,
-            [this, watcher, generation]() {
-        const Result result = watcher->result();
-        watcher->deleteLater();
-        if (generation != rayTracingGeneration_) return;
-        rayTracingCancelled_.reset();
-        if (!result.second.isEmpty()) {
-            setStatusFailure(QStringLiteral("Building the ray-tracing scene"),
-                             result.second,
-                             tr("Ray-tracing scene failed: %1").arg(result.second));
-            return;
-        }
-        rayTracingScene_ = result.first;
-        emit rayTracingSceneChanged();
-    });
-    // QByteArray copies share the immutable raster buffers; no second vertex
-    // allocation is made until ray tracing is explicitly requested.
-    watcher->setFuture(QtConcurrent::run(
-            [batches = rayTracingSourceBatches_, cancelled]() -> Result {
-        try {
-            return {BuildRayTracingScene(batches, cancelled.get()), {}};
-        } catch (const std::exception &error) {
-            return {nullptr, QString::fromUtf8(error.what())};
-        }
-    }));
 }
 
 QVector3D RaceViewerController::selectedRunPositionAt(double timeMs) const {
@@ -3517,6 +3364,21 @@ void RaceViewerController::beginSearchPreview(std::uint64_t searchId) {
 
 void RaceViewerController::endSearchPreview() {
     liveSearchId_ = 0;
+    liveBestTimer_.stop();
+}
+
+void RaceViewerController::showLiveBest() {
+    if (liveSearchId_ == 0 || shuttingDown_) return;
+    const auto latest = std::find_if(
+            improvementPreviews_.begin(), improvementPreviews_.end(), [this](const ImprovementPreview &preview) {
+                return preview.searchId == liveSearchId_ && preview.restartNumber == liveBestRestart_;
+            });
+    if (latest == improvementPreviews_.end()) return;
+    // Selected as the finished one would be: unless the user chose another run.
+    const bool select = autoSelectSearchBest_ && !previewingHistory_ && !manualDriving_ &&
+                        !simulationDebugger_.active() && selectedRunId_ != QStringLiteral("best");
+    ++bestRunRevision_;
+    upsertRun(QStringLiteral("best"), QStringLiteral("Best"), latest->run.frames, {}, select);
 }
 
 void RaceViewerController::completeSearchPreview(std::shared_ptr<const app::SearchCompletion> completion) {
@@ -3763,6 +3625,13 @@ bool RaceViewerController::upsertImprovementPreview(
         }
         rebuildImprovementTrajectories(earlierChanged);
         updateImprovementCars();
+        // The search being watched: its newest improvement is the Best car
+        // while it runs (the finished search's Best, with its inputs, takes
+        // its place at the end).
+        if (searchId == liveSearchId_) {
+            liveBestRestart_ = restartNumber;
+            if (!liveBestTimer_.isActive()) liveBestTimer_.start();
+        }
         setStatusText(QStringLiteral("Improvement %1 shown").arg(improvementNumber));
         return true;
     } catch (const std::exception &exception) {
@@ -4486,8 +4355,8 @@ void RaceViewerController::setManualInput(const QString &input,
     }
     if (!manualDriving_) {
         if (active && beginManualTakeover(input, active)) {
-            if (input == QStringLiteral("accelerate")) keyboardAccelerate_ = active;
-            if (input == QStringLiteral("brake")) keyboardBrake_ = active;
+            keyboardAccelerate_ = heldAccelerate_;
+            keyboardBrake_ = heldBrake_;
         }
         return;
     }
@@ -4497,6 +4366,11 @@ void RaceViewerController::setManualInput(const QString &input,
     } else if (input == QStringLiteral("brake")) {
         keyboardBrake_ = active;
         active = active || gamepadBrake_;
+    }
+    if (input == QStringLiteral("accelerate") || input == QStringLiteral("brake")) {
+        // (a held key the axis took over with is the keyboard's too)
+        keyboardAccelerate_ = heldAccelerate_;
+        keyboardBrake_ = heldBrake_;
     }
     if (!applyManualInput(input, active)) {
         finishManualDrive(statusText_, false);
@@ -4968,6 +4842,16 @@ void RaceViewerController::restartRun() {
     }
     setCurrentTick(0);
     play();
+    // Keys held through the restart drive from the start, each taking over
+    // its axis as if pressed now.
+    if (playing_ && !manualDriving_) {
+        for (const auto &[input, held] : {std::pair{QStringLiteral("accelerate"), heldAccelerate_},
+                                          std::pair{QStringLiteral("brake"), heldBrake_},
+                                          std::pair{QStringLiteral("left"), heldLeft_},
+                                          std::pair{QStringLiteral("right"), heldRight_}}) {
+            if (held) setManualInput(input, true);
+        }
+    }
 }
 
 QVariantList RaceViewerController::attempts() const {
@@ -5269,6 +5153,23 @@ bool RaceViewerController::applyManualInput(const QString &input,
         *state = active;
         manualRuntime_->driverInputs.push_back(
                 ManualSwitchEvent(eventTime, action, active));
+    }
+    if (firstInterference) {
+        // The axis taken over follows every control held on it, not only
+        // the one pressed: accelerate held, brake pressed holds both.
+        const auto alsoHeld = [&](bool &applied, PhysicsSandboxInputAction other, bool held) {
+            if (!held || applied) return;
+            applied = true;
+            manualRuntime_->driverInputs.push_back(ManualSwitchEvent(eventTime, other, true));
+        };
+        if (steering) {
+            alsoHeld(manualLeft_, PhysicsSandboxInputAction::SteerLeft, heldLeft_);
+            alsoHeld(manualRight_, PhysicsSandboxInputAction::SteerRight, heldRight_);
+        } else {
+            alsoHeld(manualAccelerate_, PhysicsSandboxInputAction::Accelerate,
+                     heldAccelerate_ || gamepadAccelerate_);
+            alsoHeld(manualBrake_, PhysicsSandboxInputAction::Brake, heldBrake_ || gamepadBrake_);
+        }
     }
     if (!replaceManualInputs()) {
         manualRuntime_->driverInputs.resize(previousEventCount);
@@ -6029,7 +5930,6 @@ void RaceViewerController::beginMapLoad(const QString &rawPacksDirectory,
     // Keep the published 3D scene attached until the replacement is complete.
     // Publishing an empty run/ellipsoid model detaches nested Repeater3D render
     // nodes on some Qt Quick 3D backends.
-    cancelRayTracingBuild();
     setLoading(true);
     cancelInputPreviewBuild();
     cancelStoredRunRebuilds();
@@ -6128,8 +6028,6 @@ void RaceViewerController::applyLoadResult(
             loadedValidationSeed_ == result.validationSeed;
     stopManualDrive();
 
-    cancelRayTracingBuild();
-    rayTracingSourceBatches_ = result.visualBatches;
     trackFilledGeometry_.setMesh(
             std::move(result.track.filled),
             static_cast<int>(sizeof(FilledVertex)),
@@ -6144,58 +6042,17 @@ void RaceViewerController::applyLoadResult(
             false,
             result.track.boundsMin,
             result.track.boundsMax);
-    std::vector<std::unique_ptr<RaceGeometry>> visualGeometries;
-    visualGeometries.reserve(result.visualBatches.size());
-    for (StaticVisualBatch &batch : result.visualBatches) {
-        auto geometry = std::make_unique<RaceGeometry>();
-        const int indexCount =
-                static_cast<int>(batch.indices.size() /
-                                 static_cast<qsizetype>(sizeof(std::uint32_t)));
-        geometry->setIndexedMesh(
-                std::move(batch.vertices), std::move(batch.indices),
-                StaticVisualVertexStride, true, true, true, true,
-                batch.hasVertexColors, batch.boundsMin, batch.boundsMax,
-                {{0, indexCount}});
-        visualGeometries.push_back(std::move(geometry));
-    }
-    QVariantList visualBatches;
-    visualBatches.reserve(result.visualBatchItems.size());
-    for (QVariant &entry : result.visualBatchItems) {
-        QVariantMap item = entry.toMap();
-        const qint64 batchIndex =
-                item.value(QStringLiteral("batchIndex")).toLongLong();
-        if (batchIndex < 0 ||
-            batchIndex >= static_cast<qint64>(visualGeometries.size())) {
-            continue;
-        }
-        item.insert(
-                QStringLiteral("geometry"),
-                QVariant::fromValue(static_cast<QObject *>(
-                        visualGeometries[static_cast<std::size_t>(batchIndex)]
-                                .get())));
-        visualBatches.push_back(std::move(item));
-    }
-    visualGeometries_ = std::move(visualGeometries);
-    rayTracingScene_ = std::move(result.rayTracingScene);
-    emit rayTracingSceneChanged();
-    visualMaterials_ = std::move(result.visualMaterials);
-    visualBatches_ = std::move(visualBatches);
     carEllipsoids_ = std::move(result.carEllipsoids);
     carShape_ = std::move(result.carShape);
     checkpointTriggers_ = std::move(result.checkpointTriggers);
     triangleCount_ = result.triangleCount;
-    visualTriangleCount_ = result.visualTriangleCount;
-    sourceVisualObjectCount_ = result.sourceVisualObjectCount;
-    sourceVisualMeshCount_ = result.sourceVisualMeshCount;
-    duplicateVisualObjectCount_ = result.duplicateVisualObjectCount;
-    materialCount_ = result.materialCount;
-    diagnosticCount_ = result.diagnosticCount;
-    sceneBoundsMin_ = result.visualBoundsMin;
-    sceneBoundsMax_ = result.visualBoundsMax;
+    // the map's extent: its collision geometry's
+    sceneBoundsMin_ = result.track.boundsMin;
+    sceneBoundsMax_ = result.track.boundsMax;
     sceneRadius_ = std::max(
             1.0, 0.5 * static_cast<double>(
-                    (result.visualBoundsMax -
-                     result.visualBoundsMin).length()));
+                    (result.track.boundsMax -
+                     result.track.boundsMin).length()));
     timeMs_ = 0;
     loadedPacksDirectory_ = result.packsDirectory;
     loadedReplayPath_ = result.replayPath;

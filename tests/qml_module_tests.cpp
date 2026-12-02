@@ -121,13 +121,12 @@ std::string GizmoDragProblem(QQuickWindow *window, forevertas::app::SearchContro
                                   Q_ARG(QString, QString::fromLatin1(axis)), Q_ARG(QString, QStringLiteral("2")));
     controller.setEvaluationTargetId(QStringLiteral("volume-entry-time"));
     Settle(800);
-    // targets drawn through blocks (or ray traced) are in the overlay view, which the app picks in then
-    const bool through = controller.property("drawTargetsThroughBlocks").toBool() ||
-                         window->property("renderMode").toString() == QStringLiteral("textured-rt");
+    // targets drawn through blocks are in the overlay view, which the app picks in then
+    const bool through = controller.property("drawTargetsThroughBlocks").toBool();
     QQuickItem *const view = window->findChild<QQuickItem *>(
-            through ? QStringLiteral("rayTracingTrajectoryOverlay") : QStringLiteral("rasterMapView"));
+            through ? QStringLiteral("throughBlocksOverlay") : QStringLiteral("rasterMapView"));
     QObject *const scene = window->findChild<QObject *>(
-            through ? QStringLiteral("rayTracingCuboidEditorScene") : QStringLiteral("rasterCuboidEditorScene"));
+            through ? QStringLiteral("throughCuboidEditorScene") : QStringLiteral("rasterCuboidEditorScene"));
     QObject *arrow = nullptr;
     for (QObject *object : scene != nullptr ? scene->findChildren<QObject *>() : QList<QObject *>{})
         if (object->property("editorKind").toString() == QStringLiteral("move") &&

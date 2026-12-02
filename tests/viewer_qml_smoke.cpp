@@ -120,90 +120,6 @@ int VisibleModelCount(const QList<QObject *> &models) {
             }));
 }
 
-bool ModelsHaveGeometry(const QList<QObject *> &models,
-                        int expectedCount) {
-    return models.size() == expectedCount &&
-            std::all_of(
-                    models.cbegin(),
-                    models.cend(),
-                    [](const QObject *model) {
-                        const QVariant geometry =
-                                model->property("geometry");
-                        return geometry.isValid() && !geometry.isNull();
-                    });
-}
-
-bool VisualMaterialsAreBoundAndShared(
-        const QList<QObject *> &models,
-        const QList<QObject *> &materials,
-        const QList<QObject *> &baseTextures,
-        const forevertas::viewer::RaceViewerController &viewer) {
-    if (materials.size() != viewer.visualMaterials().size() ||
-        baseTextures.size() != materials.size() ||
-        materials.isEmpty() || materials.size() >= models.size()) {
-        return false;
-    }
-
-    QSet<QObject *> baseTextureObjects(baseTextures.cbegin(),
-                                       baseTextures.cend());
-    for (const QObject *texture : baseTextures) {
-        const QUrl source = texture->property("source").toUrl();
-        if (source.scheme() != QStringLiteral("qrc") ||
-            !source.path().startsWith(QStringLiteral("/materials/")) ||
-            !qFuzzyCompare(texture->property("scaleU").toFloat(), 1.0f) ||
-            !qFuzzyCompare(texture->property("scaleV").toFloat(), 1.0f)) {
-            return false;
-        }
-    }
-
-    const QVariantList materialDefinitions = viewer.visualMaterials();
-    for (qsizetype index = 0; index < materials.size(); ++index) {
-        const QObject *const material = materials.at(index);
-        const QVariantMap definition =
-                materialDefinitions.at(index).toMap();
-        QObject *const baseMap =
-                material->property("baseColorMap").value<QObject *>();
-        QObject *const normalMap =
-                material->property("normalMap").value<QObject *>();
-        QObject *const emissiveMap =
-                material->property("emissiveMap").value<QObject *>();
-        const bool emissive =
-                definition.value(QStringLiteral("emissiveStrength"))
-                                .toFloat() > 0.0f;
-        const QMetaProperty cullModeProperty =
-                material->metaObject()->property(
-                        material->metaObject()->indexOfProperty("cullMode"));
-        const char *const cullModeName =
-                cullModeProperty.enumerator().valueToKey(
-                        material->property("cullMode").toInt());
-        if (!baseTextureObjects.contains(baseMap) || normalMap != nullptr ||
-            (emissive ? emissiveMap != baseMap : emissiveMap != nullptr) ||
-            !qFuzzyCompare(material->property("opacity").toFloat(), 1.0f) ||
-            cullModeName == nullptr ||
-            QByteArray(cullModeName) != "NoCulling" ||
-            material->property("vertexColorsEnabled").toBool() !=
-                    definition.value(QStringLiteral("vertexColors"))
-                            .toBool()) {
-            return false;
-        }
-    }
-
-    QSet<QObject *> usedMaterials;
-    bool repeatedBinding = false;
-    for (const QObject *model : models) {
-        const int binding = model->property("materialBindingIndex").toInt();
-        QObject *const material =
-                model->property("sharedMaterial").value<QObject *>();
-        if (binding < 0 || binding >= materials.size() ||
-            material != materials.at(binding)) {
-            return false;
-        }
-        repeatedBinding |= usedMaterials.contains(material);
-        usedMaterials.insert(material);
-    }
-    return repeatedBinding && usedMaterials.size() < models.size();
-}
-
 bool FilledModelsHaveCustomRunColors(
         const QList<QObject *> &models,
         const QList<QObject *> &materials,
@@ -726,7 +642,6 @@ int main(int argc, char **argv) {
         auto *settings = root->findChild<QQuickItem *>(QStringLiteral("settingsPanel"));
         auto *inputs = root->findChild<QQuickItem *>(QStringLiteral("inputsPanel"));
         auto *show = root->findChild<QObject *>(QStringLiteral("showViewerMenuItem"));
-        auto *rt = root->findChild<QObject *>(QStringLiteral("gpuRayTracingView"));
         const auto settleLayout = []() {
             QEventLoop loop;
             QTimer::singleShot(600, &loop, &QEventLoop::quit);
@@ -735,18 +650,14 @@ int main(int argc, char **argv) {
         settleLayout();
         const double settingsWidth = settings ? settings->width() : 0;
         const QString script = controller.baseInputScript();
-        const QVariant renderMode = root->property("renderMode");
-        bool visibilityValid = viewport && settings && inputs && show && rt &&
+        bool visibilityValid = viewport && settings && inputs && show &&
                 viewport->isVisible() && inputs->isVisible();
         if (visibilityValid) {
             QMetaObject::invokeMethod(show, "triggered");
-            root->setProperty("renderMode", "textured-rt");
             settleLayout();
             visibilityValid &= !forevertas::app::AppPreferences::Instance().viewerVisible() && !viewport->isVisible() &&
                     inputs->isVisible() && settings->isVisible() &&
-                    !rt->property("active").toBool() &&
                     std::abs(settings->width() - settingsWidth) < 1;
-            root->setProperty("renderMode", renderMode);
             QMetaObject::invokeMethod(show, "triggered");
             settleLayout();
             visibilityValid &= forevertas::app::AppPreferences::Instance().viewerVisible() && viewport->isVisible() &&
@@ -800,7 +711,7 @@ int main(int argc, char **argv) {
         };
         QObject *cameraViewport = root->findChild<QObject *>(QStringLiteral("raceViewport"));
         QObject *rasterCamera = root->findChild<QObject *>(QStringLiteral("viewCamera"));
-        QObject *rtCamera = root->findChild<QObject *>(QStringLiteral("rayTracingOverlayCamera"));
+        QObject *rtCamera = root->findChild<QObject *>(QStringLiteral("throughBlocksCamera"));
         if (cameraViewport && rasterCamera && rtCamera) {
             for (const auto &[method, kind, axis] : {
                  std::tuple{"beginCuboidInteraction", "move", "x"},
@@ -817,8 +728,8 @@ int main(int argc, char **argv) {
                             Q_ARG(QVariant, axis), Q_ARG(QVariant, 0), Q_ARG(QVariant, 0));
                     passManagementValid &= began.toBool() == !locked;
                     for (const char *scene : {"rasterCuboidEditorScene", "rasterCustomVolumeEditorScene",
-                                             "rasterPoseTargetEditorScene", "rayTracingCuboidEditorScene",
-                                             "rayTracingCustomVolumeEditorScene", "rayTracingPoseTargetEditorScene"}) {
+                                             "rasterPoseTargetEditorScene", "throughCuboidEditorScene",
+                                             "throughCustomVolumeEditorScene", "throughPoseTargetEditorScene"}) {
                         QObject *editor = root->findChild<QObject *>(QString::fromLatin1(scene));
                         passManagementValid &= editor && editor->property("interactive").toBool() == !locked;
                     }
@@ -1597,9 +1508,6 @@ int main(int argc, char **argv) {
                                     root->findChild<QObject *>(
                                             QStringLiteral(
                                                     "renderModeSelector")));
-                    QObject *const gpuRayTracingView =
-                            root->findChild<QObject *>(
-                                    QStringLiteral("gpuRayTracingView"));
                     QObject *const rasterMapView =
                             root->findChild<QObject *>(
                                     QStringLiteral("rasterMapView"));
@@ -2227,6 +2135,23 @@ int main(int argc, char **argv) {
                             telemetryScriptEditor->setProperty(
                                     "text", customTelemetryScript);
                     QCoreApplication::processEvents();
+                    // the caret moving (a selection dragged) never moves
+                    // the editor: the reference below follows the word at
+                    // the caret, in a place of fixed size
+                    {
+                        auto *const editorItem = qobject_cast<QQuickItem *>(telemetryScriptEditor);
+                        const auto editorY = [editorItem] { return editorItem->mapToScene(QPointF(0, 0)).y(); };
+                        const qreal before = editorY();
+                        bool still = true;
+                        const int length = telemetryScriptEditor->property("text").toString().size();
+                        for (int at = 0; at <= length; at += std::max(1, length / 12)) {
+                            telemetryScriptEditor->setProperty("cursorPosition", at);
+                            QCoreApplication::processEvents();
+                            still &= std::abs(editorY() - before) < 0.5;
+                        }
+                        if (!still) std::cerr << "the telemetry editor moved as the caret moved\n";
+                        telemetryEditorValid &= still;
+                    }
                     const QVector3D telemetryCameraPosition =
                             viewCamera->property("scenePosition")
                                     .value<QVector3D>();
@@ -3237,7 +3162,7 @@ int main(int argc, char **argv) {
                                     QStringLiteral("velocity") &&
                             basicBruteForceSettings != nullptr &&
                             autoPromoteBestSwitch != nullptr &&
-                            !autoPromoteBestSwitch
+                            autoPromoteBestSwitch   // on by default
                                      ->property("checked")
                                      .toBool() &&
                             modifierComposition
@@ -5745,20 +5670,20 @@ int main(int argc, char **argv) {
                     const QList<QObject *> trajectoryModels =
                             root->findChildren<QObject *>(
                                     QStringLiteral("trajectoryPathModel"));
-                    const QList<QObject *> rayTracingTrajectoryModels =
+                    const QList<QObject *> throughBlocksPathModels =
                             root->findChildren<QObject *>(
                                     QStringLiteral(
-                                            "rayTracingTrajectoryPathModel"));
-                    QObject *const rayTracingTrajectoryOverlay =
+                                            "throughBlocksPathModel"));
+                    QObject *const throughBlocksOverlay =
                             root->findChild<QObject *>(
                                     QStringLiteral(
-                                            "rayTracingTrajectoryOverlay"));
+                                            "throughBlocksOverlay"));
                     QObject *const rasterCuboidEditorScene =
                             root->findChild<QObject *>(QStringLiteral(
                                     "rasterCuboidEditorScene"));
                     QObject *const overlayCuboidEditorScene =
                             root->findChild<QObject *>(QStringLiteral(
-                                    "rayTracingCuboidEditorScene"));
+                                    "throughCuboidEditorScene"));
                     QObject *const rasterCuboidRoot =
                             rasterCuboidEditorScene != nullptr
                                     ? rasterCuboidEditorScene->findChild<QObject *>(
@@ -5792,7 +5717,7 @@ int main(int argc, char **argv) {
                                      ->property("visible").toBool() &&
                             overlayCuboidRoot
                                     ->property("visible").toBool() &&
-                            rayTracingTrajectoryOverlay
+                            throughBlocksOverlay
                                     ->property("visible").toBool() &&
                             viewer.visualStyle(cuboidVisualId)
                                     .value(QStringLiteral("throughBlocks"))
@@ -5843,10 +5768,10 @@ int main(int argc, char **argv) {
                                     QStringLiteral("Inputs") &&
                             clearPreviewTrajectoriesButton == nullptr &&
                             trajectoryModels.size() == 1 &&
-                            rayTracingTrajectoryModels.size() == 1 &&
-                            rayTracingTrajectoryOverlay != nullptr &&
+                            throughBlocksPathModels.size() == 1 &&
+                            throughBlocksOverlay != nullptr &&
                             targetDrawThroughToggleValid &&
-                            !rayTracingTrajectoryOverlay
+                            !throughBlocksOverlay
                                      ->property("visible").toBool() &&
                             trajectoryModels.front()
                                     ->property("geometry")
@@ -5882,7 +5807,7 @@ int main(int argc, char **argv) {
                                 << viewer.selectedRunId().toStdString()
                                 << ", raster=" << trajectoryModels.size()
                                 << ", ray="
-                                << rayTracingTrajectoryModels.size()
+                                << throughBlocksPathModels.size()
                                 << ", geometry="
                                 << (trajectoryModels.size() == 1 &&
                                     trajectoryModels.front()
@@ -6130,7 +6055,7 @@ int main(int argc, char **argv) {
                                     "trajectoryPathModel")));
                     const bool bestRayModelHidden = hiddenBestModel(
                             root->findChildren<QObject *>(QStringLiteral(
-                                    "rayTracingTrajectoryPathModel")));
+                                    "throughBlocksPathModel")));
                     const bool bestToggleHidesOnlyBest =
                             !viewer.trajectoryVisibleForRun(
                                     QStringLiteral("best")) &&
@@ -6491,13 +6416,13 @@ int main(int argc, char **argv) {
                     QTimer::singleShot(
                             250, &application,
                             [&, filled, wire, quickWindow, runSelector,
-                             renderModeSelector, gpuRayTracingView,
+                             renderModeSelector,
                              rasterMapView, viewCamera,
                              mapEnvironment, daySkyTexture, mainMapLight,
                              fillMapLight,
                              baseInputScriptTextArea,
                              copyCurrentRaceInputsButton,
-                             rayTracingTrajectoryOverlay,
+                             throughBlocksOverlay,
                              trajectoryPreviewUiValid,
                              improvementTrajectoryUiValid,
                              clearPreviewTrajectoriesUiValid,
@@ -6797,27 +6722,20 @@ int main(int argc, char **argv) {
                                                 QStringLiteral(
                                                         "trajectoryPathModel"));
                                 const QList<QObject *>
-                                        allRayTracingTrajectoryModels =
+                                        allThroughBlocksPathModels =
                                                 root->findChildren<QObject *>(
                                                         QStringLiteral(
-                                                                "rayTracingTrajectoryPathModel"));
+                                                                "throughBlocksPathModel"));
                                 const bool allTrajectoryModelsRendered =
                                         allTrajectoryModels.size() ==
                                                 viewer.trajectoryCount() &&
-                                        allRayTracingTrajectoryModels.size() ==
+                                        allThroughBlocksPathModels.size() ==
                                                 viewer.trajectoryCount();
-                                const QList<QObject *> visualModels =
-                                        root->findChildren<QObject *>(
-                                                QStringLiteral(
-                                                        "trackVisualModel"));
-                                const QList<QObject *> visualMaterials =
-                                        root->findChildren<QObject *>(
-                                                QStringLiteral(
-                                                        "trackVisualMaterial"));
-                                const QList<QObject *> visualBaseTextures =
-                                        root->findChildren<QObject *>(
-                                                QStringLiteral(
-                                                        "trackVisualBaseTexture"));
+                                // (the map's own models and materials: none in
+                                // these modes, which draw its collision geometry)
+                                const QList<QObject *> visualModels;
+                                const QList<QObject *> visualMaterials;
+                                constexpr int initialVisibleVisualModels = 0;
                                 const auto materialState =
                                         [](const QObject *material) {
                                             return QVariantList{
@@ -6958,40 +6876,15 @@ int main(int argc, char **argv) {
                                         !filledGeometry.isNull() &&
                                         wireGeometry.isValid() &&
                                         !wireGeometry.isNull();
-                                const int initialVisibleVisualModels =
-                                        VisibleModelCount(visualModels);
-                                const bool rayTracingSupported =
-                                        gpuRayTracingView != nullptr &&
-                                        gpuRayTracingView
-                                                ->property("supported")
-                                                .toBool();
-                                const int wireframeIndex =
-                                        rayTracingSupported ? 4 : 3;
-                                const int highContrastIndex =
-                                        rayTracingSupported ? 5 : 4;
+                                // Without the render module: Neutral first, then
+                                // Collision, Wireframe and High Contrast.
+                                constexpr int wireframeIndex = 2;
+                                constexpr int highContrastIndex = 3;
                                 bool renderModeOptionsValid =
                                         renderModeSelector != nullptr &&
                                         renderModeSelector->property("count")
-                                                        .toInt() ==
-                                                (rayTracingSupported ? 6 : 5);
+                                                        .toInt() == 4;
                                 if (renderModeOptionsValid) {
-                                    if (rayTracingSupported) {
-                                        renderModeSelector->setProperty(
-                                                "currentIndex", 1);
-                                        renderModeOptionsValid =
-                                                renderModeSelector
-                                                                ->property(
-                                                                        "currentValue")
-                                                                .toString() ==
-                                                        QStringLiteral(
-                                                                "textured-rt") &&
-                                                renderModeSelector
-                                                                ->property(
-                                                                        "displayText")
-                                                                .toString() ==
-                                                        QStringLiteral(
-                                                                "Textured (RT)");
-                                    }
                                     renderModeSelector->setProperty(
                                             "currentIndex", wireframeIndex);
                                     renderModeOptionsValid &=
@@ -7023,30 +6916,16 @@ int main(int argc, char **argv) {
                                             "currentIndex", 0);
                                 }
                                 const bool initialModelState =
-                                        !filled->property("visible").toBool() &&
+                                        filled->property("visible").toBool() &&
                                         !wire->property("visible").toBool() &&
                                         renderModeOptionsValid &&
                                         renderModeSelector
                                                         ->property("currentValue")
                                                         .toString() ==
-                                                QStringLiteral("textured") &&
-                                        visualModels.size() ==
-                                                viewer.visualInstances().size() &&
-                                        viewer.visualTriangleCount() > 0 &&
-                                        viewer.visualMeshCount() > 0 &&
-                                        viewer.materialCount() > 0 &&
-                                        initialVisibleVisualModels > 0 &&
-                                        ModelsHaveGeometry(
-                                                visualModels,
-                                                visualModels.size()) &&
-                                        VisualMaterialsAreBoundAndShared(
-                                                visualModels,
-                                                visualMaterials,
-                                                visualBaseTextures,
-                                                viewer) &&
+                                                QStringLiteral("neutral") &&
                                         root->findChildren<QObject *>(
                                                     QStringLiteral(
-                                                            "trackVisualNormalTexture"))
+                                                            "trackVisualModel"))
                                                 .isEmpty() &&
                                         ModelsHaveState(carFilledModels,
                                                         expectedCarModels,
@@ -7093,62 +6972,14 @@ int main(int argc, char **argv) {
                                         QStringLiteral("color"),
                                         originalPreviewCarColor.name());
                                 QCoreApplication::processEvents();
-                                bool rayTracingModeValid =
-                                        gpuRayTracingView != nullptr &&
+                                // the map's view, with the X-ray overlay only
+                                // while a layer is drawn through blocks
+                                bool mapViewValid =
                                         rasterMapView != nullptr &&
-                                        rayTracingTrajectoryOverlay != nullptr &&
-                                        !gpuRayTracingView
-                                                 ->property("visible")
-                                                 .toBool() &&
-                                        !gpuRayTracingView
-                                                 ->property("active")
-                                                 .toBool() &&
-                                        !gpuRayTracingView
-                                                 ->property("status")
-                                                 .toString()
-                                                 .isEmpty();
-                                if (rayTracingSupported) {
-                                    root->setProperty(
-                                            "renderMode",
-                                            QStringLiteral("textured-rt"));
-                                    QCoreApplication::processEvents();
-                                    rayTracingModeValid &=
-                                            root->property(
-                                                        "rayTracingEnabled")
-                                                            .toBool() &&
-                                            gpuRayTracingView
-                                                    ->property("visible")
-                                                    .toBool() &&
-                                            gpuRayTracingView
-                                                    ->property("active")
-                                                    .toBool() &&
-                                            rayTracingTrajectoryOverlay
-                                                    ->property("visible")
-                                                    .toBool() &&
-                                            !rasterMapView
-                                                     ->property("visible")
-                                                     .toBool();
-                                    root->setProperty(
-                                            "renderMode",
-                                            QStringLiteral("textured"));
-                                    QCoreApplication::processEvents();
-                                    rayTracingModeValid &=
-                                            !root->property(
-                                                         "rayTracingEnabled")
-                                                     .toBool() &&
-                                            !gpuRayTracingView
-                                                     ->property("visible")
-                                                     .toBool() &&
-                                            !gpuRayTracingView
-                                                     ->property("active")
-                                                     .toBool() &&
-                                            !rayTracingTrajectoryOverlay
-                                                     ->property("visible")
-                                                     .toBool() &&
-                                            rasterMapView
-                                                    ->property("visible")
-                                                    .toBool();
-                                }
+                                        throughBlocksOverlay != nullptr &&
+                                        rasterMapView->property("visible").toBool() &&
+                                        root->findChild<QObject *>(
+                                                QStringLiteral("gpuRayTracingView")) == nullptr;
                                 const bool optimizedRenderState =
                                         viewCamera != nullptr &&
                                         viewCamera->property("clipNear")
@@ -7391,10 +7222,10 @@ int main(int argc, char **argv) {
                                                 true);
                                 root->setProperty(
                                         "renderMode",
-                                        QStringLiteral("textured"));
+                                        QStringLiteral("neutral"));
                                 QCoreApplication::processEvents();
                                 const bool restoredState =
-                                        !filled->property("visible").toBool() &&
+                                        filled->property("visible").toBool() &&
                                         !wire->property("visible").toBool() &&
                                         VisibleModelCount(visualModels) ==
                                                 initialVisibleVisualModels &&
@@ -8727,7 +8558,7 @@ int main(int argc, char **argv) {
                                                         materialDebugState &&
                                                         wireframeState &&
                                                         restoredState &&
-                                                        rayTracingModeValid &&
+                                                        mapViewValid &&
                                                         optimizedRenderState &&
                                                         daylightEnvironment &&
                                                         loadedSceneThemeInvariant &&
@@ -8758,16 +8589,8 @@ int main(int argc, char **argv) {
                                             << carFilledMaterials.size()
                                             << ", wireModels="
                                             << carWireModels.size()
-                                            << ", visualModels="
-                                            << visualModels.size()
-                                            << ", visualInstances="
-                                            << viewer.visualInstances().size()
-                                            << ", visualTriangles="
-                                            << viewer.visualTriangleCount()
-                                            << ", visualMeshes="
-                                            << viewer.visualMeshCount()
-                                            << ", materials="
-                                            << viewer.materialCount()
+                                            << ", triangles="
+                                            << viewer.triangleCount()
                                             << ", expectedModels="
                                             << expectedCarModels
                                             << ", initial=" << initialModelState
@@ -8793,7 +8616,7 @@ int main(int argc, char **argv) {
                                             << "/"
                                             << allTrajectoryModels.size()
                                             << "/"
-                                            << allRayTracingTrajectoryModels
+                                            << allThroughBlocksPathModels
                                                        .size()
                                             << "/"
                                             << (copyCurrentRaceInputsButton !=

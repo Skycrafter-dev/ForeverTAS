@@ -35,8 +35,6 @@ bool PreviewSceneIsVisible(
             QStringLiteral("runCarEllipsoidNode"));
     const QList<QObject *> models = root->findChildren<QObject *>(
             QStringLiteral("runCarFilledModel"));
-    const QList<QObject *> visualModels = root->findChildren<QObject *>(
-            QStringLiteral("trackVisualModel"));
     const QVector3D cameraPosition = viewer.carCameraPosition();
     const QVector3D cameraTarget = viewer.carCameraTarget();
     const QVector3D carPosition = viewer.carPosition();
@@ -53,19 +51,17 @@ bool PreviewSceneIsVisible(
             viewer.trajectoryCount() == 1 &&
             cameraFollowsPreview &&
             viewer.ellipsoidCount() > 0 &&
-            viewer.visualBatchCount() > 0 &&
+            viewer.triangleCount() > 0 &&
             roots.size() == 1 &&
             nodes.size() == viewer.ellipsoidCount() &&
-            models.size() == viewer.ellipsoidCount() &&
-            visualModels.size() == viewer.visualBatchCount();
+            models.size() == viewer.ellipsoidCount();
 
     if (!okay) {
         std::cerr << "preview scene failed after button load " << loadNumber
                   << " roots=" << roots.size()
                   << " nodes=" << nodes.size()
                   << " models=" << models.size()
-                  << " visualModels=" << visualModels.size()
-                  << " visualBatches=" << viewer.visualBatchCount() << '\n';
+                  << " triangles=" << viewer.triangleCount() << '\n';
     }
     return okay;
 }
@@ -221,7 +217,7 @@ int main(int argc, char **argv) {
                     if (completedLoads > 0) {
                         const bool preserved = viewer.loaded() &&
                                 viewer.ellipsoidCount() > 0 &&
-                                viewer.visualBatchCount() > 0;
+                                viewer.triangleCount() > 0;
                         preservedSceneDuringReload &= preserved;
                         if (!preserved) {
                             std::cerr

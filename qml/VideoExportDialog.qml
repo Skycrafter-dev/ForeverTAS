@@ -112,6 +112,22 @@ GlassDialog {
                 currentIndex: indexOfValue(exporter.framesPerSecond)
                 onActivated: exporter.framesPerSecond = currentValue
             }
+
+            Label { text: qsTr("Format"); color: AppTheme.textMuted }
+            StyledComboBox {
+                objectName: "videoExportFormat"
+                Layout.fillWidth: true
+                enabled: !exporter.running
+                model: [{ text: qsTr("AV1: sharpest for the file size"), value: "av1" },
+                        { text: qsTr("H.264: plays on every device"), value: "h264" }]
+                textRole: "text"
+                valueRole: "value"
+                currentIndex: indexOfValue(exporter.format)
+                onActivated: exporter.format = currentValue
+                ToolTip.visible: hovered
+                ToolTip.delay: 400
+                ToolTip.text: qsTr("AV1 files are about 40% smaller for the same picture and play in browsers, Discord on a computer, VLC and Windows 11. Some phones and older PCs can't play them: pick H.264 for those.")
+            }
         }
 
         Rectangle {

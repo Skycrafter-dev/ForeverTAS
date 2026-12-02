@@ -65,6 +65,10 @@ struct SearchRequest {
     std::string remoteDevice;
 };
 
+// The maps kept loaded between searches on that backend's device go (a
+// search still running keeps its own until it ends).
+void DropCachedGpuSandboxes(PhysicsBackend backend);
+
 SearchResult RunSearch(
         const SearchRequest &request,
         const SearchRunControl *control = nullptr);

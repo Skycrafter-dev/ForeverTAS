@@ -289,13 +289,11 @@ restart is drawn brightly and earlier restarts are dimmed. All restarts share
 two batched trajectory meshes and one instanced car mesh, so many restarts
 stay light on the GPU.
 
-The default viewport is the textured Qt Quick 3D renderer. On Qt 6.7 or newer
-with ShaderTools, the `Textured (RT)` render mode enables the real-time QRhi
-compute renderer with GPU BVH traversal, ray-traced shadows and reflections,
-and immediate noise-free output. Qt 6.5 and 6.6 keep the full raster renderer
-and omit only that optional mode.
+The race view starts with the In-game render module where the build ships it
+(ForeverTAS's own downloads), else in Simplified (the module's flat map: each
+part of the map in its texture's colour), else in Neutral.
 
-The viewer's **Whiteboard** mode draws directly over either renderer without
+The viewer's **Whiteboard** mode draws directly over the race view without
 replacing the map, cars, targets, or trajectories. Pen strokes, lines,
 rectangles, ellipses, and editable vector text are independent movable and
 resizable items. Drawing color and stroke size are adjustable, and the eraser
@@ -416,8 +414,7 @@ checklist.
 See `docs/SEARCH_COMPONENTS.md` for the registry, persistence, composition, and
 extension contracts.
 
-See `docs/RENDERER.md` for visual-scene extraction, replacement materials,
-fallbacks, caching, render modes, and asset ownership.
+See `docs/RENDERER.md` for the render modes and what each draws.
 
 See [docs/REMOTE.md](docs/REMOTE.md) for searching on other computers: your
 own (Colab, Kaggle, a rented GPU) and other people's (groups and the public

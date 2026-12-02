@@ -117,7 +117,11 @@ ColumnLayout {
     Flow {
         objectName: "conditionReferencePath"
         Layout.fillWidth: true
-        visible: browser.found && root.currentPath.length > 0
+        // hidden, it keeps its place: what is around never moves as the
+        // caret (or a selection being dragged) moves
+        readonly property bool shown: browser.found && root.currentPath.length > 0
+        opacity: shown ? 1 : 0
+        enabled: shown
         spacing: 2
 
         ThemedButton {
@@ -153,97 +157,102 @@ ColumnLayout {
         }
     }
 
-    Label {
-        objectName: "conditionReferenceEmpty"
+    // The results: always listHeight tall, whatever they hold.
+    Item {
         Layout.fillWidth: true
-        visible: root.rows.length === 0
-        text: !browser.found
-              ? qsTr("Nothing is named “%1”.").arg(browser.unknownPath)
-              : qsTr("No matches.")
-        color: AppTheme.textMuted
-        wrapMode: Text.WordWrap
-        font.pixelSize: 12
-    }
+        Layout.preferredHeight: root.listHeight
 
-    ListView {
-        id: list
-        objectName: "conditionReferenceList"
-        visible: count > 0
-        Layout.fillWidth: true
-        Layout.preferredHeight: Math.min(contentHeight, root.listHeight)
-        clip: true
-        model: root.rows
-        spacing: 1
-        boundsBehavior: Flickable.StopAtBounds
-        ScrollBar.vertical: ScrollBar {}
-        delegate: ThemedItemDelegate {
-            id: row
-            required property var modelData
-            required property int index
-            width: ListView.view.width
-            highlighted: ListView.isCurrentItem && filter.activeFocus
-            // Branches stay browsable while the editor is read-only.
-            enabled: modelData.branch || (root.editor && root.editor.enabled)
-            topPadding: 4
-            bottomPadding: 4
-            rightPadding: modelData.branch ? 36 : 8
-            Accessible.name: modelData.entry ? qsTr("Insert %1").arg(modelData.entry.name)
-                                             : qsTr("Open %1").arg(modelData.path)
-            contentItem: Column {
-                spacing: 1
-                RowLayout {
-                    width: parent.width
-                    spacing: 8
-                    Label {
-                        Layout.fillWidth: true
-                        text: row.modelData.label
-                        font.family: "monospace"
-                        color: row.effectiveTextColor
-                        elide: Text.ElideRight
+        Label {
+            objectName: "conditionReferenceEmpty"
+            width: parent.width
+            visible: root.rows.length === 0
+            text: !browser.found
+                  ? qsTr("Nothing is named “%1”.").arg(browser.unknownPath)
+                  : qsTr("No matches.")
+            color: AppTheme.textMuted
+            wrapMode: Text.WordWrap
+            font.pixelSize: 12
+        }
+
+        ListView {
+            id: list
+            objectName: "conditionReferenceList"
+            visible: count > 0
+            anchors.fill: parent
+            clip: true
+            model: root.rows
+            spacing: 1
+            boundsBehavior: Flickable.StopAtBounds
+            ScrollBar.vertical: ScrollBar {}
+            delegate: ThemedItemDelegate {
+                id: row
+                required property var modelData
+                required property int index
+                width: ListView.view.width
+                highlighted: ListView.isCurrentItem && filter.activeFocus
+                // Branches stay browsable while the editor is read-only.
+                enabled: modelData.branch || (root.editor && root.editor.enabled)
+                topPadding: 4
+                bottomPadding: 4
+                rightPadding: modelData.branch ? 36 : 8
+                Accessible.name: modelData.entry ? qsTr("Insert %1").arg(modelData.entry.name)
+                                                 : qsTr("Open %1").arg(modelData.path)
+                contentItem: Column {
+                    spacing: 1
+                    RowLayout {
+                        width: parent.width
+                        spacing: 8
+                        Label {
+                            Layout.fillWidth: true
+                            text: row.modelData.label
+                            font.family: "monospace"
+                            color: row.effectiveTextColor
+                            elide: Text.ElideRight
+                        }
+                        Label {
+                            text: row.modelData.entry
+                                  ? row.modelData.entry.type + " · " + row.modelData.entry.units
+                                  : row.modelData.entryCount === 1 ? qsTr("1 property")
+                                  : qsTr("%1 properties").arg(row.modelData.entryCount)
+                            color: AppTheme.textMuted
+                            font.pixelSize: 11
+                        }
                     }
                     Label {
-                        text: row.modelData.entry
-                              ? row.modelData.entry.type + " · " + row.modelData.entry.units
-                              : row.modelData.entryCount === 1 ? qsTr("1 property")
-                              : qsTr("%1 properties").arg(row.modelData.entryCount)
+                        width: parent.width
+                        visible: text.length > 0
+                        text: !row.modelData.entry ? ""
+                              : row.modelData.aliasOf.length > 0
+                                ? qsTr("Short for %1. %2").arg(row.modelData.aliasOf).arg(row.modelData.entry.description)
+                                : row.modelData.entry.description
+                                  + (row.modelData.entry.aliases.length > 0
+                                     ? " " + qsTr("Also written %1.").arg(row.modelData.entry.aliases.join(", "))
+                                     : "")
                         color: AppTheme.textMuted
+                        wrapMode: Text.WordWrap
                         font.pixelSize: 11
                     }
                 }
-                Label {
-                    width: parent.width
-                    visible: text.length > 0
-                    text: !row.modelData.entry ? ""
-                          : row.modelData.aliasOf.length > 0
-                            ? qsTr("Short for %1. %2").arg(row.modelData.aliasOf).arg(row.modelData.entry.description)
-                            : row.modelData.entry.description
-                              + (row.modelData.entry.aliases.length > 0
-                                 ? " " + qsTr("Also written %1.").arg(row.modelData.entry.aliases.join(", "))
-                                 : "")
-                    color: AppTheme.textMuted
-                    wrapMode: Text.WordWrap
-                    font.pixelSize: 11
-                }
-            }
-            onClicked: root.activate(modelData)
+                onClicked: root.activate(modelData)
 
-            ThemedIconButton {
-                objectName: "conditionReferenceOpenButton"
-                visible: row.modelData.branch
-                anchors.right: parent.right
-                anchors.rightMargin: 4
-                anchors.verticalCenter: parent.verticalCenter
-                implicitWidth: 26
-                implicitHeight: 26
-                padding: 5
-                icon.source: "qrc:/icons/chevron-right.svg"
-                icon.width: 16
-                icon.height: 16
-                Accessible.name: qsTr("Open %1").arg(row.modelData.path)
-                ToolTip.visible: hovered
-                ToolTip.delay: 350
-                ToolTip.text: qsTr("Show what is inside %1").arg(row.modelData.path)
-                onClicked: root.openPath(row.modelData.path)
+                ThemedIconButton {
+                    objectName: "conditionReferenceOpenButton"
+                    visible: row.modelData.branch
+                    anchors.right: parent.right
+                    anchors.rightMargin: 4
+                    anchors.verticalCenter: parent.verticalCenter
+                    implicitWidth: 26
+                    implicitHeight: 26
+                    padding: 5
+                    icon.source: "qrc:/icons/chevron-right.svg"
+                    icon.width: 16
+                    icon.height: 16
+                    Accessible.name: qsTr("Open %1").arg(row.modelData.path)
+                    ToolTip.visible: hovered
+                    ToolTip.delay: 350
+                    ToolTip.text: qsTr("Show what is inside %1").arg(row.modelData.path)
+                    onClicked: root.openPath(row.modelData.path)
+                }
             }
         }
     }

@@ -1,4 +1,6 @@
 #include "compute/compute_local.h"
+#include "diagnostics/diagnostics_log.h"
+#include "searches/gpu_recovery.h"
 
 #include "searches/search_algorithm.h"
 
@@ -74,7 +76,25 @@ void LocalRunSearch(const SearchRequest &request, const SearchRunControl *contro
                     SearchOutcome *out) {
     *out = {};
     try {
-        out->result.emplace(RunSearch(request, control));
+        // An error that leaves the device unusable for the rest of the
+        // process (CUDA: an illegal memory access, a launch failure...): no
+        // reset brings it back, only starting the app again.
+        static std::optional<std::string> unusable;
+        if (unusable) throw std::runtime_error(std::string(kGpuNeedsRestart) + " (" + *unusable + ")");
+        InjectGpuFaultOnce(request.backend);
+        try {
+            out->result.emplace(RunSearch(request, control));
+        } catch (const SearchCancelled &) {
+            throw;
+        } catch (const NoEligibleEvaluation &) {
+            throw;
+        } catch (const std::exception &error) {
+            unusable = GpuStickyError(request.backend);
+            if (!unusable) throw;
+            diagnostics::Log("gpu: the search failed and left the device unusable until the app starts again "
+                             "(%s; %s)", unusable->c_str(), error.what());
+            throw std::runtime_error(std::string(kGpuNeedsRestart) + " (" + *unusable + "; " + error.what() + ")");
+        }
         out->kind = SearchOutcome::Kind::Done;
     } catch (const NoEligibleEvaluation &error) {
         out->kind = SearchOutcome::Kind::NoEligibleEvaluation;

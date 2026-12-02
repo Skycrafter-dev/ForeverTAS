@@ -223,6 +223,10 @@ struct SearchExecutionContext {
     // more: the multi-threaded CPU backend's last worker).
     bool approximatePhysics = false;
     std::uint32_t approximateCpuThreads = 0u;
+    // The device and setup a calibrated batch size holds for (empty: none
+    // is remembered): a search started again on them starts at the size
+    // calibration chose last time.
+    std::string calibrationKey = {};
 };
 
 // The backend the search's candidates run on.

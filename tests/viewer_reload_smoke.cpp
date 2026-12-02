@@ -23,7 +23,7 @@ int main(int argc, char **argv) {
     bool improvementKept = true;
     bool loadInProgress = false;
     bool preservedSceneDuringReload = true;
-    QObject *previousVisualGeometry = nullptr;
+    qint64 previousTriangleCount = 0;
     bool finished = false;
     int exitCode = 1;
 
@@ -38,7 +38,7 @@ int main(int argc, char **argv) {
                     if (completedLoads > 0) {
                         const bool preserved = viewer.loaded() &&
                                 viewer.ellipsoidCount() > 0 &&
-                                viewer.visualBatchCount() > 0;
+                                viewer.triangleCount() > 0;
                         preservedSceneDuringReload &= preserved;
                         if (!preserved) {
                             std::cerr
@@ -64,14 +64,7 @@ int main(int argc, char **argv) {
                         viewer.selectedRunId() == QStringLiteral("preview") &&
                         viewer.trajectoryCount() == (improvementKept ? 2 : 1) &&
                         viewer.improvementCarCount() == (improvementKept ? 1 : 0) &&
-                        viewer.visualTriangleCount() > 0 &&
-                        viewer.visualMeshCount() > 0 &&
-                        !viewer.visualMaterials().isEmpty() &&
-                        !viewer.visualBatches().isEmpty() &&
-                        viewer.visualBatchCount() ==
-                                viewer.visualBatches().size() &&
-                        viewer.visualBatchCount() <
-                        viewer.sourceVisualObjectCount();
+                        viewer.triangleCount() > 0;
                 if (!sceneValid) {
                     finished = true;
                     std::cerr << "viewer scene is incomplete after load "
@@ -79,26 +72,16 @@ int main(int argc, char **argv) {
                     application.quit();
                     return;
                 }
-                previousVisualGeometry =
-                        viewer.visualBatches()
-                                .front()
-                                .toMap()
-                                .value(QStringLiteral("geometry"))
-                                .value<QObject *>();
+                previousTriangleCount = viewer.triangleCount();
 
                 ++completedLoads;
                 if (completedLoads < 3) {
                     improvementKept &= replays[completedLoads] == replays[completedLoads - 1];
                     viewer.loadMap(packs, replays[completedLoads]);
-                    const QObject *const publishedAfterRequest =
-                            viewer.visualBatches()
-                                    .front()
-                                    .toMap()
-                                    .value(QStringLiteral("geometry"))
-                                    .value<QObject *>();
+                    // the published map stays until the new one is complete
                     preservedSceneDuringReload &=
                             viewer.loaded() &&
-                            publishedAfterRequest == previousVisualGeometry;
+                            viewer.triangleCount() == previousTriangleCount;
                     return;
                 }
                 finished = true;

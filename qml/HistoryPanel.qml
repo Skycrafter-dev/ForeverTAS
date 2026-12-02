@@ -184,6 +184,8 @@ FocusScope {
             { id: "gain", label: qsTr("Gain"), sort: "gain", numeric: true, keep: true,
               width: width("+" + sample(resultColumn ? kind : "finishTime"), numberMetrics),
               tip: qsTr("The change from the base inputs' own result in the same restart; green when better") },
+            { id: "raceAt", label: qsTr("At"), sort: "raceAt", numeric: true, width: width("88:88.88 ↓", numberMetrics),
+              tip: qsTr("The race time of the result") },
             { id: "owner", label: qsTr("Owner"), sort: "owner", width: 80, shown: history.ownerShown },
             { id: "tas", label: qsTr("TAS"), sort: "tas", width: 84, stretch: true,
               shown: history.severalTases || root.scope === "all" },
@@ -208,8 +210,8 @@ FocusScope {
         // the target matters when the rows have several
         // (whose a row is goes last: without it someone else's row would look like yours)
         // (when it ran stays long: it tells the rows apart)
-        const dropOrder = resultColumn ? ["target", "elapsed", "attempts", "base", "tab", "search", "restart", "when", "tas", "owner"]
-                                       : ["elapsed", "attempts", "base", "tab", "search", "target", "restart", "when", "tas", "owner"]
+        const dropOrder = resultColumn ? ["target", "elapsed", "attempts", "base", "tab", "search", "raceAt", "restart", "when", "tas", "owner"]
+                                       : ["elapsed", "attempts", "base", "tab", "search", "target", "raceAt", "restart", "when", "tas", "owner"]
         let shown = columns.slice()
         const total = list => list.reduce((sum, c) => sum + c.width, 0)
         for (const id of dropOrder) {
@@ -236,6 +238,7 @@ FocusScope {
         case "base": return row.baseRevision >= 0 ? "r" + row.baseRevision : "—"
         case "target": return row.target
         case "attempts": return row.attemptsText.length > 0 ? row.attemptsText : "—"
+        case "raceAt": return row.raceAtMs === undefined ? "—" : ResultFormat.format("time", row.raceAtMs, 2)
         case "elapsed": return HistoryFormat.elapsed(row.elapsedMs)
         case "when": return HistoryFormat.when(row.at)
         }
@@ -251,7 +254,7 @@ FocusScope {
         case "tab": return row.tabOpen ? AppTheme.text : AppTheme.textMuted
         case "tas": return row.tasKnown ? AppTheme.text : AppTheme.textMuted
         case "base": return row.tasRevision > row.baseRevision && row.baseRevision >= 0 ? AppTheme.textMuted : AppTheme.text
-        case "search": case "target": case "attempts": case "elapsed": case "when": case "owner":
+        case "raceAt": case "search": case "target": case "attempts": case "elapsed": case "when": case "owner":
             return AppTheme.textMuted
         }
         return AppTheme.text
@@ -797,6 +800,15 @@ FocusScope {
                     enabled: root.selected !== null && root.selected.local && !root.selected.running
                              && root.tabs.shareCodes !== null
                     onClicked: root.tabs.shareCodes.copyRunCodeOfHistory(root.selected.session, root.selected.restart)
+                }
+                ThemedButton {
+                    objectName: "historyOnlySearchButton"
+                    text: root.history.sessionFilter.length > 0 ? qsTr("Show every search") : qsTr("Only this search")
+                    implicitHeight: 26
+                    visible: root.selected !== null && (root.selected.session ?? "").length > 0
+                    ToolTip.visible: hovered
+                    ToolTip.text: qsTr("Show only the restarts of the search this row belongs to")
+                    onClicked: root.history.sessionFilter = root.history.sessionFilter.length > 0 ? "" : root.selected.session
                 }
                 ThemedButton {
                     objectName: "previewBaseInputsButton"

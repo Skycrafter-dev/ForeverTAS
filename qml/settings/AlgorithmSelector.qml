@@ -187,11 +187,13 @@ ColumnLayout {
         source: active ? root.selectedOption.settingsComponent : ""
         onLoaded: {
             if (item) {
-                item.controller = root.controller
+                // bound: the panel stays loaded when another tab (another
+                // controller and viewer) shows the same kind of setting
+                item.controller = Qt.binding(() => root.controller)
                 if ("viewer" in item)
-                    item.viewer = root.viewer
+                    item.viewer = Qt.binding(() => root.viewer)
                 if ("viewport" in item)
-                    item.viewport = root.viewport
+                    item.viewport = Qt.binding(() => root.viewport)
             }
         }
     }

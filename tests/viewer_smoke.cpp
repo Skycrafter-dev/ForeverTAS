@@ -1533,13 +1533,6 @@ int main(int argc, char **argv) {
                             viewer.carPosition() + QVector3D(0.0f, 0.0f, 38.0f),
                             38.0);
                     std::cout << viewer.triangleCount() << " triangles, "
-                              << viewer.visualTriangleCount()
-                              << " visual triangles, "
-                              << viewer.visualMeshCount() << " visual meshes, "
-                              << viewer.sourceVisualObjectCount()
-                              << " visible source objects, "
-                              << viewer.visualBatchCount() << " batches, "
-                              << viewer.materialCount() << " materials, "
                               << viewer.shadowCount()
                               << " shadows, clip=" << clipPlanes.x() << ".."
                               << clipPlanes.y() << ", "
@@ -1831,28 +1824,6 @@ int main(int argc, char **argv) {
                                     QStringLiteral("0.99 press down")) &&
                             !copiedSearchScript.contains(
                                     QStringLiteral("1.49 press right"));
-                    QSet<QString> visibleMaterialClasses;
-                    for (const QVariant &entry : viewer.visualBatches()) {
-                        const QVariantMap batch = entry.toMap();
-                        if (batch.value(QStringLiteral("defaultVisible"))
-                                    .toBool()) {
-                            const qint64 bindingIndex =
-                                    batch.value(QStringLiteral(
-                                                        "materialBindingIndex"))
-                                            .toLongLong();
-                            if (bindingIndex >= 0 &&
-                                bindingIndex <
-                                        viewer.visualMaterials().size()) {
-                                visibleMaterialClasses.insert(
-                                        viewer.visualMaterials()
-                                                .at(bindingIndex)
-                                                .toMap()
-                                                .value(QStringLiteral(
-                                                        "materialClass"))
-                                                .toString());
-                            }
-                        }
-                    }
                     const QVariantList overlaySamples =
                             viewer.selectedRunSamples(-1.0e15, 1.0e15);
                     // The map's checkpoint and finish triggers reach the
@@ -1898,20 +1869,7 @@ int main(int argc, char **argv) {
                                     QFileInfo(replayPath)
                                             .completeBaseName() &&
                             viewer.triangleCount() > 0 &&
-                            viewer.visualTriangleCount() > 0 &&
-                            viewer.visualMeshCount() > 0 &&
-                            viewer.materialCount() > 0 &&
-                            !viewer.visualMaterials().isEmpty() &&
-                            viewer.visualMaterials().size() <
-                                    viewer.visualBatches().size() &&
-                            !viewer.visualBatches().isEmpty() &&
-                            viewer.visualBatchCount() ==
-                                    viewer.visualBatches().size() &&
-                            viewer.visualBatchCount() <
-                                    viewer.sourceVisualObjectCount() &&
                             viewer.shadowCount() == 0 &&
-                            viewer.diagnosticCount() > 0 &&
-                            visibleMaterialClasses.size() >= 3 &&
                             viewer.ellipsoidCount() > 0 &&
                             overlayDataValid &&
                             viewer.durationMs() > 0 &&
@@ -1974,17 +1932,7 @@ int main(int argc, char **argv) {
                                 << searchCopyStopsAtCurrentTime
                                 << ", copiedScript='"
                                 << copiedSearchScript.toStdString() << "'"
-                                << ", visualTriangles="
-                                << viewer.visualTriangleCount()
-                                << ", visualMeshes=" << viewer.visualMeshCount()
-                                << ", materials=" << viewer.materialCount()
-                                << ", visualInstances="
-                                << viewer.visualBatches().size()
-                                << ", sourceVisualObjects="
-                                << viewer.sourceVisualObjectCount()
-                                << ", diagnostics=" << viewer.diagnosticCount()
-                                << ", visibleMaterialClasses="
-                                << visibleMaterialClasses.size() << '\n';
+                                << ", triangles=" << viewer.triangleCount() << '\n';
                     }
 
                     viewer.jumpToStart();

@@ -71,6 +71,10 @@ SearchResult Search(PhysicsBackend backend, const char *packs, const char *repla
     request.evaluationTarget = {target->id, target->defaultSettings};
     request.evaluationTarget.settings["minTimeMs"] = "1020";
     request.evaluationTarget.settings["maxTimeMs"] = "1020";
+    // every attempt from the base: with Build on each new best, a graphics
+    // card builds on a new best between batches, the CPU at once, so their
+    // attempts differ by design
+    request.searchAlgorithm.settings["autoPromoteBest"] = "false";
     SearchRunControl control;
     control.iterationLimit = 32u;
     return app::ComputeModules::Instance().RunSearch(request, &control);

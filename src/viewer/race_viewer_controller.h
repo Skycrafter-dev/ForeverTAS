@@ -7,8 +7,7 @@
 #include "viewer/race_geometry.h"
 #include "viewer/simulation_debugger_model.h"
 #include "viewer/whiteboard_model.h"
-#include "viewer/ray_tracing_scene.h"
-#include "viewer/visual_scene_pipeline.h"
+#include "viewer/camera_clip_planes.h"
 #include "viewer/gamepad_input.h"
 
 #include <QElapsedTimer>
@@ -141,24 +140,12 @@ struct RaceViewerLoadResult {
     QString mapKey;
     QString mapName;
     RaceViewerMeshBuffers track;
-    std::vector<StaticVisualBatch> visualBatches;
-    std::shared_ptr<const RayTracingSceneData> rayTracingScene;
-    QVariantList visualMaterials;
-    QVariantList visualBatchItems;
-    QVector3D visualBoundsMin{};
-    QVector3D visualBoundsMax{};
     QVariantList carEllipsoids;
     std::vector<forevervalidator::experimental::PhysicsSandboxEllipsoid>
             carShape;
     std::vector<forevervalidator::experimental::PhysicsSandboxCheckpointTrigger>
             checkpointTriggers;
     std::int64_t triangleCount = 0;
-    std::int64_t visualTriangleCount = 0;
-    std::int64_t sourceVisualObjectCount = 0;
-    std::int64_t sourceVisualMeshCount = 0;
-    std::int64_t duplicateVisualObjectCount = 0;
-    std::int64_t materialCount = 0;
-    std::int64_t diagnosticCount = 0;
     std::shared_ptr<ManualDriveRuntime> manualRuntime;
     // the input preview's own simulation, ready (a copy of the map's)
     std::shared_ptr<ManualDriveRuntime> previewRuntime;
@@ -196,12 +183,6 @@ class RaceViewerController final : public QObject {
                        sceneChanged)
     // Checkpoint and finish triggers: slot, finish, center, top.
     Q_PROPERTY(QVariantList checkpointTriggers READ checkpointTriggers NOTIFY
-                       sceneChanged)
-    Q_PROPERTY(QVariantList visualInstances READ visualInstances NOTIFY
-                       sceneChanged)
-    Q_PROPERTY(
-            QVariantList visualBatches READ visualBatches NOTIFY sceneChanged)
-    Q_PROPERTY(QVariantList visualMaterials READ visualMaterials NOTIFY
                        sceneChanged)
     Q_PROPERTY(QVariantList trajectoryPaths READ trajectoryPaths NOTIFY
                        trajectoriesChanged)
@@ -305,23 +286,14 @@ class RaceViewerController final : public QObject {
                        stateChanged)
     Q_PROPERTY(QString loadedPacksDirectory READ loadedPacksDirectory NOTIFY
                        stateChanged)
+    // The map loaded (MapIdentity's key), empty before.
+    Q_PROPERTY(QString loadedMapKey READ loadedMapKey NOTIFY stateChanged)
     Q_PROPERTY(bool loading READ loading NOTIFY stateChanged)
     Q_PROPERTY(QString statusText READ statusText NOTIFY stateChanged)
     // Plain explanation of the failure in statusText; empty otherwise.
     Q_PROPERTY(QVariantMap statusFailure READ statusFailure NOTIFY stateChanged)
     Q_PROPERTY(qint64 triangleCount READ triangleCount NOTIFY sceneChanged)
-    Q_PROPERTY(qint64 visualTriangleCount READ visualTriangleCount NOTIFY
-                       sceneChanged)
-    Q_PROPERTY(qint64 visualMeshCount READ visualMeshCount NOTIFY
-                       sceneChanged)
-    Q_PROPERTY(
-            qint64 visualBatchCount READ visualBatchCount NOTIFY sceneChanged)
-    Q_PROPERTY(qint64 sourceVisualObjectCount READ sourceVisualObjectCount
-                       NOTIFY sceneChanged)
     Q_PROPERTY(qint64 shadowCount READ shadowCount NOTIFY sceneChanged)
-    Q_PROPERTY(qint64 materialCount READ materialCount NOTIFY sceneChanged)
-    Q_PROPERTY(qint64 diagnosticCount READ diagnosticCount NOTIFY
-                       sceneChanged)
     Q_PROPERTY(qint64 ellipsoidCount READ ellipsoidCount NOTIFY sceneChanged)
     Q_PROPERTY(double sceneRadius READ sceneRadius NOTIFY sceneChanged)
     Q_PROPERTY(QVector3D sceneBoundsMin READ sceneBoundsMin NOTIFY sceneChanged)
@@ -357,9 +329,6 @@ public:
     Q_INVOKABLE double distanceToTrigger(const QString &target, int slot,
                                          const QVector3D &position,
                                          const QQuaternion &rotation) const;
-    QVariantList visualInstances() const;
-    QVariantList visualBatches() const;
-    QVariantList visualMaterials() const;
     QVariantList trajectoryPaths() const;
     quint64 visualStyleRevision() const;
     Q_INVOKABLE QVariantMap visualStyle(const QString &id) const;
@@ -466,19 +435,11 @@ public:
     QString statusText() const;
     QVariantMap statusFailure() const { return statusFailure_; }
     qint64 triangleCount() const;
-    qint64 visualTriangleCount() const;
-    qint64 visualMeshCount() const;
-    qint64 visualBatchCount() const;
-    qint64 sourceVisualObjectCount() const;
     qint64 shadowCount() const;
-    qint64 materialCount() const;
-    qint64 diagnosticCount() const;
     qint64 ellipsoidCount() const;
     double sceneRadius() const;
     QVector3D sceneBoundsMin() const;
     QVector3D sceneBoundsMax() const;
-    std::shared_ptr<const RayTracingSceneData> rayTracingScene() const;
-    void requestRayTracingScene();
     RaceViewerInputSample inputSample(qint64 tick) const noexcept;
     void requestShutdown();
     bool shutdownReady() const;
@@ -489,6 +450,7 @@ public:
     void beginSearchPreview(std::uint64_t searchId);
     void completeSearchPreview(std::shared_ptr<const app::SearchCompletion> completion);
     void endSearchPreview();
+    void showLiveBest();
     void addSearchRun(
             const QString &packsDirectory,
             const QString &replayPath,
@@ -645,7 +607,6 @@ public slots:
     Q_INVOKABLE QString telemetryScriptError(const QString &script) const;
 
 signals:
-    void rayTracingSceneChanged();
     void sceneChanged();
     void poseChanged();
     void timelineChanged();
@@ -677,7 +638,6 @@ private:
                         const std::vector<SearchTimelineFrame> &frames,
                         const std::vector<SandboxInputEvent> &inputs,
                         const QString &backendId, bool select, bool loadIfNeeded);
-    void cancelRayTracingBuild();
     void applyLoadResult(std::uint64_t loadSerial,
                          RaceViewerLoadResult result);
     void beginMapLoad(const QString &packsDirectory,
@@ -779,11 +739,6 @@ private:
     RaceGeometry trackFilledGeometry_;
     RaceGeometry trackWireGeometry_;
     bool active_ = true;
-    std::vector<std::unique_ptr<RaceGeometry>> visualGeometries_;
-    std::shared_ptr<const RayTracingSceneData> rayTracingScene_;
-    std::vector<StaticVisualBatch> rayTracingSourceBatches_;
-    std::shared_ptr<std::atomic_bool> rayTracingCancelled_;
-    std::uint64_t rayTracingGeneration_ = 0;
     std::vector<std::unique_ptr<RaceGeometry>>
             ellipsoidFilledGeometries_;
     RaceGeometry ellipsoidWireGeometry_;
@@ -834,8 +789,6 @@ private:
             carShape_;
     std::vector<forevervalidator::experimental::PhysicsSandboxCheckpointTrigger>
             checkpointTriggers_;
-    QVariantList visualBatches_;
-    QVariantList visualMaterials_;
     QVariantList trajectoryPaths_;
     quint64 visualStyleRevision_ = 0;
     RaceGeometry inputPreviewGeometry_;
@@ -914,6 +867,10 @@ private:
     bool rewindWasPlaying_ = false;
     qint64 rewindStartMs_ = 0;
     QTimer rewindTimer_;
+    // The watched search's Best car follows its newest improvement, at most
+    // a few times a second (its restart's preview).
+    QTimer liveBestTimer_;
+    std::uint64_t liveBestRestart_ = 0;
     QElapsedTimer rewindClock_;
     int attemptCounter_ = 0;
     std::optional<std::int32_t> liveChainTakeoverMs_;
@@ -930,12 +887,6 @@ private:
     qint64 durationMs_ = 0;
     qint64 timeMs_ = 0;
     qint64 triangleCount_ = 0;
-    qint64 visualTriangleCount_ = 0;
-    qint64 sourceVisualObjectCount_ = 0;
-    qint64 sourceVisualMeshCount_ = 0;
-    qint64 duplicateVisualObjectCount_ = 0;
-    qint64 materialCount_ = 0;
-    qint64 diagnosticCount_ = 0;
     double sceneRadius_ = 1.0;
     QVector3D sceneBoundsMin_{};
     QVector3D sceneBoundsMax_{};

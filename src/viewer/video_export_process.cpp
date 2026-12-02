@@ -100,8 +100,11 @@ int RunVideoExport(const QString &folder) {
     settings.width = request.value(QStringLiteral("width")).toInt();
     settings.height = request.value(QStringLiteral("height")).toInt();
     settings.framesPerSecond = request.value(QStringLiteral("framesPerSecond")).toInt();
-    diagnostics::Log("video export: %s, %dx%d at %d fps, camera %d, %d ms, %d controls, map %s",
-                     output.constData(), settings.width, settings.height, settings.framesPerSecond,
+    settings.codec = request.value(QStringLiteral("format")).toString() == QLatin1String("h264") ? FTRM_VIDEO_H264
+                                                                                                 : FTRM_VIDEO_AV1;
+    diagnostics::Log("video export: %s, %s %dx%d at %d fps, camera %d, %d ms, %d controls, map %s",
+                     output.constData(), settings.codec == FTRM_VIDEO_H264 ? "H.264" : "AV1",
+                     settings.width, settings.height, settings.framesPerSecond,
                      settings.camera, settings.durationMs, settings.controlCount, map.constData());
 
     RenderModuleWorkerContext context;

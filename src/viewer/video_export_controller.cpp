@@ -35,6 +35,8 @@ VideoExportController::VideoExportController(QObject *parent)
     videoWidth_ = settings.value(group + QStringLiteral("width"), 1920).toInt();
     videoHeight_ = settings.value(group + QStringLiteral("height"), 1080).toInt();
     framesPerSecond_ = settings.value(group + QStringLiteral("fps"), 60).toInt();
+    format_ = settings.value(group + QStringLiteral("format"), QStringLiteral("av1")).toString() == QLatin1String("h264")
+            ? QStringLiteral("h264") : QStringLiteral("av1");
     progressTimer_.setInterval(100);
     connect(&progressTimer_, &QTimer::timeout, this,
             &VideoExportController::pollProgress);
@@ -124,6 +126,14 @@ void VideoExportController::setFramesPerSecond(int framesPerSecond) {
     emit settingsChanged();
 }
 
+void VideoExportController::setFormat(const QString &format) {
+    const QString value = format == QLatin1String("h264") ? QStringLiteral("h264") : QStringLiteral("av1");
+    if (format_ == value) return;
+    format_ = value;
+    saveSettings();
+    emit settingsChanged();
+}
+
 bool VideoExportController::running() const { return running_; }
 
 double VideoExportController::progress() const { return progress_; }
@@ -176,6 +186,7 @@ bool VideoExportController::start() {
             {QStringLiteral("width"), videoWidth_},
             {QStringLiteral("height"), videoHeight_},
             {QStringLiteral("framesPerSecond"), framesPerSecond_},
+            {QStringLiteral("format"), format_},
             {QStringLiteral("controls"), controls}};
     return launch(request);
 }
@@ -208,8 +219,9 @@ bool VideoExportController::launch(const QJsonObject &request) {
     running_ = true;
     runningPath_ = request.value(QStringLiteral("output")).toString();
     status_ = tr("Loading the map…");
-    diagnostics::Log("video export: %s, %dx%d at %d fps, camera %d, %d ms, %lld controls, map %s",
-                     qUtf8Printable(runningPath_), request.value(QStringLiteral("width")).toInt(),
+    diagnostics::Log("video export: %s, %s %dx%d at %d fps, camera %d, %d ms, %lld controls, map %s",
+                     qUtf8Printable(runningPath_), qUtf8Printable(request.value(QStringLiteral("format")).toString()),
+                     request.value(QStringLiteral("width")).toInt(),
                      request.value(QStringLiteral("height")).toInt(),
                      request.value(QStringLiteral("framesPerSecond")).toInt(),
                      request.value(QStringLiteral("camera")).toInt(),
@@ -352,6 +364,7 @@ void VideoExportController::saveSettings() const {
     settings.setValue(group + QStringLiteral("width"), videoWidth_);
     settings.setValue(group + QStringLiteral("height"), videoHeight_);
     settings.setValue(group + QStringLiteral("fps"), framesPerSecond_);
+    settings.setValue(group + QStringLiteral("format"), format_);
 }
 
 QString VideoExportController::defaultOutputPath() const {

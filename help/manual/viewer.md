@@ -34,4 +34,4 @@ Lines of text with live values of the selected run at the time shown. A value in
 
 ## Video {#video}
 
-File > Export to MP4 records the selected run from its start to its end as the game shows a replay, from one of the game's car cameras, without sound. It needs the In-game render (see [Graphics](graphics#render)).
+File > Export to MP4 records the selected run from its start to its end as the game shows a replay, from one of the game's car cameras, without sound. It needs the In-game render (see [Graphics](graphics#render)). Its **Format** is AV1, the sharpest for the file size, or H.264, which plays on every device (phones and older PCs that cannot play AV1).

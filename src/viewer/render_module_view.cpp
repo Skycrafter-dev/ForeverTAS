@@ -3,6 +3,7 @@
 
 #include "viewer/race_viewer_controller.h"
 #include "viewer/render_module_library.h"
+#include "viewer/shared_frames_gl.h"
 #include "viewer/return_freed_memory.h"
 
 #include <QOpenGLContext>
@@ -123,115 +124,17 @@ QString ErrorText(const std::array<char, 1024> &error,
     return text.isEmpty() ? fallback : text;
 }
 
-// The OpenGL that imports a module's shared frames (GL_EXT_memory_object,
-// GL_EXT_semaphore).
-struct SharedFramesGl {
-    using CreateMemoryObjects = void(QOPENGLF_APIENTRYP)(GLsizei, GLuint *);
-    using DeleteMemoryObjects = void(QOPENGLF_APIENTRYP)(GLsizei, const GLuint *);
-    using MemoryObjectParameteriv = void(QOPENGLF_APIENTRYP)(GLuint, GLenum, const GLint *);
-    using ImportMemoryFd = void(QOPENGLF_APIENTRYP)(GLuint, quint64, GLenum, GLint);
-    using ImportMemoryWin32Handle = void(QOPENGLF_APIENTRYP)(GLuint, quint64, GLenum, void *);
-    using TexStorageMem2D = void(QOPENGLF_APIENTRYP)(GLenum, GLsizei, GLenum, GLsizei, GLsizei,
-                                                    GLuint, quint64);
-    using GenSemaphores = void(QOPENGLF_APIENTRYP)(GLsizei, GLuint *);
-    using DeleteSemaphores = void(QOPENGLF_APIENTRYP)(GLsizei, const GLuint *);
-    using ImportSemaphoreFd = void(QOPENGLF_APIENTRYP)(GLuint, GLenum, GLint);
-    using ImportSemaphoreWin32Handle = void(QOPENGLF_APIENTRYP)(GLuint, GLenum, void *);
-    using Semaphore = void(QOPENGLF_APIENTRYP)(GLuint, GLuint, const GLuint *, GLuint,
-                                              const GLuint *, const GLenum *);
-
-    static constexpr GLenum kTextureTiling = 0x9580;
-    static constexpr GLenum kOptimalTiling = 0x9584;
-    static constexpr GLenum kDedicatedMemory = 0x9581;
-#if defined(Q_OS_WIN)
-    static constexpr GLenum kHandleOpaqueWin32 = 0x9587;
-#else
-    static constexpr GLenum kHandleOpaqueFd = 0x9586;
-#endif
-    static constexpr GLenum kLayoutShaderReadOnly = 0x9591;
-
-    CreateMemoryObjects createMemoryObjects = nullptr;
-    DeleteMemoryObjects deleteMemoryObjects = nullptr;
-    MemoryObjectParameteriv memoryObjectParameteriv = nullptr;
-    ImportMemoryFd importMemoryFd = nullptr;
-    ImportMemoryWin32Handle importMemoryWin32Handle = nullptr;
-    TexStorageMem2D texStorageMem2D = nullptr;
-    GenSemaphores genSemaphores = nullptr;
-    DeleteSemaphores deleteSemaphores = nullptr;
-    ImportSemaphoreFd importSemaphoreFd = nullptr;
-    ImportSemaphoreWin32Handle importSemaphoreWin32Handle = nullptr;
-    Semaphore waitSemaphore = nullptr;
-    Semaphore signalSemaphore = nullptr;
-
-    bool load(QOpenGLContext *context) {
-        const auto get = [context](auto &function, const char *name) {
-            function = reinterpret_cast<std::remove_reference_t<decltype(function)>>(
-                    context->getProcAddress(name));
-            return function != nullptr;
-        };
-        bool ok = get(createMemoryObjects, "glCreateMemoryObjectsEXT") &&
-                  get(deleteMemoryObjects, "glDeleteMemoryObjectsEXT") &&
-                  get(memoryObjectParameteriv, "glMemoryObjectParameterivEXT") &&
-                  get(texStorageMem2D, "glTexStorageMem2DEXT") &&
-                  get(genSemaphores, "glGenSemaphoresEXT") &&
-                  get(deleteSemaphores, "glDeleteSemaphoresEXT") &&
-                  get(waitSemaphore, "glWaitSemaphoreEXT") &&
-                  get(signalSemaphore, "glSignalSemaphoreEXT");
-#if defined(Q_OS_WIN)
-        ok = ok && get(importMemoryWin32Handle, "glImportMemoryWin32HandleEXT") &&
-             get(importSemaphoreWin32Handle, "glImportSemaphoreWin32HandleEXT");
-#else
-        ok = ok && get(importMemoryFd, "glImportMemoryFdEXT") &&
-             get(importSemaphoreFd, "glImportSemaphoreFdEXT");
-#endif
-        return ok;
-    }
-
-    // Imports a handle of the module's (FtrmSharedFrames), which then
-    // belongs to OpenGL (an fd) or is closed (an NT handle).
-    void importMemory(GLuint memory, quint64 size, long long handle) const {
-#if defined(Q_OS_WIN)
-        void *const nt = reinterpret_cast<void *>(static_cast<std::intptr_t>(handle));
-        importMemoryWin32Handle(memory, size, kHandleOpaqueWin32, nt);
-        CloseHandle(nt);
-#else
-        importMemoryFd(memory, size, kHandleOpaqueFd, static_cast<GLint>(handle));
-#endif
-    }
-    void importSemaphore(GLuint semaphore, long long handle) const {
-#if defined(Q_OS_WIN)
-        void *const nt = reinterpret_cast<void *>(static_cast<std::intptr_t>(handle));
-        importSemaphoreWin32Handle(semaphore, kHandleOpaqueWin32, nt);
-        CloseHandle(nt);
-#else
-        importSemaphoreFd(semaphore, kHandleOpaqueFd, static_cast<GLint>(handle));
-#endif
-    }
-};
 
 }  // namespace
 
 // The render thread's side: the module, the frame it draws next, and the
 // texture it draws into. Every call into the module after its load happens
 // here, in beforeRendering, with Qt's OpenGL context current.
-// Whether the module's frames reach the window through memory: it does not
-// draw with OpenGL (Direct3D on Windows when OpenGL cannot import them), or
-// FOREVERTAS_MODULE_PIXELS=1 asks for it.
-bool RenderModuleCopiesFrames(QQuickWindow *window) {
-    if (LoadedRenderModule().drawPixels == nullptr) return false;
-    if (qEnvironmentVariableIntValue("FOREVERTAS_MODULE_PIXELS") != 0) return true;
-    return window != nullptr && window->rendererInterface() != nullptr &&
-            window->rendererInterface()->graphicsApi() != QSGRendererInterface::OpenGL;
-}
-
 class RenderModuleRenderer : public QSGTextureProvider {
     Q_OBJECT
 
 public:
-    explicit RenderModuleRenderer(QQuickWindow *window)
-        : window_(window), pixels_(RenderModuleCopiesFrames(window)) {
-        if (pixels_) diagnostics::Log("render module: frames copied through memory (the window does not draw with OpenGL)");
-    }
+    explicit RenderModuleRenderer(QQuickWindow *window) : window_(window) {}
 
     ~RenderModuleRenderer() override {
         // Runs on the render thread with the context current.
@@ -252,6 +155,12 @@ public:
             library.release(module_);
             library.destroy(module_);
         }
+        for (const Parked &parked : parked_) {
+            if (gl != nullptr || library.sharesFrames()) {
+                library.release(parked.module);
+                library.destroy(parked.module);
+            }
+        }
         texture_.reset();
         delete rhiTexture_;
     }
@@ -260,12 +169,33 @@ public:
 
     // --- Called in sync, with the GUI thread blocked.
 
-    void takeModule(FtrmModule *module, quint64 source) {
+    void takeModule(FtrmModule *module, quint64 source, const QString &identity) {
         if (incoming_ != nullptr) {
             LoadedRenderModule().destroy(incoming_);
         }
         incoming_ = module;
         incomingSource_ = source;
+        incomingIdentity_ = identity;
+    }
+
+    // The map wanted (packs + map) and the ones to keep loaded (the other
+    // tabs'): a kept map shows again without loading.
+    void select(const QString &identity, quint64 source, const QStringList &kept) {
+        if (kept != kept_) keptChanged_ = true;
+        kept_ = kept;
+        if (identity == identity_) {
+            source_ = source;
+            switchTo_.clear();
+            return;
+        }
+        for (const Parked &parked : parked_) {
+            if (parked.identity == identity) {
+                switchTo_ = identity;
+                switchSource_ = source;
+                return;
+            }
+        }
+        switchTo_.clear();
     }
 
     void setFrame(bool drawing, const FtrmFrame &frame, const QSize &size,
@@ -295,11 +225,7 @@ public:
     // --- Called on the render thread.
 
     void render() {
-        if (pixels_) {
-            renderPixels();
-            return;
-        }
-        if (!drawing_ || (!dirty_ && incoming_ == nullptr) ||
+        if (!drawing_ || (!dirty_ && incoming_ == nullptr && switchTo_.isEmpty() && !keptChanged_) ||
             rhiTexture_ == nullptr) {
             return;
         }
@@ -314,8 +240,11 @@ public:
         window_->beginExternalCommands();
         {
             const SavedGlState saved(gl);
+            if (keptChanged_) evictUnkept(library);
             if (incoming_ != nullptr) {
                 upload(gl, library, &error);
+            } else if (!switchTo_.isEmpty()) {
+                switchModule(gl, library);
             }
             if (module_ != nullptr && dirty_) {
                 if (!controlsSent_) {
@@ -330,68 +259,11 @@ public:
         dirty_ = false;
     }
 
-    // Without OpenGL: the module draws into memory (ftrm_draw_pixels), and
-    // the frame goes up to the texture with the window's own API.
-    void renderPixels() {
-        const RenderModuleLibrary &library = LoadedRenderModule();
-        if (incoming_ != nullptr) {
-            FtrmModule *const module = incoming_;
-            const quint64 source = incomingSource_;
-            incoming_ = nullptr;
-            if (module_ != nullptr) {
-                library.release(module_);
-                library.destroy(module_);
-                module_ = nullptr;
-            }
-            std::array<char, 1024> error{};
-            if (!library.upload(module, error.data(), static_cast<int>(error.size()))) {
-                library.release(module);
-                library.destroy(module);
-                emit uploaded(source, ErrorText(error, tr("The map could not be loaded.")), QString());
-            } else {
-                module_ = module;
-                source_ = source;
-                controlsSent_ = false;
-                dirty_ = true;
-                const char *notice = library.deviceNotice != nullptr ? library.deviceNotice(module_) : nullptr;
-                emit uploaded(source, QString(), notice != nullptr ? QString::fromUtf8(notice) : QString());
-            }
-        }
-        if (!drawing_ || !dirty_ || module_ == nullptr || rhiTexture_ == nullptr) return;
-        if (!controlsSent_) {
-            library.setControls(module_, controls_.data(), static_cast<int>(controls_.size()));
-            controlsSent_ = true;
-        }
-        dirty_ = false;
-        std::array<char, 1024> error{};
-        const int width = size_.width();
-        const int height = size_.height();
-        if (pixelsImage_.size() != size_) pixelsImage_ = QImage(size_, QImage::Format_RGBA8888);
-        int result = library.drawPixels(module_, &frame_, width, height, pixelsImage_.bits(),
-                                       static_cast<int>(pixelsImage_.bytesPerLine()), error.data(),
-                                       static_cast<int>(error.size()));
-        if (result == FTRM_DRAW_FRAMES_REPLACED) {
-            result = library.drawPixels(module_, &frame_, width, height, pixelsImage_.bits(),
-                                       static_cast<int>(pixelsImage_.bytesPerLine()), error.data(),
-                                       static_cast<int>(error.size()));
-        }
-        if (result != 1) {
-            emit failed(source_, ErrorText(error, tr("The map could not be drawn.")));
-            return;
-        }
-        QRhi *const rhi = window_->rhi();
-        QRhiSwapChain *const swapChain = window_->swapChain();
-        QRhiCommandBuffer *const commands = swapChain != nullptr ? swapChain->currentFrameCommandBuffer() : nullptr;
-        if (rhi == nullptr || commands == nullptr) return;
-        QRhiResourceUpdateBatch *const batch = rhi->nextResourceUpdateBatch();
-        batch->uploadTexture(rhiTexture_, pixelsImage_);
-        commands->resourceUpdate(batch);
-        emit drawn(source_);
-    }
-
 signals:
     // notice: the module's note about how it draws, or empty.
-    void uploaded(quint64 source, const QString &error, const QString &notice);
+    void uploaded(quint64 source, const QString &identity, const QString &error, const QString &notice);
+    // A kept map was let go (no tab shows it any more).
+    void evicted(const QString &identity);
     void drawn(quint64 source);
     void failed(quint64 source, const QString &error);
 
@@ -400,21 +272,16 @@ private:
                 std::array<char, 1024> *error) {
         FtrmModule *const module = incoming_;
         const quint64 source = incomingSource_;
+        const QString identity = incomingIdentity_;
         incoming_ = nullptr;
-        if (module_ != nullptr) {
-            // Its frames go with it.
-            deleteSharedFrames(gl);
-            library.release(module_);
-            library.destroy(module_);
-            module_ = nullptr;
-        }
+        parkCurrent(gl, library);
         GLint major = 0;
         GLint minor = 0;
         gl->glGetIntegerv(GL_MAJOR_VERSION, &major);
         gl->glGetIntegerv(GL_MINOR_VERSION, &minor);
         if (major < 3 || (major == 3 && minor < 3)) {
             library.destroy(module);
-            emit uploaded(source,
+            emit uploaded(source, identity,
                           tr("The In-game view needs OpenGL 3.3 or newer."), QString());
             return;
         }
@@ -422,16 +289,63 @@ private:
                             static_cast<int>(error->size()))) {
             library.release(module);
             library.destroy(module);
-            emit uploaded(source, ErrorText(*error, tr("The map could not be loaded.")), QString());
+            emit uploaded(source, identity, ErrorText(*error, tr("The map could not be loaded.")), QString());
             return;
         }
         module_ = module;
         source_ = source;
+        identity_ = identity;
         controlsSent_ = false;
         dirty_ = true;
         const char *notice = library.deviceNotice != nullptr ? library.deviceNotice(module_) : nullptr;
         if (notice != nullptr) diagnostics::Log("render module: %s", notice);
-        emit uploaded(source, QString(), notice != nullptr ? QString::fromUtf8(notice) : QString());
+        emit uploaded(source, identity, QString(), notice != nullptr ? QString::fromUtf8(notice) : QString());
+    }
+
+    // The shown map steps aside for another: kept loaded while a tab shows
+    // it, else let go, as are the kept maps no tab shows any more.
+    void parkCurrent(QOpenGLExtraFunctions *gl, const RenderModuleLibrary &library) {
+        if (module_ != nullptr) {
+            // Its frames go (another module's are imported).
+            if (gl != nullptr) deleteSharedFrames(gl);
+            parked_.push_back({identity_, module_});
+            module_ = nullptr;
+            identity_.clear();
+        }
+        evictUnkept(library);
+    }
+
+    void evictUnkept(const RenderModuleLibrary &library) {
+        keptChanged_ = false;
+        for (auto parked = parked_.begin(); parked != parked_.end();) {
+            if (kept_.contains(parked->identity) || parked->identity == switchTo_) {
+                ++parked;
+                continue;
+            }
+            library.release(parked->module);
+            library.destroy(parked->module);
+            diagnostics::Log("in-game view: a map no tab shows was let go");
+            emit evicted(parked->identity);
+            parked = parked_.erase(parked);
+        }
+    }
+
+    // Shows a kept map again.
+    void switchModule(QOpenGLExtraFunctions *gl, const RenderModuleLibrary &library) {
+        const QString identity = switchTo_;
+        const quint64 source = switchSource_;
+        parkCurrent(gl, library);
+        switchTo_.clear();
+        for (auto parked = parked_.begin(); parked != parked_.end(); ++parked) {
+            if (parked->identity != identity) continue;
+            module_ = parked->module;
+            identity_ = identity;
+            source_ = source;
+            parked_.erase(parked);
+            controlsSent_ = false;
+            dirty_ = true;
+            return;
+        }
     }
 
     void draw(QOpenGLExtraFunctions *gl, const RenderModuleLibrary &library,
@@ -542,7 +456,7 @@ private:
             const GLint dedicated = GL_TRUE;
             sharedGl_.memoryObjectParameteriv(slot.memory,
                                               SharedFramesGl::kDedicatedMemory, &dedicated);
-            sharedGl_.importMemory(slot.memory, frames.memorySize, frames.memory[index]);
+            sharedGl_.importMemory(slot.memory, frames.memorySize, frames.memory[index], frames.handleType);
             gl->glGenTextures(1, &slot.texture);
             gl->glBindTexture(GL_TEXTURE_2D, slot.texture);
             gl->glTexParameteri(GL_TEXTURE_2D, SharedFramesGl::kTextureTiling,
@@ -551,8 +465,8 @@ private:
                                       frames.height, slot.memory, 0);
             sharedGl_.genSemaphores(1, &slot.ready);
             sharedGl_.genSemaphores(1, &slot.released);
-            sharedGl_.importSemaphore(slot.ready, frames.ready[index]);
-            sharedGl_.importSemaphore(slot.released, frames.released[index]);
+            sharedGl_.importSemaphore(slot.ready, frames.ready[index], frames.handleType);
+            sharedGl_.importSemaphore(slot.released, frames.released[index], frames.handleType);
         }
         gl->glBindTexture(GL_TEXTURE_2D, 0);
         gl->glGenFramebuffers(1, &sharedFramebuffer_);
@@ -586,23 +500,17 @@ private:
         if (rhi == nullptr) {
             return;
         }
-        auto *const texture =
-                rhi->newTexture(QRhiTexture::RGBA8, size, 1,
-                                pixels_ ? QRhiTexture::Flags() : QRhiTexture::RenderTarget);
+        auto *const texture = rhi->newTexture(QRhiTexture::RGBA8, size, 1, QRhiTexture::RenderTarget);
         if (!texture->create()) {
             delete texture;
             return;
         }
         // The scene graph may still draw the old one this frame.
-        if (rhiTexture_ != nullptr) {
-            rhiTexture_->deleteLater();
-        }
+        if (rhiTexture_ != nullptr) rhiTexture_->deleteLater();
         rhiTexture_ = texture;
         size_ = size;
-        texture_.reset(pixels_ ? window_->createTextureFromRhiTexture(texture)
-                               : QNativeInterface::QSGOpenGLTexture::fromNative(
-                                         static_cast<GLuint>(texture->nativeTexture().object), window_,
-                                         size));
+        texture_.reset(QNativeInterface::QSGOpenGLTexture::fromNative(
+                static_cast<GLuint>(texture->nativeTexture().object), window_, size));
         texture_->setFiltering(QSGTexture::Linear);
         emit textureChanged();
     }
@@ -709,15 +617,24 @@ private:
         GLuint ready = 0u;
         GLuint released = 0u;
     };
+    // Maps loaded but not shown (another tab's), and which to keep.
+    struct Parked {
+        QString identity;
+        FtrmModule *module = nullptr;
+    };
+    std::vector<Parked> parked_;
+    QStringList kept_;
+    bool keptChanged_ = false;
+    QString identity_;
+    QString incomingIdentity_;
+    QString switchTo_;
+    quint64 switchSource_ = 0;
     SharedFramesGl sharedGl_;
     bool sharedGlLoaded_ = false;
     std::vector<SharedSlot> sharedSlots_;
     QSize sharedSize_;
     GLuint sharedFramebuffer_ = 0u;
 
-    // Frames copied through memory (renderPixels).
-    const bool pixels_;
-    QImage pixelsImage_;
 };
 
 namespace {
@@ -776,10 +693,8 @@ void RenderModuleView::setPacksDirectory(const QString &directory) {
         return;
     }
     packsDirectory_ = directory;
-    ++source_;
-    setReady(false);
     emit sourceChanged();
-    startLoad();
+    sourceMayHaveChanged();
 }
 
 QString RenderModuleView::mapPath() const { return mapPath_; }
@@ -789,9 +704,65 @@ void RenderModuleView::setMapPath(const QString &path) {
         return;
     }
     mapPath_ = path;
-    ++source_;
-    setReady(false);
     emit sourceChanged();
+    sourceMayHaveChanged();
+}
+
+void RenderModuleView::setMapKey(const QString &key) {
+    if (mapKey_ == key) {
+        return;
+    }
+    mapKey_ = key;
+    emit sourceChanged();
+    sourceMayHaveChanged();
+}
+
+void RenderModuleView::setKeptMapKeys(const QStringList &keys) {
+    if (keptMapKeys_ == keys) {
+        return;
+    }
+    keptMapKeys_ = keys;
+    emit sourceChanged();
+    update();
+}
+
+QString RenderModuleView::wantedIdentity() const {
+    if (packsDirectory_.isEmpty() || mapPath_.isEmpty()) return {};
+    return packsDirectory_ + QLatin1Char('\n') + (mapKey_.isEmpty() ? mapPath_ : mapKey_);
+}
+
+QStringList RenderModuleView::keptIdentities() const {
+    QStringList identities;
+    if (!identity_.isEmpty()) identities.push_back(identity_);
+    for (const QString &key : keptMapKeys_) {
+        if (!key.isEmpty() && !packsDirectory_.isEmpty()) identities.push_back(packsDirectory_ + QLatin1Char('\n') + key);
+    }
+    return identities;
+}
+
+void RenderModuleView::sourceMayHaveChanged() {
+    // The packs, the path and the key change one binding at a time.
+    if (sourceCheckQueued_) return;
+    sourceCheckQueued_ = true;
+    QMetaObject::invokeMethod(this, &RenderModuleView::checkSource, Qt::QueuedConnection);
+}
+
+void RenderModuleView::checkSource() {
+    sourceCheckQueued_ = false;
+    const QString identity = wantedIdentity();
+    if (identity == identity_) {
+        return;   // (another replay of the same map)
+    }
+    identity_ = identity;
+    ++source_;
+    if (loaded_.contains(identity_)) {
+        // Still loaded (another tab's): shown again, nothing to load.
+        diagnostics::Log("in-game view: a map still loaded is shown again");
+        loadingSource_ = source_;
+        update();
+        return;
+    }
+    setReady(false);
     startLoad();
 }
 
@@ -962,6 +933,16 @@ void RenderModuleView::ensureRenderer() const {
             &RenderModuleView::uploadFinished, Qt::QueuedConnection);
     connect(renderer_, &RenderModuleRenderer::drawn, self,
             &RenderModuleView::frameDrawn, Qt::QueuedConnection);
+    connect(renderer_, &RenderModuleRenderer::evicted, self,
+            [self](const QString &identity) {
+                self->loaded_.remove(identity);
+                // (let go just as it was wanted again: loaded anew)
+                if (identity == self->identity_ && !self->ready_ && self->loader_ == nullptr) {
+                    self->loadingSource_ = 0;
+                    self->startLoad();
+                }
+            },
+            Qt::QueuedConnection);
     connect(renderer_, &RenderModuleRenderer::failed, self,
             &RenderModuleView::frameFailed, Qt::QueuedConnection);
 }
@@ -976,9 +957,10 @@ QSGNode *RenderModuleView::updatePaintNode(QSGNode *node,
     }
     ensureRenderer();
     if (prepared_ != nullptr) {
-        renderer_->takeModule(prepared_, preparedSource_);
+        renderer_->takeModule(prepared_, preparedSource_, preparedIdentity_);
         prepared_ = nullptr;
     }
+    renderer_->select(identity_, source_, keptIdentities());
     FtrmFrame frame{};
     const QVector3D *vectors[] = {&cameraPosition_, &cameraTarget_,
                                   &cameraUp_};
@@ -1054,7 +1036,9 @@ void RenderModuleView::cleanup() {
 }
 
 void RenderModuleView::reloadLater() {
-    // A new scene graph needs the map uploaded again.
+    // A new scene graph needs the map uploaded again (and the kept ones are
+    // gone with the old one).
+    loaded_.clear();
     if (prepared_ == nullptr) {
         loadingSource_ = 0;
     }
@@ -1075,15 +1059,28 @@ void RenderModuleView::startLoad() {
         loader_ != nullptr) {
         return;
     }
+    if (loaded_.contains(identity_)) {
+        loadingSource_ = source_;
+        update();
+        return;
+    }
+    if (LoadedRenderModule().sharesFrames() && !RenderModuleSharesWithOpenGl()) {
+        // (the startup check found no GPU whose frames reach OpenGL)
+        setStatus(RenderModuleSharingProblem().isEmpty()
+                          ? tr("In-game can't show its picture on this computer.")
+                          : RenderModuleSharingProblem());
+        return;
+    }
     if (window() != nullptr && window()->rendererInterface() != nullptr &&
         window()->rendererInterface()->graphicsApi() !=
-                QSGRendererInterface::OpenGL && !RenderModuleCopiesFrames(window())) {
+                QSGRendererInterface::OpenGL) {
         setStatus(tr("The In-game view needs OpenGL 3.3, which this "
                      "computer's graphics driver does not offer."));
         return;
     }
     const quint64 source = source_;
     loadingSource_ = source;
+    loadingIdentity_ = identity_;
     setReady(false);
     setLoading(true);
     setStatus(tr("Loading the map…"));
@@ -1102,7 +1099,8 @@ void RenderModuleView::startLoad() {
                 library.create(packs.constData(), cache.constData(),
                                error.data(), static_cast<int>(error.size()));
         const RenderModuleOpenGlDevice &device = RenderModuleOpenGlDeviceIds();
-        if (module != nullptr && library.selectDevice != nullptr && device.valid &&
+        // (the startup check's GPU, if it chose one, is the module's already)
+        if (module != nullptr && RenderModuleCheckedGpu() == 0 && library.selectDevice != nullptr && device.valid &&
             !library.selectDevice(module, device.device, device.driver)) {
             diagnostics::Log("render module: no Vulkan device matches OpenGL's");
         }
@@ -1152,12 +1150,16 @@ void RenderModuleView::loadPrepared(FtrmModule *module, const QString &error,
     }
     prepared_ = module;
     preparedSource_ = source;
+    preparedIdentity_ = loadingIdentity_;
     setStatus(tr("Sending the map to the graphics card…"));
     update();
 }
 
-void RenderModuleView::uploadFinished(quint64 source, const QString &error,
+void RenderModuleView::uploadFinished(quint64 source, const QString &identity, const QString &error,
                                       const QString &notice) {
+    if (error.isEmpty()) {
+        loaded_.insert(identity);
+    }
     if (source != source_) {
         return;
     }

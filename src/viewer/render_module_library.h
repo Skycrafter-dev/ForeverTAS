@@ -19,6 +19,8 @@ namespace forevertas::viewer {
 // the executable, in the library folder beside it (AppImage), or where
 // FOREVERTAS_RENDER_MODULE points.
 struct RenderModuleLibrary {
+    // The module file loaded.
+    QString path;
     bool loaded = false;
     QString label;
     // FTRM_API_VERSION of the module: 2 draws into the window's OpenGL
@@ -46,8 +48,27 @@ struct RenderModuleLibrary {
     // Optional: frames drawn on the module's device and copied to memory,
     // for windows that do not draw with OpenGL.
     FtrmDrawPixelsFunction drawPixels = nullptr;
+    // Optional: the map as coloured triangles (the Simplified view).
+    FtrmFlatMapCreateFunction flatMapCreate = nullptr;
+    FtrmFlatMapMeshCountFunction flatMapMeshCount = nullptr;
+    FtrmFlatMapMeshFunction flatMapMesh = nullptr;
+    FtrmFlatMapDestroyFunction flatMapDestroy = nullptr;
+    // Optional: which GPU's frames OpenGL really reads (ftrm_share_test).
+    FtrmGpuCountFunction gpuCount = nullptr;
+    FtrmGpuInfoFunction gpuInfo = nullptr;
+    FtrmShareTestFunction shareTest = nullptr;
+    FtrmShareTestEndFunction shareTestEnd = nullptr;
+    FtrmUseGpuFunction useGpu = nullptr;
 
     bool sharesFrames() const { return version >= 3; }
+    bool testsGpus() const {
+        return gpuCount != nullptr && gpuInfo != nullptr && shareTest != nullptr && shareTestEnd != nullptr &&
+                useGpu != nullptr;
+    }
+    bool flatMaps() const {
+        return flatMapCreate != nullptr && flatMapMeshCount != nullptr && flatMapMesh != nullptr &&
+                flatMapDestroy != nullptr;
+    }
 };
 
 const RenderModuleLibrary &LoadedRenderModule();
@@ -59,6 +80,20 @@ const RenderModuleLibrary &LoadedRenderModule();
 // window's OpenGL context exists (some drivers share semaphores only with
 // contexts made after the module's device).
 bool RenderModuleOpenGlUsable();
+// ForeverTAS --in-game-check <gpu> <handle type> <result file>: one way of
+// sharing frames on one GPU tried in this process (which a graphics driver
+// may crash), what OpenGL did written to the result file; 0 when the test
+// frame arrived, 1 when not.
+int RunRenderModuleShareCheck(int gpu, int handleType, const QString &resultPath);
+// Whether that check found the window's OpenGL able to import the module's
+// frames (true before it ran).
+bool RenderModuleSharesWithOpenGl();
+// Why not, for the user (empty when it does).
+QString RenderModuleSharingProblem();
+// The GPU that check found OpenGL reads the module's frames from
+// (ftrm_use_gpu; modules draw on it), 0 when the module chose by OpenGL's
+// UUIDs instead.
+int RenderModuleCheckedGpu();
 
 // The device OpenGL draws on here (GL_DEVICE_UUID_EXT, GL_DRIVER_UUID_EXT),
 // as RenderModuleOpenGlUsable read it, for a module that shares frames to

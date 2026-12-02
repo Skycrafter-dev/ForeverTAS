@@ -17,6 +17,9 @@ struct CudaCalibrationDeviceLimits {
     std::uint32_t maximumThreadsPerMultiprocessor = 0u;
     std::uint32_t maximumBlocksPerMultiprocessor = 0u;
     std::uint32_t multiprocessorCount = 0u;
+    // The driver ends a GPU run that takes too long (Windows: ~2 s on a card
+    // that shows the desktop; the whole driver resets, the screens go black).
+    bool kernelWatchdog = false;
     // Strict CUDA launch validation; HIP supplies memory limits only.
     bool requireCudaExecutionLimits = true;
 };

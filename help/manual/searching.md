@@ -54,7 +54,7 @@ Every tab can search at the same time. CPU threads are shared equally between th
 
 ## Graphics cards {#gpu}
 
-A graphics card runs thousands of attempts at once, in batches. **Calibrate** tries batch sizes for about ten seconds at the start of each search, and of each restart, and keeps the fastest; with short restarts, turn it off and set the size by hand.
+A graphics card runs thousands of attempts at once, in batches. **Calibrate** tries batch sizes for a few seconds the first time a setup runs on a card, and keeps the fastest; later searches and restarts with the same setup start at that size right away. If that size no longer fits (less memory free on the card), it calibrates again.
 
 The GPU module for your card (about 6 to 15 MB) is downloaded from ForeverTAS's releases the first time, and checked before it is used; without the internet, the graphics card backends stay unavailable until it is. CUDA needs an NVIDIA card (compute capability 5.0 or later) with an up-to-date driver; HIP needs an AMD Radeon RX 7000 or 9000. The Search panel says why a card can't be used.
 

@@ -855,9 +855,6 @@
  "goToField": {
   "same": "playbackGoTo"
  },
- "gpuRayTracingView": {
-  "same": "raceViewport"
- },
  "graphicsLayerEditor": {
   "manual": "graphics#layers",
   "text": "The chosen layer's look: shown or not, colour, width or size, and whether it shows through blocks.",
@@ -1021,6 +1018,11 @@
   "manual": "tabs",
   "text": "A new TAS from this row's inputs, in a new tab that opens in the background: History stays as it is. **Show it** shows the new tab.",
   "title": "New TAS"
+ },
+ "historyOnlySearchButton": {
+  "manual": "results#history",
+  "text": "Shows only the restarts of this row's search; click again to show every search.",
+  "title": "Only this search"
  },
  "historyOtherTas": {
   "manual": "results#history",
@@ -1826,7 +1828,7 @@
  },
  "renderModeSelector": {
   "manual": "graphics#render",
-  "text": "How the map is drawn. **Textured** works everywhere. **Textured (RT)** adds ray-traced shadows and reflections on cards that can. **In-game**, when this version has it, draws the map like the game (on a graphics card with Vulkan 1.2).",
+  "text": "How the map is drawn. **In-game** draws it like the game (on a graphics card with Vulkan 1.2). **Simplified** draws each part in its texture's colour, without lighting, light enough for any computer. **Neutral** draws it in plain grey.",
   "title": "Render"
  },
  "replayInputFailure": {
@@ -1944,12 +1946,12 @@
  },
  "search.cudaBatch": {
   "manual": "searching#gpu",
-  "text": "How many attempts the graphics card runs together in one batch. Larger batches keep the card busier; with **Calibrate** on, ForeverTAS picks the size itself at the start of each search.\n\nFor every tab: tabs searching on this card at the same time take turns on it, one batch each.",
+  "text": "How many attempts the graphics card runs together in one batch. Larger batches keep the card busier; with **Calibrate** on, ForeverTAS picks the size itself the first time a setup runs on this card, and keeps it for later searches.\n\nFor every tab: tabs searching on this card at the same time take turns on it, one batch each.",
   "title": "Attempts at once (NVIDIA)"
  },
  "search.hipBatch": {
   "manual": "searching#gpu",
-  "text": "How many attempts the graphics card runs together in one batch. Larger batches keep the card busier; with **Calibrate** on, ForeverTAS picks the size itself at the start of each search.\n\nFor every tab: tabs searching on this card at the same time take turns on it, one batch each.",
+  "text": "How many attempts the graphics card runs together in one batch. Larger batches keep the card busier; with **Calibrate** on, ForeverTAS picks the size itself the first time a setup runs on this card, and keeps it for later searches.\n\nFor every tab: tabs searching on this card at the same time take turns on it, one batch each.",
   "title": "Attempts at once (AMD)"
  },
  "search.horizon": {
@@ -2662,6 +2664,11 @@
   "manual": "viewer#video",
   "text": "Closes this window.",
   "title": "Close"
+ },
+ "videoExportFormat": {
+  "manual": "viewer#video",
+  "text": "**AV1** keeps the most detail for the file size and plays in browsers, Discord on a computer, VLC and Windows 11. **H.264** makes larger files that play on every device, phones and older PCs included.",
+  "title": "Format"
  },
  "videoExportFps": {
   "manual": "viewer#video",

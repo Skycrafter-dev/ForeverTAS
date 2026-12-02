@@ -79,6 +79,7 @@ int main(int argc, char **argv) {
         exporter.setVideoHeight(std::atoi(argv[5]));
         exporter.setFramesPerSecond(std::atoi(argv[6]));
     }
+    if (argc > 7) exporter.setFormat(QString::fromLocal8Bit(argv[7]));
     QObject::connect(&exporter, &forevertas::viewer::VideoExportController::stateChanged, [&] {
         std::cout << "status: " << exporter.status().toStdString() << std::endl;
     });

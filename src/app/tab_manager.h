@@ -6,6 +6,7 @@
 #include "app/tas_library.h"
 
 #include <QAbstractListModel>
+#include <QStringList>
 #include <QPointer>
 #include <QString>
 #include <QTimer>
@@ -40,11 +41,15 @@ class TabManager final : public QAbstractListModel {
     // Run codes and settings codes (app::ShareCodes): copy, paste, built-in
     // setups.
     Q_PROPERTY(QObject *shareCodes READ shareCodes CONSTANT)
+    // The maps the open tabs show (their keys, each once): the views keep
+    // them loaded, so switching tabs loads nothing.
+    Q_PROPERTY(QStringList mapKeys READ mapKeys NOTIFY mapKeysChanged)
 
 public:
     enum Role { SessionRole = Qt::UserRole + 1, TabIdRole, NameRole, TasNameRole, MapNameRole };
 
     explicit TabManager(TasLibrary &library, QObject *parent = nullptr);
+    QStringList mapKeys() const { return mapKeys_; }
     ~TabManager() override;
 
     // The tabs saved last time, else one new tab.
@@ -175,6 +180,7 @@ signals:
     void countChanged();
     void currentChanged();
     void searchingChanged();
+    void mapKeysChanged();
     void openReady(const QVariantMap &plan);
     void openFailed(const QString &path, const QString &reason);
     // A tab could not do what was asked (the reason, in plain words).
@@ -204,12 +210,15 @@ private:
     void updateCpuCapacity();
     // Same-map tabs as ghost cars in the active tab (Preferences.tabGhosts).
     void updateGhosts();
+    void updateMapKeys();
+    void importSearchSetupOf03();
     // History follows the shown tab's map.
     void updateHistoryMap();
 
     TasLibrary &library_;
     QObject *shareCodes_ = nullptr;
     std::vector<TabSession *> tabs_;
+    QStringList mapKeys_;
     int current_ = -1;
     QTimer saveTimer_;
     QTimer ghostTimer_;

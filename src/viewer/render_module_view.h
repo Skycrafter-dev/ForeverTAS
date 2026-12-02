@@ -5,6 +5,8 @@
 
 #include <QElapsedTimer>
 #include <QPointer>
+#include <QSet>
+#include <QStringList>
 #include <QQuickItem>
 #include <QTimer>
 #include <QString>
@@ -64,6 +66,12 @@ class RenderModuleView : public QQuickItem {
                        frameChanged)
     Q_PROPERTY(float clipFar READ clipFar WRITE setClipFar NOTIFY
                        frameChanged)
+    // The map's identity (the viewer's loadedMapKey): another replay of
+    // the same map loads nothing. Empty: the map path stands for it.
+    Q_PROPERTY(QString mapKey READ mapKey WRITE setMapKey NOTIFY sourceChanged)
+    // The maps the other tabs show: kept loaded, so going back to them
+    // loads nothing.
+    Q_PROPERTY(QStringList keptMapKeys READ keptMapKeys WRITE setKeptMapKeys NOTIFY sourceChanged)
     // True once a frame of the current map is showing.
     Q_PROPERTY(bool ready READ ready NOTIFY readyChanged)
     // What is happening instead, when not ready ("Loading the map…", or
@@ -95,6 +103,10 @@ public:
     void setPacksDirectory(const QString &directory);
     QString mapPath() const;
     void setMapPath(const QString &path);
+    QString mapKey() const { return mapKey_; }
+    void setMapKey(const QString &key);
+    QStringList keptMapKeys() const { return keptMapKeys_; }
+    void setKeptMapKeys(const QStringList &keys);
     QObject *viewer() const;
     void setViewer(QObject *viewer);
     double raceTimeMs() const;
@@ -145,7 +157,12 @@ private:
     void startLoad();
     void loadPrepared(FtrmModule *module, const QString &error,
                       quint64 source);
-    void uploadFinished(quint64 source, const QString &error, const QString &notice);
+    void uploadFinished(quint64 source, const QString &identity, const QString &error, const QString &notice);
+    // Once the bindings settle: a new map loads unless still loaded.
+    void sourceMayHaveChanged();
+    void checkSource();
+    QString wantedIdentity() const;
+    QStringList keptIdentities() const;
     void frameDrawn(quint64 source);
     void frameFailed(quint64 source, const QString &error);
     void refreshControls();
@@ -164,6 +181,14 @@ private:
     bool active_ = false;
     QString packsDirectory_;
     QString mapPath_;
+    QString mapKey_;
+    QStringList keptMapKeys_;
+    // The map shown (packs + map key), and those the renderer holds.
+    QString identity_;
+    QSet<QString> loaded_;
+    bool sourceCheckQueued_ = false;
+    QString loadingIdentity_;
+    QString preparedIdentity_;
     QPointer<RaceViewerController> viewer_;
     double raceTimeMs_ = 0.0;
     bool showCar_ = true;

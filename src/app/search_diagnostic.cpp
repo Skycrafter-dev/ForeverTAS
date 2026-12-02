@@ -54,6 +54,21 @@ Explanation Explain(const QString &details) {
                 QStringLiteral("The GPU and the CPU got different results for the same inputs."),
                 QStringLiteral("This is a bug in the GPU physics, so the result was not used. Choose CPU Optimized as the physics backend for this search, and please report the problem with the details.")};
     }
+    if (details.contains(QLatin1String("is another version of the game's"))) {
+        return {QStringLiteral("remote-game"),
+                QStringLiteral("The other PC has a different game install than yours."),
+                QStringLiteral("Its game files differ from yours (for example United Forever on one PC and Nations Forever on the other, or another game update), so it can't run your map the same way. Search on PCs with the same game, or stop using that PC for this search.")};
+    }
+    if (details.contains(QLatin1String("approximate physics misjudges the base run"))) {
+        return {QStringLiteral("approximate-base"),
+                QStringLiteral("Approximate physics scores your base run wrongly on this setup."),
+                QStringLiteral("Turn off Approximate physics for this search: with exact physics, only real improvements count.")};
+    }
+    if (details.contains(QLatin1String("the graphics card is unusable until ForeverTAS starts again"))) {
+        return {QStringLiteral("gpu-restart"),
+                QStringLiteral("The graphics card hit an error that only restarting ForeverTAS clears."),
+                QStringLiteral("Close ForeverTAS and start it again: your inputs, settings and results are kept. If it happens again on this map, choose CPU Optimized for it.")};
+    }
     if (ContainsAny(details, {"cudaErrorLaunchTimeout", "hipErrorLaunchTimeOut",
                               "launch timed out"})) {
         return {QStringLiteral("gpu-time-limit"),

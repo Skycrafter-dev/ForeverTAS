@@ -57,6 +57,7 @@ struct HistoryRow {
     QString attemptsText;
     QString attemptsExactText;
     qint64 elapsedMs = -1;
+    double raceAtMs = kNone;  // the race time of its best (its "At" column)
     qint64 at = 0;          // when it was saved (ms since the epoch)
     QString source;         // where it came from, as its owner shows it
     QString inputFile;
@@ -117,7 +118,7 @@ public:
         SearchNumberRole, RestartRole, RunningRole, AbortedRole, BaseRevisionRole, TargetIdRole,
         TargetRole, SettingsRole, PassesRole, ResultLabelRole, ResultKindRole, BetterRole,
         ResultRole, ResultTextRole, ChangeRole, ChangeTextRole, GainRole, AttemptsRole,
-        AttemptsTextRole, AttemptsExactTextRole, ElapsedRole, AtRole, SourceRole, KeptRole,
+        AttemptsTextRole, AttemptsExactTextRole, ElapsedRole, AtRole, RaceAtRole, SourceRole, KeptRole,
         BestRole, RecordRole
     };
 

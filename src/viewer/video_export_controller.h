@@ -34,6 +34,8 @@ class VideoExportController : public QObject {
                        settingsChanged)
     Q_PROPERTY(int framesPerSecond READ framesPerSecond WRITE
                        setFramesPerSecond NOTIFY settingsChanged)
+    // "av1" (smallest files for the quality) or "h264" (plays on every device)
+    Q_PROPERTY(QString format READ format WRITE setFormat NOTIFY settingsChanged)
     Q_PROPERTY(bool running READ running NOTIFY stateChanged)
     // 0 to 1 while running.
     Q_PROPERTY(double progress READ progress NOTIFY progressChanged)
@@ -58,6 +60,8 @@ public:
     void setVideoHeight(int height);
     int framesPerSecond() const;
     void setFramesPerSecond(int framesPerSecond);
+    QString format() const { return format_; }
+    void setFormat(const QString &format);
     bool running() const;
     double progress() const;
     QString status() const;
@@ -92,6 +96,7 @@ private:
     int videoWidth_ = 1920;
     int videoHeight_ = 1080;
     int framesPerSecond_ = 60;
+    QString format_ = QStringLiteral("av1");
     bool running_ = false;
     double progress_ = 0.0;
     QString status_;

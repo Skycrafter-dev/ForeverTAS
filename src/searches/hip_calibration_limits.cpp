@@ -27,6 +27,17 @@
 
 namespace forevertas {
 
+void ClearHipError() { static_cast<void>(hipGetLastError()); }
+
+std::optional<std::string> HipStickyError() {
+    // (a passing error, out of memory, is only left over: cleared first)
+    static_cast<void>(hipGetLastError());
+    hipError_t error = hipDeviceSynchronize();
+    if (error == hipSuccess) error = hipGetLastError();
+    if (error == hipSuccess) return std::nullopt;
+    return std::string(hipGetErrorName(error)) + ": " + hipGetErrorString(error);
+}
+
 CudaCalibrationDeviceLimits QueryHipCalibrationDeviceLimits() {
     int device = 0;
     hipDeviceProp_t properties{};
@@ -47,6 +58,7 @@ CudaCalibrationDeviceLimits QueryHipCalibrationDeviceLimits() {
     CudaCalibrationDeviceLimits limits;
     limits.totalMemoryBytes = totalMemory;
     limits.freeMemoryBytes = freeMemory;
+    limits.kernelWatchdog = properties.kernelExecTimeoutEnabled != 0;
     limits.maximumThreadsPerBlock = properties.maxThreadsPerBlock;
     limits.maximumGridDimensionX = properties.maxGridSize[0];
     limits.registersPerBlock = properties.regsPerBlock;

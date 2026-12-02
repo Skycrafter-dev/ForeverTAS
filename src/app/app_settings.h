@@ -6,6 +6,8 @@
 #include <QString>
 #include <QVariant>
 
+#include <QStringList>
+
 #include <condition_variable>
 #include <cstdint>
 #include <memory>
@@ -31,6 +33,8 @@ public:
 
     Q_INVOKABLE QVariant value(const QString &key, const QVariant &fallback = {}) const;
     Q_INVOKABLE bool contains(const QString &key) const;
+    // The keys under prefix ("a/" lists "a/b", "a/c/d").
+    QStringList keys(const QString &prefix) const;
     Q_INVOKABLE void setValue(const QString &key, const QVariant &value);
     // the key and everything under it ("a" removes "a/b" too), as QSettings
     Q_INVOKABLE void remove(const QString &key);

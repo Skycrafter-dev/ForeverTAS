@@ -153,7 +153,7 @@ typedef int (*FtrmCarStateFunction)(FtrmModule *module, FtrmCarState *state);
 /* How the handles are passed: POSIX file descriptors
  * (GL_HANDLE_TYPE_OPAQUE_FD_EXT), or Windows NT handles
  * (GL_HANDLE_TYPE_OPAQUE_WIN32_EXT). */
-enum { FTRM_HANDLE_OPAQUE_FD = 1, FTRM_HANDLE_OPAQUE_WIN32 = 2 };
+enum { FTRM_HANDLE_OPAQUE_FD = 1, FTRM_HANDLE_OPAQUE_WIN32 = 2, FTRM_HANDLE_OPAQUE_WIN32_KMT = 5 };
 
 typedef struct FtrmSharedFrames {
     int count;
@@ -180,6 +180,39 @@ typedef struct FtrmSharedFrames {
  * has the device. Optional: older version 3 modules lack it. */
 typedef int (*FtrmOpenDeviceFunction)(const unsigned char deviceUuid[16],
                                       const unsigned char driverUuid[16]);
+
+/* Optional: which GPU's frames the host's OpenGL really reads. A PC with
+ * several GPUs can import a frame from one GPU into OpenGL on another with
+ * no error, reading nothing; so a host checks before choosing: on each GPU
+ * (numbered 1..ftrm_gpu_count()) one frame filled with a known colour,
+ * imported as a shared frame (frame->count 1, its ready semaphore
+ * signalled once filled; the handles are the host's), read back, and
+ * freed with ftrm_share_test_end. ftrm_use_gpu then keeps the GPU that
+ * passed for the run, in place of ftrm_open_device's match: every module
+ * draws on it, and ftrm_select_device is not needed. */
+typedef struct FtrmGpuInfo {
+    char name[256];
+    unsigned char deviceUuid[16];
+    unsigned char driverUuid[16];
+    unsigned char luid[8];
+    int luidValid;
+    unsigned nodeMask;
+    /* 1: a CPU implementation */
+    int software;
+} FtrmGpuInfo;
+typedef struct FtrmShareTest FtrmShareTest;
+typedef int (*FtrmGpuCountFunction)(void);
+typedef int (*FtrmGpuInfoFunction)(int gpu, FtrmGpuInfo *info);
+/* handleType: FTRM_HANDLE_*, 0 for the platform's (some NVIDIA drivers'
+ * OpenGL on Windows imports only FTRM_HANDLE_OPAQUE_WIN32_KMT). */
+typedef FtrmShareTest *(*FtrmShareTestFunction)(int gpu, int width, int height,
+                                                const unsigned char rgba[4],
+                                                int handleType,
+                                                FtrmSharedFrames *frame,
+                                                char *error, int errorSize);
+typedef void (*FtrmShareTestEndFunction)(FtrmShareTest *test);
+/* ... and frames are then shared with that handle type. */
+typedef int (*FtrmUseGpuFunction)(int gpu, int handleType);
 
 /* Picks the device the host's OpenGL context runs on, by its
  * GL_DEVICE_UUID_EXT and GL_DRIVER_UUID_EXT: frames only share between
@@ -222,6 +255,35 @@ typedef int (*FtrmDrawPixelsFunction)(FtrmModule *module, const FtrmFrame *frame
  * that no usable GPU was found and the CPU draws (slowly). Optional. */
 typedef const char *(*FtrmDeviceNoticeFunction)(FtrmModule *module);
 
+/* Optional (Simplified view): the map as plain coloured triangles, three
+ * vertices a triangle, each with its face's normal and its material's
+ * colour (its main texture's average; alpha is the texture's coverage of
+ * see-through materials). Loaded on the CPU alone, no GPU or OpenGL, on any
+ * thread: ftrm_flat_map_create with the Packs folder and the map (a
+ * Challenge.Gbx, or a replay and its map). Null on failure (*error). The
+ * meshes stay valid until ftrm_flat_map_destroy. */
+typedef struct FtrmFlatVertex {
+    float position[3];
+    float normal[3];
+    unsigned char color[4];
+} FtrmFlatVertex;
+
+/* A mesh's colours are see-through: draw it blended, after the others. */
+#define FTRM_FLAT_TRANSLUCENT 1
+/* Both sides of its triangles show; otherwise only the side its normals
+ * point to (counter-clockwise seen from there), as the game culls. */
+#define FTRM_FLAT_DOUBLE_SIDED 2
+
+typedef struct FtrmFlatMap FtrmFlatMap;
+typedef FtrmFlatMap *(*FtrmFlatMapCreateFunction)(const char *packsDirectory, const char *mapPath,
+                                                  char *error, int errorSize);
+typedef int (*FtrmFlatMapMeshCountFunction)(const FtrmFlatMap *map);
+/* Returns 1 with the mesh's vertices, their count and its FTRM_FLAT_*
+ * flags, 0 for no such mesh. */
+typedef int (*FtrmFlatMapMeshFunction)(const FtrmFlatMap *map, int index, const FtrmFlatVertex **vertices,
+                                       int *vertexCount, int *flags);
+typedef void (*FtrmFlatMapDestroyFunction)(FtrmFlatMap *map);
+
 /* No OpenGL; frees the module. */
 typedef void (*FtrmDestroyFunction)(FtrmModule *module);
 
@@ -247,10 +309,17 @@ typedef struct FtrmVideoSettings {
     int width;
     int height;
     int framesPerSecond;
-    /* Video bit rate in kilobits per second; 0 picks one for the size. */
+    /* Video bit rate in kilobits per second (H.264 only); 0: constant
+     * quality, the codec's own good setting. */
     int bitrateKbps;
     int useCurrentContext;
+    /* FTRM_VIDEO_AV1 (smallest files for the quality) or FTRM_VIDEO_H264
+     * (plays on every device). */
+    int codec;
 } FtrmVideoSettings;
+
+#define FTRM_VIDEO_AV1 0
+#define FTRM_VIDEO_H264 1
 
 typedef void (*FtrmVideoProgress)(void *user, int framesDone, int frameCount);
 typedef int (*FtrmExportVideoFunction)(const FtrmVideoSettings *settings,

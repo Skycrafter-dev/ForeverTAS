@@ -1,5 +1,7 @@
 #include "app/history_model.h"
 
+#include <QHash>
+
 #include "app/search_controller.h"
 #include "app/search_session_store.h"
 #include "app/tab_manager.h"
@@ -20,7 +22,7 @@ namespace {
 
 constexpr int kRefreshMs = 0;
 // running restarts change many times a second: shown at most this often
-constexpr int kLiveMs = 250;
+constexpr int kLiveMs = 500;
 
 bool IsValue(double value) {
     return std::isfinite(value);
@@ -90,6 +92,10 @@ HistoryRow RowOf(const QVariantMap &session, const QVariantMap &cycle) {
         row.resultKind = first.value(QStringLiteral("kind")).toString();
         row.better = first.value(QStringLiteral("better")).toString();
         row.result = Number(metrics.value(0));
+        for (qsizetype i = 1; i < columns.size(); ++i) {
+            if (columns.at(i).toMap().value(QStringLiteral("label")).toString() == QLatin1String("At"))
+                row.raceAtMs = Number(metrics.value(i));
+        }
         // the gain: from the base inputs' own result in this restart
         const QVariantList base = cycle.value(QStringLiteral("base")).toMap()
                                           .value(QStringLiteral("metrics")).toList();
@@ -543,6 +549,9 @@ bool HistoryModel::less(const HistoryRow &a, const HistoryRow &b) const {
         const double bv = key == QLatin1String("gain") ? b.gain : b.attempts;
         order = Compare(av, bv);
         if (order != 0 && (!IsValue(av) || !IsValue(bv))) return order < 0;
+    } else if (key == QLatin1String("raceAt")) {
+        order = Compare(a.raceAtMs, b.raceAtMs);
+        if (order != 0 && (!IsValue(a.raceAtMs) || !IsValue(b.raceAtMs))) return order < 0;
     } else if (key == QLatin1String("elapsed")) {
         order = Compare(a.elapsedMs < 0 ? HistoryRow::kNone : static_cast<double>(a.elapsedMs),
                         b.elapsedMs < 0 ? HistoryRow::kNone : static_cast<double>(b.elapsedMs));
@@ -594,14 +603,48 @@ void HistoryModel::refresh() {
     QStringList keys;
     keys.reserve(static_cast<qsizetype>(shown.size()));
     for (const RowPtr &row : shown) keys.append(row->key);
-    if (keys == visibleKeys_) {
-        visible_ = std::move(shown);
-        if (!visible_.empty()) emit dataChanged(index(0), index(static_cast<int>(visible_.size()) - 1));
-    } else {
-        beginResetModel();
-        visible_ = std::move(shown);
+    // Only what changed (a reset would put the list back at its top, and
+    // repaint every row, on every live update of a search):
+    QHash<QString, RowPtr> previous;
+    for (std::size_t row = 0; row < visible_.size(); ++row) previous.insert(visibleKeys_.at(static_cast<qsizetype>(row)), visible_[row]);
+    // rows that went, ...
+    const QSet<QString> wanted(keys.cbegin(), keys.cend());
+    for (int row = static_cast<int>(visible_.size()) - 1; row >= 0; --row) {
+        if (wanted.contains(visibleKeys_.at(row))) continue;
+        beginRemoveRows({}, row, row);
+        visible_.erase(visible_.begin() + row);
+        visibleKeys_.removeAt(row);
+        endRemoveRows();
+    }
+    // ... rows that came (at the end for now), ...
+    const QSet<QString> present(visibleKeys_.cbegin(), visibleKeys_.cend());
+    for (qsizetype at = 0; at < keys.size(); ++at) {
+        if (present.contains(keys.at(at))) continue;
+        const int row = static_cast<int>(visible_.size());
+        beginInsertRows({}, row, row);
+        visible_.push_back(shown[static_cast<std::size_t>(at)]);
+        visibleKeys_.push_back(keys.at(at));
+        endInsertRows();
+    }
+    // ... the new order (views keep their place), ...
+    if (visibleKeys_ != keys) {
+        emit layoutAboutToBeChanged();
+        const QModelIndexList before = persistentIndexList();
+        QHash<QString, int> rowOf;
+        for (qsizetype at = 0; at < keys.size(); ++at) rowOf.insert(keys.at(at), static_cast<int>(at));
+        QModelIndexList after;
+        for (const QModelIndex &index : before) after.push_back(this->index(rowOf.value(visibleKeys_.at(index.row()))));
+        changePersistentIndexList(before, after);
         visibleKeys_ = keys;
-        endResetModel();
+        visible_ = shown;
+        emit layoutChanged();
+    }
+    // ... and the rows whose contents changed (a running restart's).
+    visible_ = shown;
+    for (std::size_t row = 0; row < shown.size(); ++row) {
+        const auto before = previous.constFind(keys.at(static_cast<qsizetype>(row)));
+        if (before != previous.cend() && before.value() == shown[row]) continue;
+        emit dataChanged(index(static_cast<int>(row)), index(static_cast<int>(row)));
     }
     sharedResult_.clear();
     if (!visible_.empty()) {
@@ -679,6 +722,7 @@ QVariant HistoryModel::value(const HistoryRow &row, int role) const {
     case AttemptsTextRole: return row.attemptsText;
     case AttemptsExactTextRole: return row.attemptsExactText;
     case ElapsedRole: return row.elapsedMs;
+    case RaceAtRole: return IsValue(row.raceAtMs) ? QVariant(row.raceAtMs) : QVariant();
     case AtRole: return row.at;
     case SourceRole: return row.source;
     case KeptRole: return kept_.value(row.key);
@@ -700,7 +744,7 @@ QHash<int, QByteArray> HistoryModel::roleNames() const {
             {ResultKindRole, "resultKind"}, {BetterRole, "better"}, {ResultRole, "result"},
             {ResultTextRole, "resultText"}, {ChangeRole, "change"}, {ChangeTextRole, "changeText"},
             {GainRole, "gain"}, {AttemptsRole, "attempts"}, {AttemptsTextRole, "attemptsText"},
-            {AttemptsExactTextRole, "attemptsExactText"}, {ElapsedRole, "elapsedMs"}, {AtRole, "at"},
+            {AttemptsExactTextRole, "attemptsExactText"}, {ElapsedRole, "elapsedMs"}, {AtRole, "at"}, {RaceAtRole, "raceAtMs"},
             {SourceRole, "source"}, {KeptRole, "kept"}, {BestRole, "best"}, {RecordRole, "record"}};
 }
 

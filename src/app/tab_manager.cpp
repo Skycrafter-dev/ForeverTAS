@@ -1,4 +1,5 @@
 #include "app/tab_manager.h"
+#include "app/app_settings.h"
 #include "app/gbx_file.h"
 
 #include "app/share_codes.h"
@@ -165,6 +166,7 @@ void TabManager::restore() {
         addTab(0, NewTabId(), {}, nullptr);
         active = 0;
     }
+    importSearchSetupOf03();
     setCurrentIndex(active);
     // every tab ready: their maps load one after the other, the active
     // tab's first
@@ -205,6 +207,7 @@ TabSession *TabManager::addTab(int position, const QString &id, const QVariantMa
     };
     connect(session->viewer(), &viewer::RaceViewerController::trajectoriesChanged, this, ghostsMoved);
     connect(session->viewer(), &viewer::RaceViewerController::stateChanged, this, ghostsMoved);
+    connect(session->viewer(), &viewer::RaceViewerController::stateChanged, this, &TabManager::updateMapKeys);
     // History saved by 0.3 is found by the map's old key, known once a viewer has read the map
     connect(session->viewer(), &viewer::RaceViewerController::stateChanged, this, [this, session] {
         if (history_ == nullptr || session != current() || history_->mapKey().isEmpty() ||
@@ -215,6 +218,7 @@ TabSession *TabManager::addTab(int position, const QString &id, const QVariantMa
     beginInsertRows({}, position, position);
     tabs_.insert(tabs_.begin() + position, session);
     endInsertRows();
+    updateMapKeys();
     if (current_ >= position && current_ >= 0) ++current_;
     emit countChanged();
     scheduleSave();
@@ -366,6 +370,7 @@ void TabManager::closeTab(int index) {
     beginRemoveRows({}, index, index);
     tabs_.erase(tabs_.begin() + index);
     endRemoveRows();
+    updateMapKeys();
     if (index < current_ || (wasCurrent && current_ >= count())) --current_;
     emit countChanged();
     // its search stops; the tab goes once it has
@@ -761,6 +766,44 @@ void TabManager::updateRemote() {
     // searches on its GPU
     remote_->setPacksDirectory(AppPreferences::Instance().packsDirectory());
     remote_->setLocalGpuBusy(gpuBusy);
+}
+
+// 0.3 kept one search setup in the app's settings, under the keys a tab's
+// setup uses now; 0.4.0 started its first tab without it. Once: a tab whose
+// passes were never set takes it (keys the tab has stay as they are).
+void TabManager::importSearchSetupOf03() {
+    AppSettings &settings = AppSettings::Instance();
+    const QString done = QStringLiteral("tabs/searchSetupOf03Imported");
+    if (settings.value(done, false).toBool()) return;
+    settings.setValue(done, true);
+    if (!settings.contains(QStringLiteral("composition/modifiers"))) return;
+    QVariantMap old;
+    for (const QString &prefix : {QStringLiteral("composition/"), QStringLiteral("selection/"),
+                                  QStringLiteral("configuration/"), QStringLiteral("targets/"),
+                                  QStringLiteral("physics/"), QStringLiteral("search/")}) {
+        for (const QString &key : settings.keys(prefix)) old.insert(key, settings.value(key));
+    }
+    int imported = 0;
+    for (TabSession *session : tabs_) {
+        SetupStore *const setup = session->setup();
+        if (setup->contains(QStringLiteral("composition/modifiers"))) continue;
+        for (auto it = old.cbegin(); it != old.cend(); ++it) {
+            if (!setup->contains(it.key())) setup->setValue(it.key(), it.value());
+        }
+        ++imported;
+    }
+    diagnostics::Log("tabs: 0.3's search setup taken by %d tab(s)", imported);
+}
+
+void TabManager::updateMapKeys() {
+    QStringList keys;
+    for (const TabSession *session : tabs_) {
+        const QString key = session->viewer()->loadedMapKey();
+        if (!key.isEmpty() && !keys.contains(key)) keys.push_back(key);
+    }
+    if (keys == mapKeys_) return;
+    mapKeys_ = keys;
+    emit mapKeysChanged();
 }
 
 void TabManager::updateGhosts() {

@@ -228,6 +228,46 @@ int main(int argc, char **argv) {
         if (m.value("id").toString().startsWith(QStringLiteral("attempt-")) && !m.value("hidden").toBool()) hidden = false;
     }
     Check(hidden, "attempt cars are hidden unless watched");
+
+    // Brake pressed while accelerating: both stay held, as the keys are.
+    v.restartRun();
+    Run(300);
+    v.setManualInput(QStringLiteral("accelerate"), true);
+    Run(300);
+    v.setManualInput(QStringLiteral("brake"), true);
+    Run(300);
+    std::printf("  accelerate+brake: accelerate=%d brake=%d\n%s\n", v.manualAccelerate(), v.manualBrake(),
+                qPrintable(v.currentInputScript().right(300)));
+    Check(v.manualDriving() && v.manualAccelerate() && v.manualBrake(), "brake while accelerating holds both");
+    v.setManualInput(QStringLiteral("brake"), false);
+    Run(200);
+    Check(v.manualAccelerate() && !v.manualBrake(), "releasing brake keeps accelerating");
+
+    // Keys held through a restart stay held: the race starts driven with them.
+    v.setManualInput(QStringLiteral("left"), true);
+    Run(100);
+    v.restartRun();
+    Run(300);
+    Show(v, "restarted holding accelerate and left");
+    Check(v.manualDriving() && v.playing() && v.manualAccelerate() && v.manualLeft() && !v.manualBrake(),
+          "keys held through a restart stay held");
+    v.setManualInput(QStringLiteral("accelerate"), false);
+    v.setManualInput(QStringLiteral("left"), false);
+
+    // Accelerate held before the takeover (pressed while paused), then brake
+    // pressed: the axis is taken over with both.
+    v.restartRun();
+    Run(200);
+    v.pause();
+    v.setManualInput(QStringLiteral("accelerate"), true);
+    v.play();
+    Run(200);
+    v.setManualInput(QStringLiteral("brake"), true);
+    Run(200);
+    Check(v.manualDriving() && v.manualAccelerate() && v.manualBrake(), "a key held before the takeover joins it");
+    v.setManualInput(QStringLiteral("brake"), false);
+    v.setManualInput(QStringLiteral("accelerate"), false);
+    v.pause();
     std::printf("%s (%d failed)\n", failures ? "FAILED" : "ALL OK", failures);
     return failures ? 1 : 0;
 }

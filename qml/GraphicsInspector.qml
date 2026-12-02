@@ -11,9 +11,9 @@ Rectangle {
     property var viewer
     property var controller
     property var editHistory
-    property string renderMode: "textured"
-    property bool rayTracingSupported: false
-    property string rayTracingStatus: ""
+    property string renderMode: "neutral"
+    // The render module draws flat maps (the Simplified view).
+    property bool simplifiedAvailable: false
     // A render module's mode, when the build ships one (empty otherwise).
     property string moduleRenderLabel: ""
     // Loading, or why that mode is not showing yet.
@@ -113,11 +113,11 @@ Rectangle {
                 Layout.fillWidth: true
                 enabled: root.viewer && root.viewer.loaded
                 model: {
-                    const modes = [{ text: qsTr("Textured"), value: "textured" }]
+                    const modes = []
                     if (root.moduleRenderLabel.length > 0)
                         modes.push({ text: root.moduleRenderLabel, value: "module" })
-                    if (root.rayTracingSupported)
-                        modes.push({ text: qsTr("Textured (RT)"), value: "textured-rt" })
+                    if (root.simplifiedAvailable)
+                        modes.push({ text: qsTr("Simplified"), value: "simplified" })
                     modes.push({ text: qsTr("Neutral"), value: "neutral" },
                                { text: qsTr("Collision"), value: "collision" },
                                { text: qsTr("Wireframe"), value: "wireframe" },
@@ -129,8 +129,6 @@ Rectangle {
                 valueRole: "value"
                 Component.onCompleted: root.syncRenderMode()
                 onActivated: root.renderModeRequested(currentValue)
-                ToolTip.visible: hovered && currentValue === "textured-rt"
-                ToolTip.text: root.rayTracingStatus
             }
         }
 

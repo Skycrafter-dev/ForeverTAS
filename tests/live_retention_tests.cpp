@@ -117,7 +117,6 @@ int main(int argc, char **argv) {
                viewer.improvementCarCount() == 0 &&
                viewer.hasTrajectoryForRun("best"), "clear leaked improvement geometry")) return 1;
     viewer.refreshInputPreview();
-    viewer.requestRayTracingScene();
     viewer.loadMap(packs, replay);
     viewer.requestShutdown();
     timer.restart();
