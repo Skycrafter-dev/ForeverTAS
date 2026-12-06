@@ -1,6 +1,8 @@
 #ifndef FOREVERTAS_APP_STALL_WATCH_H
 #define FOREVERTAS_APP_STALL_WATCH_H
 
+#include <string>
+
 namespace forevertas::app {
 
 // The UI freeze watch: a thread pings the calling (GUI) thread every 25 ms;
@@ -12,6 +14,9 @@ namespace forevertas::app {
 // window loads, it also covers the start up to the first events.
 void StartStallWatch();
 void StopStallWatch();
+// Every thread's stack (a few samples each) to the log, with the reason: where
+// a stuck search waits. Sampled on the watch's thread; nothing without it.
+void LogThreadStacks(const std::string &reason);
 
 }  // namespace forevertas::app
 

@@ -70,6 +70,7 @@ private:
     void setError(const QString &message);
     void setComputeStatus(const QString &status);
     void fetchCatalog(const QUrl &url, std::function<void(std::optional<UpdateCatalog>)> done);
+    void fetchCatalogNow(const QUrl &url, std::function<void(std::optional<UpdateCatalog>)> done);
     void findComputeModules();
     void installModule(const ComputeModuleRelease &module);
     void installNextModule();

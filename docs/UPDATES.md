@@ -18,9 +18,10 @@ few tens of MB), checks its SHA-256, unpacks it and loads it: CUDA or HIP
 appears in the physics backends, no restart. The Search settings show the
 progress, and the log says what happened.
 
-- NVIDIA: one module per GPU generation (sm 5.0, 5.2, 6.0, 6.1, 7.0, 7.5, 8.0,
-  8.6, 8.9, 9.0, 10.0, 12.0), each with the code compiled for it. Other GPUs of
-  a generation run its code (8.7 runs 8.6's, 12.1 runs 12.0's). A later GPU
+- NVIDIA: one module per GPU generation (sm 5.0, 6.0, 7.0, 8.0, 9.0, 10.0,
+  12.0), each with the code compiled for it. The other GPUs of a generation run
+  its code (5.2 runs 5.0's, 6.1 6.0's, 7.5 7.0's, 8.6 and 8.9 8.0's, 12.1
+  12.0's): code compiled for x.y runs on every x.z with z >= y. A later GPU
   than all of them compiles the 12.0 module's PTX when it loads it (once; the
   driver keeps the result).
 - AMD: one HIP module for gfx1100, gfx1101, gfx1102, gfx1200 and gfx1201
@@ -55,8 +56,8 @@ without a click, except the GPU module of the installed version.
  "release_url": "https://github.com/Skycrafter-dev/ForeverTAS/releases/tag/v0.3.0",
  "assets": [{"name": "ForeverTAS-0.3.0-linux-universal-x86_64.AppImage", "sha256": "..."}, ...],
  "compute": {
-  "linux": [{"id": "cuda-sm86", "backend": "cuda", "sm": 86, "ptx": false, "abi": "...",
-             "url": "https://github.com/.../releases/download/compute-modules/forevertas-compute-linux-cuda-sm86-<hash>.tar.zst",
+  "linux": [{"id": "cuda-sm80", "backend": "cuda", "sm": 80, "ptx": false, "abi": "...",
+             "url": "https://github.com/.../releases/download/compute-modules/forevertas-compute-linux-cuda-sm80-<hash>.tar.zst",
              "sha256": "...", "size": 7300000}, ...],
   "windows": [...]
  }

@@ -24,7 +24,7 @@
 #include <QSysInfo>
 #include <QTimer>
 #include <QMetaObject>
-#include <QTemporaryDir>
+#include <QRandomGenerator>
 #include <QUrlQuery>
 #include <QWebSocket>
 
@@ -45,7 +45,12 @@ namespace forevertas::app::remote {
 
 struct RemoteWorker::Job {
     QString id;
-    std::unique_ptr<QTemporaryDir> folder;
+    // its own folder under the temporary one (not a QTemporaryDir: on Windows its folder is the user's alone,
+    // which a lender in an AppContainer may not write in), removed with the job
+    QString folder;
+    ~Job() {
+        if (!folder.isEmpty()) QDir(folder).removeRecursively();
+    }
     std::optional<SearchRequest> request;
     SearchRunControl control;
     std::thread thread;
@@ -333,12 +338,13 @@ void RemoteWorker::start(const QJsonObject &message) {
             return;
         }
     }
-    job->folder = std::make_unique<QTemporaryDir>();
-    const QString replayPath = job->folder->filePath(QFileInfo(message.value("replayName").toString()).fileName());
+    job->folder = QDir(QDir::tempPath()).filePath(
+            QStringLiteral("ForeverTAS-job-%1").arg(QRandomGenerator::system()->generate64(), 16, 16, QLatin1Char('0')));
+    const QString replayPath = QDir(job->folder).filePath(QFileInfo(message.value("replayName").toString()).fileName());
     QFile replay(replayPath);
-    if (!job->folder->isValid() || !replay.open(QIODevice::WriteOnly) ||
+    if (!QDir().mkpath(job->folder) || !replay.open(QIODevice::WriteOnly) ||
         replay.write(QByteArray::fromBase64(message.value("replay").toString().toLatin1())) < 0) {
-        fail(QStringLiteral("this worker cannot write the replay"));
+        fail(QStringLiteral("this worker cannot write the replay (%1: %2)").arg(replayPath, replay.errorString()));
         return;
     }
     replay.close();
@@ -549,10 +555,22 @@ int RunRemoteWorker(int argc, char **argv, const QString &version) {
         return 2;
     }
     QJsonArray gpus;
+    QStringList unusable;   // GPUs ForeverTAS has a module for that cannot search here (in a sandbox: its rules)
     for (const PhysicsBackend backend : {PhysicsBackend::Cuda, PhysicsBackend::Hip}) {
         if (!lend.contains(QLatin1String("gpu"))) break;
         const compute::GpuStatus status = ComputeModules::Instance().Status(backend);
-        if (!status.ready) continue;
+        if (!status.ready) {
+            // (the window that started it searches on this kind of GPU: here, in its sandbox, it does not start)
+            if (qEnvironmentVariable("FOREVERTAS_LEND_GPUS").split(QLatin1Char(',')).contains(
+                        QString::fromLatin1(PhysicsBackendId(backend).data(),
+                                            static_cast<int>(PhysicsBackendId(backend).size()))))
+                unusable << QStringLiteral("%1 (%2)").arg(backend == PhysicsBackend::Cuda ? QStringLiteral("NVIDIA")
+                                                                                          : QStringLiteral("AMD"),
+                                                          status.diagnostic.empty()
+                                                                  ? QStringLiteral("it does not start here")
+                                                                  : QString::fromStdString(status.diagnostic));
+            continue;
+        }
         gpus.append(QJsonObject{{"backend", QString::fromLatin1(PhysicsBackendId(backend).data(),
                                                                 static_cast<int>(PhysicsBackendId(backend).size()))},
                                 {"name", QString::fromStdString(status.deviceName)}});
@@ -563,8 +581,15 @@ int RunRemoteWorker(int argc, char **argv, const QString &version) {
     else if (cpuThreads < 0) cpuThreads = std::max(0, hardware - 2 * static_cast<int>(gpus.size()));
     cpuThreads = std::min(cpuThreads, hardware);
     const QJsonObject cpu{{"name", CpuName()}, {"threads", cpuThreads}};
+    // (the window shows a "problem:" line on its Remote page)
+    if (!unusable.isEmpty())
+        std::cerr << "ForeverTAS worker: problem: the graphics card can't be lent: "
+                  << unusable.join(QStringLiteral(", ")).toStdString() << '\n';
     if (gpus.isEmpty() && cpuThreads == 0) {
         std::cerr << "ForeverTAS worker: this machine lends nothing (no GPU ForeverTAS searches on, no CPU thread)\n";
+        if (unusable.isEmpty()) std::cerr << "ForeverTAS worker: problem: nothing to lend\n";
+        else std::cerr << "ForeverTAS worker: problem: nothing lent (the graphics card can't be lent: "
+                       << unusable.join(QStringLiteral(", ")).toStdString() << "). Lend CPU threads too.\n";
         return 2;
     }
     std::cout << "ForeverTAS " << version.toStdString() << " worker: " << gpus.size() << " GPU(s), " << cpuThreads

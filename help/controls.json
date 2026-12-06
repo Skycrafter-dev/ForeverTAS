@@ -65,6 +65,11 @@
   "text": "Uses this text for the telemetry panel.",
   "title": "Apply"
  },
+ "approximateToleranceSlider": {
+  "manual": "physics#approximate",
+  "text": "Before searching, the search scores your base run with both physics. If the approximate score is further than this from the exact one, approximate physics can't follow your run and its \"bests\" would not hold up, so the search stops and says so.\n\nRaise it when small differences don't matter for your target. **Off** (at the far right) never stops: where approximate physics can't follow, its bests can be worse than your base.",
+  "title": "Tolerance"
+ },
  "attemptList": {
   "same": "attemptsPanel"
  },

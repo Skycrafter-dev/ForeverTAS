@@ -24,7 +24,16 @@ GamepadInput::GamepadInput(QObject *parent) : QObject(parent) {
     SDL_SetJoystickEventsEnabled(false);
     timer_.setInterval(10);
     timer_.setTimerType(Qt::PreciseTimer);
-    connect(&timer_, &QTimer::timeout, this, &GamepadInput::poll);
+    // The gamepad in use, read every 10 ms; gamepads plugged in or out, looked for twice a second (listing them
+    // every 10 ms on the window's thread froze it when SDL took long to).
+    connect(&timer_, &QTimer::timeout, this, [this] {
+        if (++ticks_ % 50 == 0) {
+            poll();
+        } else if (gamepad_) {
+            SDL_UpdateGamepads();
+            readState();
+        }
+    });
     timer_.start();
     poll();
 }
@@ -194,6 +203,11 @@ void GamepadInput::poll() {
     changed |= status_ != status;
     status_ = status;
     if (changed) emit devicesChanged();
+    readState();
+}
+
+// The gamepad in use: its buttons and, when driving, its sticks and triggers (after SDL_UpdateGamepads).
+void GamepadInput::readState() {
     if (!gamepad_) return;
     quint64 buttons = 0;
     for (int button = 0; button < SDL_GAMEPAD_BUTTON_COUNT; ++button) {

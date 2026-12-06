@@ -55,6 +55,9 @@ struct SearchRequest {
     // CUDA only: candidates on the twin's GPU engine, each new best rebuilt on
     // exact physics (optimized CPU) before it is reported ("Approximate").
     bool approximatePhysics = false;
+    // Approximate: how far (percent) its score of the base run may be from
+    // exact physics' before the search stops; 0 = it never stops.
+    std::uint32_t approximateTolerancePercent = 1u;
     std::uint32_t simulationHorizonMs = kDefaultSimulationHorizonMs;
     std::optional<ConditionProgram> condition;
     // The race's validation seed when the scenario does not carry the run's

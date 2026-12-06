@@ -608,6 +608,12 @@ void RemoteSearch::startLender(const QStringList &ids) {
         }
     environment.insert(QStringLiteral("FOREVERTAS_WORKER_URLS"), urls.join(QLatin1Char('\n')));
     environment.insert(QStringLiteral("QT_QPA_PLATFORM"), QStringLiteral("offscreen"));
+    // the GPUs this window searches on: the lender says so when one does not start in its sandbox
+    QStringList ready;
+    for (const PhysicsBackend backend : {PhysicsBackend::Cuda, PhysicsBackend::Hip})
+        if (ComputeModules::Instance().Status(backend).ready)
+            ready << QString::fromLatin1(PhysicsBackendId(backend).data(), static_cast<int>(PhysicsBackendId(backend).size()));
+    environment.insert(QStringLiteral("FOREVERTAS_LEND_GPUS"), ready.join(QLatin1Char(',')));
     process->setProcessEnvironment(environment);
     process->setProcessChannelMode(QProcess::MergedChannels);
     const QString app = lenderApp_.isEmpty() ? QCoreApplication::applicationFilePath() : lenderApp_;
@@ -617,8 +623,16 @@ void RemoteSearch::startLender(const QStringList &ids) {
              qEnvironmentVariable("APPDIR", QCoreApplication::applicationDirPath())},
             {QStringLiteral("--lend"), lendGpu() ? QStringLiteral("gpu,cpu") : QStringLiteral("cpu"),
              QStringLiteral("--cpu-threads"), QString::number(lendCpuThreads())});
-    connect(process, &QProcess::readyRead, this, [process] {
-        while (process->canReadLine()) diagnostics::Log("lent: %s", process->readLine().trimmed().constData());
+    connect(process, &QProcess::readyRead, this, [this, process] {
+        while (process->canReadLine()) {
+            const QByteArray line = process->readLine().trimmed();
+            diagnostics::Log("lent: %s", line.constData());
+            static const QByteArray kProblem = "worker: problem: ";
+            if (const qsizetype at = line.indexOf(kProblem); at >= 0) {
+                lenderProblem_ = QString::fromUtf8(line.mid(at + kProblem.size()));
+                emit groupsChanged();
+            }
+        }
     });
     connect(process, &QProcess::finished, this, [this, process](int code) {
         diagnostics::Log("lent: the worker ended (%d)", code);
@@ -635,6 +649,7 @@ void RemoteSearch::startLender(const QStringList &ids) {
     });
     lender_ = process;
     lentTo_ = ids;
+    lenderProblem_.clear();
     bool sandboxed = command.sandboxed;
 #if defined(Q_OS_WIN)
     // Windows: an AppContainer (a GPU that does not work in it is simply not lent)

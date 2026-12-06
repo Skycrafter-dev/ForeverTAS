@@ -5,7 +5,7 @@
 # AppImage tools), /out (results). Builds only what changed since the last
 # release: the folders and the compiler cache persist.
 #
-# Environment: CUDA_SM (e.g. 50,52,...,120), CUDA_PTX (120), HIP_GFX
+# Environment: CUDA_SM (e.g. 50,60,...,120), CUDA_PTX (120), HIP_GFX
 # (gfx1100;...), PARTS (any of: app cuda hip), JOBS.
 set -euo pipefail
 

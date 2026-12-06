@@ -1,5 +1,7 @@
 #include "app/tab_manager.h"
+
 #include "app/app_settings.h"
+#include "app/file_writer.h"
 #include "app/gbx_file.h"
 
 #include "app/share_codes.h"
@@ -19,7 +21,6 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QQmlEngine>
-#include <QSaveFile>
 #include <QThread>
 #include <QUuid>
 
@@ -843,16 +844,14 @@ void TabManager::save() {
     const TabSession *const active = current();
     const QVariantMap saved{{QStringLiteral("activeTab"), active != nullptr ? active->id() : QString()},
                             {QStringLiteral("tabs"), records}};
-    QDir().mkpath(QFileInfo(TabsFile()).absolutePath());
-    QSaveFile file(TabsFile());
-    const QByteArray bytes = QJsonDocument(QJsonObject::fromVariantMap(saved)).toJson();
-    if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit())
-        diagnostics::Log("tabs: cannot be saved in %s", qUtf8Printable(TabsFile()));
+    FileWriter::Instance().write(TabsFile(), QJsonDocument(QJsonObject::fromVariantMap(saved)).toJson(),
+                                 QStringLiteral("tabs"));
 }
 
 void TabManager::flush() {
     if (saveTimer_.isActive() || !shuttingDown_) save();
     library_.flush();
+    FileWriter::Instance().flush();
 }
 
 void TabManager::requestShutdown() {
@@ -876,6 +875,21 @@ bool TabManager::shutdownReady() const {
         if (session && !session->controller()->shutdownReady()) return false;
     }
     return AppPreferences::Instance().shutdownReady();
+}
+
+QString TabManager::shutdownPending() const {
+    QStringList pending;
+    for (const TabSession *session : tabs_) {
+        const QStringList parts = session->controller()->shutdownPending() + session->viewer()->shutdownPending();
+        if (!parts.isEmpty()) pending << session->name() + QStringLiteral(": ") + parts.join(QStringLiteral(", "));
+    }
+    for (const QPointer<TabSession> &session : closing_) {
+        if (session && !session->controller()->shutdownReady())
+            pending << session->name() + QStringLiteral(" (closed): ") +
+                               session->controller()->shutdownPending().join(QStringLiteral(", "));
+    }
+    if (!AppPreferences::Instance().shutdownReady()) pending << QStringLiteral("looking for the Packs folder");
+    return pending.join(QStringLiteral("; "));
 }
 
 }  // namespace forevertas::app

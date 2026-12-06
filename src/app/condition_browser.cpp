@@ -17,25 +17,39 @@ bool NameCharacter(QChar character) {
 ConditionBrowser::ConditionBrowser(QObject *parent) : QObject(parent) { buildTree(); }
 
 void ConditionBrowser::setReference(const QVariantList &reference) {
+    if (reference == reference_) return;
     reference_ = reference;
-    buildTree();
+    scheduleBuild();
 }
 
 void ConditionBrowser::setCustomTarget(bool customTarget) {
     if (customTarget == customTarget_) return;
     customTarget_ = customTarget;
-    buildTree();
+    scheduleBuild();
 }
 
 void ConditionBrowser::setTelemetry(bool telemetry) {
     if (telemetry == telemetry_) return;
     telemetry_ = telemetry;
-    buildTree();
+    scheduleBuild();
 }
 
 void ConditionBrowser::setPointTarget(bool pointTarget) {
     if (pointTarget == pointTarget_) return;
     pointTarget_ = pointTarget;
+    scheduleBuild();
+}
+
+// Once for all the properties a QML editor sets as it is made (four builds of the whole reference froze the
+// window); at once after that.
+void ConditionBrowser::scheduleBuild() {
+    if (!constructing_) buildTree();
+}
+
+void ConditionBrowser::classBegin() { constructing_ = true; }
+
+void ConditionBrowser::componentComplete() {
+    constructing_ = false;
     buildTree();
 }
 

@@ -41,7 +41,7 @@ void Box(std::FILE *file, const char *type, unsigned size) {
 }  // namespace
 
 // Draws through ftrm_render, into the host's framebuffer: version 2.
-FAKE_EXPORT int ftrm_api_version(void) { return 2; }
+FAKE_EXPORT int ftrm_api_version(void) { return FTRM_API_VERSION; }
 FAKE_EXPORT const char *ftrm_mode_label(void) { return "Fake"; }
 FAKE_EXPORT FtrmModule *ftrm_create(const char *, const char *, char *, int) { return new FtrmModule; }
 FAKE_EXPORT int ftrm_prepare(FtrmModule *, const char *, int, char *, int) { return 1; }
@@ -51,6 +51,29 @@ FAKE_EXPORT int ftrm_render(FtrmModule *, const FtrmFrame *, unsigned, int, int,
 FAKE_EXPORT void ftrm_release(FtrmModule *) {}
 FAKE_EXPORT void ftrm_destroy(FtrmModule *module) { delete module; }
 FAKE_EXPORT int ftrm_car_state(FtrmModule *, FtrmCarState *) { return 0; }
+// (no device: the window draws with its own, as with no module)
+FAKE_EXPORT int ftrm_vulkan_instance_extensions(const char *const **names, int *count, unsigned int *apiVersion) {
+    *names = nullptr;
+    *count = 0;
+    *apiVersion = 0u;
+    return 0;
+}
+FAKE_EXPORT int ftrm_vulkan_open(void *, unsigned int, const char *const *, int, FtrmVulkanDevice *, char *error,
+                                 int errorSize) {
+    Report(error, errorSize, "the fake module has no device");
+    return 0;
+}
+FAKE_EXPORT void ftrm_vulkan_lock_queue(void) {}
+FAKE_EXPORT void ftrm_vulkan_unlock_queue(void) {}
+FAKE_EXPORT FtrmImage *ftrm_image_create(int, int, unsigned long long *, char *error, int errorSize) {
+    Report(error, errorSize, "the fake module has no device");
+    return nullptr;
+}
+FAKE_EXPORT void ftrm_image_destroy(FtrmImage *) {}
+FAKE_EXPORT int ftrm_draw_image(FtrmModule *, FtrmImage *, const FtrmFrame *, char *error, int errorSize) {
+    Report(error, errorSize, "the fake module draws nothing");
+    return 0;
+}
 
 FAKE_EXPORT int ftrm_export_video(const FtrmVideoSettings *settings, FtrmVideoProgress progress, void *user,
                                   const volatile int *cancel, char *error, int errorSize) {

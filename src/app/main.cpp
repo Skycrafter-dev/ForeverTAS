@@ -3,6 +3,8 @@
 #include "app/together_link.h"
 #include "app/tas_library.h"
 #include "app/app_settings.h"
+#include "app/file_writer.h"
+#include "app/network_ready.h"
 #include "app/compute_check.h"
 #include "app/diagnostics_startup.h"
 #include "app/stall_watch.h"
@@ -56,9 +58,8 @@ int main(int argc, char **argv) {
         QCoreApplication checker(argc, argv);
         forevertas::app::UseDecimalPointNumbers();
         const forevertas::viewer::RenderModuleLibrary &module = forevertas::viewer::LoadedRenderModule();
-        // (A version 3 module draws on its own device and shares its frames.)
-        const bool draws = module.sharesFrames() ? module.drawShared != nullptr : module.render != nullptr;
-        if (!module.loaded || module.create == nullptr || !draws || module.carState == nullptr) {
+        // (loaded: its version is this app's, with every function it calls)
+        if (!module.loaded || module.carState == nullptr) {
             std::cerr << "the render module is missing, cannot be loaded, or is older than this app\n";
             return 1;
         }
@@ -116,18 +117,10 @@ int main(int argc, char **argv) {
             QStringLiteral(FOREVERTAS_VERSION));
     application.setWindowIcon(
             QIcon(QStringLiteral(":/icons/forevertas.svg")));
-    // The In-game view's check of one way of sharing frames, in a process
-    // of its own (RenderModuleOpenGlUsable runs it; a graphics driver that
-    // crashes on it takes only this process down).
-    if (application.arguments().size() >= 5 &&
-        application.arguments().at(1) == QStringLiteral("--in-game-check")) {
-        return forevertas::viewer::RunRenderModuleShareCheck(application.arguments().at(2).toInt(),
-                                                             application.arguments().at(3).toInt(),
-                                                             application.arguments().at(4));
-    }
     const bool smokeTest = application.arguments().contains(
             QStringLiteral("--qml-smoke-test"));
     if (!smokeTest) forevertas::app::StartDiagnostics();
+    forevertas::app::StartNetworkWarmUp();
     forevertas::app::DiagnosticsLogs logs;
 
     // Held while this window runs (MCP on or not): the MCP relay then knows
@@ -153,18 +146,24 @@ int main(int argc, char **argv) {
             [&] { tabs.flush(); forevertas::app::AppSettings::Instance().sync(); },
             [] {
                 forevertas::app::AppSettings::Instance().shutDown();
+                forevertas::app::FileWriter::Instance().shutDown();
                 forevertas::app::StopStallWatch();
                 forevertas::diagnostics::Log("closed");
                 forevertas::app::FinishDiagnostics();
                 std::_Exit(EXIT_SUCCESS);
             });
+    shutdown.setPendingDescription([&] {
+        const int background = QThreadPool::globalInstance()->activeThreadCount();
+        const QString tabsPending = tabs.shutdownPending();
+        return (tabsPending.isEmpty() ? QString() : tabsPending + QStringLiteral("; ")) +
+               QStringLiteral("%1 background task(s)").arg(background);
+    });
     forevertas::viewer::RegisterRaceViewerQmlTypes();
-    // A render module draws with OpenGL inside the window's own frame, or
-    // shares frames that the window's OpenGL imports.
-    if (forevertas::viewer::LoadedRenderModule().loaded &&
-        forevertas::viewer::RenderModuleOpenGlUsable()) {
-        forevertas::diagnostics::Log("render module loaded: the window draws with OpenGL");
-        QQuickWindow::setGraphicsApi(QSGRendererInterface::OpenGL);
+    // The In-game view's module draws on its own Vulkan device, and the
+    // window draws on that same device: its frames are the window's textures.
+    if (forevertas::viewer::LoadedRenderModule().loaded && forevertas::viewer::StartRenderModuleVulkan()) {
+        forevertas::diagnostics::Log("render module loaded: the window draws with Vulkan on the module's device");
+        QQuickWindow::setGraphicsApi(QSGRendererInterface::Vulkan);
     }
     // Other machines searching for this one (docs/REMOTE.md): off until a room is opened
     forevertas::app::remote::RemoteSearch remote;
@@ -181,6 +180,8 @@ int main(int argc, char **argv) {
     engine.addImportPath(QCoreApplication::applicationDirPath() +
                          QStringLiteral("/qml"));
     engine.setInitialProperties({
+            // (shown once it has its graphics device: after the load)
+            {QStringLiteral("shown"), false},
             {QStringLiteral("shutdown"), QVariant::fromValue(static_cast<QObject *>(&shutdown))},
             {QStringLiteral("tabs"),
              QVariant::fromValue(static_cast<QObject *>(&tabs))},
@@ -203,6 +204,13 @@ int main(int argc, char **argv) {
             Qt::QueuedConnection);
     engine.loadFromModule(QStringLiteral("ForeverTAS"),
                           QStringLiteral("Main"));
+    // The main window on the module's device, before its native window exists.
+    if (auto *const window = qobject_cast<QQuickWindow *>(engine.rootObjects().value(0))) {
+        if (forevertas::viewer::RenderModuleVulkanReady() && !forevertas::viewer::UseRenderModuleDevice(window)) {
+            forevertas::diagnostics::Log("in-game: the window draws on a device of its own");
+        }
+        window->setProperty("shown", true);
+    }
     forevertas::diagnostics::Log("window loaded");
     forevertas::app::LogQmlSetup(engine);
     forevertas::app::WatchWindow(

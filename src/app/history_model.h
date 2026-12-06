@@ -119,7 +119,10 @@ public:
         TargetRole, SettingsRole, PassesRole, ResultLabelRole, ResultKindRole, BetterRole,
         ResultRole, ResultTextRole, ChangeRole, ChangeTextRole, GainRole, AttemptsRole,
         AttemptsTextRole, AttemptsExactTextRole, ElapsedRole, AtRole, RaceAtRole, SourceRole, KeptRole,
-        BestRole, RecordRole
+        BestRole, RecordRole,
+        // the History panel's figures, formatted (as HistoryFormat does): for each row, formatted from a row the
+        // view would pass whole (every role, records included) cost a second over many rows
+        ResultCellRole, ResultCellUnitRole, ChangeCellRole, DirectionRole
     };
 
     // tabs: the open tabs (their running restarts, names) and the TASes

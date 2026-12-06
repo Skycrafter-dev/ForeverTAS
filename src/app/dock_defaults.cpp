@@ -62,6 +62,15 @@ QString DockDefaults::state(qreal w, qreal h, qreal m, qreal g, qreal hh) {
     const qreal cameraWidth = std::max<qreal>(260, std::min<qreal>(480, room));
     const qreal cameraHeight = hh + (cameraWidth < 440 ? 80 : 44);
     const qreal cameraY = room >= 260 ? y0 + 12 : y0 + 12 + whiteboardRoom + g;
+    // A small race view (a laptop's screen): floating panels would cover the car, which the chase cameras show
+    // in its lower middle. Playback is a strip under it instead, and Scripted telemetry starts closed.
+    const bool small = x1 - x0 < 650 || y1 - y0 < 520;
+    const QJsonObject center{{QStringLiteral("type"), QStringLiteral("center")}, {QStringLiteral("id"), QStringLiteral("center")}};
+    const QJsonObject view = small ? Split(QStringLiteral("g13"), QStringLiteral("column"), 0.85, center,
+                                           Tabs(QStringLiteral("g14"), {QStringLiteral("playback")}),
+                                           playbackHeight)
+                                   : center;
+    const qreal bottom = small ? y1 - playbackHeight - g : y1;
     const QJsonObject root = Split(
             QStringLiteral("g1"), QStringLiteral("row"), left / std::max<qreal>(1, w - g),
             Split(QStringLiteral("g2"), QStringLiteral("column"), 0.5,
@@ -70,10 +79,7 @@ QString DockDefaults::state(qreal w, qreal h, qreal m, qreal g, qreal hh) {
             Split(QStringLiteral("g5"), QStringLiteral("row"),
                   (w - left - right - 2 * g) / std::max<qreal>(1, w - left - 2 * g),
                   Split(QStringLiteral("g6"), QStringLiteral("column"), headerHeight / std::max<qreal>(1, h - g),
-                        Tabs(QStringLiteral("g7"), {QStringLiteral("race")}),
-                        QJsonObject{{QStringLiteral("type"), QStringLiteral("center")},
-                                    {QStringLiteral("id"), QStringLiteral("center")}},
-                        headerHeight),
+                        Tabs(QStringLiteral("g7"), {QStringLiteral("race")}), view, headerHeight),
                   // (TAS together, closed until a session, docked with them:
                   // never over the race view and the car)
                   // (Help under the settings it explains)
@@ -86,7 +92,7 @@ QString DockDefaults::state(qreal w, qreal h, qreal m, qreal g, qreal hh) {
                         Tabs(QStringLiteral("g10"), {QStringLiteral("results"), QStringLiteral("history")})),
                   right),
             left);
-    const QJsonArray floating{
+    QJsonArray floating{
             Floating(QStringLiteral("g20"), QStringLiteral("whiteboard"), x0 + 12, y0 + 12, whiteboardWidth,
                      whiteboardHeight),
             Floating(QStringLiteral("g21"), QStringLiteral("drawings"), x0 + 12, y0 + 12 + whiteboardRoom + g, 330, 420),
@@ -96,15 +102,22 @@ QString DockDefaults::state(qreal w, qreal h, qreal m, qreal g, qreal hh) {
                      telemetryHeight),
             Floating(QStringLiteral("g24"), QStringLiteral("splits"), x1 - 12 - 230,
                      cameraY + cameraHeight + g + telemetryHeight + g, 230, hh + 230),
-            Floating(QStringLiteral("g25"), QStringLiteral("playback"), middle - 215, y1 - 12 - playbackHeight, 430,
-                     playbackHeight),
             Floating(QStringLiteral("g26"), QStringLiteral("manualDrive"), middle - 130,
-                     y1 - 12 - playbackHeight - g - (hh + 36), 260, hh + 36)};
+                     bottom - 12 - (small ? 0 : playbackHeight + g) - (hh + 36), 260, hh + 36)};
+    if (!small) {
+        floating.append(Floating(QStringLiteral("g25"), QStringLiteral("playback"), middle - 215,
+                                 y1 - 12 - playbackHeight, 430, playbackHeight));
+    }
+    QJsonArray closed{QStringLiteral("liveTas")};
+    if (small) closed.append(QStringLiteral("telemetry"));
+    // (the area it was made for: made again for another, or applied once the window's has changed, the
+    // floating panels are moved from it as a resize would)
     return QString::fromUtf8(QJsonDocument(QJsonObject{{QStringLiteral("version"), 1},
                                                        {QStringLiteral("nextId"), 40},
                                                        {QStringLiteral("root"), root},
                                                        {QStringLiteral("floating"), floating},
-                                                       {QStringLiteral("closed"), QJsonArray{QStringLiteral("liveTas")}}})
+                                                       {QStringLiteral("closed"), closed},
+                                                       {QStringLiteral("area"), QJsonArray{m, m, w, h}}})
                                      .toJson(QJsonDocument::Compact));
 }
 

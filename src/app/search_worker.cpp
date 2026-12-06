@@ -201,6 +201,11 @@ QString SearchStageStatus(SearchProgressStage stage,
         return QStringLiteral("Sampling best run...");
     case SearchProgressStage::ExactRebuild:
         return QStringLiteral("Rebuilding the best on exact physics...");
+    case SearchProgressStage::WaitingForGroupMachines:
+        return QStringLiteral("Waiting for a computer of the group: none searches for you yet. A lent computer "
+                              "joins when it runs the same ForeverTAS version as yours and isn't busy.");
+    case SearchProgressStage::SearchingOnGroup:
+        return QStringLiteral("Searching on the group's computers...");
     }
     return QStringLiteral("Preparing search...");
 }
@@ -424,12 +429,21 @@ void SearchWorker::run() {
             goalReached->store(true, std::memory_order_relaxed);
         emit liveRowChanged(row);
     };
+    // A GPU search's bests get their frames later, on the CPU: the last one
+    // sampled, for the result when the search is stopped.
+    struct SampledBest {
+        std::mutex lock;
+        std::optional<SearchLiveUpdate> live;
+    };
+    const auto sampledBest = std::make_shared<SampledBest>();
     if (IsGpuBackend(request_.backend)) {
         control.improvementTimelineSampled =
-                [publishImprovement](const SearchLiveUpdate &live) {
+                [publishImprovement, sampledBest](const SearchLiveUpdate &live) {
                     publishImprovement(
                             live,
                             PhysicsBackendId(kAuxiliarySimulationBackend));
+                    const std::lock_guard<std::mutex> hold(sampledBest->lock);
+                    sampledBest->live = live;
                 };
     }
 
@@ -446,7 +460,9 @@ void SearchWorker::run() {
         activeSession = SearchSessionStore::Create(request_, tags);
         const SearchSessionLocation &session = *activeSession;
         emit sessionCreated(session.mapKey, session.directory);
-        if (cancellationRequested_->load(std::memory_order_relaxed)) {
+        // stopped before anything was searched: nothing more to do
+        if (cancellationRequested_->load(std::memory_order_relaxed) ||
+            stopRequested_->load(std::memory_order_relaxed)) {
             throw SearchCancelled();
         }
         std::optional<SearchResult> result;
@@ -580,6 +596,7 @@ void SearchWorker::run() {
                 backendId.data(), static_cast<qsizetype>(backendId.size()));
         completion->bestInputs = std::move(result->bestInputs);
         completion->bestTimeline = std::move(result->bestTimeline);
+        completion->improvements = result->mutationImprovementCount;
         emit succeeded(std::move(completion));
     } catch (const SearchCancelled &) {
         // Only completed, published evaluations are durable. Never promote a
@@ -599,6 +616,14 @@ void SearchWorker::run() {
             }
         }
         if (retainedResult) {   // stopped: the best found so far is the result
+            if (retainedResult->bestTimeline.empty()) {
+                const std::lock_guard<std::mutex> hold(sampledBest->lock);
+                if (sampledBest->live && sampledBest->live->winnerSource == retainedResult->winnerSource &&
+                    sampledBest->live->winningIterationIndex == retainedResult->winningIterationIndex &&
+                    sampledBest->live->mutationImprovementCount == retainedResult->mutationImprovementCount) {
+                    retainedResult->bestTimeline = std::move(sampledBest->live->bestTimeline);
+                }
+            }
             auto completion = std::make_shared<SearchCompletion>();
             completion->searchId = searchId_;
             completion->summary = FormatLive(*retainedResult, QStringLiteral("Search stopped. Best"));
@@ -611,6 +636,7 @@ void SearchWorker::run() {
                     QString::fromLatin1(backendId.data(), static_cast<qsizetype>(backendId.size()));
             completion->bestInputs = std::move(retainedResult->bestInputs);
             completion->bestTimeline = std::move(retainedResult->bestTimeline);
+            completion->improvements = retainedResult->mutationImprovementCount;
             emit stopped(std::move(completion));
         } else {
             emit cancelled();

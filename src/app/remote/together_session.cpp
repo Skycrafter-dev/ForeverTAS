@@ -1,5 +1,6 @@
 #include "app/remote/together_session.h"
 
+#include "app/network_ready.h"
 #include "app/remote/remote_hub.h"
 #include "app/remote/remote_search.h"
 #include "diagnostics/diagnostics_log.h"
@@ -451,7 +452,7 @@ void TogetherSession::connectSocket() {
         diagnostics::Log("together: connection lost (%d %s): connecting again", code, qUtf8Printable(socket->closeReason()));
         reconnectLater();
     });
-    socket->open(url);
+    WhenNetworkReady(socket, [socket, url] { socket->open(url); });
 }
 
 void TogetherSession::closeSocket() {

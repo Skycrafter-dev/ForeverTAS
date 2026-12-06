@@ -2,7 +2,7 @@
 """GPU modules from one GPU build (see src/compute).
 
     compute_modules.py pack --build BUILD --backend cuda --os linux \\
-        --sm 50,52,60,61,70,75,80,86,89,90,100,120 --ptx 120 --out DIR
+        --sm 50,60,70,80,90,100,120 --ptx 120 --out DIR
 
 CUDA: the build compiles every generation at once. Per generation, nvprune
 strips the archives that carry GPU code to that generation (on Windows their
@@ -284,7 +284,7 @@ def main() -> None:
     packer.add_argument("--build", required=True)
     packer.add_argument("--backend", choices=("cuda", "hip"), required=True)
     packer.add_argument("--os", choices=("linux", "windows"), required=True)
-    packer.add_argument("--sm", default="", help="CUDA generations, e.g. 50,61,86")
+    packer.add_argument("--sm", default="", help="CUDA generations, e.g. 50,60,80")
     packer.add_argument("--ptx", type=int, default=0, help="the generation that also carries PTX")
     packer.add_argument("--runtime", action="append", default=[],
                         help="a GPU runtime library to ship next to the module")

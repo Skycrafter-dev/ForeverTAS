@@ -40,6 +40,9 @@
 #include <windows.h>
 #else
 #include <pthread.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #endif
 #include <tuple>
 #include <utility>
@@ -345,6 +348,17 @@ private:
         try {
             std::optional<TimelineSamplingRuntime> own;
             std::optional<TimelineSamplingRuntime> &runtime = kept_ != nullptr ? *kept_ : own;
+            // (the map loaded at once, as the winner worker's: not when the first best comes)
+            try {
+                if (!runtime) {
+                    const auto started = std::chrono::steady_clock::now();
+                    runtime.emplace(CreateTimelineSamplingRuntime(request_, replay_, identity_));
+                    diagnostics::Log("search: the bests' frames on the CPU: map loaded in %lld ms",
+                                     static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                             std::chrono::steady_clock::now() - started).count()));
+                }
+            } catch (...) {
+            }
             for (;;) {
                 std::optional<SearchLiveUpdate> task;
                 {
@@ -463,6 +477,19 @@ private:
         std::optional<TimelineSamplingRuntime> own;
         std::optional<TimelineSamplingRuntime> &runtime = kept_ != nullptr ? *kept_ : own;
         std::unique_ptr<IterationEvaluator> evaluator;
+        // The map loaded at once (a second or two), not when the first best
+        // comes: the search would wait for it there, and so would a Stop.
+        // (A failure here is met again by the first task, which reports it.)
+        try {
+            if (!runtime) {
+                const auto started = std::chrono::steady_clock::now();
+                runtime.emplace(CreateTimelineSamplingRuntime(request_, replay_, identity_));
+                diagnostics::Log("search: the GPU bests' check on the CPU loaded the map in %lld ms",
+                                 static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                         std::chrono::steady_clock::now() - started).count()));
+            }
+        } catch (...) {
+        }
         for (;;) {
             std::optional<Task> task;
             {
@@ -892,7 +919,8 @@ SearchResult RunLoadedSearch(
                     searchStartedTimeSeconds,
                     request.approximatePhysics,
                     ApproximateCpuThreads(request),
-                    CalibrationKey(request)
+                    CalibrationKey(request),
+                    request.approximateTolerancePercent
             });
             if (asyncImprovementSampler) {
                 const std::exception_ptr failure =
@@ -996,13 +1024,29 @@ public:
     }
 
 private:
+    // Just below normal priority: a search that keeps every core busy (or
+    // more threads than cores) never takes the CPU from the window, the
+    // system or the game; on an idle computer it loses nothing.
+    static void LowerPriority() {
+#if defined(_WIN32)
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        SetThreadDescription(GetCurrentThread(), L"Search worker");
+#elif defined(__linux__)
+        // (named for the log's stacks of a stuck search)
+        pthread_setname_np(pthread_self(), "Search worker");
+        // (a thread's own nice value on Linux)
+        setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 5);
+#endif
+    }
 #if defined(_WIN32)
     static DWORD WINAPI Entry(void *body) {
+        LowerPriority();
         (*static_cast<std::function<void()> *>(body))();
         return 0;
     }
 #else
     static void *Entry(void *body) {
+        LowerPriority();
         (*static_cast<std::function<void()> *>(body))();
         return nullptr;
     }

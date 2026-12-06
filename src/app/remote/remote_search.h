@@ -48,6 +48,8 @@ class RemoteSearch final : public QObject {
     Q_PROPERTY(bool hasGpu READ hasGpu NOTIFY groupsChanged)
     // It lends something.
     Q_PROPERTY(bool canLend READ canLend NOTIFY groupsChanged)
+    // What lending could not lend, as the lending process said ("": nothing wrong).
+    Q_PROPERTY(QString lenderProblem READ lenderProblem NOTIFY groupsChanged)
     // This computer: [{name, backend, ready, status}] its graphics cards ForeverTAS knows; its processor.
     Q_PROPERTY(QVariantList localGpus READ localGpus NOTIFY groupsChanged)
     Q_PROPERTY(QString cpuName READ cpuName CONSTANT)
@@ -104,6 +106,7 @@ public:
     bool lenderRunning() const;
     // Why this computer lends nothing now though it would ("" when nothing stops it): it searches on its GPU,
     // nothing is set to lend, no Packs folder.
+    QString lenderProblem() const { return lenderProblem_; }
     QString lendingPaused() const;
     // Tests: the groups' connections drop, as when the network or the relay fails.
     void dropGroupConnections();
@@ -168,6 +171,7 @@ private:
     QString packsDirectory_;
     QString lenderApp_;
     QProcess *lender_ = nullptr;
+    QString lenderProblem_;   // what the lending process said it cannot lend ("": nothing)
     QStringList lentTo_;   // the groups it lends to ("room:CODE": a room)
     QStringList lendRooms_;
     QString roomLender_;

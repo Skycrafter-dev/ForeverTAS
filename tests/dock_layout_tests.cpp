@@ -1,7 +1,11 @@
 #include "app/dock_layout.h"
 
 #include <QCoreApplication>
+#include <QJsonArray>
 #include <QJsonDocument>
+#include <QJsonObject>
+
+#include <cmath>
 
 #include <iostream>
 #include <stdexcept>
@@ -201,6 +205,47 @@ void TestModel() {
     model.setOpen("graphics", true);
     model.setOpen("code", true);
     model.setArea(QRectF(0, 0, 1600, 1000));
+
+    // A floating panel by the race view's right edge follows that edge when
+    // the window narrows: it does not end up over the docked right column.
+    {
+        DockTree tree;
+        tree.dock(DockGroup{{}, {"inputs"}, "inputs"}, {}, "left", 0.2, 300);
+        tree.dock(DockGroup{{}, {"bruteforce"}, "bruteforce"}, {}, "right", 0.25, 390);
+        tree.addFloating(DockGroup{{}, {"camera"}, "camera"}, QRectF(1250, 200, 260, 80));
+        DockLayoutModel narrow;
+        narrow.setDefaultState(QString::fromUtf8(QJsonDocument(tree.toJson()).toJson(QJsonDocument::Compact)));
+        narrow.setArea(QRectF(0, 0, 1920, 1000));
+        for (const QString &panel : QStringList{"inputs", "bruteforce", "camera"}) narrow.setPanel(panel, true, 220, 60);
+        narrow.setState(QString());
+        const double edgeGap = RectOf(GroupWith(narrow, "bruteforce")).left() -
+                               RectOf(GroupWith(narrow, "camera")).right();
+        narrow.setArea(QRectF(0, 0, 1420, 800));
+        const QRectF camera = RectOf(GroupWith(narrow, "camera"));
+        const QRectF column = RectOf(GroupWith(narrow, "bruteforce"));
+        Check(camera.right() <= column.left(), "a floating panel ended up over a docked column");
+        Check(std::abs(column.left() - camera.right() - edgeGap) < 1.0,
+              "a floating panel by the race view's edge did not keep its gap to it");
+    }
+
+    // The default made for one size, applied while the area is another (the
+    // window's size and its default can change in either order): its floating
+    // panels are placed for the area there is.
+    {
+        DockTree tree;
+        tree.dock(DockGroup{{}, {"inputs"}, "inputs"}, {}, "left", 0.2, 300);
+        tree.dock(DockGroup{{}, {"bruteforce"}, "bruteforce"}, {}, "right", 0.25, 390);
+        tree.addFloating(DockGroup{{}, {"camera"}, "camera"}, QRectF(1250, 200, 260, 80));
+        QJsonObject wide = tree.toJson();
+        wide.insert(QStringLiteral("area"), QJsonArray{0, 0, 1920, 1000});
+        DockLayoutModel late;
+        late.setArea(QRectF(0, 0, 1420, 800));
+        for (const QString &panel : QStringList{"inputs", "bruteforce", "camera"}) late.setPanel(panel, true, 220, 60);
+        late.setDefaultState(QString::fromUtf8(QJsonDocument(wide).toJson(QJsonDocument::Compact)));
+        late.setState(QString());
+        Check(RectOf(GroupWith(late, "camera")).right() <= RectOf(GroupWith(late, "bruteforce")).left(),
+              "a default made for a wider area put a floating panel over a docked column");
+    }
 
     // Hide all panels: the race view gets the whole area.
     model.setHideAll(true);

@@ -10,7 +10,9 @@ namespace {
 
 constexpr std::uint64_t kMinimumMemoryHeadroomBytes =
         512ull * 1024ull * 1024ull;
-constexpr double kMemoryHeadroomFraction = 0.15;
+// What stays free beside what the card already holds for others (the
+// desktop, other programs): growth room for them and the driver.
+constexpr double kMemoryHeadroomFraction = 0.06;
 constexpr double kAllocationEstimateMargin = 1.15;
 constexpr double kGridLimitFraction = 0.90;
 constexpr double kKernelPredictionMargin = 1.25;

@@ -62,7 +62,13 @@ Explanation Explain(const QString &details) {
     if (details.contains(QLatin1String("approximate physics misjudges the base run"))) {
         return {QStringLiteral("approximate-base"),
                 QStringLiteral("Approximate physics scores your base run wrongly on this setup."),
-                QStringLiteral("Turn off Approximate physics for this search: with exact physics, only real improvements count.")};
+                QStringLiteral("Approximate physics can't follow this run closely enough. Turn it off for this search (with exact physics, only real improvements count), or raise its Tolerance under Physics.")};
+    }
+    if (details.contains(QLatin1String("its driver probably reset it")) ||
+        details.contains(QLatin1String("the driver reset the card"))) {
+        return {QStringLiteral("gpu-reset"),
+                QStringLiteral("The graphics driver restarted the graphics card during the search."),
+                QStringLiteral("Close ForeverTAS and start it again before you search on the graphics card: your inputs, settings and results are kept. If it happens again, choose CPU Optimized and send the log.")};
     }
     if (details.contains(QLatin1String("the graphics card is unusable until ForeverTAS starts again"))) {
         return {QStringLiteral("gpu-restart"),
@@ -82,7 +88,7 @@ Explanation Explain(const QString &details) {
          !details.contains(QLatin1String("host allocation failed")))) {
         return {QStringLiteral("gpu-memory"),
                 QStringLiteral("The graphics card does not have enough free memory."),
-                QStringLiteral("Close other programs that use the graphics card, such as games, browsers or video players. You can also lower \"Parallel samples at a time\", or choose CPU Optimized.")};
+                QStringLiteral("Close other programs that use the graphics card, such as games, browsers or video players. The In-game view keeps the map of each open tab on the graphics card too: close tabs you don't need, or use the Simplified view. You can also lower \"Parallel samples at a time\", or choose CPU Optimized.")};
     }
     if (ContainsAny(details, {"bad_alloc", "allocation failed", "could not allocate"},
                     Qt::CaseInsensitive)) {

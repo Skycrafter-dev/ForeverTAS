@@ -3,6 +3,7 @@
 
 #include <QHash>
 #include <QJsonObject>
+#include <QElapsedTimer>
 #include <QObject>
 #include <QRectF>
 #include <QSizeF>
@@ -48,6 +49,7 @@ struct DockFloatingGroup {
     // from there, so a window shrunk and grown back finds it where it was.
     QRectF placed;
     QRectF placedArea;
+    QRectF placedCenter;   // (the race view's part of placedArea)
 };
 
 // A group that is being moved: the panels and which one is on top.
@@ -134,10 +136,12 @@ public:
     bool moveTab(const QString &group, const QString &panel, int index);
     bool setCollapsed(const QString &floatingGroup, bool collapsed);
     // The area grew or shrank: floating panels keep their place from the
-    // nearest edges of the area they were put in (a panel in the middle
-    // third stays centred). Those put since the last change are taken as
-    // put in from.
-    void followArea(const QRectF &from, const QRectF &to);
+    // nearest edges of the race view's part of the area they were put in
+    // (fromCenter; a panel in its middle third stays centred), as the docked
+    // panels beside it keep their width. Those put since the last change are
+    // taken as put in from.
+    void followArea(const QRectF &from, const QRectF &to, const QRectF &fromCenter,
+                    const QRectF &toCenter);
     bool setFloatingRect(const QString &floatingGroup, const QRectF &rect);
     // Where a docked group would go back to if it were taken out now.
     std::optional<DockPlace> placeOf(const QString &group) const;
@@ -190,6 +194,9 @@ class DockLayoutModel : public QObject {
     Q_PROPERTY(QString state READ state WRITE setState NOTIFY stateChanged)
     Q_PROPERTY(QString defaultState READ defaultState WRITE setDefaultState
                        NOTIFY defaultStateChanged)
+    // Whether the window is shown: a first start's default follows its size for 2 s from then (it is maximized
+    // just after showing), then stays as it is.
+    Q_PROPERTY(bool shown READ shown WRITE setShown NOTIFY shownChanged)
     Q_PROPERTY(QVariantList groups READ groups NOTIFY geometryChanged)
     Q_PROPERTY(QVariantList splitters READ splitters NOTIFY geometryChanged)
     Q_PROPERTY(QRectF center READ center NOTIFY geometryChanged)
@@ -219,6 +226,8 @@ public:
     void setHideAll(bool value);
     QString state() const;
     void setState(const QString &value);
+    bool shown() const { return shown_; }
+    void setShown(bool shown);
     QString defaultState() const;
     void setDefaultState(const QString &value);
     QVariantList groups() const;
@@ -291,6 +300,7 @@ signals:
     void headerHeightChanged();
     void hideAllChanged();
     void stateChanged();
+    void shownChanged();
     void defaultStateChanged();
     void geometryChanged();
     void draggingChanged();
@@ -300,6 +310,8 @@ signals:
 private:
     DockPanelState panelState(const QString &panel) const;
     void recompute();
+    // The race view's part of `area` with `tree`'s docked panels.
+    QRectF centerOf(const DockTree &tree, const QRectF &area) const;
     void changed();
     std::vector<QRectF> otherRects(const QString &group) const;
     QRectF targetRect() const;
@@ -319,6 +331,9 @@ private:
     bool hideAll_ = false;
     QStringList hiddenHeaders_;
     QString headersKey_;
+    bool followsDefault_ = false;
+    QElapsedTimer settling_;   // since the window first showed with the default
+    bool shown_ = false;
     QString defaultState_;
     QStringList order_;
     QHash<QString, Panel> panels_;

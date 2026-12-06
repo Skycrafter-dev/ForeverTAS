@@ -6,6 +6,7 @@
 #include "app/search_controller.h"
 #include "app/app_preferences.h"
 #include "app/tab_manager.h"
+#include "viewer/race_viewer_controller.h"
 #include "evaluators/gate_entry_evaluator.h"
 #include "input_timeline_time.h"
 #include "mutations/input_event_formatter.h"
@@ -14,6 +15,7 @@
 #include "searches/algorithm_registry.h"
 #include "searches/search_runner.h"
 
+#include <QAccessible>
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
@@ -26,9 +28,11 @@
 #include <QLocalServer>
 #include <QLocalSocket>
 #include <QQmlApplicationEngine>
+#include <QQuickItem>
 #include <QQuickWindow>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <qpa/qplatformtheme.h>
 #include <QSet>
 #include <QStandardPaths>
 #include <QTextStream>
@@ -46,6 +50,7 @@
 #include <cstdio>
 #include <deque>
 #include <exception>
+#include <functional>
 #include <limits>
 #include <map>
 #include <optional>
@@ -1100,7 +1105,9 @@ void McpBridge::callTool(const QString &name, const QJsonObject &arguments, cons
             {QStringLiteral("get_search_history"), &McpBridge::toolGetSearchHistory},
             {QStringLiteral("save_input_script"), &McpBridge::toolSaveInputScript},
             {QStringLiteral("capture_window"), &McpBridge::toolCaptureWindow},
-            {QStringLiteral("list_tabs"), &McpBridge::toolListTabs}};
+            {QStringLiteral("list_tabs"), &McpBridge::toolListTabs},
+            {QStringLiteral("ui_items"), &McpBridge::toolUiItems},
+            {QStringLiteral("race_view"), &McpBridge::toolRaceView}};
     const auto handler = handlers.constFind(name);
     if (handler == handlers.constEnd()) {
         reply(Error(QStringLiteral("Unknown tool: %1").arg(name)), true);
@@ -1270,7 +1277,9 @@ QJsonObject McpBridge::configurationObject() const {
             {QStringLiteral("backend_options"), backends},
             {QStringLiteral("approximate_physics"), controller().approximatePhysics()},
             {QStringLiteral("approximate_physics_available"), AppPreferences::Instance().approximatePhysicsAvailable()},
+            {QStringLiteral("approximate_tolerance_percent"), controller().approximateTolerance()},
             {QStringLiteral("simulation_horizon_ms"), controller().simulationHorizonMs()},
+            {QStringLiteral("preview_extent_ms"), controller().previewExtentMs()},
             {QStringLiteral("required_horizon_ms"), static_cast<qint64>(controller().requiredSimulationHorizonMs())},
             {QStringLiteral("condition_script"), controller().conditionScript()},
             {QStringLiteral("algorithm"),
@@ -1884,8 +1893,14 @@ void McpBridge::toolConfigureSearch(const QJsonObject &arguments, Reply reply) {
         controller().setApproximatePhysics(wanted);
         if (controller().approximatePhysics() != wanted) note(QStringLiteral("approximate physics is not available here"));
     }
+    if (arguments.contains(QStringLiteral("approximate_tolerance_percent"))) {
+        controller().setApproximateTolerance(arguments.value(QStringLiteral("approximate_tolerance_percent")).toInt());
+    }
     if (arguments.contains(QStringLiteral("simulation_horizon_ms"))) {
         controller().setSimulationHorizonMs(SettingString(arguments.value(QStringLiteral("simulation_horizon_ms"))));
+    }
+    if (arguments.contains(QStringLiteral("preview_extent_ms"))) {
+        controller().setPreviewExtentMs(SettingString(arguments.value(QStringLiteral("preview_extent_ms"))));
     }
     if (arguments.contains(QStringLiteral("condition_script"))) {
         controller().setConditionScript(arguments.value(QStringLiteral("condition_script")).toString());
@@ -2195,6 +2210,238 @@ void McpBridge::toolCaptureWindow(const QJsonObject &arguments, Reply reply) {
                       {QStringLiteral("width"), image.width()},
                       {QStringLiteral("height"), image.height()}},
           false);
+}
+
+namespace {
+
+// What a person sees of an item: its text, else what a screen reader says.
+QString ItemText(QQuickItem *item) {
+    for (const char *name : {"text", "displayText", "title", "placeholderText"}) {
+        const QVariant value = item->property(name);
+        if (value.metaType().id() == QMetaType::QString && !value.toString().isEmpty()) {
+            // (a button shows "&File" as "File", its mnemonic underlined)
+            return item->inherits("QQuickAbstractButton") ? QPlatformTheme::removeMnemonics(value.toString())
+                                                           : value.toString();
+        }
+    }
+    if (QAccessibleInterface *accessible = QAccessible::queryAccessibleInterface(item)) {
+        return accessible->text(QAccessible::Name);
+    }
+    return {};
+}
+
+bool Inherits(const QObject *object, const char *className) {
+    for (const QMetaObject *type = object != nullptr ? object->metaObject() : nullptr; type != nullptr;
+         type = type->superClass()) {
+        if (qstrcmp(type->className(), className) == 0) return true;
+    }
+    return false;
+}
+
+// A tooltip's item: it shows over the window but takes no press.
+bool IsToolTip(QQuickItem *item) { return Inherits(item->parent(), "QQuickToolTip"); }
+
+QString ItemType(QQuickItem *item) {
+    QString type = QString::fromLatin1(item->metaObject()->className());
+    const qsizetype generated = type.indexOf(QLatin1String("_QML"));
+    if (generated > 0) type.truncate(generated);
+    return type;
+}
+
+}  // namespace
+
+// For a test that uses the window like a person (FOREVERTAS_AUTOMATION=1 only, not listed): the items on screen,
+// where they are in the window (logical pixels, the part not clipped away), and whether a press at their centre
+// goes to them (or to what holds them: a button's label), not to a popup or another item above.
+void McpBridge::toolUiItems(const QJsonObject &arguments, Reply reply) {
+    if (!qEnvironmentVariableIsSet("FOREVERTAS_AUTOMATION")) {
+        reply(Error(QStringLiteral("Unknown tool: ui_items")), true);
+        return;
+    }
+    QQuickWindow *window = engine_ ? qobject_cast<QQuickWindow *>(engine_->rootObjects().value(0)) : nullptr;
+    if (window == nullptr) {
+        reply(Error(QStringLiteral("The main window is not available")), true);
+        return;
+    }
+    if (watchedWindow_ != window) {
+        watchedWindow_ = window;
+        window->installEventFilter(this);
+    }
+    const QString text = arguments.value(QStringLiteral("text")).toString();
+    const QString name = arguments.value(QStringLiteral("name")).toString();
+    const QString type = arguments.value(QStringLiteral("type")).toString();
+    const bool exact = arguments.value(QStringLiteral("exact")).toBool();
+    const bool withoutText = arguments.value(QStringLiteral("all")).toBool();
+    const int limit = arguments.value(QStringLiteral("limit")).toInt(400);
+    QQuickItem *root = window->contentItem();
+    const QRectF windowRect(0, 0, window->width(), window->height());
+
+    // the item a press at a point goes to: the topmost one taking mouse buttons, children above their parent
+    std::function<QQuickItem *(QQuickItem *, QPointF)> takerAt = [&](QQuickItem *item, QPointF point) -> QQuickItem * {
+        if (!item->isVisible() || !item->isEnabled() || item->opacity() <= 0.0 || IsToolTip(item)) return nullptr;
+        const QPointF local = item->mapFromScene(point);
+        if (item->clip() && !item->contains(local)) return nullptr;
+        // (neither it nor its children there: the walk stays short)
+        if (!item->contains(local) && !item->childrenRect().contains(local)) return nullptr;
+        QList<QQuickItem *> children = item->childItems();
+        std::stable_sort(children.begin(), children.end(),
+                         [](QQuickItem *a, QQuickItem *b) { return a->z() < b->z(); });
+        for (auto child = children.crbegin(); child != children.crend(); ++child) {
+            if (QQuickItem *taker = takerAt(*child, point)) return taker;
+        }
+        // (the popups' layer passes presses on; a modal popup's dimmer, one of its children, takes them)
+        return item->contains(local) && (item->acceptedMouseButtons() & Qt::LeftButton) &&
+                               !Inherits(item, "QQuickOverlay")
+                       ? item
+                       : nullptr;
+    };
+    const auto related = [](QQuickItem *a, QQuickItem *b) {
+        for (QQuickItem *at = a; at != nullptr; at = at->parentItem()) if (at == b) return true;
+        for (QQuickItem *at = b; at != nullptr; at = at->parentItem()) if (at == a) return true;
+        return false;
+    };
+    QJsonArray items;
+    std::function<void(QQuickItem *, QRectF)> visit = [&](QQuickItem *item, QRectF clip) {
+        if (items.size() >= limit || !item->isVisible() || item->opacity() <= 0.0) return;
+        const QRectF rect = item->mapRectToScene(QRectF(0, 0, item->width(), item->height()));
+        if (item->clip()) clip = clip.intersected(rect);
+        const QRectF shown = rect.intersected(clip);
+        if (!shown.isEmpty()) {
+            const QString itemText = ItemText(item);
+            const QString itemType = ItemType(item);
+            const bool matches =
+                    (text.isEmpty() || (exact ? itemText == text : itemText.contains(text, Qt::CaseInsensitive))) &&
+                    (name.isEmpty() || item->objectName() == name) &&
+                    (type.isEmpty() || itemType.contains(type, Qt::CaseInsensitive)) &&
+                    (withoutText || !itemText.isEmpty() || !item->objectName().isEmpty());
+            if (matches) {
+                QQuickItem *taker = takerAt(root, shown.center());
+                const bool reaches = taker != nullptr && related(taker, item);
+                QJsonObject entry{{QStringLiteral("type"), itemType},
+                                  {QStringLiteral("text"), itemText},
+                                  {QStringLiteral("x"), shown.x()},
+                                  {QStringLiteral("y"), shown.y()},
+                                  {QStringLiteral("width"), shown.width()},
+                                  {QStringLiteral("height"), shown.height()},
+                                  {QStringLiteral("enabled"), item->isEnabled()},
+                                  {QStringLiteral("focus"), item->hasActiveFocus()},
+                                  {QStringLiteral("reaches"), reaches}};
+                if (!item->objectName().isEmpty()) entry.insert(QStringLiteral("name"), item->objectName());
+                for (const char *state : {"checked", "highlighted"}) {
+                    const QVariant value = item->property(state);
+                    if (value.metaType().id() == QMetaType::Bool) entry.insert(QLatin1String(state), value.toBool());
+                }
+                items.append(entry);
+            }
+        }
+        for (QQuickItem *child : item->childItems()) visit(child, clip);
+    };
+    visit(root, windowRect);
+    reply(QJsonObject{{QStringLiteral("window"),
+                       QJsonObject{{QStringLiteral("width"), window->width()},
+                                   {QStringLiteral("height"), window->height()},
+                                   {QStringLiteral("scale"), window->devicePixelRatio()},
+                                   {QStringLiteral("active"), window->isActive()},
+                                   {QStringLiteral("focus"), window->activeFocusItem() != nullptr
+                                                                     ? ItemType(window->activeFocusItem()) : QString()},
+                                   {QStringLiteral("pointer"), lastPointer_
+                                            ? QJsonValue(QJsonObject{{QStringLiteral("x"), lastPointer_->x()},
+                                                                     {QStringLiteral("y"), lastPointer_->y()}})
+                                            : QJsonValue()}}},
+                       {QStringLiteral("items"), items}},
+          false);
+}
+
+// For a test that looks at the race view (FOREVERTAS_AUTOMATION=1 only, not listed): where the view is in the window,
+// the time shown, and where the shown car should appear on it (the box around its shape, projected with the view's
+// camera; logical pixels of the window), so a look at the screen can tell whether it is there.
+void McpBridge::toolRaceView(const QJsonObject &, Reply reply) {
+    if (!qEnvironmentVariableIsSet("FOREVERTAS_AUTOMATION")) {
+        reply(Error(QStringLiteral("Unknown tool: race_view")), true);
+        return;
+    }
+    QQuickWindow *window = engine_ ? qobject_cast<QQuickWindow *>(engine_->rootObjects().value(0)) : nullptr;
+    // (by the items' tree: QML parents many items to objects that are not items)
+    std::function<QQuickItem *(QQuickItem *)> find = [&](QQuickItem *item) -> QQuickItem * {
+        if (item->objectName() == QLatin1String("rasterMapView")) return item;
+        for (QQuickItem *child : item->childItems()) {
+            if (QQuickItem *found = find(child)) return found;
+        }
+        return nullptr;
+    };
+    QQuickItem *view = window ? find(window->contentItem()) : nullptr;
+    TabSession *session = tabs_.current();
+    if (view == nullptr || session == nullptr || session->viewer() == nullptr) {
+        reply(Error(QStringLiteral("The race view is not available")), true);
+        return;
+    }
+    const viewer::RaceViewerController &race = *session->viewer();
+    const QRectF rect = view->mapRectToScene(QRectF(0, 0, view->width(), view->height()));
+    QJsonObject result{{QStringLiteral("x"), rect.x()},
+                       {QStringLiteral("y"), rect.y()},
+                       {QStringLiteral("width"), rect.width()},
+                       {QStringLiteral("height"), rect.height()},
+                       {QStringLiteral("shown"), view->isVisible() && view->window() != nullptr},
+                       {QStringLiteral("module_image"), window->property("moduleMapShown").toBool()},
+                       {QStringLiteral("loading"), race.loading()},
+                       {QStringLiteral("status"), race.statusText()},
+                       {QStringLiteral("time_ms"), race.timeMs()},
+                       {QStringLiteral("duration_ms"), race.durationMs()},
+                       {QStringLiteral("playing"), race.playing()},
+                       {QStringLiteral("ticks"), race.tickCount()},
+                       {QStringLiteral("camera_preset"), race.cameraPreset()},
+                       {QStringLiteral("car_hidden_by_camera"), race.hideSelectedCar()}};
+    if (race.tickCount() > 0) {
+        // the corners of the boxes around the car's ellipsoids, in the scene
+        std::vector<QVector3D> corners;
+        const QVariantList ellipsoids = race.carEllipsoids();
+        for (const QVariant &value : ellipsoids) {
+            const QVariantMap ellipsoid = value.toMap();
+            const QVector3D centre = ellipsoid.value(QStringLiteral("position")).value<QVector3D>();
+            const QQuaternion turn = ellipsoid.value(QStringLiteral("rotation")).value<QQuaternion>();
+            const QVector3D radii = ellipsoid.value(QStringLiteral("radii")).value<QVector3D>();
+            for (int corner = 0; corner < 8; ++corner) {
+                const QVector3D offset((corner & 1 ? 1 : -1) * radii.x(), (corner & 2 ? 1 : -1) * radii.y(),
+                                       (corner & 4 ? 1 : -1) * radii.z());
+                corners.push_back(race.carPosition() + race.carRotation().rotatedVector(centre + turn.rotatedVector(offset)));
+            }
+        }
+        if (corners.empty()) corners.push_back(race.carPosition());
+        double left = std::numeric_limits<double>::max(), top = left, right = -left, bottom = -left;
+        int inFront = 0;
+        for (const QVector3D &corner : corners) {
+            QVector3D point;
+            if (!QMetaObject::invokeMethod(view, "mapFrom3DScene", Q_RETURN_ARG(QVector3D, point),
+                                           Q_ARG(QVector3D, corner))) {
+                break;
+            }
+            if (point.z() <= 0.0f) continue;
+            ++inFront;
+            const QPointF at = view->mapToScene(QPointF(point.x(), point.y()));
+            left = std::min(left, at.x());
+            right = std::max(right, at.x());
+            top = std::min(top, at.y());
+            bottom = std::max(bottom, at.y());
+        }
+        QJsonObject car{{QStringLiteral("corners"), static_cast<int>(corners.size())},
+                        {QStringLiteral("in_front"), inFront}};
+        if (inFront > 0) {
+            car.insert(QStringLiteral("x"), left);
+            car.insert(QStringLiteral("y"), top);
+            car.insert(QStringLiteral("width"), right - left);
+            car.insert(QStringLiteral("height"), bottom - top);
+        }
+        result.insert(QStringLiteral("car"), car);
+    }
+    reply(result, false);
+}
+
+bool McpBridge::eventFilter(QObject *watched, QEvent *event) {
+    if (watched == watchedWindow_ && (event->type() == QEvent::MouseMove || event->type() == QEvent::HoverMove ||
+                                      event->type() == QEvent::MouseButtonPress)) {
+        lastPointer_ = static_cast<QSinglePointEvent *>(event)->position();
+    }
+    return QObject::eventFilter(watched, event);
 }
 
 }  // namespace forevertas::app

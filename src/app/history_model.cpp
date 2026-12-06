@@ -2,6 +2,7 @@
 
 #include <QHash>
 
+#include "app/result_table.h"
 #include "app/search_controller.h"
 #include "app/search_session_store.h"
 #include "app/tab_manager.h"
@@ -728,6 +729,20 @@ QVariant HistoryModel::value(const HistoryRow &row, int role) const {
     case KeptRole: return kept_.value(row.key);
     case BestRole: return best_.contains(row.key);
     case RecordRole: return row.record;
+    case ResultCellRole:
+    case ResultCellUnitRole:
+    case ChangeCellRole:
+    case DirectionRole: {
+        const QVariantMap figures{{QStringLiteral("result"), number(row.result)},
+                                  {QStringLiteral("resultText"), row.resultText},
+                                  {QStringLiteral("resultKind"), row.resultKind},
+                                  {QStringLiteral("change"), number(row.change)},
+                                  {QStringLiteral("changeText"), row.changeText},
+                                  {QStringLiteral("gain"), number(row.gain)}};
+        if (role == DirectionRole) return HistoryFormat::direction(figures);
+        if (role == ChangeCellRole) return HistoryFormat::change(figures, false);
+        return HistoryFormat::result(figures, role == ResultCellUnitRole);
+    }
     default: return {};
     }
 }
@@ -745,7 +760,9 @@ QHash<int, QByteArray> HistoryModel::roleNames() const {
             {ResultTextRole, "resultText"}, {ChangeRole, "change"}, {ChangeTextRole, "changeText"},
             {GainRole, "gain"}, {AttemptsRole, "attempts"}, {AttemptsTextRole, "attemptsText"},
             {AttemptsExactTextRole, "attemptsExactText"}, {ElapsedRole, "elapsedMs"}, {AtRole, "at"}, {RaceAtRole, "raceAtMs"},
-            {SourceRole, "source"}, {KeptRole, "kept"}, {BestRole, "best"}, {RecordRole, "record"}};
+            {SourceRole, "source"}, {KeptRole, "kept"}, {BestRole, "best"}, {RecordRole, "record"},
+            {ResultCellRole, "resultCell"}, {ResultCellUnitRole, "resultCellUnit"}, {ChangeCellRole, "changeCell"},
+            {DirectionRole, "direction"}};
 }
 
 QVariantMap HistoryModel::get(int row) const {

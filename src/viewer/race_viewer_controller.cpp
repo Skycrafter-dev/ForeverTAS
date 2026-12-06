@@ -375,8 +375,14 @@ public:
                 static_cast<qint64>(std::ceil(clampedTime / kCountdownTickMs)) *
                         kCountdownTickMs,
                 run.frames.back().timeMs);
+        // (the run's frames replaced, not only extended, under the same id: a
+        // new base, an undo; the camera's place came from the old ones)
+        const bool sameTrack = nextFrameIndex_ == 0u ||
+                (nextFrameIndex_ <= run.frames.size() &&
+                 run.frames[nextFrameIndex_ - 1u].timeMs == lastTimeMs_ &&
+                 run.frames[nextFrameIndex_ - 1u].position == lastFramePosition_);
         if (preset != preset_ || run.id != runId_ ||
-            !session_ || upper < lastTimeMs_) {
+            !session_ || upper < lastTimeMs_ || !sameTrack) {
             if (!Reset(run, preset)) {
                 return false;
             }
@@ -664,6 +670,7 @@ private:
         output_ = session_->Evaluate(query);
         outputValid_ = true;
         lastTimeMs_ = frame.timeMs;
+        lastFramePosition_ = frame.position;
     }
 
     // a and b part of the way from a to b.
@@ -715,6 +722,7 @@ private:
     QString runId_;
     int preset_ = 0;
     qint64 lastTimeMs_ = std::numeric_limits<qint64>::min();
+    QVector3D lastFramePosition_;
     std::size_t nextFrameIndex_ = 0u;
     forevervalidator::camera::RaceCameraOutput output_{};
     bool outputValid_ = false;
@@ -2312,9 +2320,19 @@ void RaceViewerController::requestShutdown() {
 }
 
 bool RaceViewerController::shutdownReady() const {
-    for (const auto thread : {workerThread_, inputPreviewThread_, storedRunThread_, comparisonThread_, outlineThread_})
-        if (thread != nullptr && thread->isRunning()) return false;
-    return simulationDebugger_.shutdownReady();
+    return shutdownPending().isEmpty();
+}
+
+QStringList RaceViewerController::shutdownPending() const {
+    QStringList pending;
+    const std::pair<QThread *, const char *> threads[] = {
+            {workerThread_, "loading the map"}, {inputPreviewThread_, "the inputs' preview"},
+            {storedRunThread_, "a stored run"}, {comparisonThread_, "the comparison run"},
+            {outlineThread_, "the map's outline"}};
+    for (const auto &[thread, what] : threads)
+        if (thread != nullptr && thread->isRunning()) pending << QString::fromLatin1(what);
+    if (!simulationDebugger_.shutdownReady()) pending << QStringLiteral("the simulation debugger");
+    return pending;
 }
 
 QQuick3DGeometry *RaceViewerController::trackFilledGeometry() {
@@ -2468,14 +2486,6 @@ QVariantMap RaceViewerController::visualStyleOr(const QString &id, const QVarian
             {QStringLiteral("width"), either("width", 2.0)},
             {QStringLiteral("opacity"), either("opacity", 1.0)},
             {QStringLiteral("linePattern"), either("linePattern", QStringLiteral("solid"))}};
-}
-
-QVariantMap RaceViewerController::visualStylesSnapshot() const {
-    return ViewerShared::Instance().visualStyles();
-}
-
-void RaceViewerController::restoreVisualStyles(const QVariantMap &styles) {
-    ViewerShared::Instance().setVisualStyles(styles);
 }
 
 void RaceViewerController::setVisualStyle(
@@ -3386,6 +3396,8 @@ void RaceViewerController::completeSearchPreview(std::shared_ptr<const app::Sear
     const bool select = autoSelectSearchBest_ && !previewingHistory_ && !manualDriving_ &&
                         !simulationDebugger_.active();
     endSearchPreview();
+    // nothing improved: the best is the base, already shown (its frames are not the search's to give)
+    if (completion->improvements == 0u && completion->bestTimeline.empty()) return;
     applySearchRun(completion->packsDirectory, completion->replayPath,
                    completion->bestTimeline, completion->bestInputs,
                    completion->simulationBackendId, select, select);
@@ -3445,7 +3457,20 @@ void RaceViewerController::applySearchRun(
     const QString replayPath = CanonicalMapPath(rawReplayPath);
     if (select) stopManualDrive();
     if (frames.empty()) {
-        setStatusText(QStringLiteral("Best run produced no viewable frames."));
+        // A GPU search stopped before its newest best got its frames (made on
+        // the CPU after the GPU's batch): the Best run takes its inputs, shown
+        // with the frames it had (or the base's) until they are made from them.
+        const RaceViewerRun *shown = findRun(QStringLiteral("best"));
+        if (shown == nullptr || shown->frames.empty()) shown = findRun(QStringLiteral("preview"));
+        if (inputs.empty() || shown == nullptr || shown->frames.empty() || !loaded_ ||
+            loadedPacksDirectory_ != packsDirectory || loadedReplayPath_ != replayPath) {
+            setStatusText(QStringLiteral("Best run produced no viewable frames."));
+            return;
+        }
+        std::vector<RaceViewerFrame> placeholder = shown->frames;
+        upsertRun(QStringLiteral("best"), QStringLiteral("Best"), std::move(placeholder), inputs, select);
+        scheduleStoredRunRebuilds();
+        setStatusText(QStringLiteral("Best run added"));
         return;
     }
     const std::optional<PhysicsBackend> backend =
@@ -6622,7 +6647,10 @@ void RaceViewerController::upsertRun(QString id,
         selectedRunId_ = runId;
         emit selectedRunChanged();
     } else if (select && selectedRunId_ != runId) {
+        // (shown for the person, not chosen by them: what was playing goes on)
+        const bool playing = playing_ && !manualDriving_ && !simulationDebugger_.active();
         setSelectedRunId(runId);
+        if (playing) play();
         return;
     }
     refreshSelectedRun();

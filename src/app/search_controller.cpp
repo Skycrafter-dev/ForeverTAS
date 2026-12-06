@@ -1,6 +1,7 @@
 #include "app/search_controller.h"
 #include "app/remote/remote_search.h"
 #include "app/app_preferences.h"
+#include "app/stall_watch.h"
 #include "app/app_settings.h"
 #include "diagnostics/diagnostics_log.h"
 
@@ -78,6 +79,7 @@ bool BoxUnplaced(const OptionSettings &settings) {
 // A tab's setup (SetupStore): its keys.
 constexpr char kSimulationBackendKey[] = "physics/backend";
 constexpr char kApproximatePhysicsKey[] = "physics/approximate";
+constexpr char kApproximateToleranceKey[] = "physics/approximateTolerance";
 constexpr char kCudaCardEnabledKey[] = "physics/cudaCard";
 constexpr char kHipCardEnabledKey[] = "physics/hipCard";
 constexpr char kSimulationHorizonKey[] = "search/simulationHorizonMs";
@@ -185,6 +187,11 @@ SearchController::SearchController(SetupStore *setup, Tas *tas, QObject *parent)
 }
 
 void SearchController::initialize() {
+    // FOREVERTAS_STUCK_MS: a shorter limit than two minutes (for tests)
+    const int stuckMs = qEnvironmentVariableIntValue("FOREVERTAS_STUCK_MS");
+    stuckAfterMs_ = stuckMs > 0 ? stuckMs : 2 * 60 * 1000;
+    searchActivityWatch_.setInterval(static_cast<int>(std::min<qint64>(15000, std::max<qint64>(200, stuckAfterMs_ / 4))));
+    connect(&searchActivityWatch_, &QTimer::timeout, this, &SearchController::checkSearchActivity);
     connect(this, &SearchController::modifierPassesChanged,
             this, &SearchController::requiredSimulationHorizonMsChanged);
     connect(this, &SearchController::evaluationTargetSettingsChanged,
@@ -241,6 +248,7 @@ void SearchController::loadSetup() {
     previewExtentMs_ = setup.value(QLatin1String(kPreviewExtentKey), simulationHorizonMs_).toString();
     conditionScript_ = setup.value(QLatin1String(kConditionScriptKey)).toString();
     approximatePhysics_ = setup.value(QLatin1String(kApproximatePhysicsKey), false).toBool();
+    approximateTolerance_ = std::clamp(setup.value(QLatin1String(kApproximateToleranceKey), 1).toInt(), 0, 50);
     randomizeSeedsOnStart_ = setup.value(QLatin1String(kRandomizeSeedsOnStartKey), true).toBool();
     autoRestartMode_ = setup.value(QLatin1String(kAutoRestartModeKey), QStringLiteral("off")).toString();
     autoRestartDuration_ =
@@ -285,6 +293,7 @@ void SearchController::reloadSetup() {
     emit simulationBackendIdChanged();
     emit gpuCardsChanged();
     emit approximatePhysicsChanged();
+    emit approximateToleranceChanged();
     emit simulationHorizonMsChanged();
     emit previewExtentMsChanged();
     emit conditionScriptChanged();
@@ -1123,6 +1132,35 @@ void SearchController::setApproximatePhysics(bool value) {
     emit approximatePhysicsChanged();
 }
 
+void SearchController::noteSearchActivity() {
+    searchActivity_.start();
+    stuckReported_ = false;
+}
+
+// A search that reports nothing for two minutes (no stage, count or metrics:
+// a GPU batch that never returns, a wait that never ends) is stuck: the user
+// is told, and the log gets where each thread is, once.
+void SearchController::checkSearchActivity() {
+    if (!running_) {
+        searchActivityWatch_.stop();
+        return;
+    }
+    if (stopping_ || stuckReported_ || !searchActivity_.isValid() || searchActivity_.elapsed() < stuckAfterMs_) return;
+    stuckReported_ = true;
+    app::LogThreadStacks("search " + std::to_string(searchSerial_) + ": no progress for " +
+                         std::to_string(searchActivity_.elapsed() / 1000) + " s");
+    setStatusText(tr("The search has made no progress for 2 minutes: it may be stuck (a graphics card that stopped "
+                     "responding can do this). Stop it and start it again; the log says where it stopped."));
+}
+
+void SearchController::setApproximateTolerance(int percent) {
+    percent = std::clamp(percent, 0, 50);
+    if (approximateTolerance_ == percent) return;
+    approximateTolerance_ = percent;
+    persist(kApproximateToleranceKey, percent);
+    emit approximateToleranceChanged();
+}
+
 void SearchController::setRandomizeSeedsOnStart(bool value) {
     if (randomizeSeedsOnStart_ == value) {
         return;
@@ -1674,6 +1712,7 @@ void SearchController::startSearch() {
             restartPolicy.mode == AutoRestartPolicy::Mode::Duration && autoRestartFromFirstValid_;
     restartPolicy.randomizeSeeds = randomizeSeedsOnStart_;
     QThread *const thread = new QThread(this);
+    thread->setObjectName(QStringLiteral("Search"));
     thread->setStackSize(static_cast<uint>(kSearchThreadStackBytes));
     SearchWorker *const worker = new SearchWorker(
             *validation.request,
@@ -1683,7 +1722,10 @@ void SearchController::startSearch() {
             iterationPhase_,
             restartPolicy,
             validation.devices);
-    worker->setTags({tas_->id(), tas_->name(), tabId_, tabName_, 0u});
+    // the TAS's map, identified from this replay already (as Identify does)
+    const bool mapKnown = !tas_->mapKey().isEmpty() && tas_->scenarioPath() == replayPath();
+    worker->setTags({tas_->id(), tas_->name(), tabId_, tabName_, 0u, mapKnown ? tas_->mapKey() : QString(),
+                     mapKnown ? tas_->mapName() : QString()});
     remoteDevices_.clear();
     for (const SearchDevice &device : validation.devices)
         if (!device.remote.empty()) remoteDevices_ << QString::fromStdString(device.remote);
@@ -1695,10 +1737,16 @@ void SearchController::startSearch() {
     attemptsPerSecond_ = 0.0;
 
     connect(thread, &QThread::started, worker, &SearchWorker::run);
+    noteSearchActivity();
+    searchActivityWatch_.start();
+    connect(worker, &SearchWorker::metricsChanged, this, &SearchController::noteSearchActivity);
+    connect(worker, &SearchWorker::iterationCountChanged, this, &SearchController::noteSearchActivity);
+    connect(worker, &SearchWorker::progressChanged, this, &SearchController::noteSearchActivity);
     connect(worker,
             &SearchWorker::stageChanged,
             this,
             [this](const QString &status, bool indeterminate) {
+                noteSearchActivity();
                 diagnostics::Log("search: %s", qUtf8Printable(status));
                 setStatusText(status);
                 setProgress(indeterminate, progressValue_);
@@ -2072,6 +2120,7 @@ SearchController::ValidationResult SearchController::validate(bool baselineOnly)
             : !remoteDevices.empty() && !IsGpuBackend(simulationBackend_) && !localCpu ? remoteDevices.front().backend
                                                                           : simulationBackend_;
     request.approximatePhysics = approximate;
+    request.approximateTolerancePercent = static_cast<std::uint32_t>(approximateTolerance_);
     request.parallelSampleCount = parallelSampleCount;
     request.calibrateCudaParallelSampleCount =
             calibrateCudaParallelSampleCount;
@@ -2411,9 +2460,17 @@ void SearchController::requestShutdown() {
 }
 
 bool SearchController::shutdownReady() const {
-    for (const auto thread : {workerThread_, inputExtractionThread_, baselineEvaluationThread_})
-        if (thread != nullptr && thread->isRunning()) return false;
-    return true;
+    return shutdownPending().isEmpty();
+}
+
+QStringList SearchController::shutdownPending() const {
+    QStringList pending;
+    if (workerThread_ != nullptr && workerThread_->isRunning()) pending << QStringLiteral("the search");
+    if (inputExtractionThread_ != nullptr && inputExtractionThread_->isRunning())
+        pending << QStringLiteral("extracting inputs");
+    if (baselineEvaluationThread_ != nullptr && baselineEvaluationThread_->isRunning())
+        pending << QStringLiteral("evaluating the base");
+    return pending;
 }
 
 void SearchController::waitForWorker() {

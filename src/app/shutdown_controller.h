@@ -19,6 +19,8 @@ public:
     bool closing() const { return closing_; }
     bool delayed() const { return delayed_; }
     Q_INVOKABLE bool requestClose();
+    // What closing waits for, in words: logged when it takes long.
+    void setPendingDescription(std::function<QString()> pending) { pending_ = std::move(pending); }
     Q_INVOKABLE void forceExit();
 signals:
     void stateChanged();
@@ -27,6 +29,8 @@ private:
     void poll();
     std::function<void()> begin_, persist_, forceExit_;
     std::function<bool()> idle_;
+    std::function<QString()> pending_;
+    qint64 loggedAt_ = 0;
     QTimer timer_;
     QElapsedTimer elapsed_;
     int graceMs_;

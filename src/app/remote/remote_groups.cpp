@@ -1,6 +1,7 @@
 #include "app/remote/remote_groups.h"
 
 #include "app/app_settings.h"
+#include "app/network_ready.h"
 #include "app/remote/remote_hub.h"
 #include "diagnostics/diagnostics_log.h"
 
@@ -301,8 +302,8 @@ bool SandboxLender(QProcess *, QStringList, QString *why) {
 }
 #endif
 
-void GroupRequest(QNetworkAccessManager *network, const QString &group, const QString &action,
-                  const Member &member, QJsonObject body, GroupReply reply) {
+static void GroupRequestNow(QNetworkAccessManager *network, const QString &group, const QString &action,
+                            const Member &member, QJsonObject body, GroupReply reply) {
     QNetworkReply *pending = nullptr;
     if (action == QLatin1String("status") || action == QLatin1String("sessions")) {
         pending = network->get(QNetworkRequest(GroupUrl(group, action, member)));
@@ -326,6 +327,11 @@ void GroupRequest(QNetworkAccessManager *network, const QString &group, const QS
             reply(answer, !why.isEmpty() ? why : pending->errorString());
         }
     });
+}
+
+void GroupRequest(QNetworkAccessManager *network, const QString &group, const QString &action,
+                  const Member &member, QJsonObject body, GroupReply reply) {
+    WhenNetworkReady(network, [=] { GroupRequestNow(network, group, action, member, body, reply); });
 }
 
 }  // namespace forevertas::app::remote

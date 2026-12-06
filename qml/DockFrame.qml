@@ -273,8 +273,13 @@ Item {
             Repeater {
                 model: frame.tabs
                 Item {
+                    objectName: "dockTab"
                     readonly property string panelId: modelData
                     readonly property bool active: modelData === frame.currentPanel
+                    readonly property bool checked: active
+                    Accessible.role: Accessible.PageTab
+                    Accessible.name: frame.panelTitle(modelData)
+                    Accessible.checked: active
                     width: !tabRow.crowded || active ? tabLabel.implicitWidth + 20
                                                      : Math.max(30, Math.min(tabLabel.implicitWidth + 20, tabRow.share))
                     height: AppTheme.headerHeight - 8

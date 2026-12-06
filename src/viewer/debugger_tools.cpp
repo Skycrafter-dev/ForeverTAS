@@ -5,7 +5,6 @@
 #include <QFileInfo>
 #include <QProcess>
 #include <QProcessEnvironment>
-#include <QSettings>
 #include <QStandardPaths>
 
 namespace forevertas::viewer {
@@ -34,16 +33,15 @@ QString ResolveDebuggerExecutable(const QString &overridePath, const QString &na
     return searchPath.isEmpty() ? QString{} : QStandardPaths::findExecutable(name, searchPath);
 }
 
-DebuggerTools DiscoverDebuggerTools() {
+DebuggerTools DiscoverDebuggerTools(const QString &lldbSetting, const QString &terminalSetting) {
     DebuggerTools tools;
     const auto platform = NativeDebuggerTerminalPlatform();
     const auto path = qEnvironmentVariable("PATH").split(QDir::listSeparator(), Qt::SkipEmptyParts);
-    const auto configured = [](const char *environment, const char *setting) {
-        return qEnvironmentVariableIsSet(environment) ? qEnvironmentVariable(environment)
-                : QSettings().value(QLatin1String(setting)).toString();
+    const auto configured = [](const char *environment, const QString &setting) {
+        return qEnvironmentVariableIsSet(environment) ? qEnvironmentVariable(environment) : setting;
     };
-    const auto lldb = configured("FOREVERTAS_DEBUG_LLDB", "simulationDebugger/lldbPath");
-    const auto terminal = configured("FOREVERTAS_DEBUG_TERMINAL", "simulationDebugger/terminalPath");
+    const auto lldb = configured("FOREVERTAS_DEBUG_LLDB", lldbSetting);
+    const auto terminal = configured("FOREVERTAS_DEBUG_TERMINAL", terminalSetting);
     tools.lldb = ResolveDebuggerExecutable(lldb, platform == DebuggerTerminalPlatform::Windows
             ? QStringLiteral("lldb.exe") : QStringLiteral("lldb"), QCoreApplication::applicationDirPath(), path);
     tools.terminal = ResolveDebuggerExecutable(terminal, platform == DebuggerTerminalPlatform::Windows

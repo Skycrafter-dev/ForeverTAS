@@ -2007,7 +2007,7 @@ bool TestSearchControl() {
     const OptionSettings defaults =
             forevertas::DefaultBasicBruteForceOptionSettings();
     bool okay = Check(
-            defaults.at("autoPromoteBest") == "false" &&
+            defaults.at("autoPromoteBest") == "true" &&   // (the best becomes the base by default)
                     !forevertas::ValidateBasicBruteForceOptionSettings(
                             defaults, 10u),
             "default Basic search settings were rejected");
@@ -2206,7 +2206,8 @@ bool TestCudaCalibrationSafety() {
     planner.Observe(second);
 
     CudaCalibrationDeviceLimits memoryLimited = limits;
-    memoryLimited.freeMemoryBytes = 2u * gib;
+    // (about 1 GB for 100 candidates; the headroom is 512 MB on 8 GB)
+    memoryLimited.freeMemoryBytes = 1u * gib;
     const auto memoryDecision =
             planner.Evaluate(100u, 2u, memoryLimited);
     okay &= Check(

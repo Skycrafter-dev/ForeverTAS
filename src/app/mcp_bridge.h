@@ -13,11 +13,13 @@
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QObject>
+#include <QPointF>
 #include <QPointer>
 #include <QString>
 #include <QTimer>
 
 #include <atomic>
+#include <optional>
 #include <functional>
 #include <memory>
 
@@ -61,6 +63,10 @@ public:
 signals:
     void changed();
 
+protected:
+    // FOREVERTAS_AUTOMATION: where the pointer last was over the window (a test finds the window's place with it)
+    bool eventFilter(QObject *watched, QEvent *event) override;
+
 private:
     using Reply = std::function<void(const QJsonObject &payload, bool isError)>;
 
@@ -93,6 +99,8 @@ private:
     void toolSaveInputScript(const QJsonObject &arguments, Reply reply);
     void toolCaptureWindow(const QJsonObject &arguments, Reply reply);
     void toolListTabs(const QJsonObject &arguments, Reply reply);
+    void toolUiItems(const QJsonObject &arguments, Reply reply);
+    void toolRaceView(const QJsonObject &arguments, Reply reply);
 
     QJsonObject statusObject(bool includeInputs) const;
     QJsonObject configurationObject() const;
@@ -120,6 +128,8 @@ private:
     TabManager &tabs_;
     QPointer<SearchController> target_;
     QPointer<QQmlApplicationEngine> engine_;
+    QPointer<QObject> watchedWindow_;
+    std::optional<QPointF> lastPointer_;
     bool enabled_ = false;
     QString status_;
     QLocalServer *server_ = nullptr;

@@ -107,10 +107,9 @@ int RunVideoExport(const QString &folder) {
                      settings.width, settings.height, settings.framesPerSecond,
                      settings.camera, settings.durationMs, settings.controlCount, map.constData());
 
-    RenderModuleWorkerContext context;
-    settings.useCurrentContext = context.makeCurrent() ? 1 : 0;
-    diagnostics::Log("video export: OpenGL context %s; the module starts",
-                     settings.useCurrentContext != 0 ? "made here" : "unavailable (the module's own)");
+    // (the module draws on a device of its own, with the GPU's video encoder)
+    settings.useCurrentContext = 0;
+    diagnostics::Log("video export: the module starts");
     Progress progress;
     progress.status = &status;
     progress.stopPath = QDir(folder).filePath(QStringLiteral("stop"));
@@ -134,8 +133,6 @@ int RunVideoExport(const QString &folder) {
     status.set("returned", succeeded);
     status.set("error", QString::fromUtf8(error.data()));
     status.write(true);
-    // What follows (the context's release) cannot change the result any more.
-    context.release();
     return succeeded != 0 ? 0 : 1;
 }
 

@@ -4,6 +4,7 @@
 #include <QHash>
 #include <QObject>
 #include <QString>
+#include <QQmlParserStatus>
 #include <QVariantList>
 #include <QVariantMap>
 
@@ -16,8 +17,9 @@ namespace forevertas::app {
 // search "car.prev.sp" opens the "car" branch, then "prev", and lists its
 // children that contain "sp" (those starting with it first), aliases in the
 // branch of their last segment, else deeper matches by full name.
-class ConditionBrowser : public QObject {
+class ConditionBrowser : public QObject, public QQmlParserStatus {
     Q_OBJECT
+    Q_INTERFACES(QQmlParserStatus)
     // SearchController::conditionReference entries
     Q_PROPERTY(QVariantList reference READ reference WRITE setReference NOTIFY treeChanged)
     // A custom target's editor (no conditions-only entries); the Point
@@ -81,11 +83,15 @@ private:
     };
 
     void buildTree();
+    void scheduleBuild();
+    void classBegin() override;
+    void componentComplete() override;
     void resolve();
     int findNode(const QString &path) const;
     QVariantMap row(int node, const QString &label, const QString &aliasOf) const;
 
     QVariantList reference_;
+    bool constructing_ = false;   // made by QML, its properties not all set yet
     QVariantList entries_;
     bool customTarget_ = false;
     bool telemetry_ = false;

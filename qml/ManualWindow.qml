@@ -33,7 +33,8 @@ Window {
         }
     }
     Shortcut {
-        sequence: StandardKey.Find
+        // (every key the system finds with: Ctrl+F, and F3 on Windows)
+        sequences: [StandardKey.Find]
         onActivated: search.forceActiveFocus()
     }
 

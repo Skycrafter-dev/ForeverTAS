@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Controls.impl
 
 // The window's menu bar: a thin glass strip along the top with the menu
 // titles on the left.
@@ -20,11 +21,13 @@ MenuBar {
         leftPadding: 10
         rightPadding: 10
         font.pixelSize: 13
-        contentItem: Text {
+        // (its title's mnemonic: Alt and the underlined letter open it)
+        contentItem: IconLabel {
             text: item.text
             font: item.font
             color: AppTheme.text
-            verticalAlignment: Text.AlignVCenter
+            display: AbstractButton.TextOnly
+            alignment: Qt.AlignLeft | Qt.AlignVCenter
         }
         background: Gloss {
             anchors.fill: parent

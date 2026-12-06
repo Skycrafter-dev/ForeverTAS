@@ -25,7 +25,7 @@
 extern "C" {
 #endif
 
-#define FTRM_API_VERSION 3
+#define FTRM_API_VERSION 4
 
 typedef struct FtrmCamera {
     float position[3];
@@ -326,6 +326,65 @@ typedef int (*FtrmExportVideoFunction)(const FtrmVideoSettings *settings,
                                        FtrmVideoProgress progress, void *user,
                                        const volatile int *cancel,
                                        char *error, int errorSize);
+
+/* --- Version 4: the host's window draws on the module's own device -------
+ *
+ * No frames cross between graphics APIs. The host makes a VkInstance with
+ * the extensions ftrm_vulkan_instance_extensions lists (and its own window
+ * system's), ftrm_vulkan_open makes the module's device on it, and the
+ * host's window draws with that same device and queue. Each module draws
+ * into an image of that device (ftrm_frame_image) that the host samples
+ * like any texture of its own. Optional: hosts check for the symbols. */
+
+/* The instance extensions the module's device needs (names valid for the
+ * run) and the Vulkan version to make the instance for. 0 when this
+ * computer's Vulkan cannot run the module. */
+typedef int (*FtrmVulkanInstanceExtensionsFunction)(const char *const **names, int *count,
+                                                    unsigned int *apiVersion);
+
+typedef struct FtrmVulkanDevice {
+    void *physicalDevice; /* VkPhysicalDevice */
+    void *device;         /* VkDevice */
+    unsigned int queueFamily;
+    unsigned int queueIndex;
+    char name[256];
+} FtrmVulkanDevice;
+
+/* Makes the device every module draws on for the rest of the run, on the
+ * host's VkInstance (made for apiVersion), with the host's own device
+ * extensions too (a window's swapchain). The GPU: a discrete one first,
+ * else an integrated one. Its queue serves the host and the module: the
+ * host submits on it only while it holds ftrm_vulkan_lock_queue (the lock
+ * is recursive). Not while it calls ftrm_draw_image: the module's own
+ * threads submit parts of a frame during the draw, and the draw waits for
+ * them. Returns 1 with *device filled; 0 with *error. */
+typedef int (*FtrmVulkanOpenFunction)(void *instance, unsigned int apiVersion,
+                                      const char *const *deviceExtensions, int deviceExtensionCount,
+                                      FtrmVulkanDevice *device, char *error, int errorSize);
+typedef void (*FtrmVulkanLockQueueFunction)(void);
+typedef void (*FtrmVulkanUnlockQueueFunction)(void);
+
+/* A frame image on the module's device: VK_FORMAT_R8G8B8A8_UNORM, sampled
+ * by the host, in VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL after each
+ * ftrm_draw_image into it. *image gets the VkImage. Any module may draw into
+ * it. Destroying it waits for the GPU (taking the queue lock); the host
+ * destroys an image only once its own frames no longer use it. */
+typedef struct FtrmImage FtrmImage;
+typedef FtrmImage *(*FtrmImageCreateFunction)(int width, int height, unsigned long long *image,
+                                              char *error, int errorSize);
+typedef void (*FtrmImageDestroyFunction)(FtrmImage *image);
+
+/* Draws a frame into the image and submits it on the queue, before the
+ * host's own use of the image in its next submission on the same queue
+ * (its barriers order the host's earlier reads and later ones). Call it
+ * without the queue lock, on any thread (a first frame that makes the map's
+ * pipelines, drawn on a loading thread, too): the module takes the lock
+ * only for its own uses of the queue, so the host's frames go on while it
+ * compiles. A module and an image are used by one thread at a time.
+ * Returns 1, 0 on failure (*error), or FTRM_DRAW_FRAMES_REPLACED after the
+ * device was lost and the map made again (draw again). */
+typedef int (*FtrmDrawImageFunction)(FtrmModule *module, FtrmImage *image, const FtrmFrame *frame,
+                                     char *error, int errorSize);
 
 #ifdef __cplusplus
 }

@@ -18,6 +18,9 @@ struct SearchTags {
     QString tabId;
     QString tabName;
     std::uint64_t searchId = 0u;
+    // the map, when already known (Create then does not load it again to tell)
+    QString mapKey;
+    QString mapName;
 };
 
 struct SearchSessionLocation {

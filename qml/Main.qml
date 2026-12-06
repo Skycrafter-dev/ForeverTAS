@@ -165,11 +165,6 @@ ApplicationWindow {
         objectName: "editHistory"
         controller: window.controller
         viewer: window.viewer
-        renderMode: window.renderMode
-        onRenderModeRequested: mode => {
-            window.renderMode = mode
-            Preferences.setUiSetting("renderMode", mode)
-        }
     }
 
     // a new base script into its editor (unless it is being typed)
@@ -349,7 +344,11 @@ ApplicationWindow {
     property rect normalGeometry: savedWindow
         ? Qt.rect(savedWindow.x, savedWindow.y, savedWindow.width, savedWindow.height)
         : Qt.rect(0, 0, 1420, 820)
-    property string windowState: savedWindow && savedWindow.state ? savedWindow.state : "normal"
+    // (first start: maximized on a screen too small for the default size, else the window would reach under
+    // the taskbar, its bottom out of reach)
+    property string windowState: savedWindow && savedWindow.state ? savedWindow.state
+        : Screen.desktopAvailableWidth < normalGeometry.width || Screen.desktopAvailableHeight < normalGeometry.height
+            ? "maximized" : "normal"
     // What View > Full screen goes back to.
     property string stateBeforeFullScreen: savedWindow && savedWindow.before === "maximized"
                                            ? "maximized" : "normal"
@@ -365,8 +364,11 @@ ApplicationWindow {
     height: normalGeometry.height
     minimumWidth: Preferences.viewerVisible ? 1240 : 390
     minimumHeight: 580
-    visible: true
-    visibility: windowState === "maximized" ? Window.Maximized
+    // The app shows it once the window has its graphics device.
+    property bool shown: true
+    // (visibility alone: with visible bound too, Qt warns of a conflict)
+    visibility: !shown ? Window.Hidden
+                : windowState === "maximized" ? Window.Maximized
                 : windowState === "fullscreen" ? Window.FullScreen
                 : Window.Windowed
     // Puts the window back where it was, if a screen is still there (a
@@ -774,7 +776,7 @@ ApplicationWindow {
     // Opening a file asks which TAS and which tab (OpenRunDialog): a tab
     // that searches can still open one in a new tab.
     property bool openingFile: false
-    readonly property bool canOpenMap: !window.openingFile && !window.viewer.manualDriving
+    readonly property bool canOpenMap: !window.openingFile
     readonly property bool canExtractInputs: window.controller.canExtractReplayInputs
                                              && !window.viewer.loading
                                              && !window.viewer.manualDriving
@@ -797,6 +799,9 @@ ApplicationWindow {
         const path = window.controller.chooseReplayFile()
         if (path.length === 0)
             return
+        // (a drive going on ends, kept as an attempt)
+        if (window.viewer.manualDriving)
+            window.viewer.stopManualDrive()
         if (Preferences.packsDirectory.length === 0) {
             // Needed first; the file opens when the dialog closes.
             packsDialog.pendingFile = path
@@ -3680,7 +3685,7 @@ ApplicationWindow {
                         visible: window.viewer.loaded
                                  && window.controller.evaluationTargetId
                                     === "point-target"
-                                 && evaluationOverlay.summary.event
+                                 && !!evaluationOverlay.summary.event
                                  && layerStyle.visible
                                  && !layerStyle.throughBlocks
                         geometry: visible
@@ -4791,8 +4796,8 @@ ApplicationWindow {
                             model: window.viewer.runOptions
                             textRole: "name"
                             valueRole: "id"
+                            // (while driving too: another run chosen ends the drive, kept as an attempt)
                             enabled: count > 0
-                                     && !window.viewer.manualDriving
 
                             function synchronizeSelection() {
                                 const selected = indexOfValue(
@@ -6242,6 +6247,44 @@ ApplicationWindow {
                                     font.pixelSize: 11
                                 }
 
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    visible: physicsModeCombo.visible && window.controller.approximatePhysics
+
+                                    Label {
+                                        text: qsTr("Tolerance")
+                                    }
+
+                                    ThemedSlider {
+                                        objectName: "approximateToleranceSlider"
+                                        Layout.fillWidth: true
+                                        from: 1
+                                        to: 51
+                                        stepSize: 1
+                                        snapMode: Slider.SnapAlways
+                                        value: window.controller.approximateTolerance === 0
+                                               ? 51 : window.controller.approximateTolerance
+                                        enabled: !window.controller.running
+                                        onMoved: window.controller.approximateTolerance = value >= 51 ? 0 : value
+                                    }
+
+                                    Label {
+                                        text: window.controller.approximateTolerance === 0
+                                              ? qsTr("Off") : window.controller.approximateTolerance + "%"
+                                    }
+                                }
+
+                                Label {
+                                    Layout.fillWidth: true
+                                    visible: physicsModeCombo.visible && window.controller.approximatePhysics
+                                    text: window.controller.approximateTolerance === 0
+                                          ? qsTr("The search never checks how well approximate physics follows your base run. Where it can't follow, its \"bests\" can be worse than your base.")
+                                          : qsTr("The search stops if approximate physics scores your base run more than this far from exact physics.")
+                                    color: AppTheme.textMuted
+                                    wrapMode: Text.WordWrap
+                                    font.pixelSize: 11
+                                }
+
                                 Label {
                                     objectName: "computeModuleStatus"
                                     Layout.fillWidth: true
@@ -6365,6 +6408,16 @@ ApplicationWindow {
                                     maximum: 256
                                     onEdited: value =>
                                         Preferences.cpuWorkerCount = value
+                                }
+
+                                Label {
+                                    Layout.fillWidth: true
+                                    visible: window.controller.simulationBackendId === "multi-threaded-cpu"
+                                             && text.length > 0
+                                    text: Preferences.cpuWorkerWarning
+                                    color: AppTheme.warning
+                                    wrapMode: Text.WordWrap
+                                    font.pixelSize: 11
                                 }
 
                                 SettingTextField {
@@ -6848,8 +6901,14 @@ ApplicationWindow {
                                     text: qsTr("Start")
                                     highlighted: true
                                     enabled: window.controller.canStart
-                                             && !window.viewer.manualDriving
-                                    onClicked: window.controller.startSearch()
+                                    // (what is typed in the base counts, however the click took the keyboard;
+                                    // a drive going on ends, kept as an attempt)
+                                    onClicked: {
+                                        if (window.viewer.manualDriving)
+                                            window.viewer.stopManualDrive()
+                                        window.commitBaseInputScript()
+                                        window.controller.startSearch()
+                                    }
                                 }
 
                                 ThemedButton {
@@ -6873,7 +6932,11 @@ ApplicationWindow {
                                     text: qsTr("Evaluate base")
                                     icon.source: "qrc:/icons/gauge.svg"
                                     enabled: window.controller.canEvaluateBase
-                                    onClicked: window.controller.evaluateBase()
+                                    // (what is typed in the base counts, however the click took the keyboard)
+                                    onClicked: {
+                                        window.commitBaseInputScript()
+                                        window.controller.evaluateBase()
+                                    }
                                 }
                                 ThemedButton {
                                     visible: window.controller.evaluatingBase
@@ -7242,7 +7305,7 @@ ApplicationWindow {
             GlassMenu {
                 id: fileMenu
                 objectName: "fileMenu"
-                title: qsTr("File")
+                title: qsTr("&File")
 
                 ThemedMenuItem {
                     objectName: "newTabMenuItem"
@@ -7321,7 +7384,7 @@ ApplicationWindow {
             GlassMenu {
                 id: editMenu
                 objectName: "editMenu"
-                title: qsTr("Edit")
+                title: qsTr("&Edit")
 
                 ThemedMenuItem {
                     objectName: "undoMenuItem"
@@ -7405,7 +7468,7 @@ ApplicationWindow {
             GlassMenu {
                 id: viewMenu
                 objectName: "viewMenu"
-                title: qsTr("View")
+                title: qsTr("&View")
 
                 PanelMenu { panelId: "inputs"; title: qsTr("Inputs") }
                 PanelMenu { panelId: "graphics"; title: qsTr("Graphics") }
@@ -7492,7 +7555,7 @@ ApplicationWindow {
             GlassMenu {
                 id: helpMenu
                 objectName: "helpMenu"
-                title: qsTr("Help")
+                title: qsTr("&Help")
 
                 ThemedMenuItem {
                     objectName: "manualMenuItem"

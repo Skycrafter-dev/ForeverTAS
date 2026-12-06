@@ -780,6 +780,108 @@ bool MeasureThroughput(const char *packs, const char *replay, bool approximate, 
     return result.iterations != 0u;
 }
 
+void SetEnvironment(const char *name, const char *value) {
+#if defined(_WIN32)
+    _putenv_s(name, value == nullptr ? "" : value);
+#else
+    if (value == nullptr) {
+        unsetenv(name);
+    } else {
+        setenv(name, value, 1);
+    }
+#endif
+}
+
+// The GPU search with its timelines in one launch a batch (twice), in slices
+// of 13 ticks and in slices of the app's launch time: the same results, on
+// long timelines and targets that end candidates early or late. One case, or
+// all.
+bool CheckSlicedLaunches(const char *packs, const char *replay, std::optional<std::size_t> only) {
+    struct Case {
+        std::string label;
+        std::vector<OptionConfiguration> modifiers;
+        OptionConfiguration evaluator;
+        std::string condition;
+        std::uint32_t horizonMs = 15000u;
+        std::uint64_t attempts = 2048u;
+        const std::vector<forevertas::ParsedInputCommand> *base = nullptr;
+    };
+    // (a base run that brakes from 4.20 s to 5.00 s: faster finishes to find)
+    const forevertas::InputScriptParseResult braked = forevertas::ParseInputScript(
+            forevertas::ExtractReplayInputScript(packs, replay) + "\n4.20 press down\n5.00 rel down\n");
+    if (!braked) {
+        throw std::runtime_error(*braked.error);
+    }
+    OptionConfiguration brake = DefaultModifier(forevertas::kExistingEventPerturbationModifierId);
+    brake.settings["minTimeMs"] = "4000";
+    brake.settings["maxTimeMs"] = "5720";
+    brake.settings["minCount"] = "1";
+    brake.settings["maxCount"] = "3";
+    OptionConfiguration lateVelocity = DefaultEvaluator(forevertas::kVelocityEvaluationId);
+    lateVelocity.settings["minTimeMs"] = "9000";
+    lateVelocity.settings["maxTimeMs"] = "13000";
+    OptionConfiguration custom = DefaultEvaluator(forevertas::kScriptedTargetEvaluationId);
+    custom.settings["minTimeMs"] = "3000";
+    custom.settings["maxTimeMs"] = "12000";
+    custom.settings["script"] = "max car.speed\nmin car.y";
+    OptionConfiguration insertion = DefaultModifier(forevertas::kInputInsertionModifierId);
+    insertion.settings["minTimeMs"] = "1000";
+    insertion.settings["maxTimeMs"] = "8000";
+    const std::vector<Case> cases{
+            {"precise finish", {brake}, DefaultEvaluator(forevertas::kPreciseFinishTimeEvaluationId), {}, 30000u,
+             1024u, &braked.commands},
+            {"late speed", {insertion, DefaultModifier(forevertas::kInputDeletionModifierId)}, lateVelocity, {}},
+            {"checkpoint time", {DefaultModifier(forevertas::kExistingEventPerturbationModifierId)},
+             DefaultEvaluator(forevertas::kCheckpointTimeEvaluationId), {}, 30000u, 1024u},
+            {"custom target, two objectives", {DefaultModifier(forevertas::kSmoothSteeringModifierId)}, custom,
+             "car.speed > 50"},
+            {"distance", {DefaultModifier(forevertas::kRandomSteeringModifierId)},
+             DefaultEvaluator(forevertas::kDistanceTargetEvaluationId), {}},
+    };
+    bool okay = true;
+    for (std::size_t index = 0u; index < cases.size(); ++index) {
+        if (only && *only != index) {
+            continue;
+        }
+        const Case &search = cases[index];
+        const auto run = [&](const char *launchMilliseconds, const char *sliceTicks) {
+            SetEnvironment("FOREVERTAS_GPU_LAUNCH_MS", launchMilliseconds);
+            SetEnvironment("FOREVERTAS_GPU_SLICE_TICKS", sliceTicks);
+            // (no promotion: a promoted best becomes the base run when the CPU has rebuilt it, which
+            // depends on timing)
+            return Run(packs, replay, forevertas::PhysicsBackend::Cuda, 1024u, search.attempts, search.modifiers,
+                       search.evaluator, false, nullptr, false, std::nullopt, nullptr, false, false, search.horizonMs,
+                       search.condition, nullptr, search.base);
+        };
+        const auto started = std::chrono::steady_clock::now();
+        const SearchResult whole = run("0", nullptr);
+        const SearchResult again = run("0", nullptr);
+        const SearchResult fixed = run(nullptr, "13");
+        const SearchResult timed = run(nullptr, nullptr);
+        SetEnvironment("FOREVERTAS_GPU_SLICE_TICKS", nullptr);
+        const auto same = [&](const SearchResult &sliced, const std::string &label) {
+            const bool counts = whole.totalMutationCount == sliced.totalMutationCount &&
+                    whole.mutationImprovementCount == sliced.mutationImprovementCount;
+            if (!counts) {
+                std::cerr << label << ": mutations " << whole.totalMutationCount << "/"
+                          << sliced.totalMutationCount << ", improvements " << whole.mutationImprovementCount
+                          << "/" << sliced.mutationImprovementCount << '\n';
+            }
+            return SameAuthoritativeResult(whole, sliced, label) && counts;
+        };
+        const bool matched = same(again, search.label + ", whole launches again") &&
+                same(fixed, search.label + ", 13-tick slices") &&
+                same(timed, search.label + ", timed slices");
+        std::cout << search.label << ": " << (matched ? "same" : "DIFFERENT") << ", winner "
+                  << (whole.winningIterationIndex ? std::to_string(*whole.winningIterationIndex) : "baseline")
+                  << ", " << whole.mutationImprovementCount << " improvements, "
+                  << std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count() << " s"
+                  << std::endl;
+        okay &= matched;
+    }
+    return okay;
+}
+
 bool CheckPreciseFinishParity(const char *packs, const char *replay) {
     constexpr std::uint64_t iterations = 32u;
     const std::vector<OptionConfiguration> modifiers{
@@ -1619,6 +1721,18 @@ int main(int argc, char **argv) {
             argc == 4 &&
             std::string(argv[1]) == "--precise-finish-only";
     const bool gpuPoolOnly = argc == 4 && std::string(argv[1]) == "--gpu-pool";
+    // --slices PACKS REPLAY [CASE]: sliced GPU launches give the whole launches' results
+    if ((argc == 4 || argc == 5) && std::string(argv[1]) == "--slices") {
+        try {
+            return CheckSlicedLaunches(argv[2], argv[3],
+                                       argc == 5 ? std::optional<std::size_t>(std::stoul(argv[4]))
+                                                 : std::nullopt)
+                    ? 0 : 1;
+        } catch (const std::exception &error) {
+            std::cerr << error.what() << '\n';
+            return 1;
+        }
+    }
     if (argc == 4 && std::string(argv[1]) == "--local-velocity") {
         try {
             return CheckLocalVelocityConditionParity(argv[2], argv[3]) ? 0 : 1;

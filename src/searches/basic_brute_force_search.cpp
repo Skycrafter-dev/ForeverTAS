@@ -204,12 +204,14 @@ void ReportCudaBatchProfile(
         (loggedGpuBatches < 4u || now - lastLoggedGpuBatch >= std::chrono::seconds(30))) {
         ++loggedGpuBatches;
         lastLoggedGpuBatch = now;
-        diagnostics::Log("gpu batch (%s) at candidate %llu: %u candidates, %.1f ms (kernels %.1f ms), "
-                         "%.0f MiB on the device%s%s",
+        diagnostics::Log("gpu batch (%s) at candidate %llu: %u candidates, %.1f ms (kernels %.1f ms, "
+                         "%u launches, the longest %.1f ms), %.0f MiB on the device%s%s",
                          phase, static_cast<unsigned long long>(batch.firstCandidateId),
                          batch.candidateCount,
                          std::chrono::duration<double, std::milli>(wallElapsed).count(),
                          batch.metrics.kernelMilliseconds,
+                         batch.metrics.simulationLaunches,
+                         batch.metrics.longestLaunchMilliseconds,
                          static_cast<double>(batch.metrics.residentDeviceBytes) / (1024.0 * 1024.0),
                          batch.bestChanged ? ", new best" : "", batch.cancelled ? ", cancelled" : "");
     }
@@ -248,6 +250,8 @@ void ReportCudaBatchProfile(
               << batch.metrics.mutationKernelMilliseconds
               << " simulation_ms="
               << batch.metrics.simulationKernelMilliseconds
+              << " simulation_launches=" << batch.metrics.simulationLaunches
+              << " longest_launch_ms=" << batch.metrics.longestLaunchMilliseconds
               << " finish_refinement_ms="
               << batch.metrics.finishRefinementKernelMilliseconds
               << " winner_capture_ms="
@@ -315,7 +319,10 @@ CudaCalibrationDeviceLimits QueryGpuCalibrationDeviceLimits(
         limits.multiprocessorCount =
                 static_cast<std::uint32_t>(
                         properties.multiProcessorCount);
-        limits.kernelWatchdog = properties.kernelExecTimeoutEnabled != 0;
+        // (an attribute: CUDA 13 has it no longer in cudaDeviceProp)
+        int watchdog = 0;
+        if (cudaDeviceGetAttribute(&watchdog, cudaDevAttrKernelExecTimeout, device) != cudaSuccess) watchdog = 0;
+        limits.kernelWatchdog = watchdog != 0;
         return limits;
     }
 #endif
@@ -332,15 +339,9 @@ CudaCalibrationBatchProfile CudaCalibrationProfile(
     profile.residentDeviceBytes =
             batch.metrics.residentDeviceBytes;
     profile.reservationBytesPerCandidate = batch.metrics.reservationBytesPerCandidate;
-    profile.kernelMilliseconds = std::max(
-            {batch.metrics.scoreInitializationKernelMilliseconds,
-             batch.metrics.mutationKernelMilliseconds,
-             batch.metrics.simulationKernelMilliseconds,
-             batch.metrics.finishRefinementKernelMilliseconds,
-             batch.metrics.winnerKernelMilliseconds,
-             batch.metrics.winnerReductionKernelMilliseconds,
-             batch.metrics.winnerStateCaptureKernelMilliseconds,
-             batch.metrics.finalizationKernelMilliseconds});
+    // the longest GPU launch (FV runs the timelines in slices, launches of
+    // about kLaunchMilliseconds)
+    profile.kernelMilliseconds = batch.metrics.longestLaunchMilliseconds;
     profile.simulationThreadsPerBlock =
             batch.metrics.simulationThreadsPerBlock;
     profile.simulationRegistersPerThread =
@@ -857,13 +858,6 @@ bool IsOutOfMemory(const forevervalidator::experimental::PhysicsSandboxError &er
             text.find("cudaErrorMemoryAllocation") != std::string::npos;
 }
 
-// A calibration that keeps each batch under the display watchdog's budget.
-CudaBatchCalibrator::Settings WatchdogCalibration(bool watchdog, double budgetMs) {
-    CudaBatchCalibrator::Settings settings;
-    if (watchdog) settings.maximumBatchSeconds = budgetMs / 1000.0;
-    return settings;
-}
-
 std::optional<std::uint32_t> RememberedBatchSize(const std::string &key) {
     if (key.empty()) return std::nullopt;
     std::lock_guard<std::mutex> guard(rememberedBatchLock);
@@ -905,36 +899,66 @@ SearchResult RunGpuBasicBruteForce(
     };
     if (context.approximateCpuThreads == 0u) {
         const auto initialLimits = queryLimits();
+        // (as the batch sizing's own margin: smaller batches fit what is left)
         const auto headroom = std::max<std::uint64_t>(512ull * 1024 * 1024,
-                initialLimits.totalMemoryBytes / 100 * 15);
-        if (initialLimits.freeMemoryBytes <= headroom)
-            throw std::runtime_error("GPU search rejected before probe: insufficient memory headroom; reduce GPU memory use or choose CPU Optimized");
+                initialLimits.totalMemoryBytes / 100 * 6);
+        if (initialLimits.freeMemoryBytes <= headroom) {
+            constexpr std::uint64_t mib = 1024ull * 1024ull;
+            throw std::runtime_error(
+                    "GPU search rejected before probe: insufficient memory headroom (" +
+                    std::to_string(initialLimits.freeMemoryBytes / mib) + " MiB free of " +
+                    std::to_string(initialLimits.totalMemoryBytes / mib) + " MiB, " +
+                    std::to_string(headroom / mib) + " MiB kept free); reduce GPU memory use or choose CPU Optimized");
+        }
     }
     // A card with the display watchdog (Windows ends a GPU run of ~2 s on a
-    // card that shows the desktop, resetting the whole driver): every batch,
-    // one GPU run, is kept under kWatchdogBudgetMs.
+    // card that shows the desktop, resetting the whole driver): every GPU
+    // launch is kept under kWatchdogBudgetMs. FV runs the candidates'
+    // timelines in launches of about kLaunchMilliseconds; batches get smaller
+    // while one still runs longer (approximate physics' runs whole timelines).
     // (Windows resets the driver after 2 s; Linux's display watchdog waits longer)
 #if defined(_WIN32)
     constexpr double kWatchdogBudgetMs = 1000.0;
 #else
     constexpr double kWatchdogBudgetMs = 2500.0;
 #endif
+    // How long one GPU launch runs, about: a card that shows the desktop
+    // draws it between two (AMD on Windows draws nothing during one).
+    constexpr double kLaunchMilliseconds = 30.0;
+    // The longest a launch may hold a card with the watchdog. Approximate
+    // physics' launches run whole timelines: on AMD under Windows, which
+    // draws nothing during one, they are kept short as well.
+#if defined(_WIN32)
+    const double launchBudgetMs = context.approximatePhysics &&
+                    CandidateBackend(context) == forevervalidator::SimulationBackend::Hip
+            ? 100.0
+            : kWatchdogBudgetMs;
+#else
+    const double launchBudgetMs = kWatchdogBudgetMs;
+#endif
     // Approximate physics' batches. (Larger ones run only 5-25% faster, but a
     // session reserves the card's memory for its largest batch at once, more
     // for longer runs: 131072 can take a whole 8 GB card on a 6000-tick run.)
     constexpr std::uint32_t kApproximateBatch = 32768u;
     // (for testing: FOREVERTAS_GPU_WATCHDOG=1 as if the card had it, =0 as if not)
+    // (HIP reports none: an AMD card that shows the desktop has one, Windows
+    // or Linux)
     const std::optional<std::string> watchdogSwitch = EnvironmentValue("FOREVERTAS_GPU_WATCHDOG");
     const bool watchdog = context.approximateCpuThreads == 0u &&
-            (watchdogSwitch ? *watchdogSwitch != "0" : queryLimits().kernelWatchdog);
+            (watchdogSwitch ? *watchdogSwitch != "0"
+                            : CandidateBackend(context) == forevervalidator::SimulationBackend::Hip ||
+                                      queryLimits().kernelWatchdog);
     if (watchdog) {
-        diagnostics::Log("gpu: this card has the display watchdog: each batch is kept under %.0f ms",
-                         kWatchdogBudgetMs);
+        diagnostics::Log("gpu: this card has the display watchdog: each GPU launch is kept under %.0f ms",
+                         launchBudgetMs);
     }
     // the largest batch allowed while no calibration measures: under the
-    // watchdog (grows while batches stay well under its budget), and under
-    // what the card's free memory held (halved when a batch did not fit)
-    std::uint32_t sizeCap = watchdog ? 1024u : std::numeric_limits<std::uint32_t>::max();
+    // watchdog, approximate physics' (it runs whole timelines in one launch:
+    // grows while batches stay well under its budget; exact physics' launches
+    // are slices of any batch), and under what the card's free memory held
+    // (halved when a batch did not fit)
+    std::uint32_t sizeCap = watchdog && context.approximatePhysics ? 1024u
+                                                                   : std::numeric_limits<std::uint32_t>::max();
     // A batch's time is about max(one candidate's whole timeline, size /
     // throughput): below one wave of the card, smaller batches take as long.
     // The last halving (its size before, and how long that took), to stop
@@ -966,6 +990,16 @@ SearchResult RunGpuBasicBruteForce(
     };
     PhysicsSandboxCudaSearchConfiguration configuration;
     configuration.maximumBatchSize = initialBatchSize;
+    configuration.launchMilliseconds = kLaunchMilliseconds;
+    // (for testing: FOREVERTAS_GPU_LAUNCH_MS=0 runs a batch's timelines in
+    // one launch, FOREVERTAS_GPU_SLICE_TICKS=N in slices of N ticks)
+    if (const std::optional<std::string> value = EnvironmentValue("FOREVERTAS_GPU_LAUNCH_MS")) {
+        configuration.launchMilliseconds = std::max(0.0, std::atof(value->c_str()));
+    }
+    if (const std::optional<std::string> value = EnvironmentValue("FOREVERTAS_GPU_SLICE_TICKS")) {
+        configuration.launchTicksForTesting =
+                static_cast<std::uint32_t>(std::strtoul(value->c_str(), nullptr, 10));
+    }
     configuration.earliestMutationTimeMs = earliestMutationTimeMs;
     configuration.evaluationStartTimeMs = evaluationPlan.startTimeMs;
     configuration.evaluationEndTimeMs = evaluationPlan.endTimeMs;
@@ -1078,7 +1112,7 @@ SearchResult RunGpuBasicBruteForce(
     std::optional<CudaBatchCalibrator> calibrator;
     CudaCalibrationSafetyPlanner calibrationSafety;
     if (context.calibrateCudaBatchSize && !context.approximatePhysics && !remembered) {
-        calibrator.emplace(WatchdogCalibration(watchdog, kWatchdogBudgetMs));
+        calibrator.emplace(CudaBatchCalibrator::Settings{});
     }
     // Keep calibration from consuming a bounded search before mutations begin.
     constexpr std::uint64_t maximumCalibrationCandidates = 1'000'000u;
@@ -1374,7 +1408,6 @@ SearchResult RunGpuBasicBruteForce(
         CudaBatchCalibrator::Settings settings;
         settings.startBatchSize = start;
         settings.latencySeconds = std::chrono::duration<double>(baselineElapsed).count();
-        if (watchdog) settings.maximumBatchSeconds = kWatchdogBudgetMs / 1000.0;
         calibrator.emplace(settings);
     }
     if (baseline.cancelled) {
@@ -1441,15 +1474,21 @@ SearchResult RunGpuBasicBruteForce(
         diagnostics::Log("approximate base: twin %s %.9g at %.0f ms, exact %s %.9g at %.0f ms",
                          best.evaluation ? "scored" : "no score", twin, best.evaluation ? best.evaluation->timeMs : 0.0,
                          exact ? "scored" : "no score", exact ? exact->score : 0.0, exact ? exact->timeMs : 0.0);
-        if (exact && !best.evaluation) {
+        // (tolerance 0: the user lets it search whatever the difference)
+        const double tolerance = context.approximateTolerancePercent / 100.0;
+        if (exact && !best.evaluation && tolerance > 0.0) {
             throw std::runtime_error(
                     "approximate physics misjudges the base run on this setup (approximate: no result, exact " +
                     std::to_string(exact->score) + "); run this search with exact physics");
         }
-        if (exact && !(std::abs(twin - exact->score) <= std::max(1e-3, std::abs(exact->score) * 0.01))) {
+        const double apart = exact && best.evaluation ? std::abs(twin - exact->score) : 0.0;
+        if (tolerance > 0.0 && !(apart <= std::max(1e-3, std::abs(exact ? exact->score : 0.0) * tolerance))) {
+            const int percent = static_cast<int>(std::lround(100.0 * apart / std::max(1e-9, std::abs(exact->score))));
             throw std::runtime_error(
                     "approximate physics misjudges the base run on this setup (approximate " + std::to_string(twin) +
-                    ", exact " + std::to_string(exact->score) + "); run this search with exact physics");
+                    ", exact " + std::to_string(exact->score) + ", " + std::to_string(percent) +
+                    "% apart, tolerance " + std::to_string(context.approximateTolerancePercent) +
+                    "%); run this search with exact physics");
         }
     }
     reportLive(true);
@@ -1538,7 +1577,7 @@ SearchResult RunGpuBasicBruteForce(
                 diagnostics::Log("gpu calibration: the size calibrated before no longer fits (%s): calibrating again",
                                  decision.reason.c_str());
                 RememberBatchSize(context.calibrationKey, std::nullopt);
-                calibrator.emplace(WatchdogCalibration(watchdog, kWatchdogBudgetMs));
+                calibrator.emplace(CudaBatchCalibrator::Settings{});
                 ReportProgress(context.control, SearchProgressStage::Calibration, iterations);
                 continue;
             }
@@ -1587,7 +1626,7 @@ SearchResult RunGpuBasicBruteForce(
                 reserved.Error().code == PhysicsSandboxErrorCode::AllocationFailed) {
                 diagnostics::Log("gpu calibration: the size calibrated before no longer fits: calibrating again");
                 RememberBatchSize(context.calibrationKey, std::nullopt);
-                calibrator.emplace(WatchdogCalibration(watchdog, kWatchdogBudgetMs));
+                calibrator.emplace(CudaBatchCalibrator::Settings{});
                 ReportProgress(context.control, SearchProgressStage::Calibration, iterations);
                 continue;
             }
@@ -1688,9 +1727,9 @@ SearchResult RunGpuBasicBruteForce(
         // (a size calibration is still measuring: one over the budget is
         // unsafe, as one over the memory's limits)
         const bool overWatchdog = watchdog && !batch.cancelled &&
-                CudaCalibrationProfile(batch, sessionCapacity).kernelMilliseconds > kWatchdogBudgetMs;
+                batch.metrics.longestLaunchMilliseconds > launchBudgetMs;
         if (watchdog && (!calibrator || calibrator->Complete()) && !batch.cancelled) {
-            const double longest = CudaCalibrationProfile(batch, sessionCapacity).kernelMilliseconds;
+            const double longest = batch.metrics.longestLaunchMilliseconds;
             if (shrunkFrom != 0u && batch.candidateCount < shrunkFrom && longest > shrunkFromMs * 0.85) {
                 // halving no longer shortened it: one candidate's timeline is
                 // what takes the time; the larger size costs nothing more
@@ -1699,13 +1738,14 @@ SearchResult RunGpuBasicBruteForce(
                 shrunkFrom = 0u;
                 diagnostics::Log("gpu: one candidate's timeline takes ~%.0f ms on this card: batches of %u", longest,
                                  sizeCap);
-            } else if (longest > kWatchdogBudgetMs && batch.candidateCount > 1u && shrinkingHelps) {
+            } else if (longest > launchBudgetMs && batch.candidateCount > 1u && shrinkingHelps) {
                 shrunkFrom = batch.candidateCount;
                 shrunkFromMs = longest;
                 sizeCap = std::max(1u, batch.candidateCount / 2u);
-                diagnostics::Log("gpu: a batch of %u ran %.0f ms (display watchdog): batches of %u from now on",
+                diagnostics::Log("gpu: a batch of %u held the card %.0f ms at once (display watchdog): "
+                                 "batches of %u from now on",
                                  batch.candidateCount, longest, sizeCap);
-            } else if (longest < kWatchdogBudgetMs * 0.7 && batch.candidateCount >= sizeCap &&
+            } else if (longest < launchBudgetMs * 0.7 && batch.candidateCount >= sizeCap &&
                        sizeCap <= std::numeric_limits<std::uint32_t>::max() / 2u) {
                 shrunkFrom = 0u;
                 sizeCap *= 2u;
@@ -1768,7 +1808,7 @@ SearchResult RunGpuBasicBruteForce(
         }
         if (calibrator && !calibrator->Complete() && overWatchdog && batch.candidateCount > 1u) {
             diagnostics::Log("gpu calibration: %u candidates ran over %.0f ms (display watchdog): smaller",
-                             batch.candidateCount, kWatchdogBudgetMs);
+                             batch.candidateCount, launchBudgetMs);
             calibrator->RejectUnsafeCurrent();
             ReportCudaBatchSize(context.control, calibrator->CurrentBatchSize());
             if (calibrator->Complete()) {

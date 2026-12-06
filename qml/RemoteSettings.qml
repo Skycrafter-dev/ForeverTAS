@@ -125,6 +125,7 @@ ScrollView {
                 objectName: "lendCheck_" + card.group.id
                 label: qsTr("Lend this computer") + (card.group.lend
                        ? "  —  " + (!root.remote.canLend ? qsTr("nothing to lend: see This computer")
+                                  : root.remote.lenderProblem.length > 0 ? root.remote.lenderProblem
                                   : card.group.lending ? qsTr("lent now")
                                   : qsTr("waits while this computer searches on its GPU")) : "")
                 checked: card.group.lend

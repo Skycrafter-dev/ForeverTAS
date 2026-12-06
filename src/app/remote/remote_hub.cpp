@@ -1,5 +1,6 @@
 #include "app/remote/remote_hub.h"
 
+#include "app/network_ready.h"
 #include "app/remote/remote_codec.h"
 #include "app/remote/remote_worker.h"
 #include "diagnostics/diagnostics_log.h"
@@ -137,7 +138,7 @@ void RemoteHub::connectRelay(const QUrl &url, const QString &code) {
             emit roomChanged(QString());
         }
     });
-    room_->open(url);
+    WhenNetworkReady(room_, [room = room_, url] { room->open(url); });
 }
 
 void RemoteHub::closeRoom() {
@@ -289,6 +290,10 @@ void RemoteHub::sendRelay(const QJsonObject &message) {
 }
 
 namespace {
+
+// After a stop, how long the group's machines have to hand in their counts (they answer within a second or so):
+// one that has not answered by then is not waited for (the relay frees it after its own grace).
+constexpr auto kGroupStopWait = std::chrono::seconds(3);
 
 // A remote best, simulated here on exact physics: its state, snapshot and
 // timeline, and proof of the worker's score (nullopt: it does not score so).
@@ -477,6 +482,14 @@ SearchResult RemoteHub::runOnGroup(const SearchRequest &request, const SearchRun
         }
     } forget{this};
     sendRelay(QJsonObject{{"type", "search"}, {"id", id}, {"job", job}});
+    // (until the relay gives it a machine, the search says it waits for one)
+    const auto showMachines = [control](int count) {
+        if (control == nullptr || !control->progressChanged) return;
+        control->progressChanged({count > 0 ? SearchProgressStage::SearchingOnGroup
+                                            : SearchProgressStage::WaitingForGroupMachines,
+                                  static_cast<std::uint64_t>(std::max(0, count)), 0u});
+    };
+    showMachines(0);
 
     const auto started = std::chrono::steady_clock::now();
     auto lastTick = started, lastStatistics = started;
@@ -545,6 +558,7 @@ SearchResult RemoteHub::runOnGroup(const SearchRequest &request, const SearchRun
                 perSecond = message.value("perSecond").toDouble();
                 diagnostics::Log("remote: the group search has %d machine(s), %.0f attempts a second",
                                  message.value("count").toInt(), perSecond);
+                if (!stopping) showMachines(message.value("count").toInt());
             } else if (event == QLatin1String("batch")) {
                 for (const QJsonValue &best : message.value("bests").toArray())
                     arrived.push_back(DecodeLive(best.toObject().value("live").toObject()));
@@ -597,8 +611,7 @@ SearchResult RemoteHub::runOnGroup(const SearchRequest &request, const SearchRun
             stopSent = now;
             sendRelay(QJsonObject{{"type", "stop"}});
         }
-        // (machines that never answer: the relay frees them after its own grace)
-        if (stopping && stopSent && now - *stopSent > std::chrono::seconds(40)) over = true;
+        if (stopping && stopSent && now - *stopSent > kGroupStopWait) over = true;
     }
     // (a check still running ends first; one waiting is taken if it beats what was shown)
     if (check.valid()) check.wait();

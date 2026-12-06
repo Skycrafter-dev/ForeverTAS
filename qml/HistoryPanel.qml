@@ -228,8 +228,8 @@ FocusScope {
 
     function cellText(row, id) {
         switch (id) {
-        case "result": return HistoryFormat.result(row, root.resultColumn === null)
-        case "gain": return HistoryFormat.change(row, false)
+        case "result": return root.resultColumn === null ? row.resultCellUnit : row.resultCell
+        case "gain": return row.changeCell
         case "owner": return row.local ? qsTr("You") : row.owner
         case "tas": return row.tasName + (row.tasKnown ? "" : qsTr(" (deleted)"))
         case "tab": return row.tabName
@@ -246,10 +246,7 @@ FocusScope {
     }
     function cellColor(row, id) {
         switch (id) {
-        case "gain": {
-            const way = HistoryFormat.direction(row)
-            return way > 0 ? AppTheme.success : way < 0 ? AppTheme.error : AppTheme.textFaint
-        }
+        case "gain": return row.direction > 0 ? AppTheme.success : row.direction < 0 ? AppTheme.error : AppTheme.textFaint
         case "restart": return row.running ? AppTheme.accent : AppTheme.text
         case "tab": return row.tabOpen ? AppTheme.text : AppTheme.textMuted
         case "tas": return row.tasKnown ? AppTheme.text : AppTheme.textMuted
@@ -483,8 +480,8 @@ FocusScope {
                                     anchors.left: parent.left
                                     width: 3
                                     height: parent.height
-                                    color: root.tabsColor(line.row.tasColor)
-                                    opacity: line.row.best ? 1 : 0.35
+                                    color: root.tabsColor(line.row.tasColor ?? 0)
+                                    opacity: line.row.best === true ? 1 : 0.35
                                 }
                                 Item {
                                     visible: cell.modelData.id === "mark"
@@ -492,13 +489,13 @@ FocusScope {
                                     anchors.leftMargin: 3
                                     Rectangle {
                                         anchors.centerIn: parent
-                                        visible: line.row.running
+                                        visible: line.row.running === true
                                         width: 7; height: 7; radius: 3.5
                                         color: AppTheme.success
                                     }
                                     Label {
                                         anchors.centerIn: parent
-                                        visible: !line.row.running && (line.row.kept ?? []).length > 0
+                                        visible: line.row.running !== true && (line.row.kept ?? []).length > 0
                                         text: "✓"
                                         font.pixelSize: 12
                                         font.bold: true
@@ -515,9 +512,9 @@ FocusScope {
                                     elide: Text.ElideRight
                                     font.family: cell.modelData.numeric ? "monospace" : Qt.application.font.family
                                     font.pixelSize: 11
-                                    font.bold: cell.modelData.id === "result" && line.row.best
+                                    font.bold: cell.modelData.id === "result" && line.row.best === true
                                     color: root.cellColor(line.row, cell.modelData.id)
-                                    text: root.cellText(line.row, cell.modelData.id)
+                                    text: root.cellText(line.row, cell.modelData.id) ?? ""
                                 }
                             }
                         }

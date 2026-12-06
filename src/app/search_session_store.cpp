@@ -24,9 +24,11 @@
 #include <QLocale>
 #include <QSaveFile>
 #include <QStandardPaths>
+#include <QHash>
 #include <QUuid>
 
 #include <cmath>
+#include <mutex>
 #include <stdexcept>
 #include <map>
 #include <limits>
@@ -263,15 +265,31 @@ QString SearchSessionStore::MapDirectory(const QString &mapKey, const QString &m
                                          const QString &root) {
     const QString base = Root(root);
     const QString suffix = QLatin1Char('-') + mapKey.right(16);
-    for (const QFileInfo &entry : QDir(base).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot)) {
-        if (entry.fileName().endsWith(suffix)) return entry.absoluteFilePath();
+    // The maps' folders, listed once: listed at every TAS save (on the window's thread), they froze it more
+    // the more maps there were.
+    static std::mutex mutex;
+    static QHash<QString, QStringList> listed;   // base -> its folders
+    std::lock_guard lock(mutex);
+    auto folders = listed.find(base);
+    if (folders == listed.end()) {
+        QStringList found;
+        for (const QFileInfo &entry : QDir(base).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot))
+            found << entry.absoluteFilePath();
+        folders = listed.insert(base, found);
     }
-    return base + '/' + SafeMapName(mapName) + suffix;
+    for (const QString &folder : std::as_const(*folders)) {
+        if (folder.endsWith(suffix)) return folder;
+    }
+    const QString folder = base + '/' + SafeMapName(mapName) + suffix;
+    folders->append(folder);
+    return folder;
 }
 
 SearchSessionLocation SearchSessionStore::Create(
         const SearchRequest &request, const SearchTags &tags, const QString &root) {
-    SearchSessionLocation location = Identify(request);
+    // (Identify loads the whole map: seconds, at every search's start)
+    SearchSessionLocation location = tags.mapKey.isEmpty()
+            ? Identify(request) : SearchSessionLocation{tags.mapKey, tags.mapName, {}};
     const QString mapDirectory = MapDirectory(location.mapKey, location.mapName, root);
     const QString sessionId = QDateTime::currentDateTimeUtc().toString(
             QStringLiteral("yyyyMMdd-HHmmss-zzz")) + '-' +

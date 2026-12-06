@@ -2,6 +2,7 @@
 
 #include <QJsonValue>
 
+#include <algorithm>
 #include <chrono>
 #include <stdexcept>
 
@@ -120,6 +121,7 @@ QJsonObject EncodeRequest(const SearchRequest &request) {
                        {"target", Settings(request.evaluationTarget)},
                        {"baseInputs", commands},
                        {"approximate", request.approximatePhysics},
+                       {"approximateTolerance", static_cast<double>(request.approximateTolerancePercent)},
                        {"horizonMs", static_cast<double>(request.simulationHorizonMs)}};
     if (request.validationSeed) {
         object.insert("validationSeed", static_cast<double>(*request.validationSeed));
@@ -163,6 +165,8 @@ SearchRequest DecodeRequest(const QJsonObject &object, const std::string &packDi
         request.baseInputCommands.push_back(command);
     }
     request.approximatePhysics = object.value("approximate").toBool();
+    request.approximateTolerancePercent =
+            static_cast<std::uint32_t>(std::clamp(object.value("approximateTolerance").toDouble(1.0), 0.0, 50.0));
     request.simulationHorizonMs = static_cast<std::uint32_t>(object.value("horizonMs").toDouble());
     if (object.contains("validationSeed")) {
         request.validationSeed = static_cast<std::uint32_t>(object.value("validationSeed").toDouble());

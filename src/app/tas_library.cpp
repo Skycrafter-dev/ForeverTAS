@@ -1,15 +1,18 @@
 #include "app/tas_library.h"
 
 #include "app/app_preferences.h"
+#include "app/file_writer.h"
 #include "app/search_session_store.h"
 #include "diagnostics/diagnostics_log.h"
 #include "mutations/input_event_formatter.h"
 
+#include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QPointer>
 #include <QSaveFile>
 
 #include <algorithm>
@@ -107,7 +110,8 @@ QList<Tas *> TasLibrary::tasesForMap(const QString &mapKey) {
         loadedMaps_.insert(mapKey);
         const QDir directory(TasesDirectory(mapKey, {}));
         for (const QFileInfo &entry : directory.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot)) {
-            if (tases_.contains(entry.fileName())) continue;
+            // (those in memory are as they are; a deleted one may not be gone from the disk yet)
+            if (tases_.contains(entry.fileName()) || removed_.contains(entry.fileName())) continue;
             const QJsonObject record = ReadJson(entry.absoluteFilePath() + '/' + QLatin1String(kTasFile));
             if (record.value(QStringLiteral("mapKey")).toString() != mapKey) continue;
             auto *const tas = new Tas(entry.fileName(), this);
@@ -242,7 +246,11 @@ bool TasLibrary::remove(const QString &id) {
     tases_.remove(id);
     pending_.remove(id);
     folders_.remove(id);
-    if (tas->stored() && !folder.isEmpty()) QDir(folder).removeRecursively();
+    // (after its writes still to come: they would bring it back)
+    if (tas->stored() && !folder.isEmpty()) {
+        removed_.insert(id);
+        FileWriter::Instance().run([folder] { QDir(folder).removeRecursively(); });
+    }
     diagnostics::Log("TAS %s: deleted", qUtf8Printable(tas->name()));
     emit tasRemoved(id, mapKey);
     tas->deleteLater();
@@ -254,6 +262,8 @@ QString TasLibrary::baseAt(const Tas *tas, int revision) const {
     if (revision == tas->baseRevision()) return tas->baseScript();
     QString script;
     if (tas->unwrittenBase(revision, &script)) return script;
+    const auto writing = writing_.constFind(tas->id() + QLatin1Char('/') + QString::number(revision));
+    if (writing != writing_.cend()) return *writing;   // (on its way to the disk)
     return QString::fromUtf8(ReadFile(directory(tas) + '/' + BaseFileName(revision)));
 }
 
@@ -284,43 +294,61 @@ void TasLibrary::flush() {
     for (const QString &id : pending) {
         if (Tas *tas = find(id)) save(tas);
     }
+    FileWriter::Instance().flush();   // the files are on the disk once flushed
 }
 
+// (the files are written by FileWriter's thread: what goes in them is taken here, on the window's)
 void TasLibrary::writeBases(Tas *tas) {
     const QString folder = directory(tas);
-    if (folder.isEmpty() || !QDir().mkpath(folder)) {
-        diagnostics::Log("TAS %s: cannot be saved in %s", qUtf8Printable(tas->name()), qUtf8Printable(folder));
-        return;
-    }
+    if (folder.isEmpty()) return;
     folders_.insert(tas->id(), folder);
     const QMap<int, QString> bases = tas->takeUnwrittenBases();
-    for (auto base = bases.cbegin(); base != bases.cend(); ++base) {
-        if (!WriteFile(folder + '/' + BaseFileName(base.key()), base.value().toUtf8()))
-            diagnostics::Log("TAS %s: base revision %d cannot be saved in %s", qUtf8Printable(tas->name()),
-                             base.key(), qUtf8Printable(folder));
-    }
+    if (bases.isEmpty()) return;
+    for (auto base = bases.cbegin(); base != bases.cend(); ++base)
+        writing_.insert(tas->id() + QLatin1Char('/') + QString::number(base.key()), base.value());
+    QPointer<TasLibrary> self(this);
+    FileWriter::Instance().run([self, folder, bases, id = tas->id(), name = tas->name()] {
+        if (!QDir().mkpath(folder)) {
+            diagnostics::Log("TAS %s: cannot be saved in %s", qUtf8Printable(name), qUtf8Printable(folder));
+            return;   // (kept in memory, then)
+        }
+        for (auto base = bases.cbegin(); base != bases.cend(); ++base) {
+            if (!WriteFile(folder + '/' + BaseFileName(base.key()), base.value().toUtf8()))
+                diagnostics::Log("TAS %s: base revision %d cannot be saved in %s", qUtf8Printable(name), base.key(),
+                                 qUtf8Printable(folder));
+        }
+        // on the disk now: read from there again
+        QMetaObject::invokeMethod(qApp, [self, id, revisions = bases.keys()] {
+            if (self == nullptr) return;
+            for (const int revision : revisions) self->writing_.remove(id + QLatin1Char('/') + QString::number(revision));
+        }, Qt::QueuedConnection);
+    });
 }
 
 void TasLibrary::save(Tas *tas) {
     writeBases(tas);
     const QString folder = directory(tas);
-    if (folder.isEmpty() || !QFileInfo(folder).isDir()) return;
-    const QString baseFile = folder + '/' + BaseFileName(tas->baseRevision());
-    if (!QFileInfo::exists(baseFile)) WriteFile(baseFile, tas->baseScript().toUtf8());
+    if (folder.isEmpty()) return;
     // revisions that left the lineage (edits replaced by the next one)
     QSet<QString> kept{QString::fromLatin1(kTasFile), BaseFileName(tas->baseRevision())};
     for (const QVariant &entry : tas->lineage())
         kept.insert(BaseFileName(entry.toMap().value(QStringLiteral("revision")).toInt()));
-    for (const QFileInfo &file : QDir(folder).entryInfoList({QStringLiteral("base-*.txt")}, QDir::Files)) {
-        if (!kept.contains(file.fileName())) QFile::remove(file.absoluteFilePath());
-    }
-    WriteFile(folder + '/' + QLatin1String(kTasFile),
-              QJsonDocument(QJsonObject::fromVariantMap(tas->record())).toJson());
+    FileWriter::Instance().run([folder, kept, baseFile = folder + '/' + BaseFileName(tas->baseRevision()),
+                                base = tas->baseScript().toUtf8(),
+                                record = QJsonDocument(QJsonObject::fromVariantMap(tas->record())).toJson()] {
+        if (!QFileInfo(folder).isDir()) return;
+        if (!QFileInfo::exists(baseFile)) WriteFile(baseFile, base);
+        for (const QFileInfo &file : QDir(folder).entryInfoList({QStringLiteral("base-*.txt")}, QDir::Files)) {
+            if (!kept.contains(file.fileName())) QFile::remove(file.absoluteFilePath());
+        }
+        WriteFile(folder + '/' + QLatin1String(kTasFile), record);
+    });
 }
 
 void TasLibrary::resetToNewRoot() {
     const QHash<QString, QString> previous = folders_;
     flush();
+    FileWriter::Instance().flush();   // (moved below: their files must be complete)
     for (Tas *tas : std::as_const(tases_)) {
         if (!tas->stored()) continue;
         // its revisions come along: every one its lineage names

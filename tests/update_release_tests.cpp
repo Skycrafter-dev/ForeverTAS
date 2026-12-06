@@ -115,6 +115,32 @@ private slots:
         QCOMPARE(pick(86, true), QStringLiteral("cuda-sm86+hip"));    // both cards: both
         QCOMPARE(pick(86, false, QStringLiteral("other")), QString()); // another app's modules
     }
+
+    // The release's generations (release.json): every NVIDIA card from 5.0 on
+    // gets one, its own generation's code or the newest PTX
+    void everyCardHasAModuleFromTheReleaseGenerations() {
+        using forevertas::app::ChooseComputeModules;
+        QJsonArray modules;
+        for (const int sm : {50, 60, 70, 80, 90, 100, 120})
+            modules.append(module(QStringLiteral("cuda-sm%1").arg(sm), sm, sm == 120));
+        const auto catalog = forevertas::app::ParseUpdateCatalog(
+                releaseJson(QStringLiteral("0.3.0"), {}, modules), QStringLiteral("linux"),
+                QStringLiteral("x86_64"));
+        QVERIFY(catalog.has_value());
+        const auto pick = [&](int capability) {
+            const auto chosen = ChooseComputeModules(catalog->modules, QStringLiteral("abi1"), capability, false);
+            return chosen.size() == 1 ? chosen.front().id : QString();
+        };
+        const std::pair<int, const char *> cards[] = {
+                {50, "cuda-sm50"}, {52, "cuda-sm50"}, {53, "cuda-sm50"},
+                {60, "cuda-sm60"}, {61, "cuda-sm60"}, {62, "cuda-sm60"},
+                {70, "cuda-sm70"}, {72, "cuda-sm70"}, {75, "cuda-sm70"},
+                {80, "cuda-sm80"}, {86, "cuda-sm80"}, {87, "cuda-sm80"}, {89, "cuda-sm80"},
+                {90, "cuda-sm90"}, {100, "cuda-sm100"}, {103, "cuda-sm100"},
+                {120, "cuda-sm120"}, {121, "cuda-sm120"}, {130, "cuda-sm120"}};
+        for (const auto &[capability, expected] : cards)
+            QCOMPARE(pick(capability), QString::fromLatin1(expected));
+    }
 };
 
 QTEST_GUILESS_MAIN(UpdateReleaseTests)

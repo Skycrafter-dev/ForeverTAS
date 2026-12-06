@@ -6,9 +6,11 @@
 void MAIN()
 {
     vec2 pixel = FRAGCOORD.xy;
-    // The frame's rows run top down.
+    // Counted from the view's top, as the image places the view.
     if (FRAMEBUFFER_Y_UP > 0.0)
         pixel.y = viewSize.y - pixel.y;
     vec2 coordinate = (pixel + moduleImageOrigin) / max(moduleImageSize, vec2(1.0));
+    // ... and its rows bottom-up in memory (OpenGL's order).
+    coordinate.y = 1.0 - coordinate.y;
     FRAGCOLOR = vec4(texture(moduleImage, coordinate).rgb, 1.0);
 }

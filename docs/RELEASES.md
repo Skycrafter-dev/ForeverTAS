@@ -53,7 +53,7 @@ get them.
 ## Why it is fast
 
 - **The GPU code is compiled once for every generation.** One CUDA build
-  (`CMAKE_CUDA_ARCHITECTURES` with all 12, `nvcc --threads 0`), then each
+  (`CMAKE_CUDA_ARCHITECTURES` with all 7, `nvcc --threads 0`), then each
   module is that build relinked with its archives pruned to one generation
   (`nvprune`, `compute_modules.py`): seconds per module, no compiling.
 - **Nothing is compiled twice.** The build folders stay between releases
@@ -82,9 +82,9 @@ Measured on a 6-core computer (Linux 24 GB, a Windows virtual machine 16 GB, bot
 | the app changed | 3 min | 3 min |
 | the GPU search code changed | 17 min | 23 min |
 
-A build with empty caches compiles every CUDA file for 12 generations, once.
+A build with empty caches compiles every CUDA file for 7 generations, once.
 Unchanged modules keep their file names (checked: two builds of the same
-sources give the same 26 names), so a release that changes no GPU code
+sources give the same 16 names), so a release that changes no GPU code
 uploads no module.
 
 ## What is checked

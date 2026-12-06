@@ -95,6 +95,10 @@ private:
     QHash<QString, QString> folders_;
     QSet<QString> loadedMaps_;
     QSet<QString> pending_;
+    // What the writer's thread has still to put on the disk: base revisions (id + '/' + revision -> script) and
+    // deleted TASes, so reading them never waits for the disk
+    QHash<QString, QString> writing_;
+    QSet<QString> removed_;
     QTimer saveTimer_;
 };
 

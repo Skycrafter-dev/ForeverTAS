@@ -36,7 +36,8 @@ class RenderModuleRenderer;
 // overlays in front of or behind them.
 class RenderModuleView : public QQuickItem {
     Q_OBJECT
-    // Whether a module was found next to the executable.
+    // Whether a module was found next to the executable and its Vulkan
+    // device started (StartRenderModuleVulkan).
     Q_PROPERTY(bool available READ available CONSTANT)
     // The mode's name in the Render list; empty without a module.
     Q_PROPERTY(QString label READ label CONSTANT)
@@ -205,6 +206,8 @@ private:
     bool loading_ = false;
     QElapsedTimer loadingClock_;
     QTimer loadingTick_;
+    // When the map was last loaded again after a failed frame.
+    QElapsedTimer reloadedAfterFailure_;
     QSize frameSize_;
     QRectF framing_;
 

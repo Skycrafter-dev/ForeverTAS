@@ -30,6 +30,8 @@ class AppPreferences final : public QObject {
     // them equally).
     Q_PROPERTY(QString cpuWorkerCount READ cpuWorkerCount WRITE setCpuWorkerCount NOTIFY
                        cpuWorkerCountChanged)
+    // A warning when Worker threads asks for more threads than this computer has.
+    Q_PROPERTY(QString cpuWorkerWarning READ cpuWorkerWarning NOTIFY cpuWorkerCountChanged)
     Q_PROPERTY(QString cudaParallelSampleCount READ cudaParallelSampleCount WRITE
                        setCudaParallelSampleCount NOTIFY cudaParallelSampleCountChanged)
     Q_PROPERTY(bool cudaCalibrationEnabled READ cudaCalibrationEnabled WRITE
@@ -79,6 +81,7 @@ public:
     QString packsDirectory() const { return packsDirectory_; }
     QString autoDetectedPacksDirectory() const { return autoDetectedPacksDirectory_; }
     QString cpuWorkerCount() const { return cpuWorkerCount_; }
+    QString cpuWorkerWarning() const;
     // The thread count, or nullopt when the field is not a valid one.
     std::optional<std::uint32_t> cpuThreads() const;
     QString cudaParallelSampleCount() const { return cudaParallelSampleCount_; }

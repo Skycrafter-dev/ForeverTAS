@@ -110,6 +110,7 @@ Item {
     DockLayout {
         id: dockLayout
         area: space.area
+        shown: space.Window.window ? space.Window.window.visible : false
         gap: AppTheme.gap
         headerHeight: AppTheme.headerHeight
         headersKey: "dock/headersHidden"
@@ -270,6 +271,8 @@ Item {
         syncFrames()
     }
 
+    // (the model keeps a first start's layout as the default of the area as it is)
+    onAreaChanged: if (ready) dockLayout.defaultState = defaultLayout(area.width, area.height)
     Component.onCompleted: {
         dockLayout.defaultState = defaultLayout(area.width, area.height)
         for (const p of panels()) {

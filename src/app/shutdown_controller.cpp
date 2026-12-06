@@ -1,5 +1,7 @@
 #include "app/shutdown_controller.h"
 
+#include "diagnostics/diagnostics_log.h"
+
 #include <algorithm>
 #include <utility>
 
@@ -31,7 +33,15 @@ void ShutdownController::poll() {
         ready_ = true;
         timer_.stop();
         emit readyToClose();
-    } else if (!delayed_ && elapsed_.elapsed() >= graceMs_) {
+        return;
+    }
+    // (every 3 s while it waits: the log tells what a slow close waited for)
+    if (pending_ && elapsed_.elapsed() - loggedAt_ >= 3000) {
+        loggedAt_ = elapsed_.elapsed();
+        diagnostics::Log("closing: still waiting after %lld ms for %s", static_cast<long long>(loggedAt_),
+                         qUtf8Printable(pending_()));
+    }
+    if (!delayed_ && elapsed_.elapsed() >= graceMs_) {
         delayed_ = true;
         emit stateChanged();
     }

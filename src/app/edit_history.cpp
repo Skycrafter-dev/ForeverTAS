@@ -17,7 +17,8 @@ namespace {
 
 // The tab's (its search's) and the app's (Preferences)
 constexpr std::array kScalarNames{"replayPath", "baseInputScript", "simulationBackendId", "simulationHorizonMs",
-                                  "conditionScript", "approximatePhysics", "randomizeSeedsOnStart"};
+                                  "conditionScript", "approximatePhysics", "approximateTolerance",
+                                  "randomizeSeedsOnStart"};
 constexpr std::array kPreferenceNames{"packsDirectory", "cpuWorkerCount", "cudaParallelSampleCount",
                                       "cudaCalibrationEnabled", "hipParallelSampleCount", "hipCalibrationEnabled",
                                       "drawTargetsThroughBlocks"};
@@ -48,7 +49,7 @@ bool EditHistory::Snapshot::operator==(const Snapshot &other) const {
            algorithmSettings == other.algorithmSettings && evaluationId == other.evaluationId &&
            evaluationSettings == other.evaluationSettings && passes == other.passes && cuboids == other.cuboids &&
            volumes == other.volumes && poses == other.poses && whiteboard == other.whiteboard &&
-           telemetryScript == other.telemetryScript && styles == other.styles && renderMode == other.renderMode;
+           telemetryScript == other.telemetryScript;
 }
 
 EditHistory::EditHistory(QObject *parent) : QObject(parent) {
@@ -77,13 +78,6 @@ void EditHistory::setViewer(QObject *viewer) {
     emit sourcesChanged();
 }
 
-void EditHistory::setRenderMode(const QString &mode) {
-    if (mode == renderMode_) return;
-    renderMode_ = mode;
-    emit renderModeChanged();
-    noteChange();
-}
-
 void EditHistory::connectSources() {
     for (const QMetaObject::Connection &connection : std::as_const(connections_)) disconnect(connection);
     connections_.clear();
@@ -98,6 +92,7 @@ void EditHistory::connectSources() {
     note(search, &SearchController::simulationHorizonMsChanged);
     note(search, &SearchController::conditionScriptChanged);
     note(search, &SearchController::approximatePhysicsChanged);
+    note(search, &SearchController::approximateToleranceChanged);
     note(search, &SearchController::randomizeSeedsOnStartChanged);
     note(search, &SearchController::searchAlgorithmIdChanged);
     note(search, &SearchController::searchAlgorithmSettingsChanged);
@@ -119,7 +114,6 @@ void EditHistory::connectSources() {
     note(search->poseTargets(), &PoseTargetModel::targetsChanged);
     note(search->poseTargets(), &PoseTargetModel::selectedTargetChanged);
     viewer::RaceViewerController *const race = viewer_.data();
-    note(race, &viewer::RaceViewerController::visualStylesChanged);
     note(race, &viewer::RaceViewerController::telemetryScriptChanged);
     viewer::WhiteboardModel *const whiteboard = race->whiteboard();
     note(whiteboard, &viewer::WhiteboardModel::itemsChanged);
@@ -164,8 +158,6 @@ EditHistory::Snapshot EditHistory::capture() const {
     snapshot.poses = PlainTargets(controller_->poseTargets()->targets(), kPoseKeys);
     snapshot.whiteboard = viewer_->whiteboard()->captureHistorySnapshot();
     snapshot.telemetryScript = viewer_->property("telemetryScript").toString();
-    snapshot.styles = viewer_->visualStylesSnapshot();
-    snapshot.renderMode = renderMode_;
     return snapshot;
 }
 
@@ -288,9 +280,7 @@ void EditHistory::restore(const Snapshot &snapshot) {
          ++setting) {
         search.setEvaluationTargetSetting(setting.key(), setting.value().toString());
     }
-    viewer_->restoreVisualStyles(snapshot.styles);
     viewer_->setProperty("telemetryScript", snapshot.telemetryScript);
-    emit renderModeRequested(snapshot.renderMode);
     restoring_ = false;
     emit stateChanged();
 }

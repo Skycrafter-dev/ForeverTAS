@@ -7,6 +7,7 @@
 //   forevertas-tabs-tests [PACKS REPLAY]
 #include "app/app_preferences.h"
 #include "app/app_settings.h"
+#include "app/file_writer.h"
 #include "app/search_session_store.h"
 #include "app/setup_store.h"
 #include "app/history_model.h"
@@ -168,7 +169,9 @@ void TestLibraryPersistence(const QString &root) {
                   branch->scenarioPath() == tas->scenarioPath() && branch->validationSeed() == tas->validationSeed(),
           "a branch keeps its source's inputs up to the moment, its map and where it came from");
     const QString removedFolder = reopened.directory(branch);
-    Check(reopened.remove(branch->id()) && !QDir(removedFolder).exists(), "a deleted TAS's files go");
+    const bool removed = reopened.remove(branch->id());
+    FileWriter::Instance().flush();   // (files go on the writer's thread, in order)
+    Check(removed && !QDir(removedFolder).exists(), "a deleted TAS's files go");
 }
 
 // Every base revision a TAS's lineage names can be read back: also two
@@ -191,6 +194,8 @@ void TestBaseRevisionsKept(const QString &root) {
         tas->setBase(QStringLiteral("0.00 press up\n1.00 press left\n"), {QStringLiteral("keep"), QStringLiteral("a"), {}, {}, {}});
         tas->setBase(QStringLiteral("0.00 press up\n1.10 press left\n"), {QStringLiteral("keep"), QStringLiteral("b"), {}, {}, {}});
         const QString folder = library.directory(tas);
+        // written as made (queued for the writer's thread at once, not on a timer)
+        FileWriter::Instance().flush();
         bool files = true;
         for (int revision = 1; revision <= 3; ++revision)
             files &= QFile::exists(folder + QStringLiteral("/base-%1.txt").arg(revision, 6, 10, QLatin1Char('0')));

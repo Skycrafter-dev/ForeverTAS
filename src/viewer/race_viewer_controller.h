@@ -338,8 +338,6 @@ public:
     // visualStyleRevision so its bindings follow the looks.
     Q_INVOKABLE QVariantMap visualStyleOr(const QString &id, const QVariantMap &defaults,
                                           quint64 revision = 0) const;
-    Q_INVOKABLE QVariantMap visualStylesSnapshot() const;
-    Q_INVOKABLE void restoreVisualStyles(const QVariantMap &styles);
     Q_INVOKABLE void setVisualStyle(const QString &id,
                                    const QString &property,
                                    const QVariant &value);
@@ -443,6 +441,8 @@ public:
     RaceViewerInputSample inputSample(qint64 tick) const noexcept;
     void requestShutdown();
     bool shutdownReady() const;
+    // what shutdownReady waits for, in words
+    QStringList shutdownPending() const;
     static constexpr std::size_t kMaximumLiveTrajectories = 64;
     static constexpr std::size_t kMaximumLiveTrajectoryBytes = 64u * 1024u * 1024u;
     Q_INVOKABLE quint64 retainedImprovementBytes() const;

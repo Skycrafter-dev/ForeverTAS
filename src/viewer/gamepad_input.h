@@ -55,7 +55,9 @@ private:
     void close();
     void open(SDL_JoystickID id);
     void logControllers();
+    void readState();
     QTimer timer_;
+    quint64 ticks_ = 0;
     QVariantList devices_;
     QStringList unmapped_;
     QString choice_ = QStringLiteral("auto");

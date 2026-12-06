@@ -136,7 +136,9 @@ R"json({
  "inputSchema": {"type": "object", "properties": {
    "backend": {"type": "string", "description": "reference | optimized-cpu | multi-threaded-cpu | cuda | hip | gpus (every GPU at once); see get_status for what this computer has."},
    "approximate_physics": {"type": "boolean", "description": "Search on the faster approximate physics (each new best rebuilt and confirmed on exact physics). Not with the gate-entry target."},
+   "approximate_tolerance_percent": {"type": "integer", "minimum": 0, "maximum": 50, "description": "Approximate physics: how far (percent) its score of the base run may be from the exact score before the search stops (default 1). 0: it never stops."},
    "simulation_horizon_ms": {"type": "integer", "description": "Search end: simulation time bound for every attempt (multiple of 10)."},
+   "preview_extent_ms": {"type": "integer", "description": "How far the base inputs' run is shown in the race view (multiple of 10)."},
    "extend_horizon": {"type": "boolean", "description": "Raise the search end to cover every configured window."},
    "condition_script": {"type": "string", "description": "Conditions filtering which ticks are eligible for evaluation, one ANDed comparison per line (see get_documentation conditions). Empty string clears."},
    "algorithm": {"type": "object", "properties": {"id": {"type": "string"}, "settings": {"type": "object"}}},

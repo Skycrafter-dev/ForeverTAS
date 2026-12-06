@@ -12,8 +12,10 @@
 #include "app/tas.h"
 #include "share/share_code.h"
 
+#include <QElapsedTimer>
 #include <QObject>
 #include <QString>
+#include <QTimer>
 #include <QStringList>
 #include <QVariantList>
 #include <QVariantMap>
@@ -77,6 +79,10 @@ class SearchController final : public QObject {
     // CUDA: "Exact" (false) or "Approximate" (true) physics for the search.
     Q_PROPERTY(bool approximatePhysics READ approximatePhysics WRITE
                        setApproximatePhysics NOTIFY approximatePhysicsChanged)
+    // Approximate: how far (percent) the approximate score of the base run may
+    // be from the exact one before the search stops; 0 = it never stops.
+    Q_PROPERTY(int approximateTolerance READ approximateTolerance WRITE
+                       setApproximateTolerance NOTIFY approximateToleranceChanged)
     // The chosen GPU (or every ticked graphics card) can run Approximate physics.
     Q_PROPERTY(bool approximatePhysicsOnGpu READ approximatePhysicsOnGpu NOTIFY gpuCardsChanged)
     Q_PROPERTY(bool cudaCardEnabled READ cudaCardEnabled WRITE setCudaCardEnabled NOTIFY gpuCardsChanged)
@@ -234,6 +240,7 @@ public:
     QString conditionScript() const;
     bool approximatePhysics() const;
     bool approximatePhysicsOnGpu() const;
+    int approximateTolerance() const { return approximateTolerance_; }
     bool cudaCardEnabled() const;
     bool hipCardEnabled() const;
     bool randomizeSeedsOnStart() const;
@@ -253,6 +260,8 @@ public:
     bool canStart() const;
     void requestShutdown();
     bool shutdownReady() const;
+    // what shutdownReady waits for, in words
+    QStringList shutdownPending() const;
     bool evaluatingBase() const { return baselineEvaluationThread_ != nullptr; }
     bool canEvaluateBase() const;
     QString baseEvaluationText() const { return baseEvaluationText_; }
@@ -305,6 +314,7 @@ public slots:
     void setCudaCardEnabled(bool value);
     void setHipCardEnabled(bool value);
     void setApproximatePhysics(bool value);
+    void setApproximateTolerance(int percent);
     void setRandomizeSeedsOnStart(bool value);
     void setAutoRestartMode(const QString &value);
     void setAutoRestartDuration(const QString &value);
@@ -397,6 +407,7 @@ signals:
     void conditionScriptChanged();
     void requiredSimulationHorizonMsChanged();
     void approximatePhysicsChanged();
+    void approximateToleranceChanged();
     void randomizeSeedsOnStartChanged();
     void searchAlgorithmIdChanged();
     void evaluationTargetIdChanged();
@@ -515,6 +526,16 @@ private:
     QString previewExtentMs_;
     QString conditionScript_;
     bool approximatePhysics_ = false;
+    // A running search's last sign of progress (a stage, a count, its
+    // metrics): one with none for minutes is reported as stuck, its threads'
+    // stacks logged once.
+    QElapsedTimer searchActivity_;
+    QTimer searchActivityWatch_;
+    bool stuckReported_ = false;
+    qint64 stuckAfterMs_ = 2 * 60 * 1000;
+    void noteSearchActivity();
+    void checkSearchActivity();
+    int approximateTolerance_ = 1;
     bool gpusMode_ = false;
     bool cudaCardEnabled_ = true;
     bool hipCardEnabled_ = true;

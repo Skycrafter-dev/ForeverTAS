@@ -46,6 +46,10 @@ enum class SearchProgressStage : std::uint8_t {
     FinalSampling,
     // Approximate physics: the last best rebuilt on exact physics.
     ExactRebuild,
+    // A group's search: no computer of the group searches for it yet.
+    WaitingForGroupMachines,
+    // A group's search: its computers search (completedWork: how many).
+    SearchingOnGroup,
 };
 
 struct SearchProgress {
@@ -227,6 +231,9 @@ struct SearchExecutionContext {
     // is remembered): a search started again on them starts at the size
     // calibration chose last time.
     std::string calibrationKey = {};
+    // Approximate: how far (percent) its score of the base run may be from
+    // exact physics' before the search stops; 0 = it never stops.
+    std::uint32_t approximateTolerancePercent = 1u;
 };
 
 // The backend the search's candidates run on.

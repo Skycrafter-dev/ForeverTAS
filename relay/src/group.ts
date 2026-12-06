@@ -498,9 +498,17 @@ export class Group implements DurableObject {
       }
       if (search.stopping) {
         if (now - search.stopping >= STOP_GRACE_MS) {
-          // machines that never answered are freed
+          // machines that never answered are freed and let go: one that is stuck would take every next search (one
+          // that works connects again)
           for (const machine of await this.machines())
-            if (machine.search === search.id) await this.freeMachine(machine, search.id, 0);
+            if (machine.search === search.id) {
+              machine.hello = null; // (given nothing until it is gone)
+              await this.freeMachine(machine, search.id, 0);
+              await this.shard(machine.shard).fetch("https://shard/close", {
+                method: "POST",
+                body: JSON.stringify({ group: this.groupId, machine: machine.id, code: 4008, reason: "did not answer a stop" }),
+              });
+            }
           await this.dropSearch(search.id);
         } else next = Math.max(next, search.stopping + STOP_GRACE_MS);
       }

@@ -106,6 +106,8 @@ bool TestSearchDiagnostics() {
         {"Applying baseline inputs to CUDA...\nremote worker: this worker's Resource.pak is another version of the game's", "remote-game"},
         {"approximate physics misjudges the base run on this setup (approximate 61.8, exact 115.2); run this search with exact physics", "approximate-base"},
         {"the graphics card is unusable until ForeverTAS starts again", "gpu-restart"},
+        {"executing GPU search batch failed: GPU search batch failed: the GPU's batch result is invalid (status 3735928559): its driver probably reset it", "gpu-reset"},
+        {"the graphics card is unusable until ForeverTAS starts again (the driver reset the card; executing GPU search batch failed)", "gpu-reset"},
         {"executing GPU search batch failed: CUDA search batch failed: synchronizing CUDA search batch failed: cudaErrorLaunchTimeout (the launch timed out and was terminated)", "gpu-time-limit"},
         {"creating resident GPU search session failed: CUDA resident search allocation rejected by memory headroom or allocator limits; reduce input density or use Optimized CPU", "gpu-memory"},
         {"GPU search rejected before probe: insufficient memory headroom; reduce GPU memory use or choose Optimized CPU", "gpu-memory"},

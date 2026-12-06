@@ -157,17 +157,19 @@ bool PanelWheelRedirector::eventFilter(QObject *watched, QEvent *event) {
     }
     if (deltaY == 0.0) return false;
 
+    // The list under the pointer scrolls; at its end, the panel goes on.
+    const auto scroll = [deltaY](QQuickItem *target) {
+        const double contentHeight = target->property("contentHeight").toDouble();
+        const double maximum = std::max(0.0, contentHeight - target->height());
+        const double current = target->property("contentY").toDouble();
+        const double next = std::clamp(current - deltaY, 0.0, maximum);
+        if (next == current) return false;
+        target->setProperty("contentY", next);
+        return true;
+    };
     QQuickItem *const nested = ScrollableFlickableAt(
             parentItem(), flickable_, wheel->position());
-    QQuickItem *const target = nested != nullptr ? nested : flickable_.data();
-
-    const double contentHeight =
-            target->property("contentHeight").toDouble();
-    const double viewportHeight = target->height();
-    const double maximum = std::max(0.0, contentHeight - viewportHeight);
-    const double current = target->property("contentY").toDouble();
-    const double next = std::clamp(current - deltaY, 0.0, maximum);
-    target->setProperty("contentY", next);
+    if (nested == nullptr || !scroll(nested)) scroll(flickable_.data());
     wheel->accept();
     return true;
 }

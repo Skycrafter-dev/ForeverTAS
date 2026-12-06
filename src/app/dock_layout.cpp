@@ -621,7 +621,8 @@ bool DockTree::moveTab(const QString &group, const QString &panel, int index) {
     return true;
 }
 
-void DockTree::followArea(const QRectF &from, const QRectF &to) {
+void DockTree::followArea(const QRectF &from, const QRectF &to, const QRectF &fromCenter,
+                          const QRectF &toCenter) {
     if (from.isEmpty() || to.isEmpty()) {
         return;
     }
@@ -636,21 +637,25 @@ void DockTree::followArea(const QRectF &from, const QRectF &to) {
         } else if (centre >= 1.0 / 3.0) {
             moved += (toLength - fromLength) / 2;
         }
-        return std::clamp(moved, toStart,
-                          std::max(toStart, toStart + toLength - size));
+        return moved;
     };
+    // (without the race view's part, the whole area's)
+    const bool centers = !fromCenter.isEmpty() && !toCenter.isEmpty();
+    const QRectF reference = centers ? toCenter : to;
     for (DockFloatingGroup &floating : floating_) {
         if (floating.placedArea.isEmpty() || floating.placed.size() != floating.rect.size()) {
             floating.placed = floating.rect;
             floating.placedArea = from;
+            floating.placedCenter = centers ? fromCenter : from;
         }
         const QRectF &placed = floating.placed;
-        const QRectF &area = floating.placedArea;
-        floating.rect.moveTo(
-                follow(placed.x(), placed.width(), area.x(), area.width(),
-                       to.x(), to.width()),
-                follow(placed.y(), placed.height(), area.y(), area.height(),
-                       to.y(), to.height()));
+        const QRectF &area = floating.placedCenter.isEmpty() ? floating.placedArea : floating.placedCenter;
+        const qreal x = follow(placed.x(), placed.width(), area.x(), area.width(), reference.x(),
+                               reference.width());
+        const qreal y = follow(placed.y(), placed.height(), area.y(), area.height(), reference.y(),
+                               reference.height());
+        floating.rect.moveTo(std::clamp(x, to.x(), std::max(to.x(), to.right() - placed.width())),
+                             std::clamp(y, to.y(), std::max(to.y(), to.bottom() - placed.height())));
     }
 }
 
@@ -670,6 +675,7 @@ bool DockTree::setFloatingRect(const QString &floatingGroup,
         if (floating.id == floatingGroup) {
             floating.rect = rect;
             floating.placedArea = QRectF();
+            floating.placedCenter = QRectF();
             return true;
         }
     }
@@ -977,7 +983,7 @@ void DockLayoutModel::setArea(const QRectF &value) {
     if (area_ == value) {
         return;
     }
-    tree_.followArea(area_, value);
+    tree_.followArea(area_, value, geometry_.center, centerOf(tree_, value));
     area_ = value;
     emit areaChanged();
     recompute();
@@ -1039,14 +1045,16 @@ QString DockLayoutModel::state() const {
 void DockLayoutModel::restoreFromJson(const QString &json) {
     const QJsonObject object =
             QJsonDocument::fromJson(json.toUtf8()).object();
-    const std::optional<DockTree> fallback = DockTree::FromJson(
-            QJsonDocument::fromJson(defaultState_.toUtf8()).object());
+    const QJsonObject defaultObject = QJsonDocument::fromJson(defaultState_.toUtf8()).object();
+    const std::optional<DockTree> fallback = DockTree::FromJson(defaultObject);
     std::optional<DockTree> tree = DockTree::FromJson(object);
+    const bool own = tree.has_value();
     if (!tree) {
         tree = fallback.value_or(DockTree());
     }
     tree->reconcile(order_, fallback.value_or(DockTree()));
-    const QJsonArray saved = object.value(QStringLiteral("area")).toArray();
+    // (the area its floating panels were placed in: the saved layout's, or the one the default was made for)
+    const QJsonArray saved = (own ? object : defaultObject).value(QStringLiteral("area")).toArray();
     if (saved.size() == 4) {
         const QRectF savedArea(saved.at(0).toDouble(), saved.at(1).toDouble(),
                                saved.at(2).toDouble(), saved.at(3).toDouble());
@@ -1054,9 +1062,13 @@ void DockLayoutModel::restoreFromJson(const QString &json) {
             // Placed once the area is known.
             area_ = savedArea;
         } else {
-            tree->followArea(savedArea, area_);
+            tree->followArea(savedArea, area_, centerOf(*tree, savedArea), centerOf(*tree, area_));
         }
     }
+    // no layout of its own (a first start): the default, made again for the window's size while it settles (a
+    // first start's window is maximized just after), until the user arranges something
+    followsDefault_ = !own;
+    if (followsDefault_ && shown_) settling_.start();
     tree_ = std::move(*tree);
     places_.clear();
     const QJsonObject places = object.value(QStringLiteral("places")).toObject();
@@ -1080,19 +1092,32 @@ void DockLayoutModel::setState(const QString &value) {
 
 QString DockLayoutModel::defaultState() const { return defaultState_; }
 
+void DockLayoutModel::setShown(bool shown) {
+    if (shown_ == shown) return;
+    shown_ = shown;
+    if (shown_ && !settling_.isValid()) settling_.start();   // (the window's size settles from its first showing)
+    emit shownChanged();
+}
+
 void DockLayoutModel::setDefaultState(const QString &value) {
     if (defaultState_ == value) {
         return;
     }
     defaultState_ = value;
     emit defaultStateChanged();
+    // The default made for the area as it is now (a first start's window maximized after the layout was made:
+    // panels made for the larger one overlapped)
+    if (followsDefault_ && !drag_ && settling_.isValid() && settling_.elapsed() < 2000) {
+        restoreFromJson(QString());
+        changed();
+    }
 }
 
 void DockLayoutModel::resetLayout() {
     if (drag_) {
         return;
     }
-    restoreFromJson(defaultState_);
+    restoreFromJson(QString());   // (the default, which then follows the area)
     changed();
 }
 
@@ -1179,6 +1204,7 @@ bool DockLayoutModel::isOpen(const QString &panel) const {
 }
 
 void DockLayoutModel::setOpen(const QString &panel, bool open) {
+    followsDefault_ = false;   // (the user arranged it)
     if (isOpen(panel) == open) {
         return;
     }
@@ -1221,6 +1247,7 @@ bool DockLayoutModel::headerShown(const QString &panel) const {
 }
 
 void DockLayoutModel::setHeaderShown(const QString &panel, bool shown) {
+    followsDefault_ = false;   // (the user arranged it)
     if (headerShown(panel) == shown) return;
     if (shown) hiddenHeaders_.removeAll(panel);
     else hiddenHeaders_.push_back(panel);
@@ -1246,6 +1273,12 @@ DockPanelState DockLayoutModel::panelState(const QString &panel) const {
                   (it == panels_.cend() || it->available);
     state.minimum = it == panels_.cend() ? QSizeF(200, 120) : it->minimum;
     return state;
+}
+
+QRectF DockLayoutModel::centerOf(const DockTree &tree, const QRectF &area) const {
+    if (area.isEmpty()) return {};
+    return tree.compute(area, gap_, QSizeF(0, 0), [this](const QString &panel) { return panelState(panel); })
+            .center;
 }
 
 void DockLayoutModel::recompute() {
@@ -1348,6 +1381,7 @@ double DockLayoutModel::sizeFor(const QString &side) const {
 }
 
 void DockLayoutModel::setCurrent(const QString &group, const QString &panel) {
+    followsDefault_ = false;   // (the user arranged it)
     const std::optional<DockGroup> current = tree_.group(group);
     if (!current || current->current == panel) {
         return;
@@ -1358,12 +1392,14 @@ void DockLayoutModel::setCurrent(const QString &group, const QString &panel) {
 }
 
 void DockLayoutModel::moveTab(const QString &group, const QString &panel, int index) {
+    followsDefault_ = false;   // (the user arranged it)
     if (tree_.moveTab(group, panel, index)) {
         changed();
     }
 }
 
 void DockLayoutModel::setRatio(const QString &split, qreal ratio) {
+    followsDefault_ = false;   // (the user arranged it)
     double total = 0;
     for (const DockGeometry::Splitter &splitter : geometry_.splitters) {
         if (splitter.id == split) {
@@ -1389,6 +1425,7 @@ void DockLayoutModel::raise(const QString &group) {
 }
 
 void DockLayoutModel::setCollapsed(const QString &group, bool collapsed) {
+    followsDefault_ = false;   // (the user arranged it)
     if (tree_.setCollapsed(group, collapsed)) {
         changed();
     }
@@ -1396,6 +1433,7 @@ void DockLayoutModel::setCollapsed(const QString &group, bool collapsed) {
 
 QRectF DockLayoutModel::moveFloating(const QString &group,
                                      const QRectF &rect) {
+    followsDefault_ = false;   // (the user arranged it)
     const QRectF snapped =
             SnapDockMove(rect, otherRects(group), area_, gap_, 10);
     if (tree_.setFloatingRect(group, snapped)) {
@@ -1406,6 +1444,7 @@ QRectF DockLayoutModel::moveFloating(const QString &group,
 
 QRectF DockLayoutModel::resizeFloating(const QString &group,
                                        const QRectF &rect, int edges) {
+    followsDefault_ = false;   // (the user arranged it)
     const DockFloatingGroup *floating = tree_.floatingGroup(group);
     if (floating == nullptr) {
         return rect;
@@ -1441,6 +1480,7 @@ QRectF DockLayoutModel::resizeFloating(const QString &group,
 
 QRectF DockLayoutModel::placeFloating(const QString &group,
                                       const QRectF &rect) {
+    followsDefault_ = false;   // (the user arranged it)
     if (tree_.floatingGroup(group) == nullptr) {
         return rect;
     }
@@ -1468,6 +1508,7 @@ void DockLayoutModel::rememberPlace(const QString &group,
 }
 
 void DockLayoutModel::toggleFloating(const QString &group) {
+    followsDefault_ = false;   // (the user arranged it)
     if (drag_) {
         return;
     }
@@ -1548,6 +1589,7 @@ void DockLayoutModel::previewDrop(const QString &target,
 }
 
 QString DockLayoutModel::endDrag(const QRectF &floatingRect) {
+    followsDefault_ = false;   // (the user arranged it)
     if (!drag_) {
         return {};
     }

@@ -16,6 +16,13 @@
 
 #include <atomic>
 
+#if __has_include(<QtGui/private/qdesktopunixservices_p.h>)
+#include <QtGui/private/qdesktopunixservices_p.h>
+#include <QtGui/private/qguiapplication_p.h>
+#include <QtGui/qpa/qplatformintegration.h>
+#define FOREVERTAS_PORTAL_WINDOW_IDENTIFIER 1
+#endif
+
 namespace forevertas::app {
 namespace {
 
@@ -45,16 +52,21 @@ public slots:
     }
 };
 
+// The window the dialog belongs to, so the desktop shows it over that window
+// (on Wayland, a handle exported for it; on X11, its id).
 QString PortalParentWindow() {
-    if (qEnvironmentVariable("XDG_SESSION_TYPE").compare(
-                QStringLiteral("wayland"), Qt::CaseInsensitive) == 0) {
-        return {};
+    QWindow *window = QGuiApplication::focusWindow();
+    if (window == nullptr && !QGuiApplication::topLevelWindows().isEmpty()) {
+        window = QGuiApplication::topLevelWindows().front();
     }
-    QWindow *const window = QGuiApplication::focusWindow();
-    if (window == nullptr || QGuiApplication::platformName() !=
-                                     QStringLiteral("xcb")) {
-        return {};
+    if (window == nullptr) return {};
+#if defined(FOREVERTAS_PORTAL_WINDOW_IDENTIFIER)
+    if (auto *services = dynamic_cast<QDesktopUnixServices *>(
+                QGuiApplicationPrivate::platformIntegration()->services())) {
+        return services->portalWindowIdentifier(window);
     }
+#endif
+    if (QGuiApplication::platformName() != QStringLiteral("xcb")) return {};
     return QStringLiteral("x11:%1").arg(
             static_cast<qulonglong>(window->winId()), 0, 16);
 }
@@ -206,6 +218,15 @@ QString OpenSystemSaveDialog(const QString &title,
 namespace forevertas::app {
 namespace {
 
+// The window the dialog belongs to: it shows over it, and the window takes no input meanwhile.
+HWND DialogOwner() {
+    QWindow *window = QGuiApplication::focusWindow();
+    if (window == nullptr && !QGuiApplication::topLevelWindows().isEmpty()) {
+        window = QGuiApplication::topLevelWindows().front();
+    }
+    return window != nullptr ? reinterpret_cast<HWND>(window->winId()) : nullptr;
+}
+
 QString OpenWindowsDialog(const QString &title,
                           const QString &initialPath,
                           bool directory) {
@@ -254,7 +275,7 @@ QString OpenWindowsDialog(const QString &title,
     }
 
     QString selected;
-    if (SUCCEEDED(result) && SUCCEEDED(dialog->Show(nullptr))) {
+    if (SUCCEEDED(result) && SUCCEEDED(dialog->Show(DialogOwner()))) {
         IShellItem *item = nullptr;
         if (SUCCEEDED(dialog->GetResult(&item))) {
             PWSTR path = nullptr;
@@ -320,7 +341,7 @@ QString SaveWindowsDialog(const QString &title,
     }
 
     QString selected;
-    if (SUCCEEDED(dialog->Show(nullptr))) {
+    if (SUCCEEDED(dialog->Show(DialogOwner()))) {
         IShellItem *item = nullptr;
         if (SUCCEEDED(dialog->GetResult(&item))) {
             PWSTR path = nullptr;

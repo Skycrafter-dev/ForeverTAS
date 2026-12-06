@@ -18,6 +18,10 @@ void ClearPassingGpuError(PhysicsBackend backend);
 // The start of the message for a search on such a device (the app says to
 // start ForeverTAS again).
 inline constexpr char kGpuNeedsRestart[] = "the graphics card is unusable until ForeverTAS starts again";
+// FV's batch failure when the GPU's answer is garbage: its driver reset it
+// (Windows does after ~2 s of one GPU launch). The device answers calls after
+// that, but not with its work: unusable as after a sticky error.
+inline constexpr char kGpuDriverReset[] = "its driver probably reset it";
 // An environment variable's value, or nothing when it is not set.
 std::optional<std::string> EnvironmentValue(const char *name);
 // FOREVERTAS_GPU_FAULT=1 (for testing): the first search on a CUDA device

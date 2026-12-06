@@ -187,6 +187,8 @@ SimulationDebuggerModel::~SimulationDebuggerModel() {
     if (debugger_.state() != QProcess::NotRunning) {
         debugger_.disconnect(this);
         debugger_.kill();
+        // (killed, it ends at once: waited for, not left to the process object's end)
+        debugger_.waitForFinished(1000);
     }
     if (!inputScriptPath_.isEmpty()) QFile::remove(inputScriptPath_);
 }
@@ -1230,17 +1232,17 @@ void SimulationDebuggerModel::configureTools(const QString &lldb, const QString 
 
 void SimulationDebuggerModel::refreshDebuggerTools() {
     if (active_ || preparing_) return;
-    const auto tools = DiscoverDebuggerTools();
-    runtimeLldbPath_ = tools.lldb;
-    runtimeTerminalPath_ = tools.terminal;
     preparing_ = true;
     available_ = false;
     setStatus(QStringLiteral("Checking debugger runtime..."));
     emit stateChanged();
-    auto watcher = new QFutureWatcher<QString>(this);
-    connect(watcher, &QFutureWatcher<QString>::finished, this, [this, watcher] {
-        const auto error = watcher->result();
+    using Checked = std::pair<DebuggerTools, QString>;
+    auto watcher = new QFutureWatcher<Checked>(this);
+    connect(watcher, &QFutureWatcher<Checked>::finished, this, [this, watcher] {
+        const auto [tools, error] = watcher->result();
         watcher->deleteLater();
+        runtimeLldbPath_ = tools.lldb;
+        runtimeTerminalPath_ = tools.terminal;
         preparing_ = false;
         available_ = error.isEmpty() && !sources_.empty();
         setStatus(available_ ? QStringLiteral("Real reference engine source is ready.")
@@ -1250,7 +1252,10 @@ void SimulationDebuggerModel::refreshDebuggerTools() {
         else if (!available_) pendingStart_ = false;
     });
     const auto worker = workerExecutablePath();
-    watcher->setFuture(QtConcurrent::run([tools, worker] { return ProbeDebuggerTools(tools, worker); }));
+    watcher->setFuture(QtConcurrent::run([lldb = configuredLldbPath(), terminal = configuredTerminalPath(), worker] {
+        const DebuggerTools tools = DiscoverDebuggerTools(lldb, terminal);
+        return Checked{tools, ProbeDebuggerTools(tools, worker)};
+    }));
 }
 
 QString SimulationDebuggerModel::workerExecutablePath() {
@@ -1624,10 +1629,11 @@ void SimulationDebuggerModel::loadSources() {
 
     const QString root = sourceRootPath();
     const QString workerPath = workerExecutablePath();
-    const auto tools = DiscoverDebuggerTools();
-    runtimeLldbPath_ = tools.lldb;
-    runtimeTerminalPath_ = tools.terminal;
-    using SourcePreparation = std::pair<std::vector<SourceFile>, QString>;
+    struct SourcePreparation {
+        std::vector<SourceFile> first;
+        QString second;   // what is missing to debug, if anything
+        DebuggerTools tools;
+    };
     auto *const watcher = new QFutureWatcher<SourcePreparation>(this);
     connect(watcher, &QFutureWatcher<SourcePreparation>::finished, this,
             [this, watcher, generation]() {
@@ -1636,6 +1642,8 @@ void SimulationDebuggerModel::loadSources() {
                 if (generation != sourceLoadGeneration_) {
                     return;
                 }
+                runtimeLldbPath_ = prepared.tools.lldb;
+                runtimeTerminalPath_ = prepared.tools.terminal;
                 sources_ = std::move(prepared.first);
                 ++sourceRevision_;
                 const QString preferred =
@@ -1668,7 +1676,9 @@ void SimulationDebuggerModel::loadSources() {
                     pendingStart_ = false;
                 }
             });
-    watcher->setFuture(QtConcurrent::run([root, workerPath, tools]() {
+    watcher->setFuture(QtConcurrent::run([root, workerPath, lldb = configuredLldbPath(),
+                                          terminal = configuredTerminalPath()]() {
+        const DebuggerTools tools = DiscoverDebuggerTools(lldb, terminal);
         std::vector<SourceFile> sources;
         sources.reserve(kSimulationDebugSourcePaths.size());
         for (const std::string_view entry : kSimulationDebugSourcePaths) {
@@ -1713,7 +1723,7 @@ void SimulationDebuggerModel::loadSources() {
                   [](const SourceFile &left, const SourceFile &right) {
                       return left.path < right.path;
                   });
-        return SourcePreparation{std::move(sources), ProbeDebuggerTools(tools, workerPath)};
+        return SourcePreparation{std::move(sources), ProbeDebuggerTools(tools, workerPath), tools};
     }));
 }
 

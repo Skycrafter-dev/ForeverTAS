@@ -1,5 +1,7 @@
 #include "app/app_preferences.h"
 
+#include <thread>
+
 #include "app/app_settings.h"
 #include "app/compact_number_format.h"
 #include "app/compute_modules.h"
@@ -20,6 +22,7 @@
 #include <QTimer>
 
 #include <atomic>
+#include <thread>
 
 namespace forevertas::app {
 namespace {
@@ -300,6 +303,14 @@ void AppPreferences::requestShutdown() {
 
 bool AppPreferences::shutdownReady() const {
     return autoDetectionThread_ == nullptr || !autoDetectionThread_->isRunning();
+}
+
+QString AppPreferences::cpuWorkerWarning() const {
+    bool parsed = false;
+    const unsigned value = cpuWorkerCount_.trimmed().toUInt(&parsed);
+    const unsigned threads = std::thread::hardware_concurrency();
+    if (!parsed || threads == 0u || value <= threads) return {};
+    return tr("This computer has %1 threads: more workers than that make the search slower, not faster.").arg(threads);
 }
 
 void AppPreferences::setCpuWorkerCount(const QString &value) {

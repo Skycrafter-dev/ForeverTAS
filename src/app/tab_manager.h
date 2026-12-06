@@ -164,6 +164,8 @@ public:
 
     void requestShutdown();
     bool shutdownReady() const;
+    // what shutdownReady waits for, in words (for the log when closing takes long)
+    QString shutdownPending() const;
     // Saves the tabs and TASes now (closing).
     void flush();
     static QString TabsFile();

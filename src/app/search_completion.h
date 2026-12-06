@@ -6,6 +6,7 @@
 #include <QMetaType>
 #include <QString>
 
+#include <cstdint>
 #include <memory>
 #include <chrono>
 #include <vector>
@@ -21,6 +22,8 @@ struct SearchCompletion {
     QString simulationBackendId;
     std::vector<SandboxInputEvent> bestInputs;
     std::vector<SearchTimelineFrame> bestTimeline;
+    // improvements found (none: the best is the base it searched from)
+    std::uint64_t improvements = 0u;
 };
 
 using SearchCompletionPtr = std::shared_ptr<const SearchCompletion>;

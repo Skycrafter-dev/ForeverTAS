@@ -274,6 +274,14 @@ bool InvokeSliderValueCommit(
 
 }  // namespace
 
+namespace {
+// which of the pass management checks failed (they are many, chained)
+bool PassCheck(int line, bool value) {
+    if (!value) std::cerr << "pass management check at line " << line << " failed\n";
+    return value;
+}
+}  // namespace
+
 int main(int argc, char **argv) {
     if (argc != 3) {
         std::cerr << "usage: forevertas-viewer-qml-smoke <Packs> <replay>\n";
@@ -289,6 +297,11 @@ int main(int argc, char **argv) {
                     : QStringLiteral("ViewerQmlSmoke"));
     QStandardPaths::setTestModeEnabled(true);
     forevertas::app::AppSettings::Instance().clear();
+    // a window of the default size, as it was closed (the offscreen screen is 800x600: a first start would
+    // maximize the window into it)
+    forevertas::app::AppSettings::Instance().setValue(
+            QStringLiteral("ui/window"),
+            QStringLiteral(R"({"x":0,"y":0,"width":1420,"height":820,"state":"normal"})"));
 
     // the window's tabs: one, whose search and viewer the test drives
     forevertas::tests::TestTabs testTabs;
@@ -665,7 +678,7 @@ int main(int argc, char **argv) {
                     std::abs(settings->width() - settingsWidth) < 1 &&
                     controller.baseInputScript() == script;
         }
-        passManagementValid &= visibilityValid;
+        passManagementValid &= PassCheck(668, visibilityValid);
         if (!visibilityValid) std::cerr << "viewer hide/show or panel restoration failed\n";
     }
     if (passManagementValid && passManagementOnly) {
@@ -677,24 +690,24 @@ int main(int argc, char **argv) {
                 QStringLiteral("autoRestartModeCombo"));
         if (restartCombo) {
             settle();
-            passManagementValid &= restartCombo->property("currentIndex").toInt() == 1;
+            passManagementValid &= PassCheck(680, restartCombo->property("currentIndex").toInt() == 1);
             QQmlExpression chooseOff(QQmlEngine::contextForObject(restartCombo),
                     restartCombo, QStringLiteral("currentIndex = 0; activated(0)"));
             chooseOff.evaluate();
-            passManagementValid &= !chooseOff.hasError() &&
-                    controller.autoRestartMode() == QStringLiteral("off");
+            passManagementValid &= PassCheck(684, !chooseOff.hasError() &&
+                    controller.autoRestartMode() == QStringLiteral("off"));
             controller.setAutoRestartMode(QStringLiteral("attempts"));
             settle();
-            passManagementValid &= restartCombo->property("currentIndex").toInt() == 2;
+            passManagementValid &= PassCheck(688, restartCombo->property("currentIndex").toInt() == 2);
             restartCombo->setProperty("model", QVariantList{
                     QVariantMap{{"id", "attempts"}, {"label", "Attempts"}},
                     QVariantMap{{"id", "off"}, {"label", "Off"}},
                     QVariantMap{{"id", "duration"}, {"label", "Duration"}}});
             settle();
-            passManagementValid &= restartCombo->property("currentIndex").toInt() == 0;
+            passManagementValid &= PassCheck(694, restartCombo->property("currentIndex").toInt() == 0);
             controller.setAutoRestartMode(QStringLiteral("off"));
             settle();
-            passManagementValid &= restartCombo->property("currentIndex").toInt() == 1;
+            passManagementValid &= PassCheck(697, restartCombo->property("currentIndex").toInt() == 1);
         } else {
             passManagementValid = false;
         }
@@ -726,12 +739,12 @@ int main(int argc, char **argv) {
                     QMetaObject::invokeMethod(cameraViewport, method,
                             Q_RETURN_ARG(QVariant, began), Q_ARG(QVariant, kind),
                             Q_ARG(QVariant, axis), Q_ARG(QVariant, 0), Q_ARG(QVariant, 0));
-                    passManagementValid &= began.toBool() == !locked;
+                    passManagementValid &= PassCheck(729, began.toBool() == !locked);
                     for (const char *scene : {"rasterCuboidEditorScene", "rasterCustomVolumeEditorScene",
                                              "rasterPoseTargetEditorScene", "throughCuboidEditorScene",
                                              "throughCustomVolumeEditorScene", "throughPoseTargetEditorScene"}) {
                         QObject *editor = root->findChild<QObject *>(QString::fromLatin1(scene));
-                        passManagementValid &= editor && editor->property("interactive").toBool() == !locked;
+                        passManagementValid &= PassCheck(734, editor && editor->property("interactive").toBool() == !locked);
                     }
                 }
             }
@@ -741,8 +754,8 @@ int main(int argc, char **argv) {
             QVariant zoomed;
             QMetaObject::invokeMethod(cameraViewport, "zoomOrbit",
                     Q_RETURN_ARG(QVariant, zoomed), Q_ARG(QVariant, QVariant(120.0)));
-            passManagementValid &= zoomed.toBool() &&
-                    cameraViewport->property("orbitDistance").toDouble() < distance;
+            passManagementValid &= PassCheck(744, zoomed.toBool() &&
+                    cameraViewport->property("orbitDistance").toDouble() < distance);
             QMetaObject::invokeMethod(cameraViewport, "enableFreeCamera");
             settle();
             const double freeDistance = cameraViewport->property("orbitDistance").toDouble();
@@ -753,16 +766,16 @@ int main(int argc, char **argv) {
             const double rtFar = rtCamera->property("clipFar").toDouble();
             QMetaObject::invokeMethod(cameraViewport, "zoomOrbit",
                     Q_RETURN_ARG(QVariant, zoomed), Q_ARG(QVariant, QVariant(-240.0)));
-            passManagementValid &= !zoomed.toBool() &&
+            passManagementValid &= PassCheck(756, !zoomed.toBool() &&
                     cameraViewport->property("orbitDistance").toDouble() == freeDistance &&
-                    cameraViewport->property("freeCameraPosition") == freePosition;
+                    cameraViewport->property("freeCameraPosition") == freePosition);
             cameraViewport->setProperty("orbitDistance", 999.0);
             settle();
-            passManagementValid &= rasterCamera->property("clipDistance").toDouble() == 0.0 &&
+            passManagementValid &= PassCheck(761, rasterCamera->property("clipDistance").toDouble() == 0.0 &&
                     rasterCamera->property("clipNear").toDouble() == rasterNear &&
                     rtCamera->property("clipNear").toDouble() == rtNear &&
                     rasterCamera->property("clipFar").toDouble() == rasterFar &&
-                    rtCamera->property("clipFar").toDouble() == rtFar;
+                    rtCamera->property("clipFar").toDouble() == rtFar);
             cameraViewport->setProperty("orbitDistance", distance);
             QMetaObject::invokeMethod(cameraViewport, "resetCameraFocus");
         } else {
@@ -777,21 +790,21 @@ int main(int argc, char **argv) {
             {
                 conditionEditor->setProperty("enabled", false);
                 settle();
-                passManagementValid &= conditionEditor->property("placeholderText")
+                passManagementValid &= PassCheck(780, conditionEditor->property("placeholderText")
                         .toString().isEmpty() &&
                         conditionEditor->property("text").toString().isEmpty() &&
                         controller.conditionScript().isEmpty() &&
-                        emptyConditions->property("visible").toBool();
+                        emptyConditions->property("visible").toBool());
                 conditionEditor->setProperty("text", QStringLiteral("car.speed > 0"));
                 settle();
-                passManagementValid &= !emptyConditions->property("visible").toBool() &&
-                        controller.conditionScript() == QStringLiteral("car.speed > 0");
+                passManagementValid &= PassCheck(787, !emptyConditions->property("visible").toBool() &&
+                        controller.conditionScript() == QStringLiteral("car.speed > 0"));
                 conditionEditor->setProperty("text", QString{});
                 conditionEditor->setProperty("enabled", true);
                 settle();
-                passManagementValid &= !emptyConditions->property("visible").toBool() &&
+                passManagementValid &= PassCheck(792, !emptyConditions->property("visible").toBool() &&
                         conditionEditor->property("placeholderText").toString() ==
-                                QStringLiteral("No conditions");
+                                QStringLiteral("No conditions"));
             }
             QObject *reference = root->findChild<QObject *>(QStringLiteral("conditionReference"));
             auto *filter = reference ? reference->findChild<QObject *>(QStringLiteral("conditionReferenceFilter")) : nullptr;
@@ -800,10 +813,10 @@ int main(int argc, char **argv) {
                     QQmlExpression evaluated(QQmlEngine::contextForObject(reference), reference, expression);
                     const bool valid = evaluated.evaluate().toBool() && !evaluated.hasError();
                     if (!valid) std::cerr << "condition reference: " << detail << '\n';
-                    passManagementValid &= valid;
+                    passManagementValid &= PassCheck(803, valid);
                 };
                 settle();
-                passManagementValid &= filter->property("visible").toBool();
+                passManagementValid &= PassCheck(806, filter->property("visible").toBool());
                 check(QStringLiteral("rows.some(r => r.label === 'car' && r.branch && !r.entry) && "
                                      "!rows.some(r => r.label.indexOf('.') >= 0) && rows.length <= 20"),
                       "top level is not a compact list of branches");
@@ -812,18 +825,18 @@ int main(int argc, char **argv) {
                 QMetaObject::invokeMethod(reference, "complete");
                 check(QStringLiteral("currentPath === 'car' && rows[0].label === 'speed' && (activate(rows[0]), true)"),
                       "Ctrl+Space completion did not pick car.speed first");
-                passManagementValid &= controller.conditionScript() == QStringLiteral("car.speed > 0");
+                passManagementValid &= PassCheck(815, controller.conditionScript() == QStringLiteral("car.speed > 0"));
                 conditionEditor->setProperty("cursorPosition", 7);
                 QMetaObject::invokeMethod(reference, "complete");
                 check(QStringLiteral("rows[0].label === 'speed' && (activate(rows[0]), true)"),
                       "completion inside a word did not replace the whole word");
-                passManagementValid &= controller.conditionScript() == QStringLiteral("car.speed > 0");
+                passManagementValid &= PassCheck(820, controller.conditionScript() == QStringLiteral("car.speed > 0"));
                 QMetaObject::invokeMethod(conditionEditor, "forceActiveFocus");
                 conditionEditor->setProperty("text", QStringLiteral("car.wheels.fr"));
                 conditionEditor->setProperty("cursorPosition", 13);
                 settle();
-                passManagementValid &= conditionEditor->property("activeFocus").toBool() &&
-                        filter->property("text").toString() == QStringLiteral("car.wheels.fr");
+                passManagementValid &= PassCheck(825, conditionEditor->property("activeFocus").toBool() &&
+                        filter->property("text").toString() == QStringLiteral("car.wheels.fr"));
                 check(QStringLiteral("currentPath === 'car.wheels' && rows.length === 2 && "
                                      "rows.every(r => r.branch && r.label.startsWith('front'))"),
                       "search did not follow the word typed in the editor");
@@ -831,16 +844,16 @@ int main(int argc, char **argv) {
                                      "crumbs.length === 3 && rows.some(r => r.label === 'groundcontact') && "
                                      "(activate(rows.find(r => r.label === 'groundcontact')), true)"),
                       "drilling into a branch did not list only its children");
-                passManagementValid &= controller.conditionScript() ==
-                        QStringLiteral("car.wheels.frontleft.groundcontact");
+                passManagementValid &= PassCheck(834, controller.conditionScript() ==
+                        QStringLiteral("car.wheels.frontleft.groundcontact"));
                 const auto captureReference = [&](const char *name) {
                     const QString directory = qEnvironmentVariable("FOREVERTAS_CONDITION_UI_CAPTURE_DIR");
                     auto *const item = qobject_cast<QQuickItem *>(reference);
                     if (directory.isEmpty() || item == nullptr) return;
                     SettleQuickLayout();
                     const auto grab = item->grabToImage();
-                    passManagementValid &= grab && WaitUntil([&]() { return !grab->image().isNull(); }, 5000) &&
-                            grab->image().save(directory + QLatin1Char('/') + QLatin1String(name));
+                    passManagementValid &= PassCheck(842, grab && WaitUntil([&]() { return !grab->image().isNull(); }, 5000) &&
+                            grab->image().save(directory + QLatin1Char('/') + QLatin1String(name)));
                 };
                 captureReference("condition-reference-branch.png");
                 filter->setProperty("text", QString{});
@@ -883,7 +896,7 @@ int main(int argc, char **argv) {
                 }
                 if (inspector) inspector->setProperty("currentTab", originalTab);
                 if (!lockOnlyOnTargets) std::cerr << "target drag lock is not limited to the Targets tab\n";
-                passManagementValid &= lockOnlyOnTargets;
+                passManagementValid &= PassCheck(886, lockOnlyOnTargets);
                 auto *const resultsPanel = qobject_cast<QQuickItem *>(
                         root->findChild<QObject *>(QStringLiteral("searchInputs")));
                 // History is a panel of its own, Results the current best only
@@ -893,7 +906,7 @@ int main(int argc, char **argv) {
                         root->findChild<QObject *>(QStringLiteral("bestInputsSourceTabs")) == nullptr &&
                         root->findChild<QObject *>(QStringLiteral("tasesPanel")) != nullptr;
                 if (!historyInsideTab) std::cerr << "History and TASes are not panels of their own\n";
-                passManagementValid &= historyInsideTab;
+                passManagementValid &= PassCheck(896, historyInsideTab);
             } else {
                 passManagementValid = false;
             }
@@ -942,18 +955,18 @@ int main(int argc, char **argv) {
         };
         selectPage(2);
         settle();
-        passManagementValid &= click("addModifierButton");
+        passManagementValid &= PassCheck(945, click("addModifierButton"));
         QObject *const addMenu = root->findChild<QObject *>(
                 QStringLiteral("addModifierMenu"));
-        passManagementValid &= addMenu != nullptr &&
+        passManagementValid &= PassCheck(948, addMenu != nullptr &&
                 addMenu->property("count").toInt() ==
-                        controller.modifierOptions().size();
+                        controller.modifierOptions().size());
         if (addMenu) QMetaObject::invokeMethod(addMenu, "close");
-        passManagementValid &= add("random-steering") && selected() == 1;
+        passManagementValid &= PassCheck(952, add("random-steering") && selected() == 1);
         QObject *const editHistoryForPass = root->findChild<QObject *>(
                 QStringLiteral("editHistory"));
-        passManagementValid &= editHistoryForPass &&
-                QMetaObject::invokeMethod(editHistoryForPass, "reset");
+        passManagementValid &= PassCheck(955, editHistoryForPass &&
+                QMetaObject::invokeMethod(editHistoryForPass, "reset"));
         QObject *const enabledToggle = FindVisualChild(
                 qobject_cast<QQuickItem *>(FindVisualChild(
                         qobject_cast<QQuickItem *>(passEditor), QStringLiteral("modifierPass1"))),
@@ -962,23 +975,23 @@ int main(int argc, char **argv) {
             QQmlExpression toggle(QQmlEngine::contextForObject(enabledToggle),
                                   enabledToggle, QStringLiteral("checked = false; toggled()"));
             toggle.evaluate();
-            passManagementValid &= !toggle.hasError();
+            passManagementValid &= PassCheck(965, !toggle.hasError());
         } else {
             passManagementValid = false;
         }
         settle();
-        passManagementValid &= !controller.modifierPasses().at(1).toMap()
-                .value("enabled").toBool();
-        passManagementValid &= editHistoryForPass &&
-                QMetaObject::invokeMethod(editHistoryForPass, "undo");
+        passManagementValid &= PassCheck(970, !controller.modifierPasses().at(1).toMap()
+                .value("enabled").toBool());
+        passManagementValid &= PassCheck(972, editHistoryForPass &&
+                QMetaObject::invokeMethod(editHistoryForPass, "undo"));
         settle();
-        passManagementValid &= controller.modifierPasses().at(1).toMap()
-                .value("enabled").toBool();
-        passManagementValid &= editHistoryForPass &&
-                QMetaObject::invokeMethod(editHistoryForPass, "redo");
+        passManagementValid &= PassCheck(975, controller.modifierPasses().at(1).toMap()
+                .value("enabled").toBool());
+        passManagementValid &= PassCheck(977, editHistoryForPass &&
+                QMetaObject::invokeMethod(editHistoryForPass, "redo"));
         settle();
-        passManagementValid &= !controller.modifierPasses().at(1).toMap()
-                .value("enabled").toBool();
+        passManagementValid &= PassCheck(980, !controller.modifierPasses().at(1).toMap()
+                .value("enabled").toBool());
         if (!passManagementValid)
             std::cerr << "modifier enable/undo/redo regression\n";
         passEditor->setProperty("activePassIndex", 1);
@@ -986,9 +999,9 @@ int main(int argc, char **argv) {
                 1, QStringLiteral("minTimeMs"), QStringLiteral("1230"));
         settle();
         QVariant movedPass = controller.modifierPasses().at(1);
-        passManagementValid &= capture(QStringLiteral("01-added-pass"));
-        passManagementValid &= click("modifierPassUp") && selected() == 0 &&
-                controller.modifierPasses().at(0) == movedPass;
+        passManagementValid &= PassCheck(989, capture(QStringLiteral("01-added-pass")));
+        passManagementValid &= PassCheck(990, click("modifierPassUp") && selected() == 0 &&
+                controller.modifierPasses().at(0) == movedPass);
         QObject *const movedDelegate = passEditor->property("firstRenderedPass")
                 .value<QObject *>();
         QObject *const movedSettings = movedDelegate
@@ -997,14 +1010,14 @@ int main(int argc, char **argv) {
         QJSValue updateMovedSetting = movedSettings
                 ? movedSettings->property("updateSetting").value<QJSValue>()
                 : QJSValue();
-        passManagementValid &= updateMovedSetting.isCallable() &&
+        passManagementValid &= PassCheck(1000, updateMovedSetting.isCallable() &&
                 !updateMovedSetting.call({QJSValue(QStringLiteral("minTimeMs")),
-                                          QJSValue(QStringLiteral("2340"))}).isError();
+                                          QJSValue(QStringLiteral("2340"))}).isError());
         settle();
         movedPass = controller.modifierPasses().at(0);
-        passManagementValid &= movedPass.toMap().value(QStringLiteral("settings"))
+        passManagementValid &= PassCheck(1005, movedPass.toMap().value(QStringLiteral("settings"))
                 .toMap().value(QStringLiteral("minTimeMs")).toString() ==
-                        QStringLiteral("2340");
+                        QStringLiteral("2340"));
         if (!passManagementValid)
             std::cerr << "moved pass editing: callable="
                       << updateMovedSetting.isCallable() << ", index="
@@ -1013,32 +1026,32 @@ int main(int argc, char **argv) {
                               .value(QStringLiteral("settings")).toMap()
                               .value(QStringLiteral("minTimeMs")).toString().toStdString()
                       << "\n";
-        passManagementValid &= capture(QStringLiteral("02-reordered-pass"));
-        passManagementValid &= click("modifierPassDown") && selected() == 1 &&
-                controller.modifierPasses().at(1) == movedPass;
-        passManagementValid &= add("input-deletion") && selected() == 2;
+        passManagementValid &= PassCheck(1016, capture(QStringLiteral("02-reordered-pass")));
+        passManagementValid &= PassCheck(1017, click("modifierPassDown") && selected() == 1 &&
+                controller.modifierPasses().at(1) == movedPass);
+        passManagementValid &= PassCheck(1019, add("input-deletion") && selected() == 2);
         passEditor->setProperty("activePassIndex", 1);
-        passManagementValid &= removePass() && selected() == 1 &&
+        passManagementValid &= PassCheck(1021, removePass() && selected() == 1 &&
                 controller.modifierPasses().at(1).toMap()
                         .value(QStringLiteral("id")).toString() ==
-                        QStringLiteral("input-deletion");
-        passManagementValid &= removePass() && selected() == 0;
-        passManagementValid &= removePass() && selected() == -1 &&
-                controller.modifierPasses().isEmpty();
-        passManagementValid &= capture(QStringLiteral("03-empty-passes"));
-        passManagementValid &= add("random-steering") && selected() == 0 &&
+                        QStringLiteral("input-deletion"));
+        passManagementValid &= PassCheck(1025, removePass() && selected() == 0);
+        passManagementValid &= PassCheck(1026, removePass() && selected() == -1 &&
+                controller.modifierPasses().isEmpty());
+        passManagementValid &= PassCheck(1028, capture(QStringLiteral("03-empty-passes")));
+        passManagementValid &= PassCheck(1029, add("random-steering") && selected() == 0 &&
                 currentPage() == 2 &&
-                pageCount() == 4;
+                pageCount() == 4);
         for (int index = 0; index < 12; ++index)
-            passManagementValid &= add("input-deletion");
-        passManagementValid &= selected() == 12 &&
-                pageCount() == 4;
-        passManagementValid &= capture(QStringLiteral("04-many-passes"));
+            passManagementValid &= PassCheck(1033, add("input-deletion"));
+        passManagementValid &= PassCheck(1034, selected() == 12 &&
+                pageCount() == 4);
+        passManagementValid &= PassCheck(1036, capture(QStringLiteral("04-many-passes")));
         const int passWindowWidth = root->property("width").toInt();
         const int passWindowHeight = root->property("height").toInt();
         root->setProperty("width", 1240);
         root->setProperty("height", 580);
-        passManagementValid &= capture(QStringLiteral("05-compact-passes"));
+        passManagementValid &= PassCheck(1041, capture(QStringLiteral("05-compact-passes")));
         QObject *const passScroll = pageScroll();
         QObject *const passContent = passScroll
                 ? passScroll->property("contentItem").value<QObject *>() : nullptr;
@@ -1052,53 +1065,53 @@ int main(int argc, char **argv) {
             QObject *const searchScroll = pageScroll();
             QObject *const searchContent = searchScroll != nullptr && searchScroll != passScroll
                     ? searchScroll->property("contentItem").value<QObject *>() : nullptr;
-            passManagementValid &= searchContent != nullptr;
+            passManagementValid &= PassCheck(1055, searchContent != nullptr);
             if (searchContent) searchContent->setProperty("contentY", 50.0);
             selectPage(1);
             settle();
             selectPage(2);
             settle();
-            passManagementValid &= selected() == 12 &&
-                    passContent->property("contentY").toDouble() == 100.0;
+            passManagementValid &= PassCheck(1061, selected() == 12 &&
+                    passContent->property("contentY").toDouble() == 100.0);
             selectPage(3);
             settle();
-            passManagementValid &= searchContent != nullptr &&
-                    searchContent->property("contentY").toDouble() == 50.0;
+            passManagementValid &= PassCheck(1065, searchContent != nullptr &&
+                    searchContent->property("contentY").toDouble() == 50.0);
             selectPage(2);
             settle();
             QQmlExpression selectFirst(
                     QQmlEngine::contextForObject(passSelector), passSelector,
                     QStringLiteral("currentIndex = 0; activated(0)"));
             selectFirst.evaluate();
-            passManagementValid &= !selectFirst.hasError();
+            passManagementValid &= PassCheck(1073, !selectFirst.hasError());
             settle();
-            passManagementValid &= selected() == 0 &&
-                    passContent->property("contentY").toDouble() == 0.0;
-            passManagementValid &= click("modifierPassDown") && selected() == 1 &&
-                    passSelector->property("currentIndex").toInt() == 1;
-            passManagementValid &= click("modifierPassUp") && selected() == 0 &&
-                    passSelector->property("currentIndex").toInt() == 0;
-            passManagementValid &= QMetaObject::invokeMethod(
-                    passSelector, "activated", Q_ARG(int, 12));
+            passManagementValid &= PassCheck(1075, selected() == 0 &&
+                    passContent->property("contentY").toDouble() == 0.0);
+            passManagementValid &= PassCheck(1077, click("modifierPassDown") && selected() == 1 &&
+                    passSelector->property("currentIndex").toInt() == 1);
+            passManagementValid &= PassCheck(1079, click("modifierPassUp") && selected() == 0 &&
+                    passSelector->property("currentIndex").toInt() == 0);
+            passManagementValid &= PassCheck(1081, QMetaObject::invokeMethod(
+                    passSelector, "activated", Q_ARG(int, 12)));
             settle();
         } else {
             passManagementValid = false;
         }
-        passManagementValid &= click("addModifierButton") &&
-                capture(QStringLiteral("06-add-menu"));
+        passManagementValid &= PassCheck(1087, click("addModifierButton") &&
+                capture(QStringLiteral("06-add-menu")));
         if (addMenu) QMetaObject::invokeMethod(addMenu, "close");
         root->setProperty("width", passWindowWidth);
         root->setProperty("height", passWindowHeight);
         settle();
         for (int index = 0; index < 12; ++index)
-            passManagementValid &= removePass();
+            passManagementValid &= PassCheck(1094, removePass());
         selectPage(3);
         controller.addModifierPass(QStringLiteral("random-steering"));
         settle();
-        passManagementValid &= currentPage() == 3;
+        passManagementValid &= PassCheck(1098, currentPage() == 3);
         controller.removeModifierPass(1);
         settle();
-        passManagementValid &= currentPage() == 3;
+        passManagementValid &= PassCheck(1101, currentPage() == 3);
         selectPage(0);
         QObject *const scroll = pageScroll();
         if (scroll) {
@@ -3734,6 +3747,39 @@ int main(int argc, char **argv) {
                                     (comboScrollsDown
                                      ? afterCombo > beforeCombo
                                      : afterCombo < beforeCombo);
+                            if (!globalComboWheelValid) {
+                                std::cerr << "combo wheel: accepted=" << comboAccepted << ", panel " << beforeCombo
+                                          << "->" << afterCombo << " (max " << comboMaximum << "), combo visible="
+                                          << comboItem->isVisible() << " at "
+                                          << comboItem->mapToScene(QPointF()).y() << ", panel height "
+                                          << scrollItem->height() << ", page shown " << currentPage() << ", under:";
+                                const QPointF at = comboItem->mapToScene(
+                                        QPointF(comboItem->width() * 0.5, comboItem->height() * 0.5));
+                                for (QQuickItem *under = qobject_cast<QQuickWindow *>(root)->contentItem(); under != nullptr;) {
+                                    QQuickItem *next = under->childAt(under->mapFromScene(at).x(), under->mapFromScene(at).y());
+                                    if (next == nullptr) break;
+                                    std::cerr << " " << next->metaObject()->className() << "(" << next->objectName().toStdString()
+                                              << (next->property("contentHeight").isValid() ? ",flick" : "") << ")";
+                                    under = next;
+                                }
+                                std::cerr << " at " << at.x() << "," << at.y() << " window "
+                                          << qobject_cast<QQuickWindow *>(root)->width() << "x"
+                                          << qobject_cast<QQuickWindow *>(root)->height() << "\n";
+                                for (QObject *frame : root->findChildren<QObject *>(QStringLiteral("dockCollapseButton"))) {
+                                    auto *const button = qobject_cast<QQuickItem *>(frame);
+                                    if (button == nullptr || !button->isVisible()) continue;
+                                    QQuickItem *panelFrame = button;
+                                    while (panelFrame != nullptr && !QString::fromLatin1(panelFrame->metaObject()->className())
+                                                                             .startsWith(QStringLiteral("DockFrame")))
+                                        panelFrame = panelFrame->parentItem();
+                                    if (panelFrame == nullptr) continue;
+                                    const QRectF r = panelFrame->mapRectToScene(
+                                            QRectF(0, 0, panelFrame->width(), panelFrame->height()));
+                                    std::cerr << "  frame " << panelFrame->property("currentPanel").toString().toStdString()
+                                              << " " << r.x() << "," << r.y() << " " << r.width() << "x" << r.height()
+                                              << " floating=" << panelFrame->property("floating").toBool() << "\n";
+                                }
+                            }
                             wheelScrollingValid &=
                                     globalComboWheelValid;
 
@@ -3994,7 +4040,38 @@ int main(int argc, char **argv) {
                                                        .y()
                                             << '\n';
                                 }
-                                return moved;
+                                // at the nested one's end, the panel goes on (a list's
+                                // height is an estimate until its end is shown)
+                                for (int settle = 0; settle < 20; ++settle) {
+                                    const double end = std::max(
+                                            0.0, nested->property("contentHeight").toDouble() -
+                                                         nestedItem->height());
+                                    nested->setProperty("contentY", end);
+                                    QCoreApplication::processEvents();
+                                    if (std::abs(nested->property("contentHeight").toDouble() -
+                                                 nestedItem->height() - end) < 0.5)
+                                        break;
+                                }
+                                const double outerMaximum = std::max(
+                                        0.0,
+                                        flickable->property("contentHeight").toDouble() -
+                                                flickable->property("height").toDouble());
+                                const double beforeChain = flickable->property("contentY").toDouble();
+                                sendWheel(item,
+                                          QPointF(item->width() * 0.5, std::min(10.0, item->height() * 0.5)),
+                                          -120);
+                                const double afterChain = flickable->property("contentY").toDouble();
+                                // (a list in a panel that does not scroll as a whole: nothing to go on with)
+                                auto *const outerItem = qobject_cast<QQuickItem *>(flickable);
+                                const bool chained = outerItem == nullptr || !outerItem->isAncestorOf(item) ||
+                                                     beforeChain >= outerMaximum - 0.5 ||
+                                                     afterChain > beforeChain + 0.5;
+                                if (!chained) {
+                                    std::cerr << "nested wheel " << item->objectName().toStdString()
+                                              << ": at the nested end the panel stayed at " << beforeChain
+                                              << " (max " << outerMaximum << ")\n";
+                                }
+                                return moved && chained;
                             };
 
                             QStringList longInputLines;
@@ -4330,9 +4407,11 @@ int main(int argc, char **argv) {
                                                     "firstPassSettingsObjectName")
                                             .toString() ==
                                     QStringLiteral("smoothSteeringSettings");
+                    if (!dropdownStateUpdates) std::cerr << "dropdown step 1 failed\n";
 
                     dropdownStateUpdates &=
                             activateCombo(modifierPassCombo, 3);
+                    if (!dropdownStateUpdates) std::cerr << "dropdown step 2 failed\n";
                     QCoreApplication::processEvents();
                     QCoreApplication::processEvents();
                     QObject *const insertionSettings =
@@ -4371,6 +4450,7 @@ int main(int argc, char **argv) {
                                               "insertionAbsoluteMaximumSliderValueField"));
                     dropdownStateUpdates &=
                             activateCombo(insertionModeCombo, 1);
+                    if (!dropdownStateUpdates) std::cerr << "dropdown step 3 failed\n";
                     QCoreApplication::processEvents();
                     const QVariantMap insertionPass =
                             controller.modifierPasses().front().toMap();
@@ -4380,6 +4460,7 @@ int main(int argc, char **argv) {
                                             .value(QStringLiteral("steerMode"))
                                             .toString() ==
                                     QStringLiteral("absolute");
+                    if (!dropdownStateUpdates) std::cerr << "dropdown step 4 failed\n";
 
                     bool insertionSlidersValid =
                             insertionMinimumSlider != nullptr &&
@@ -4469,6 +4550,7 @@ int main(int argc, char **argv) {
                     QCoreApplication::processEvents();
                     dropdownStateUpdates &=
                             activateCombo(evaluationTargetCombo, 6);
+                    if (!dropdownStateUpdates) std::cerr << "dropdown step 5 failed\n";
                     QCoreApplication::processEvents();
                     QCoreApplication::processEvents();
                     QObject *const pointTargetIcon =
@@ -4484,6 +4566,7 @@ int main(int argc, char **argv) {
                                             .toString() ==
                                     QStringLiteral(
                                             "pointTargetEvaluationSettings");
+                    if (!dropdownStateUpdates) std::cerr << "dropdown step 6 failed\n";
                     QObject *const pointEditor =
                             evaluationTargetSelector
                                     ->property("settingsItem")
@@ -4498,9 +4581,11 @@ int main(int argc, char **argv) {
                             pointEditor->findChild<QObject *>(
                                     QStringLiteral("pointTargetPickButton"))
                                     != nullptr;
+                    if (!dropdownStateUpdates) std::cerr << "dropdown step 7 failed\n";
 
                     dropdownStateUpdates &=
                             activateCombo(evaluationTargetCombo, 7);
+                    if (!dropdownStateUpdates) std::cerr << "dropdown step 8 failed\n";
                     QCoreApplication::processEvents();
                     QCoreApplication::processEvents();
                     QObject *const poseEditor =
@@ -4770,6 +4855,7 @@ int main(int argc, char **argv) {
 
                     dropdownStateUpdates &=
                             activateCombo(evaluationTargetCombo, 3);
+                    if (!dropdownStateUpdates) std::cerr << "dropdown step 9 failed\n";
                     QCoreApplication::processEvents();
                     QCoreApplication::processEvents();
                     QObject *const cuboidEditor =
@@ -4993,9 +5079,11 @@ int main(int argc, char **argv) {
                                 << "/" << initialCuboidSize << '\n';
                     }
                     dropdownStateUpdates &= cuboidEditorValid;
+                    if (!dropdownStateUpdates) std::cerr << "dropdown step 10 failed\n";
 
                     dropdownStateUpdates &=
                             activateCombo(evaluationTargetCombo, 4);
+                    if (!dropdownStateUpdates) std::cerr << "dropdown step 11 failed\n";
                     QCoreApplication::processEvents();
                     QCoreApplication::processEvents();
                     QObject *const customEditor =
@@ -5141,11 +5229,14 @@ int main(int argc, char **argv) {
                                     .value(QStringLiteral("origin"))
                                     .value<QVector3D>() == viewer.carPosition();
                     dropdownStateUpdates &= customVolumeEditorValid;
+                    if (!dropdownStateUpdates) std::cerr << "dropdown step 12 failed\n";
 
                     dropdownStateUpdates &=
                             activateCombo(evaluationTargetCombo, 0);
+                    if (!dropdownStateUpdates) std::cerr << "dropdown step 13 failed\n";
                     dropdownStateUpdates &=
                             activateCombo(modifierPassCombo, 0);
+                    if (!dropdownStateUpdates) std::cerr << "dropdown step 14 failed\n";
                     QCoreApplication::processEvents();
                     QCoreApplication::processEvents();
                     QObject *const velocityEditor =

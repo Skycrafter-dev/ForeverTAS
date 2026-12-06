@@ -509,6 +509,9 @@ def publish(args) -> None:
     updates = out / "updates.json"
     if not updates.exists():
         raise SystemExit("run release.py check first (it writes updates.json)")
+    if json.loads(updates.read_text()) != catalog(out):
+        raise SystemExit("updates.json does not list what is in the release folder (apps or GPU modules "
+                         "added after the last check): run release.py check again")
     for platform in ("linux", "windows"):
         if not render_module_shipped(out, platform):
             raise SystemExit(f"the {platform} app was built without the render module (a test build): "

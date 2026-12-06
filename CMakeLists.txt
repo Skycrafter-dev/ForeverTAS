@@ -5,7 +5,7 @@ if(CMAKE_HOST_APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Darwin")
 endif()
 
 project(ForeverTAS
-    VERSION 0.4.1
+    VERSION 0.4.2
     DESCRIPTION "Native TrackMania Nations Forever tool-assisted search tool"
     HOMEPAGE_URL "https://github.com/Skycrafter-dev/ForeverTAS"
     LANGUAGES CXX)
@@ -101,6 +101,24 @@ if(NOT SDL3_FOUND)
     FetchContent_MakeAvailable(SDL3)
     install(FILES "${sdl3_SOURCE_DIR}/LICENSE.txt"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/forevertas/SDL3")
+endif()
+# Vulkan's headers (the In-game view: the window draws on the render module's
+# Vulkan device): the system's, else Khronos's (headers only; Windows builders
+# have no Vulkan SDK). Vulkan itself is the graphics driver's, loaded at run time.
+find_path(FOREVERTAS_VULKAN_INCLUDE_DIR vulkan/vulkan.h)
+if(FOREVERTAS_VULKAN_INCLUDE_DIR)
+    add_library(forevertas_vulkan_headers INTERFACE)
+    target_include_directories(forevertas_vulkan_headers INTERFACE "${FOREVERTAS_VULKAN_INCLUDE_DIR}")
+else()
+    FetchContent_Declare(VulkanHeaders
+        GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Headers.git
+        GIT_TAG v1.3.296
+        GIT_SHALLOW TRUE)
+    FetchContent_MakeAvailable(VulkanHeaders)
+    add_library(forevertas_vulkan_headers INTERFACE)
+    target_link_libraries(forevertas_vulkan_headers INTERFACE Vulkan::Headers)
+    install(FILES "${vulkanheaders_SOURCE_DIR}/LICENSE.md"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/forevertas/Vulkan-Headers")
 endif()
 find_program(FOREVERTAS_LLDB_EXECUTABLE NAMES lldb)
 find_program(FOREVERTAS_SCRIPT_EXECUTABLE NAMES script)
@@ -229,7 +247,7 @@ else()
     FetchContent_Declare(
         ForeverValidator
         GIT_REPOSITORY https://github.com/Skycrafter-dev/ForeverValidator.git
-        GIT_TAG d3692efb0be6b4c43e34b4abc98b48499ac912bc
+        GIT_TAG d0fe93cc1b66a0994e69ec90042a6217da694853
         GIT_SHALLOW FALSE)
     FetchContent_MakeAvailable(ForeverValidator)
 endif()
@@ -378,7 +396,6 @@ add_library(forevertas_gui STATIC
     src/viewer/render_module_library.cpp
     src/viewer/render_module_library.h
     src/viewer/render_module_view.cpp
-    src/viewer/shared_frames_gl.h
     src/viewer/module_run_preview.cpp
     src/viewer/race_controls.cpp
     src/viewer/race_controls.h
@@ -446,6 +463,8 @@ add_library(forevertas_gui STATIC
     src/app/together_link.h
     src/app/mcp_relay.h
     src/app/search_controller.cpp
+    src/app/stall_watch.cpp
+    src/app/stall_watch.h
     src/app/search_controller_share.cpp
     src/app/built_in_setups.cpp
     src/app/built_in_setups.h
@@ -476,6 +495,10 @@ add_library(forevertas_gui STATIC
     src/app/search_controller.h
     src/app/app_settings.cpp
     src/app/app_settings.h
+    src/app/file_writer.cpp
+    src/app/file_writer.h
+    src/app/network_ready.cpp
+    src/app/network_ready.h
     src/app/numeric_locale.h
     src/app/gbx_file.h
     src/app/gbx_file.cpp
@@ -511,6 +534,7 @@ add_library(forevertas_gui STATIC
     src/app/search_worker.cpp
     src/app/search_worker.h)
 target_include_directories(forevertas_gui PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+target_link_libraries(forevertas_gui PUBLIC forevertas_vulkan_headers)
 add_dependencies(forevertas_gui forevertas_compute_abi)
 # GPU modules arrive as .tar.zst
 find_path(FOREVERTAS_ZSTD_INCLUDE_DIR zstd.h REQUIRED)
@@ -525,7 +549,7 @@ target_sources(forevertas_gui PRIVATE src/viewer/go_to.cpp src/viewer/go_to.h)
 target_link_libraries(forevertas_gui PUBLIC SDL3::SDL3)
 if(WIN32)
     # lending in an AppContainer (src/app/remote/remote_groups.cpp)
-    target_link_libraries(forevertas_gui PUBLIC userenv advapi32 psapi ole32)
+    target_link_libraries(forevertas_gui PUBLIC userenv advapi32 psapi ole32 dbghelp)
 endif()
 
 file(GLOB_RECURSE FOREVERTAS_SIMULATION_DEBUG_SOURCE_FILES
@@ -688,8 +712,6 @@ qt_add_executable(forevertas
     src/app/main.cpp
     src/app/diagnostics_startup.cpp
     src/app/diagnostics_startup.h
-    src/app/stall_watch.cpp
-    src/app/stall_watch.h
     src/app/update_controller.cpp
     src/app/update_controller.h
     src/app/update_hardware.cpp
@@ -1236,7 +1258,8 @@ if(BUILD_TESTING)
 
     add_executable(forevertas-controller-tests
         tests/search_controller_tests.cpp)
-    add_executable(forevertas-shutdown-tests tests/shutdown_tests.cpp src/app/shutdown_controller.cpp)
+    add_executable(forevertas-shutdown-tests tests/shutdown_tests.cpp src/app/shutdown_controller.cpp
+        src/diagnostics/diagnostics_log.cpp)
     add_executable(forevertas-debugger-tools-tests tests/debugger_tools_tests.cpp src/viewer/debugger_tools.cpp)
     target_include_directories(forevertas-debugger-tools-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(forevertas-debugger-tools-tests PRIVATE Qt6::Core)

@@ -90,6 +90,8 @@ void LocalRunSearch(const SearchRequest &request, const SearchRunControl *contro
             throw;
         } catch (const std::exception &error) {
             unusable = GpuStickyError(request.backend);
+            if (!unusable && std::string(error.what()).find(kGpuDriverReset) != std::string::npos)
+                unusable = "the driver reset the card";
             if (!unusable) throw;
             diagnostics::Log("gpu: the search failed and left the device unusable until the app starts again "
                              "(%s; %s)", unusable->c_str(), error.what());

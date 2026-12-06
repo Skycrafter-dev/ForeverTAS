@@ -17,6 +17,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -54,6 +55,9 @@ std::chrono::milliseconds reported{100};
 constexpr int kFrames = 48;
 
 std::atomic<bool> running{false};
+// LogThreadStacks' request, served by the watch's thread (one sampler at a time)
+std::mutex stacksLock;
+std::string stacksReason;
 std::atomic<bool> pending{false};
 std::atomic<std::int64_t> pingSent{0};
 std::thread watcher;
@@ -148,6 +152,31 @@ Sample SampleRender() {
     return render != nullptr ? SampleThreadHandle(render) : Sample{};
 }
 
+// Every thread of the process but the calling one, by name.
+std::vector<std::pair<std::string, Sample>> SampleAllThreads() {
+    std::vector<std::pair<std::string, Sample>> samples;
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return samples;
+    THREADENTRY32 entry{};
+    entry.dwSize = sizeof entry;
+    for (BOOL more = Thread32First(snapshot, &entry); more; more = Thread32Next(snapshot, &entry)) {
+        if (entry.th32OwnerProcessID != GetCurrentProcessId() || entry.th32ThreadID == GetCurrentThreadId()) continue;
+        HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION,
+                                   FALSE, entry.th32ThreadID);
+        if (thread == nullptr) continue;
+        std::string name = "thread " + std::to_string(entry.th32ThreadID);
+        PWSTR description = nullptr;
+        if (SUCCEEDED(GetThreadDescription(thread, &description)) && description != nullptr && *description != 0) {
+            name += " " + QString::fromWCharArray(description).toStdString();
+        }
+        if (description != nullptr) LocalFree(description);
+        samples.emplace_back(name, SampleThreadHandle(thread));
+        CloseHandle(thread);
+    }
+    CloseHandle(snapshot);
+    return samples;
+}
+
 std::string Name(std::uintptr_t address) {
     static bool initialized = false;
     if (!initialized) {
@@ -185,13 +214,25 @@ std::string Name(std::uintptr_t address) {
 pid_t guiThread = 0;
 int sampleSignal = 0;
 // The sampled thread, stopped in the handler, hands over where its stack is
-// and waits (at most 20 ms) while the watch copies it. Nothing in the
-// handler takes a lock: unwinding there could wait forever on the dynamic
-// loader's lock if the thread was stopped holding it.
+// and waits (at most 20 ms by the clock) while the watch copies it. Nothing in
+// the handler takes a lock: unwinding there could wait forever on the dynamic
+// loader's lock if the thread was stopped holding it. A signal the watch gave
+// up on (the thread got to it late, on a busy computer) is not waited in, and
+// does not keep the watch from sampling other threads.
 std::atomic<std::uintptr_t> handlerSp{0};
 std::atomic<std::uintptr_t> handlerPc{0};
 std::atomic<int> handlerSerial{0};
 std::atomic<int> released{0};
+std::atomic<int> abandoned{0};
+// (which thread the last handler ran on: a late one of another thread's
+// signal is not taken for the one asked)
+std::atomic<long> handlerThread{0};
+
+std::int64_t MonotonicNs() {
+    timespec now{};
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return static_cast<std::int64_t>(now.tv_sec) * 1000000000 + now.tv_nsec;
+}
 
 void OnSample(int, siginfo_t *, void *context) {
     const auto *user = static_cast<const ucontext_t *>(context);
@@ -199,9 +240,12 @@ void OnSample(int, siginfo_t *, void *context) {
                     std::memory_order_relaxed);
     handlerPc.store(static_cast<std::uintptr_t>(user->uc_mcontext.gregs[REG_RIP]),
                     std::memory_order_relaxed);
+    handlerThread.store(syscall(SYS_gettid), std::memory_order_relaxed);
     const int serial = handlerSerial.fetch_add(1, std::memory_order_release) + 1;
+    const std::int64_t until = MonotonicNs() + 20000000;
     timespec pause{0, 100000};
-    for (int waited = 0; waited < 200 && released.load(std::memory_order_acquire) != serial; ++waited) {
+    while (released.load(std::memory_order_acquire) != serial &&
+           abandoned.load(std::memory_order_acquire) != serial && MonotonicNs() < until) {
         nanosleep(&pause, nullptr);
     }
 }
@@ -281,11 +325,22 @@ Sample SampleThread(pid_t thread) {
     // starts again (a file flush) might never finish while it is sampled.
     // Only a thread running code is stopped by the signal.
     if (!BlockedAt(thread, &sp, &pc)) {
-        const int before = handlerSerial.load(std::memory_order_acquire);
+        int before = handlerSerial.load(std::memory_order_acquire);
         if (syscall(SYS_tgkill, getpid(), thread, sampleSignal) != 0) return {};
         const auto deadline = Clock::now() + std::chrono::milliseconds(5);
-        while (handlerSerial.load(std::memory_order_acquire) == before) {
-            if (Clock::now() > deadline) return {};
+        for (;;) {
+            const int now = handlerSerial.load(std::memory_order_acquire);
+            if (now != before) {
+                if (handlerThread.load(std::memory_order_relaxed) == thread) break;
+                // another thread's handler, late: let it go
+                released.store(now, std::memory_order_release);
+                before = now;
+                continue;
+            }
+            if (Clock::now() > deadline) {
+                abandoned.store(before + 1, std::memory_order_release);
+                return {};
+            }
             std::this_thread::yield();
         }
         serial = handlerSerial.load(std::memory_order_acquire);
@@ -322,6 +377,32 @@ Sample SampleThread(pid_t thread) {
 
 Sample SampleGui() {
     return SampleThread(guiThread);
+}
+
+// Every thread of the process but the calling one, by name.
+std::vector<std::pair<std::string, Sample>> SampleAllThreads() {
+    std::vector<std::pair<std::string, Sample>> samples;
+    const pid_t self = static_cast<pid_t>(syscall(SYS_gettid));
+    if (DIR *tasks = opendir("/proc/self/task")) {
+        while (dirent *entry = readdir(tasks)) {
+            const pid_t thread = static_cast<pid_t>(std::atoi(entry->d_name));
+            if (thread <= 0 || thread == self) continue;
+            std::string name = "thread " + std::to_string(thread);
+            const std::string path = std::string("/proc/self/task/") + entry->d_name + "/comm";
+            if (FILE *comm = std::fopen(path.c_str(), "r")) {
+                char text[64] = {};
+                if (std::fgets(text, sizeof text, comm) != nullptr) {
+                    std::string value(text);
+                    while (!value.empty() && value.back() == '\n') value.pop_back();
+                    name += " " + value;
+                }
+                std::fclose(comm);
+            }
+            samples.emplace_back(name, SampleThread(thread));
+        }
+        closedir(tasks);
+    }
+    return samples;
 }
 
 // Qt Quick's render thread, which the window waits for in each frame.
@@ -439,12 +520,55 @@ void Thin(std::vector<Sample> &samples) {
     samples.resize(kept);
 }
 
+// Each thread's stack, three times 200 ms apart: where a stuck thread waits.
+void LogStacks(const std::string &reason) {
+    std::map<std::string, std::vector<Sample>> threads;
+    for (int round = 0; round < 3; ++round) {
+        if (round > 0) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        for (auto &[name, sample] : SampleAllThreads()) {
+            if (!sample.empty()) threads[name].push_back(std::move(sample));
+        }
+    }
+    std::string text;
+    for (const auto &[name, list] : threads) text += "\n  " + name + ": " + Summary(list);
+    diagnostics::Log("%s; every thread's stack:%s", reason.c_str(), text.c_str());
+}
+
+// A freeze this long is told while it lasts, with every thread's stack: one
+// that never ends (a deadlock; the app then closed by the person or the
+// system) would otherwise leave nothing in the log.
+constexpr auto kTellOngoing = std::chrono::seconds(10);
+
 void Watch() {
     std::vector<Sample> samples;
     std::vector<Sample> renderSamples;
     Clock::time_point lastSample;
     Clock::duration sampleEvery = kSample;
+    bool ongoingTold = false;
+    Clock::time_point lastLoop = Clock::now();
     while (running.load(std::memory_order_relaxed)) {
+        // This loop wakes every 2 ms: a second without it is the whole app
+        // stopped (the computer suspended, a virtual machine held back), not
+        // a freeze of the window's: the time from here counts.
+        const Clock::time_point loopAt = Clock::now();
+        if (loopAt - lastLoop > std::chrono::seconds(1)) {
+            diagnostics::Log("ui stall watch: the whole app was stopped for %lld ms (the computer suspended or "
+                             "held back); not a freeze",
+                             static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     loopAt - lastLoop).count()));
+            samples.clear();
+            renderSamples.clear();
+            sampleEvery = kSample;
+            ongoingTold = false;
+            pingSent.store(Now(), std::memory_order_relaxed);
+        }
+        lastLoop = loopAt;
+        std::string reason;
+        {
+            const std::lock_guard<std::mutex> hold(stacksLock);
+            reason.swap(stacksReason);
+        }
+        if (!reason.empty()) LogStacks(reason);
         const std::int64_t now = Now();
         if (!pending.load(std::memory_order_acquire)) {
             const std::int64_t sent = pingSent.load(std::memory_order_relaxed);
@@ -459,6 +583,7 @@ void Watch() {
                     samples.clear();
                     renderSamples.clear();
                     sampleEvery = kSample;
+                    ongoingTold = false;
                 }
                 pingSent.store(now, std::memory_order_relaxed);
                 pending.store(true, std::memory_order_release);
@@ -466,6 +591,11 @@ void Watch() {
                         qApp, [] { pending.store(false, std::memory_order_release); },
                         Qt::QueuedConnection);
             }
+        } else if (!ongoingTold && now - pingSent.load(std::memory_order_relaxed) >
+                                           std::chrono::nanoseconds(kTellOngoing).count()) {
+            ongoingTold = true;
+            LogStacks("ui stall: the window has not responded for " +
+                      std::to_string((now - pingSent.load(std::memory_order_relaxed)) / 1000000) + " ms so far");
         } else if (now - pingSent.load(std::memory_order_relaxed) >
                            std::chrono::nanoseconds(kStalled).count() &&
                    Clock::now() - lastSample >= sampleEvery) {
@@ -521,6 +651,12 @@ void StartStallWatch() {
                              test);
         });
     }
+}
+
+void LogThreadStacks(const std::string &reason) {
+    if (!running.load(std::memory_order_relaxed) || reason.empty()) return;
+    const std::lock_guard<std::mutex> hold(stacksLock);
+    stacksReason = reason;
 }
 
 void StopStallWatch() {

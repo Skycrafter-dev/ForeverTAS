@@ -1,5 +1,79 @@
 # Changelog
 
+## 0.4.2
+
+### New and improved
+
+- **Approximate tolerance:** with Approximate physics, Search > Physics has
+  a Tolerance slider: how far the approximate score of your base run may be
+  from the exact one before the search stops (1% by default, up to 50%, or
+  Off).
+- **Small screens:** a first start on a laptop's screen opens maximized,
+  Playback is docked under the race view and Scripted telemetry starts
+  closed, so they don't cover the car. Until you arrange the panels, the
+  default layout follows the window's size.
+- **Menus:** File, Edit, View and Help open with Alt and their underlined
+  letter.
+
+### Fixes
+
+- In-game showed a black picture on some PCs (laptops with two graphics
+  cards among them): the window now draws on In-game's own Vulkan device,
+  so its frames no longer pass between graphics APIs. Where In-game's device
+  cannot start, In-game is not offered and the view opens in Simplified.
+- In-game stayed on "no map is loaded" after a frame failed: it loads the
+  map again by itself.
+- In-game froze the window for 4 to 6 s on a map's first frame: that frame
+  is now made in the background.
+- In-game could freeze ForeverTAS while driving, on AMD cards.
+- Short freezes of the window (opening the app, saving tabs and TASes, a
+  busy disk, gamepads, opening the conditions editor or the History): that
+  work no longer runs on the window.
+- Each search's start loaded the whole map again (2 s, up to 38 s on a slow
+  computer), and Stop waited for it: searches start at once, and Stop right
+  after Start ends the search.
+- Open and Save dialogs could open behind the window (Windows, and Linux on
+  Wayland).
+- Start, Open and the run list did nothing while driving: they end the drive
+  (kept as an attempt) and go on.
+- Start and Evaluate base used the base inputs from before what you had just
+  typed.
+- A stopped GPU search's best run had no frames in the race view, and the
+  race view stopped playing when a new best was shown.
+- After a new base, the game cameras stayed where the old car was.
+- Floating panels drifted away from the race view when the window changed
+  size.
+- At the end of a list, the mouse wheel did nothing: it scrolls the panel.
+- Undo took back layer visibility, colours and the render mode along with
+  the input edits (it could hide the car).
+- "Best run produced no viewable frames" was shown when nothing improved.
+- A CPU search with as many worker threads as the computer has (or more)
+  froze the window: searches now run just below normal priority, and Worker
+  threads warns when it asks for more threads than the computer has.
+- GPU searches were refused with "not enough free memory" while a smaller
+  batch would have fit: less memory is held back (6% of the card, at least
+  512 MB), and the message gives the numbers and mentions In-game's maps.
+- A search that stopped making progress (a graphics card that stopped
+  responding) kept showing "Searching...": after two minutes it says so, and
+  the log says where each thread waits.
+- On a graphics card that also shows the desktop, a GPU search on a long
+  run froze the whole screen for seconds at a time (AMD cards on Windows),
+  until the graphics driver reset the card ("HIP search batch status:
+  unknown"): the card now works in steps of about 30 ms, so the screen keeps
+  drawing and Stop answers within one step. If a driver resets the card
+  anyway, the search says so, and the card is not used again until
+  ForeverTAS starts again.
+- A search with a group waited at "Applying baseline inputs to CUDA..."
+  while no computer of the group searched for it: it now says it waits for
+  one, and why one may not join.
+- A lent graphics card that does not start in the lending sandbox was left
+  out silently: the group shows why, and that CPU threads can be lent.
+- Lending in TAS together failed on Windows ("this worker cannot write the
+  replay").
+- Stopping a search with a group took 30 s when one of the group's
+  computers did not answer: the search now ends within 3 s, and a computer
+  that ignores a stop is no longer given the next search.
+
 ## 0.4.1
 
 ### New and improved
