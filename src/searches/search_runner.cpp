@@ -9,11 +9,13 @@
 #include "searches/algorithm_registry.h"
 #include "searches/cuda_search_configuration.h"
 #include "searches/option_settings_utils.h"
+#include "searches/pack_files.h"
 #include "searches/tree_search.h"
 
 #include <forevervalidator/experimental/physics_sandbox.h>
 #include <forevervalidator/native.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -161,7 +163,7 @@ TimelineSamplingRuntime CreateTimelineSamplingRuntime(
     using namespace forevervalidator::experimental;
 
     AssetSource source = Require(
-            OpenInstalledPackDirectory(request.packDirectory),
+            OpenSearchPacks(request.packDirectory),
             "opening pack directory for timeline sampling");
     PhysicsSandboxOptions options = CanonicalOptions(
             request, ToForeverValidatorBackend(kAuxiliarySimulationBackend));
@@ -700,7 +702,7 @@ void PrepareCachedSandbox(CachedSearchSandbox &cached,
     }
     if (!cached.sandbox) {
         ReportProgress(control, SearchProgressStage::OpeningPacksDirectory, 0u, 0u);
-        AssetSource source = Require(OpenInstalledPackDirectory(request.packDirectory),
+        AssetSource source = Require(OpenSearchPacks(request.packDirectory),
                                      "opening cached pack directory");
         ReportProgress(control, SearchProgressStage::ReadingScenario, 0u, 0u);
         cached.replay = Require(ReadReplayFileUtf8(request.replayPath, identity), "reading cached replay");
@@ -1067,6 +1069,8 @@ struct CpuWorkerState {
     std::optional<SearchResult> result;
     std::exception_ptr failure;
     bool done = false;
+    // a machine of another computer that failed: the search goes on without it
+    bool dropped = false;
 };
 
 bool BetterEvaluation(const IterationEvaluator &evaluator,
@@ -1535,11 +1539,30 @@ SearchResult RunWorkerPool(
                     ++revision;
                     stateChanged.notify_one();
                 } catch (...) {
-                    internalCancellation.store(
-                            true, std::memory_order_relaxed);
+                    // A machine lent from another computer that fails (its
+                    // connection, its own setup) leaves the search to the
+                    // others; any other failure ends the search.
+                    const std::exception_ptr failure = std::current_exception();
+                    bool dropped = false;
+                    if (gpu && !gpuDevices[workerIndex].remote.empty()) {
+                        try {
+                            std::rethrow_exception(failure);
+                        } catch (const SearchCancelled &) {
+                        } catch (const NoEligibleEvaluation &) {
+                        } catch (const std::exception &error) {
+                            dropped = true;
+                            diagnostics::Log("search: the remote device %s dropped out: %s",
+                                             gpuDevices[workerIndex].remote.c_str(), error.what());
+                        } catch (...) {
+                        }
+                    }
+                    if (!dropped) {
+                        internalCancellation.store(
+                                true, std::memory_order_relaxed);
+                    }
                     std::lock_guard<std::mutex> guard(stateMutex);
-                    states[workerIndex].failure =
-                            std::current_exception();
+                    states[workerIndex].failure = failure;
+                    states[workerIndex].dropped = dropped;
                     states[workerIndex].done = true;
                     ++finishedWorkerCount;
                     ++revision;
@@ -1737,8 +1760,12 @@ SearchResult RunWorkerPool(
     }
     CheckCancellation(control);
 
+    // (devices that dropped out count only when none is left)
+    const bool anyKept = std::any_of(
+            states.begin(), states.end(),
+            [](const CpuWorkerState &state) { return !state.dropped; });
     for (const CpuWorkerState &state : states) {
-        if (!state.failure) {
+        if (!state.failure || (state.dropped && anyKept)) {
             continue;
         }
         try {
@@ -1748,7 +1775,7 @@ SearchResult RunWorkerPool(
         }
     }
     for (const CpuWorkerState &state : states) {
-        if (state.failure) {
+        if (state.failure && !(state.dropped && anyKept)) {
             std::rethrow_exception(state.failure);
         }
     }
@@ -1774,6 +1801,9 @@ SearchResult RunWorkerPool(
     std::uint64_t evaluatorCalls = 0u;
     std::uint64_t totalMutationCount = 0u;
     for (std::size_t index = 0u; index < states.size(); ++index) {
+        if (states[index].dropped) {
+            continue;
+        }
         if (!states[index].result) {
             throw std::runtime_error(
                     "search worker completed without a search result");
@@ -2063,7 +2093,7 @@ SearchResult RunSearch(const SearchRequest &request,
     ReportProgress(
             control, SearchProgressStage::OpeningPacksDirectory, 0u, 0u);
     AssetSource source = Require(
-            OpenInstalledPackDirectory(request.packDirectory),
+            OpenSearchPacks(request.packDirectory),
             "opening pack directory");
     CheckCancellation(control);
     ReportProgress(control, SearchProgressStage::ReadingScenario, 0u, 0u);

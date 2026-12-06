@@ -8,6 +8,7 @@
 #include "app/numeric_locale.h"
 #include "app/search_worker.h"
 #include "diagnostics/diagnostics_log.h"
+#include "searches/pack_files.h"
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -100,6 +101,28 @@ RemoteWorker::~RemoteWorker() {
 }
 
 QJsonObject RemoteWorker::PackHashes(const QString &packDirectory) {
+    // a worker handed its packs open (lent from a Windows window): those, hashed once
+    if (const std::vector<HandedPackFile> &handed = HandedPackFiles(); !handed.empty()) {
+        static const QJsonObject hashed = [&handed] {
+            QJsonObject hashes;
+            QByteArray chunk(1 << 22, Qt::Uninitialized);
+            for (const HandedPackFile &file : handed) {
+                const QString name = QString::fromStdString(file.name);
+                if (!name.endsWith(QLatin1String(".pak"), Qt::CaseInsensitive)) continue;
+                QCryptographicHash hash(QCryptographicHash::Sha256);
+                bool read = true;
+                for (std::uint64_t offset = 0u; read && offset < file.size; offset += static_cast<std::uint64_t>(chunk.size())) {
+                    const auto count = static_cast<std::size_t>(
+                            std::min<std::uint64_t>(static_cast<std::uint64_t>(chunk.size()), file.size - offset));
+                    read = ReadHandedPackFile(file, offset, chunk.data(), count);
+                    if (read) hash.addData(QByteArrayView(chunk.constData(), static_cast<qsizetype>(count)));
+                }
+                if (read) hashes.insert(name, QString::fromLatin1(hash.result().toHex()));
+            }
+            return hashes;
+        }();
+        return hashed;
+    }
     // a pack's hash is kept while its size and time stay (hashing 90 MB takes a moment)
     static std::mutex cacheLock;
     static std::map<QString, std::pair<QString, QString>> cache;   // path -> (size:time, hash)
@@ -548,7 +571,7 @@ int RunRemoteWorker(int argc, char **argv, const QString &version) {
             return rank(a) < rank(b);
         });
     }
-    if (targets.isEmpty() || packs.isEmpty() || !QDir(packs).exists()) {
+    if (targets.isEmpty() || packs.isEmpty() || (HandedPackFiles().empty() && !QDir(packs).exists())) {
         std::cerr << "usage: ForeverTAS --worker CODE[,CODE...] --packs PACKS_DIRECTORY [--name NAME]\n"
                      "       (CODE: a pairing code, a group's invite, or public: one search at a time, in that order)\n"
                      "       [--lend gpu,cpu (what this machine lends)] [--cpu-threads N (default: all but 2 per GPU)]\n";
@@ -585,6 +608,12 @@ int RunRemoteWorker(int argc, char **argv, const QString &version) {
     if (!unusable.isEmpty())
         std::cerr << "ForeverTAS worker: problem: the graphics card can't be lent: "
                   << unusable.join(QStringLiteral(", ")).toStdString() << '\n';
+    // its game files: a machine that cannot read them would fail every search it is given
+    if (const auto opened = OpenSearchPacks(packs.toStdString()); !opened) {
+        std::cerr << "ForeverTAS worker: problem: the game files could not be read (" << packs.toStdString() << ": "
+                  << opened.Error().diagnostic << ")\n";
+        return 2;
+    }
     if (gpus.isEmpty() && cpuThreads == 0) {
         std::cerr << "ForeverTAS worker: this machine lends nothing (no GPU ForeverTAS searches on, no CPU thread)\n";
         if (unusable.isEmpty()) std::cerr << "ForeverTAS worker: problem: nothing to lend\n";

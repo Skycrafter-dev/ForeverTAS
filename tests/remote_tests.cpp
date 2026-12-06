@@ -128,8 +128,8 @@ int GroupTest(const char *packs, const char *replay, const QString &app) {
             bool sandboxed = command.sandboxed;
 #if defined(_WIN32)
             QString why;
-            sandboxed = SandboxLender(process.get(), {QString::fromLocal8Bit(packs), app::ComputeModules::InstallDirectory(),
-                                                      QFileInfo(app).absolutePath()}, &why);
+            sandboxed = SandboxLender(process.get(), QString::fromLocal8Bit(packs),
+                                      {app::ComputeModules::InstallDirectory(), QFileInfo(app).absolutePath()}, &why);
             if (!sandboxed) std::cout << "(no AppContainer: " << why.toStdString() << ")\n";
 #endif
             std::cout << "lent " << (sandboxed ? (command.sandboxed ? "in bubblewrap" : "in an AppContainer") : "without a sandbox")
@@ -487,6 +487,86 @@ int LendingTest(const char *packs, const char *replay, const QString &app) {
     return failures == 0 ? 0 : 1;
 }
 
+// A room's search with a machine another window lends to it (TAS together), sandboxed as lending sandboxes it
+// (on Windows, with a Packs folder that sandbox may not open: the window hands it the files): the lent machine
+// alone finds the search's attempts, and a machine that fails leaves the search to the others.
+int RoomLendingTest(const char *packs, const char *replay, const QString &app) {
+    std::cout << std::unitbuf;
+    QStandardPaths::setTestModeEnabled(true);
+    QCoreApplication::setOrganizationName(QStringLiteral("ForeverTASTests"));
+    app::AppSettings::Instance().clear();
+    int failures = 0;
+    const auto check = [&failures](bool ok, const std::string &what) {
+        std::cout << (ok ? "ok   " : "FAIL ") << what << '\n';
+        if (!ok) ++failures;
+    };
+    const auto waitFor = [](const std::function<bool()> &done, int milliseconds) {
+        QElapsedTimer timer;
+        timer.start();
+        while (!done() && timer.elapsed() < milliseconds) Process(50);
+        return done();
+    };
+    // (the lender first: the host's window is the one whose searches run remote devices)
+    RemoteSearch lender;
+    lender.setLenderApp(app);
+    lender.setPacksDirectory(QString::fromLocal8Bit(packs));
+    lender.setLendGpu(false);
+    lender.setLendCpuThreads(2);
+    RemoteSearch host;
+    host.setOpen(true);
+    check(waitFor([&] { return !host.code().isEmpty(); }, 15000), "the host's room opens");
+    lender.setRoomLending({host.code()});
+    const bool joined = waitFor([&] { return !host.devices().empty(); }, 30000);
+    check(joined, "the lent machine joins the room");
+    if (!lender.lenderProblem().isEmpty()) std::cout << "(the lender says: " << lender.lenderProblem().toStdString() << ")\n";
+    if (!joined) return 1;
+    const auto search = [&](const std::vector<SearchDevice> &devices, std::string *failure) -> std::optional<SearchResult> {
+        SearchRequest request = Request(packs, replay);
+        request.backend = PhysicsBackend::MultiThreadedCpu;
+        request.parallelSampleCount = 2u;
+        SearchRunControl control;
+        control.iterationLimit = 512u;
+        std::optional<SearchResult> result;
+        std::thread running([&] {
+            try {
+                result = app::ComputeModules::Instance().RunSearch(request, devices, &control);
+            } catch (const std::exception &error) {
+                *failure = error.what();
+            }
+        });
+        while (!result && failure->empty()) Process(20);
+        running.join();
+        return result;
+    };
+    std::string failure;
+    std::optional<SearchResult> result = search(host.devices(), &failure);
+    check(result && result->iterations >= 512u,
+          "a search on the lent machine alone" + (result ? " (" + std::to_string(result->iterations) + " attempts)" : ": " + failure));
+    // with a machine that is not there (as one that fails): the others search
+    SearchDevice local;
+    local.backend = PhysicsBackend::MultiThreadedCpu;
+    local.parallelSampleCount = 2u;
+    SearchDevice gone;
+    gone.backend = PhysicsBackend::MultiThreadedCpu;
+    gone.parallelSampleCount = 2u;
+    gone.remote = "w-gone";
+    std::vector<SearchDevice> devices{local, gone};
+    for (const SearchDevice &device : host.devices()) devices.push_back(device);
+    failure.clear();
+    result = search(devices, &failure);
+    check(result && result->iterations > 0u,
+          "a machine that fails drops out, the others search" + (result ? " (" + std::to_string(result->iterations) + " attempts)" : ": " + failure));
+    failure.clear();
+    result = search({gone}, &failure);
+    check(!result && !failure.empty(), "with no machine left, the search fails (" + failure + ")");
+    lender.setRoomLending({});
+    host.setOpen(false);
+    Process(500);
+    app::AppSettings::Instance().clear();
+    if (failures == 0) std::cout << "a lent machine searches for a room\n";
+    return failures == 0 ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -508,7 +588,8 @@ int main(int argc, char **argv) {
         QProcess probe;
         probe.setProcessChannelMode(QProcess::MergedChannels);
         QString why;
-        const bool sandboxed = SandboxLender(&probe, {QString::fromLocal8Bit(packs), QFileInfo(QString::fromLocal8Bit(argv[3])).absolutePath()}, &why);
+        const bool sandboxed = SandboxLender(&probe, QString::fromLocal8Bit(packs),
+                                             {QFileInfo(QString::fromLocal8Bit(argv[3])).absolutePath()}, &why);
         std::cout << (sandboxed ? "in an AppContainer" : "no AppContainer: " + why.toStdString()) << std::endl;
         // FTAS_REMOTE_PROBE_LENT=1: started as a window lends (a group's address in its environment, offscreen, CPU)
         QStringList arguments{"--worker", qEnvironmentVariable("FTAS_REMOTE_PROBE_TARGET", "ZZZZZZZZ"), "--packs",
@@ -534,6 +615,14 @@ int main(int argc, char **argv) {
     if (qEnvironmentVariableIsSet("FTAS_REMOTE_GROUP_EXTERNAL")) {
         if (qEnvironmentVariableIsSet("FTAS_REMOTE_LOG")) diagnostics::UseLogFile(stderr);
         return ExternalGroupTest(packs, replay);
+    }
+    if (qEnvironmentVariableIsSet("FTAS_REMOTE_ROOM_LENDING")) {
+        if (argc != 4) {
+            std::cerr << "FTAS_REMOTE_ROOM_LENDING needs the app as the 3rd argument\n";
+            return 2;
+        }
+        if (qEnvironmentVariableIsSet("FTAS_REMOTE_LOG")) diagnostics::UseLogFile(stderr);
+        return RoomLendingTest(packs, replay, QString::fromLocal8Bit(argv[3]));
     }
     if (qEnvironmentVariableIsSet("FTAS_REMOTE_LENDING")) {
         if (argc != 4) {

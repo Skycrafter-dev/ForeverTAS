@@ -614,6 +614,10 @@ void RemoteSearch::startLender(const QStringList &ids) {
         if (ComputeModules::Instance().Status(backend).ready)
             ready << QString::fromLatin1(PhysicsBackendId(backend).data(), static_cast<int>(PhysicsBackendId(backend).size()));
     environment.insert(QStringLiteral("FOREVERTAS_LEND_GPUS"), ready.join(QLatin1Char(',')));
+    // the GPU modules where this window has them: in a Windows AppContainer, the app's local data folder is one of
+    // the container's own, without them
+    if (!environment.contains(QStringLiteral("FOREVERTAS_COMPUTE_DIR")))
+        environment.insert(QStringLiteral("FOREVERTAS_COMPUTE_DIR"), ComputeModules::InstallDirectory());
     process->setProcessEnvironment(environment);
     process->setProcessChannelMode(QProcess::MergedChannels);
     const QString app = lenderApp_.isEmpty() ? QCoreApplication::applicationFilePath() : lenderApp_;
@@ -655,8 +659,9 @@ void RemoteSearch::startLender(const QStringList &ids) {
     // Windows: an AppContainer (a GPU that does not work in it is simply not lent)
     QString why;
     if (qEnvironmentVariable("FOREVERTAS_LEND_UNSANDBOXED").isEmpty()) {
-        sandboxed = SandboxLender(process, {packsDirectory_, ComputeModules::InstallDirectory(),
-                                            qEnvironmentVariable("FOREVERTAS_COMPUTE_DIR"), QFileInfo(app).absolutePath()},
+        sandboxed = SandboxLender(process, packsDirectory_,
+                                  {ComputeModules::InstallDirectory(), qEnvironmentVariable("FOREVERTAS_COMPUTE_DIR"),
+                                   QFileInfo(app).absolutePath()},
                                   &why);
         if (!sandboxed) diagnostics::Log("lending: %s", qUtf8Printable(why));
     }

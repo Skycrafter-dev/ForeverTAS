@@ -4,6 +4,7 @@
 #include "app/network_ready.h"
 #include "app/remote/remote_hub.h"
 #include "diagnostics/diagnostics_log.h"
+#include "searches/pack_files.h"
 
 #include <QDir>
 #include <QFile>
@@ -29,6 +30,7 @@
 #include <sddl.h>
 #include <userenv.h>
 
+#include <algorithm>
 #include <memory>
 #include <vector>
 #endif
@@ -135,7 +137,14 @@ struct AppContainerLaunch {
     SECURITY_CAPABILITIES security{};
     std::vector<char> attributes;
     STARTUPINFOEXW info{};
+    std::vector<HANDLE> packs;       // the Packs folder's files, open until the worker has its own
+    std::vector<HANDLE> inherited;   // what the worker inherits: its standard handles, the packs
+    void closePacks() {
+        for (HANDLE pack : packs) CloseHandle(pack);
+        packs.clear();
+    }
     ~AppContainerLaunch() {
+        closePacks();
         if (!attributes.empty())
             DeleteProcThreadAttributeList(reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributes.data()));
         if (container != nullptr) FreeSid(container);
@@ -225,8 +234,28 @@ QStringList LoadedLibraryFolders() {
 
 }  // namespace
 
-bool SandboxLender(QProcess *process, QStringList readable, QString *why) {
+bool SandboxLender(QProcess *process, const QString &packs, QStringList readable, QString *why) {
     auto launch = std::make_shared<AppContainerLaunch>();
+    // the game's packs, handed open (a folder whose permissions the user cannot change, such as one an older
+    // Windows or another account made, stays closed to the sandbox); the folder itself only when they cannot be
+    QStringList handed;
+    bool packlist = false;   // (without it, the packs say nothing)
+    for (const QFileInfo &file : QDir(packs).entryInfoList({QStringLiteral("*.pak"), QStringLiteral("packlist.dat")},
+                                                           QDir::Files, QDir::Name)) {
+        const HANDLE pack = CreateFileW(reinterpret_cast<const wchar_t *>(
+                                                QDir::toNativeSeparators(file.absoluteFilePath()).utf16()),
+                                        GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (pack == INVALID_HANDLE_VALUE) continue;
+        launch->packs.push_back(pack);
+        packlist = packlist || file.fileName().compare(QLatin1String("packlist.dat"), Qt::CaseInsensitive) == 0;
+        handed << QStringLiteral("%1|%2").arg(file.fileName()).arg(reinterpret_cast<quintptr>(pack));
+    }
+    const QString handedList = handed.join(QLatin1Char('\n'));
+    if (!packlist || handedList.size() >= 32000) {   // (an environment variable's limit)
+        launch->closePacks();
+        readable << packs;
+    }
     const wchar_t *name = L"ForeverTAS.Lending";
     // its network: the internet (the relay); the firewall reads it from the profile, so the profile carries it
     const WELL_KNOWN_SID_TYPE wanted[] = {WinCapabilityInternetClientSid, WinCapabilityInternetClientServerSid,
@@ -273,13 +302,17 @@ bool SandboxLender(QProcess *process, QStringList readable, QString *why) {
     if (environment.isEmpty()) environment = QProcessEnvironment::systemEnvironment();
     environment.insert(QStringLiteral("TEMP"), QDir::toNativeSeparators(temporary));
     environment.insert(QStringLiteral("TMP"), QDir::toNativeSeparators(temporary));
+    if (!launch->packs.empty()) environment.insert(QString::fromLatin1(kHandedPacksVariable), handedList);
+    else environment.remove(QString::fromLatin1(kHandedPacksVariable));
     process->setProcessEnvironment(environment);
     process->setWorkingDirectory(temporary);   // (it may open nothing else: not even a share it was started from)
+    // (with packs: which handles it inherits too)
+    const DWORD attributeCount = launch->packs.empty() ? 1 : 2;
     SIZE_T bytes = 0;
-    InitializeProcThreadAttributeList(nullptr, 1, 0, &bytes);
+    InitializeProcThreadAttributeList(nullptr, attributeCount, 0, &bytes);
     launch->attributes.resize(bytes);
     auto *list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(launch->attributes.data());
-    if (!InitializeProcThreadAttributeList(list, 1, 0, &bytes) ||
+    if (!InitializeProcThreadAttributeList(list, attributeCount, 0, &bytes) ||
         !UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &launch->security,
                                    sizeof launch->security, nullptr, nullptr)) {
         launch->attributes.clear();
@@ -290,13 +323,37 @@ bool SandboxLender(QProcess *process, QStringList readable, QString *why) {
         launch->info.StartupInfo = *arguments->startupInfo;
         launch->info.StartupInfo.cb = sizeof(STARTUPINFOEXW);
         launch->info.lpAttributeList = list;
+        // the packs are inherited by this process only (nothing else the window starts meanwhile), with the
+        // standard handles QProcess gives it
+        if (!launch->packs.empty()) {
+            launch->inherited.clear();
+            if (arguments->startupInfo->dwFlags & STARTF_USESTDHANDLES) {
+                for (HANDLE standard : {arguments->startupInfo->hStdInput, arguments->startupInfo->hStdOutput,
+                                        arguments->startupInfo->hStdError}) {
+                    if (standard != nullptr && standard != INVALID_HANDLE_VALUE &&
+                        std::find(launch->inherited.begin(), launch->inherited.end(), standard) == launch->inherited.end())
+                        launch->inherited.push_back(standard);
+                }
+            }
+            for (HANDLE pack : launch->packs) {
+                SetHandleInformation(pack, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+                launch->inherited.push_back(pack);
+            }
+            if (!UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, launch->inherited.data(),
+                                           launch->inherited.size() * sizeof(HANDLE), nullptr, nullptr))
+                diagnostics::Log("lending: the packs' handles could not be limited to the worker (%lu)", GetLastError());
+            arguments->inheritHandles = true;
+        }
         arguments->startupInfo = &launch->info.StartupInfo;
         arguments->flags |= EXTENDED_STARTUPINFO_PRESENT;
     });
+    // (the worker has its own handles once it runs)
+    QObject::connect(process, &QProcess::started, process, [launch] { launch->closePacks(); });
+    QObject::connect(process, &QProcess::errorOccurred, process, [launch] { launch->closePacks(); });
     return true;
 }
 #else
-bool SandboxLender(QProcess *, QStringList, QString *why) {
+bool SandboxLender(QProcess *, const QString &, QStringList, QString *why) {
     *why = QStringLiteral("only on Windows");
     return false;
 }

@@ -13,7 +13,9 @@ set(allowed
     "src/viewer/go_to.cpp|context\\.durationMs"
     "src/viewer/race_viewer_controller.cpp|context\\.durationMs = durationMs_"
     # FtrmVideoSettings::durationMs: the export stops where the shown run ends
-    "src/viewer/video_export_process.cpp|settings\\.durationMs")
+    "src/viewer/video_export_process.cpp|settings\\.durationMs"
+    # RaceViewerController::durationMs: the shown run's length (MCP race_view)
+    "src/app/mcp_bridge.cpp|race\\.durationMs\\(\\)")
 
 file(GLOB_RECURSE sources
     "${FOREVERTAS_SOURCE_DIR}/src/*.cpp"

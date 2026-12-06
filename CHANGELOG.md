@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.3
+
+### Fixes
+
+- Lending a graphics card from Windows (TAS together, groups) always failed
+  with "the graphics card can't be lent: ... (not built in)": the lent
+  search did not find ForeverTAS's GPU support.
+- Searches in TAS together failed with "The game files could not be read."
+  when someone lent from Windows a PC whose game folder Windows keeps closed
+  to apps (its permissions could not be changed). Lending now reads the
+  game files whatever the folder's permissions. A lent PC that still cannot
+  read them says so on its Remote page and lends nothing.
+- In TAS together, a lent PC that fails during a search no longer ends the
+  search: the other PCs carry on without it.
+
 ## 0.4.2
 
 ### New and improved

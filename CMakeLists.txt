@@ -5,7 +5,7 @@ if(CMAKE_HOST_APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Darwin")
 endif()
 
 project(ForeverTAS
-    VERSION 0.4.2
+    VERSION 0.4.3
     DESCRIPTION "Native TrackMania Nations Forever tool-assisted search tool"
     HOMEPAGE_URL "https://github.com/Skycrafter-dev/ForeverTAS"
     LANGUAGES CXX)
@@ -325,6 +325,8 @@ add_library(forevertas_core STATIC
     src/searches/option_settings_utils.h
     src/searches/basic_brute_force_search.cpp
     src/searches/loaded_maps.cpp
+    src/searches/pack_files.cpp
+    src/searches/pack_files.h
     src/searches/gpu_recovery.cpp
     src/searches/gpu_recovery.h
     src/searches/loaded_maps.h

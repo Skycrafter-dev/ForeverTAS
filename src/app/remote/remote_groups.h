@@ -50,11 +50,13 @@ LendCommand LenderCommand(const QString &app, const QString &packs, const QStrin
 
 // Windows: the lent worker `process` (not started yet) runs in an AppContainer,
 // Windows' sandbox for apps: no access to the user's files but `readable`
-// (read and run: the Packs, the app, its GPU modules; the folders of the
-// libraries this app runs with are added), its own temporary folder, and the
-// internet (the relay). False, with why, when it cannot be made; elsewhere
-// nothing to do (Linux: LenderCommand's bubblewrap), false.
-bool SandboxLender(QProcess *process, QStringList readable, QString *why);
+// (read and run: the app, its GPU modules; the folders of the libraries this
+// app runs with are added), the files of `packs` (handed open: the sandbox
+// reads them whatever the folder's permissions; the folder is made readable
+// when they cannot be), its own temporary folder, and the internet (the
+// relay). False, with why, when it cannot be made; elsewhere nothing to do
+// (Linux: LenderCommand's bubblewrap), false.
+bool SandboxLender(QProcess *process, const QString &packs, QStringList readable, QString *why);
 
 // A group request (create, join, invite, leave: POST with the member's
 // credentials and `body`; status, sessions: GET): its answer, or why it failed.
