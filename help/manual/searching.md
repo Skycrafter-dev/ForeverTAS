@@ -80,7 +80,7 @@ A setup sets some parts of a tab: its passes, its target (and the target's place
 
 - The list on the left holds your setups, then the built-in ones. **New setup** makes one of yours from this tab's settings, setting every part; **Paste code** makes one from a settings code you copied.
 - A setup's parts each have a page: ✓ on a page's tab means the setup sets that part, – that it doesn't. Each page says what using the setup does to that part. Tick or untick **Sets the passes** (and so on) to choose; yours are edited on the page with the panels' own settings, and saved as you go.
-- While the window is open, the race view shows the setup's target (move its box, point or pose there), and the tab's own settings and Start wait until it closes.
+- While the window is open, the race view shows the setup's target (move its box, point or pose there), and the tab's own settings and Start wait until you close it (**Close**, or Escape).
 - Built-in setups (with a lock) can't be changed: **Make a copy to edit** makes one of yours from it. The eye beside a built-in setup, or **In the Setups menu**, shows or hides it in the Setups menu; hidden ones stay in the window.
 - The target's place and time window (its box, point, pose, checkpoint or direction, and the time it looks at) belong to the map they were made on: on another map, a tab using the setup keeps its own.
 - A setup's settings code leaves out autorestart and physics, like any settings code.

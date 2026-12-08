@@ -788,7 +788,10 @@ int main(int argc, char **argv) {
                 passManagementValid &= PassCheck(701, WaitUntil([&] { settle(); return summary() == QStringLiteral("2 lines"); }, 3000) &&
                         controller.conditionScript() != QStringLiteral("car.cps >= 1\ncar.cps < 9"));
             }
-            QMetaObject::invokeMethod(dialog, "close");
+            // closed by its Close button
+            QObject *const closeButton = root->findChild<QObject *>(QStringLiteral("closeSetupsButton"));
+            passManagementValid &= PassCheck(703, closeButton != nullptr && closeButton->property("visible").toBool() &&
+                    QMetaObject::invokeMethod(closeButton, "clicked"));
             settle();
             // the page's editor goes with the window (deleted later, as the event loop does)
             QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);

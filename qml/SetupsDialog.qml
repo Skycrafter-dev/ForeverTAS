@@ -60,6 +60,8 @@ GlassDialog {
     modal: false
     dim: false
     closePolicy: Popup.CloseOnEscape
+    // (Escape closes it from the start)
+    focus: true
     leftPadding: 16
     rightPadding: 16
     bottomPadding: 12
@@ -103,6 +105,26 @@ GlassDialog {
                     return
                 dialog.x = start.x + translation.x
                 dialog.y = start.y + translation.y
+            }
+        }
+    }
+
+    // Close at the bottom right, as the other windows have it
+    footer: Item {
+        implicitHeight: closeRow.implicitHeight + 20
+        RowLayout {
+            id: closeRow
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.topMargin: 8
+            anchors.leftMargin: 16
+            anchors.rightMargin: 16
+            Item { Layout.fillWidth: true }
+            ThemedButton {
+                objectName: "closeSetupsButton"
+                text: qsTr("Close")
+                onClicked: dialog.close()
             }
         }
     }

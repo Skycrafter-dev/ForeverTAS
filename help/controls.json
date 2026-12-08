@@ -310,6 +310,11 @@
   "text": "Closes the preferences. Changes are saved as you make them.",
   "title": "Close"
  },
+ "closeSetupsButton": {
+  "manual": "searching#setups",
+  "text": "Closes the Setups window (Escape too). Your setups are saved as you change them.",
+  "title": "Close"
+ },
  "closeTabMenuItem": {
   "manual": "tabs",
   "text": "Closes the shown tab; its TAS stays.",
