@@ -492,6 +492,8 @@ Value Source(PhysicsSandboxCudaConditionValue source,
     case PhysicsSandboxCudaConditionValue::RaceTime: return {static_cast<double>(current.timeMs) / 1000.0};
     case PhysicsSandboxCudaConditionValue::MapCheckpoints: return {static_cast<double>(current.checkpointsTotal)};
     case PhysicsSandboxCudaConditionValue::MapLaps: return {static_cast<double>(current.totalLaps)};
+    case PhysicsSandboxCudaConditionValue::Burnout: return {current.car.burnoutPhase != 0u ? 1.0 : 0.0};
+    case PhysicsSandboxCudaConditionValue::BurnoutPhase: return {static_cast<double>(current.car.burnoutPhase)};
     default: break;
     }
     const std::uint32_t raw = static_cast<std::uint32_t>(source);

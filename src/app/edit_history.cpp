@@ -16,7 +16,8 @@ namespace forevertas::app {
 namespace {
 
 // The tab's (its search's) and the app's (Preferences)
-constexpr std::array kScalarNames{"replayPath", "baseInputScript", "simulationBackendId", "simulationHorizonMs",
+constexpr std::array kScalarNames{"replayPath", "baseInputScript", "searchDeviceIds", "cpuReference",
+                                  "simulationHorizonMs",
                                   "conditionScript", "approximatePhysics", "approximateTolerance",
                                   "randomizeSeedsOnStart"};
 constexpr std::array kPreferenceNames{"packsDirectory", "cpuWorkerCount", "cudaParallelSampleCount",
@@ -88,7 +89,7 @@ void EditHistory::connectSources() {
     SearchController *const search = controller_.data();
     note(search, &SearchController::replayPathChanged);
     note(search, &SearchController::baseInputScriptChanged);
-    note(search, &SearchController::simulationBackendIdChanged);
+    note(search, &SearchController::searchDevicesChanged);
     note(search, &SearchController::simulationHorizonMsChanged);
     note(search, &SearchController::conditionScriptChanged);
     note(search, &SearchController::approximatePhysicsChanged);

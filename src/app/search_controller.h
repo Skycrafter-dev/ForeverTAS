@@ -21,6 +21,7 @@
 #include <QVariantMap>
 
 #include <atomic>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -62,15 +63,41 @@ class SearchController final : public QObject {
     // Plain explanation of the last extraction failure; empty otherwise.
     Q_PROPERTY(QVariantMap replayInputFailure READ replayInputFailure NOTIFY
                        replayInputStateChanged)
-    Q_PROPERTY(QVariantList simulationBackendOptions READ
-                       simulationBackendOptions NOTIFY
-                       computeBackendsChanged)
+    // What the tab searches on, one row a device (this computer's CPU, each
+    // graphics card ForeverTAS has a GPU module for, the other computers in
+    // its room and groups), in the Search panel's order:
+    // [{id: "cpu" | "cuda" | "hip" | "remote", name, summary, used,
+    //   available, reason (why not available), approximate (can run
+    //   Approximate physics)}]
+    Q_PROPERTY(QVariantList searchDevices READ searchDevices NOTIFY searchDevicesChanged)
+    // Their ids alone: a list that changes only when a row comes or goes.
+    Q_PROPERTY(QStringList searchDeviceRows READ searchDeviceRows NOTIFY searchDevicesChanged)
+    // The ticked ones' ids, comma-separated (the tab's setting; undo).
+    Q_PROPERTY(QString searchDeviceIds READ searchDeviceIds WRITE setSearchDeviceIds NOTIFY
+                       searchDevicesChanged)
+    // The CPU's physics for this tab: Optimized (false, the usual) or
+    // Reference (the original engine, slower, the same results).
+    Q_PROPERTY(bool cpuReference READ cpuReference WRITE setCpuReference NOTIFY searchDevicesChanged)
+    // While a search runs: each device's attempts a second (id -> "1.2M/s").
+    Q_PROPERTY(QVariantMap deviceSpeeds READ deviceSpeeds NOTIFY deviceSpeedsChanged)
+    // The ticks as a single backend of before: reference, optimized-cpu,
+    // multi-threaded-cpu, cuda, hip or gpus (both cards); "devices" for any
+    // other mix. Setting one ticks its devices (MCP, tests).
     Q_PROPERTY(QString simulationBackendId READ simulationBackendId WRITE
-                       setSimulationBackendId NOTIFY simulationBackendIdChanged)
+                       setSimulationBackendId NOTIFY searchDevicesChanged)
     Q_PROPERTY(QString simulationHorizonMs READ simulationHorizonMs WRITE
                        setSimulationHorizonMs NOTIFY simulationHorizonMsChanged)
+    // How far the base run is drawn: after its last input
+    // (previewExtentAfterInputs, the default: its last input's time plus
+    // previewExtentAfterMs), or to the time previewExtentMs. previewEndMs is
+    // that time, whichever way it is set (-1 when not a valid time).
     Q_PROPERTY(QString previewExtentMs READ previewExtentMs WRITE
                        setPreviewExtentMs NOTIFY previewExtentMsChanged)
+    Q_PROPERTY(bool previewExtentAfterInputs READ previewExtentAfterInputs WRITE
+                       setPreviewExtentAfterInputs NOTIFY previewExtentMsChanged)
+    Q_PROPERTY(QString previewExtentAfterMs READ previewExtentAfterMs WRITE
+                       setPreviewExtentAfterMs NOTIFY previewExtentMsChanged)
+    Q_PROPERTY(qint64 previewEndMs READ previewEndMs NOTIFY previewExtentMsChanged)
     Q_PROPERTY(qint64 requiredSimulationHorizonMs READ requiredSimulationHorizonMs
                        NOTIFY requiredSimulationHorizonMsChanged)
     Q_PROPERTY(QString conditionScript READ conditionScript WRITE
@@ -83,10 +110,8 @@ class SearchController final : public QObject {
     // be from the exact one before the search stops; 0 = it never stops.
     Q_PROPERTY(int approximateTolerance READ approximateTolerance WRITE
                        setApproximateTolerance NOTIFY approximateToleranceChanged)
-    // The chosen GPU (or every ticked graphics card) can run Approximate physics.
-    Q_PROPERTY(bool approximatePhysicsOnGpu READ approximatePhysicsOnGpu NOTIFY gpuCardsChanged)
-    Q_PROPERTY(bool cudaCardEnabled READ cudaCardEnabled WRITE setCudaCardEnabled NOTIFY gpuCardsChanged)
-    Q_PROPERTY(bool hipCardEnabled READ hipCardEnabled WRITE setHipCardEnabled NOTIFY gpuCardsChanged)
+    // A ticked device can run Approximate physics (the Physics choice shows).
+    Q_PROPERTY(bool approximateOffered READ approximateOffered NOTIFY searchDevicesChanged)
     Q_PROPERTY(bool randomizeSeedsOnStart READ randomizeSeedsOnStart WRITE
                        setRandomizeSeedsOnStart NOTIFY
                        randomizeSeedsOnStartChanged)
@@ -147,12 +172,24 @@ class SearchController final : public QObject {
     Q_PROPERTY(QString resultText READ resultText NOTIFY resultChanged)
     Q_PROPERTY(QVariantMap failureDiagnostic READ failureDiagnostic NOTIFY resultChanged)
     Q_PROPERTY(QString bestInputsText READ bestInputsText NOTIFY resultChanged)
-    Q_PROPERTY(QString autoRestartMode READ autoRestartMode WRITE
-                       setAutoRestartMode NOTIFY autoRestartChanged)
+    // Autorestart: each ticked limit ends a restart, the first one reached
+    // starting the next (after a time, after attempts, after a time without
+    // a better run, when the best reaches a goal); none ticked: no restarts.
+    Q_PROPERTY(bool autoRestarts READ autoRestarts NOTIFY autoRestartChanged)
+    Q_PROPERTY(QStringList tasRestartingInOtherTabs READ tasRestartingInOtherTabs NOTIFY
+                       tasRestartingInOtherTabsChanged)
+    Q_PROPERTY(bool autoRestartTimeEnabled READ autoRestartTimeEnabled WRITE
+                       setAutoRestartTimeEnabled NOTIFY autoRestartChanged)
     Q_PROPERTY(QString autoRestartDuration READ autoRestartDuration WRITE
                        setAutoRestartDuration NOTIFY autoRestartChanged)
+    Q_PROPERTY(bool autoRestartAttemptsEnabled READ autoRestartAttemptsEnabled WRITE
+                       setAutoRestartAttemptsEnabled NOTIFY autoRestartChanged)
     Q_PROPERTY(QString autoRestartAttempts READ autoRestartAttempts WRITE
                        setAutoRestartAttempts NOTIFY autoRestartChanged)
+    Q_PROPERTY(bool autoRestartStallEnabled READ autoRestartStallEnabled WRITE
+                       setAutoRestartStallEnabled NOTIFY autoRestartChanged)
+    Q_PROPERTY(QString autoRestartStall READ autoRestartStall WRITE
+                       setAutoRestartStall NOTIFY autoRestartChanged)
     // Also restart when the restart's best reaches autoRestartGoal (as the
     // Results table shows it) in the target's column autoRestartGoalColumn.
     Q_PROPERTY(bool autoRestartGoalEnabled READ autoRestartGoalEnabled WRITE
@@ -232,18 +269,38 @@ public:
     bool canExtractReplayInputs() const;
     QString replayInputStatusText() const;
     QVariantMap replayInputFailure() const { return replayInputFailure_; }
-    QVariantList simulationBackendOptions() const;
+    QVariantList searchDevices() const;
+    QStringList searchDeviceRows() const;
+    QString searchDeviceIds() const;
+    bool cpuReference() const { return cpuReference_; }
+    QVariantMap deviceSpeeds() const { return deviceSpeeds_; }
     QString simulationBackendId() const;
     QString simulationHorizonMs() const;
     QString previewExtentMs() const { return previewExtentMs_; }
+    bool previewExtentAfterInputs() const { return previewExtentAfterInputs_; }
+    QString previewExtentAfterMs() const { return previewExtentAfterMs_; }
+    qint64 previewEndMs() const;
     qint64 requiredSimulationHorizonMs() const;
     QString conditionScript() const;
     bool approximatePhysics() const;
-    bool approximatePhysicsOnGpu() const;
+    bool approximateOffered() const;
     int approximateTolerance() const { return approximateTolerance_; }
-    bool cudaCardEnabled() const;
-    bool hipCardEnabled() const;
     bool randomizeSeedsOnStart() const;
+    // A running search uses this computer's graphics card (lent machines
+    // then wait).
+    bool searchingOnLocalGpu() const;
+    // While running: the devices the search runs on.
+    QStringList runningDeviceIds() const { return running_ ? runningDeviceIds_ : QStringList(); }
+    // The request a search would run now (the base and settings checked as
+    // for Evaluate base), for previews; none when it can't run.
+    std::optional<SearchRequest> previewRequest() const { return validate(true).request; }
+    // The other tabs' searches on this computer's devices (TabManager): device
+    // id -> their tabs' names, shown on its row.
+    void setDevicesInOtherTabs(const QVariantMap &tabsByDevice);
+    // The other tabs searching on this tab's TAS that restart (TabManager):
+    // their next restarts search from the base edited here.
+    QStringList tasRestartingInOtherTabs() const { return tasRestartingInOtherTabs_; }
+    void setTasRestartingInOtherTabs(const QStringList &names);
     QVariantList searchAlgorithmOptions() const;
     QVariantList modifierOptions() const;
     QVariantList evaluationTargetOptions() const;
@@ -286,9 +343,16 @@ public:
     bool searchBaseBehind() const;
     QString resultText() const;
     QString bestInputsText() const;
-    QString autoRestartMode() const;
+    bool autoRestarts() const {
+        return autoRestartTimeEnabled_ || autoRestartAttemptsEnabled_ || autoRestartStallEnabled_ ||
+               autoRestartGoalEnabled_;
+    }
+    bool autoRestartTimeEnabled() const { return autoRestartTimeEnabled_; }
     QString autoRestartDuration() const;
+    bool autoRestartAttemptsEnabled() const { return autoRestartAttemptsEnabled_; }
     QString autoRestartAttempts() const;
+    bool autoRestartStallEnabled() const { return autoRestartStallEnabled_; }
+    QString autoRestartStall() const { return autoRestartStall_; }
     bool autoRestartGoalEnabled() const { return autoRestartGoalEnabled_; }
     int autoRestartGoalColumn() const { return autoRestartGoalColumn_; }
     QString autoRestartGoal() const { return autoRestartGoal_; }
@@ -308,17 +372,23 @@ public slots:
     void setReplayPath(const QString &value);
     void setBaseInputScript(const QString &value);
     void setSimulationBackendId(const QString &value);
+    void setSearchDeviceIds(const QString &ids);
+    Q_INVOKABLE void setDeviceUsed(const QString &id, bool used);
+    void setCpuReference(bool reference);
     void setSimulationHorizonMs(const QString &value);
     void setPreviewExtentMs(const QString &value);
+    void setPreviewExtentAfterInputs(bool value);
+    void setPreviewExtentAfterMs(const QString &value);
     void setConditionScript(const QString &value);
-    void setCudaCardEnabled(bool value);
-    void setHipCardEnabled(bool value);
     void setApproximatePhysics(bool value);
     void setApproximateTolerance(int percent);
     void setRandomizeSeedsOnStart(bool value);
-    void setAutoRestartMode(const QString &value);
+    void setAutoRestartTimeEnabled(bool value);
     void setAutoRestartDuration(const QString &value);
+    void setAutoRestartAttemptsEnabled(bool value);
     void setAutoRestartAttempts(const QString &value);
+    void setAutoRestartStallEnabled(bool value);
+    void setAutoRestartStall(const QString &value);
     void setAutoRestartGoalEnabled(bool value);
     void setAutoRestartGoalColumn(int value);
     void setAutoRestartGoal(const QString &value);
@@ -396,12 +466,12 @@ signals:
     void searchBaseChanged();
     // a GPU backend came or went (a GPU module was installed)
     void computeBackendsChanged();
-    void gpuCardsChanged();
+    void searchDevicesChanged();
+    void deviceSpeedsChanged();
     void baseEvaluationChanged();
     void replayPathChanged();
     void baseInputScriptChanged();
     void replayInputStateChanged();
-    void simulationBackendIdChanged();
     void simulationHorizonMsChanged();
     void previewExtentMsChanged();
     void conditionScriptChanged();
@@ -424,6 +494,7 @@ signals:
     void metricsChanged();
     void resultChanged();
     void autoRestartChanged();
+    void tasRestartingInOtherTabsChanged();
     void historyChanged();
     void liveRowChanged();
     void searchSessionReset();
@@ -457,13 +528,20 @@ private:
     struct ValidationResult {
         std::optional<SearchRequest> request;
         QString error;
-        // the "GPU" backend with two cards ticked: both (the request is the first's)
+        // two devices or more (or another computer's): all of them (the request is the first's)
         std::vector<SearchDevice> devices = {};
+        // the device ids the search runs on, in its devices' order (one when it runs on one)
+        QStringList deviceIds = {};
+        // the names the Conditions may read besides the car's (the point target's)
+        ConditionVariables conditionVariables = {};
     };
-    // The "GPU" backend (two cards) is chosen: simulationBackend_ is then the
-    // first ticked card's.
-    bool gpusChosen() const;
-    void setGpusChosen(bool chosen);
+    // The ticked devices (the tab's, or else the default: the graphics cards
+    // that can search here, or the CPU).
+    QStringList usedDeviceIds() const;
+    bool deviceAvailable(const QString &id, QString *reason = nullptr) const;
+    // Whether a device can run Approximate physics ("" when it can, else why not).
+    QString approximateBlocker(const QString &id) const;
+    QStringList remoteMachineNames() const;
     remote::RemoteSearch *remoteSearch_ = nullptr;
     ControlHooks controlHooks_;
     QString deviceSettings(PhysicsBackend backend, SearchDevice *device) const;
@@ -519,11 +597,26 @@ private:
     QString replayInputStatusText_;
     QVariantMap replayInputFailure_;
     std::vector<ParsedInputCommand> parsedBaseInputCommands_;
-    PhysicsBackend simulationBackend_ = PhysicsBackend::Reference;
+    // The tab's ticks (empty and unset: the default), its CPU physics.
+    QStringList deviceIds_;
+    bool deviceIdsSet_ = false;
+    bool cpuReference_ = false;
+    // The running search's devices (ids) and their attempts so far, for
+    // their speeds.
+    QVariantMap devicesInOtherTabs_;
+    QStringList tasRestartingInOtherTabs_;
+    QStringList runningDeviceIds_;
+    // each running device's attempt counts lately: (ms since start, count)
+    std::vector<std::deque<std::pair<qint64, qulonglong>>> deviceCounts_;
+    QVariantMap deviceSpeeds_;
+    QElapsedTimer deviceClock_;
+    void noteDeviceIterations(const QVector<qulonglong> &counts);
     QString simulationHorizonMs_ = QString::number(
             kDefaultSimulationHorizonMs);
     // How far the viewer previews inputs; independent of the search end.
     QString previewExtentMs_;
+    bool previewExtentAfterInputs_ = true;
+    QString previewExtentAfterMs_ = QStringLiteral("3000");
     QString conditionScript_;
     bool approximatePhysics_ = false;
     // A running search's last sign of progress (a stage, a count, its
@@ -536,9 +629,6 @@ private:
     void noteSearchActivity();
     void checkSearchActivity();
     int approximateTolerance_ = 1;
-    bool gpusMode_ = false;
-    bool cudaCardEnabled_ = true;
-    bool hipCardEnabled_ = true;
     bool randomizeSeedsOnStart_ = true;
     ImprovementSoundRule improvementSoundRule_;
     SearchConfigurationModel configuration_;
@@ -556,9 +646,12 @@ private:
     int searchBaseRevision_ = -1;
     QString resultText_;
     QString bestInputsText_;
-    QString autoRestartMode_ = QStringLiteral("off");
+    bool autoRestartTimeEnabled_ = false;
     QString autoRestartDuration_ = QStringLiteral("00:05:00");
+    bool autoRestartAttemptsEnabled_ = false;
     QString autoRestartAttempts_ = QStringLiteral("1000");
+    bool autoRestartStallEnabled_ = false;
+    QString autoRestartStall_ = QStringLiteral("00:01:00");
     bool autoRestartGoalEnabled_ = false;
     int autoRestartGoalColumn_ = 0;
     QString autoRestartGoal_;
@@ -566,6 +659,7 @@ private:
     // The restart goal as set, for the selected target (nullopt when off);
     // *error says why it can't be used.
     std::optional<RestartGoal> restartGoal(QString *error) const;
+    void persistAutoRestartTicks();
     QVariantList sessionOptions_;
     QVariantList cycleRows_;
     QVariantMap liveRow_;

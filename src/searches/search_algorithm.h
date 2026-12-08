@@ -135,6 +135,9 @@ struct SearchRunControl {
     std::function<void(const SearchProgress &)> progressChanged;
     std::function<bool()> beginIteration;
     std::function<void(const SearchStatisticsUpdate &)> statisticsChanged;
+    // A search on several devices: each one's attempts so far, in its
+    // devices' order.
+    std::function<void(const std::vector<std::uint64_t> &)> deviceIterationsChanged;
     std::function<void(const SearchLiveUpdate &)> liveChanged;
     // Every CPU attempt is reported, including incomparable Pareto samples.
     std::function<void(std::optional<std::uint64_t>,
@@ -185,6 +188,11 @@ public:
         return "search cancelled";
     }
 };
+
+// A GPU search's winner that the CPU does not confirm ends the search with a
+// "parity error": its message says what each one got, and after this line
+// the inputs the GPU found (they are kept: the CPU's run of them is real).
+inline constexpr char kParityErrorInputsLine[] = "Inputs the GPU found:";
 
 class NoEligibleEvaluation final : public std::runtime_error {
 public:

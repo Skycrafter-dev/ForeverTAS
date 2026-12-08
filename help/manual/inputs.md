@@ -18,7 +18,7 @@ The base inputs are a text script, one input per line: a time, a command and a v
 - `press enter`: respawn at the last checkpoint.
 - `START-END press up`: pressed from START, released at END (with `steer`, back to 0 at END).
 
-Times are in seconds (`1.20`), or minutes and seconds (`1:02.35`), on the game's 10 ms tick: a time between two ticks is an error. Lines can be in any order; two lines for the same input at the same time keep the later line. `#` and `//` start a comment.
+Times are in seconds (`1.20`), minutes and seconds (`1:02.35`), or milliseconds as a whole number, as TMInterface writes them (`78130`), on the game's 10 ms tick: a time between two ticks is an error. Lines can be in any order; two lines for the same input at the same time keep the later line. `#` and `//` start a comment.
 
 Searches never change the base script: they keep their attempts apart. **Keep** (Results, History, Driven runs) makes a result the new base; every change of the base is kept in the TAS's history, so you can always go back.
 

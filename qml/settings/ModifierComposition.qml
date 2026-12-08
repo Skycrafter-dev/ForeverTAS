@@ -160,7 +160,7 @@ ColumnLayout {
                 property string helpId: "pass.enabled"
                 text: qsTr("Enabled")
                 checked: passEnabled
-                enabled: !root.controller.running
+                enabled: !(root.controller?.running ?? false)
                 onToggled: root.controller.setModifierPassEnabled(
                                passDelegate.index, checked)
             }
@@ -181,7 +181,7 @@ ColumnLayout {
                     textRole: "label"
                     valueRole: "id"
                     currentIndex: root.optionIndex(passId)
-                    enabled: !root.controller.running
+                    enabled: !(root.controller?.running ?? false)
                     onActivated: selectedIndex =>
                         root.controller.setModifierPassId(
                             passDelegate.index, valueAt(selectedIndex).toString())
@@ -221,7 +221,7 @@ ColumnLayout {
             Binding {
                 target: passSettingsLoader.item
                 property: "running"
-                value: root.controller.running
+                value: root.controller?.running ?? false
                 when: passSettingsLoader.item !== null
             }
             // The pass's window chain follows its position.

@@ -1,5 +1,119 @@
 # Changelog
 
+## 0.4.5
+
+### New and improved
+
+- **Devices:** Search > Devices replaces the physics backend list. Each
+  device has a row: this computer's CPU, each graphics card ForeverTAS can
+  search on, and the other computers of your room or groups. Tick several
+  and one search runs on all of them at once, each row showing its speed
+  and the other tabs searching on it.
+  A row opens on its own settings (the CPU's worker threads and physics
+  engine, a card's attempts at once). Each tab keeps its own ticks; a tab
+  from before opens on the backend it had.
+- **History:** the running search's row can be copied, shared and kept,
+  and shows its inputs, like the rows of searches that ended.
+- **Driving:** the Manual driving panel has a Stop driving button, and Play
+  pauses and resumes a drive.
+- **Autorestart:** tick any of after a time, after a number of attempts,
+  after a time without a better run (new), and when the best reaches a
+  value: the first one reached starts the next restart. A tab from before
+  opens with its mode ticked.
+- **Conditions:** now in the Target panel, under the target. The race
+  view's Conditions line colours each value by its own line, and Evaluate
+  base names the line that never holds where the target looks.
+- **Duplicate** (a tab's menu) makes a TAS of its own, branched from the
+  tab's base, so changing one no longer changes the other. A second tab on
+  the same TAS opens from the TASes panel, and its base says when another
+  tab's search restarts from it.
+- **Setups window** (Edit > Setups, or Manage setups in the Search panel's
+  Setups menu): your setups and the built-in ones. A setup sets some parts
+  of a tab (passes, target and its place, conditions, search, search end,
+  autorestart, physics); using it replaces those and leaves the tab's
+  others. Each part has a page that says whether the setup sets it and what
+  that does, with the panels' own settings to edit it, saved as you go.
+  While it is open the race view shows the setup's target, and the tab's own
+  settings and Start wait. Built-in setups can't be changed: make a copy to
+  edit, and hide the ones you don't use from the Setups menu with their eye.
+- **Preview extent** reaches 3 s after the base's last input by default, so
+  the race view follows the base as it grows; the time after is changed in
+  the same field, and **At this time** keeps a fixed time as before.
+- **Preview:** a moment after each change to a setup, the base run is
+  scored and 16 attempts the passes make from it are tried: Results says
+  the base's score and the best attempt's, and the race view draws the
+  attempts faintly, greener the better.
+- **Preferences > Results:** where results are saved, their file names and
+  the improvement sound, moved from the Search panel: they apply to every
+  tab.
+- Ctrl+Y redoes. In the base's box, Ctrl+Z takes back the base's last
+  change (a kept result, a run used as base) once nothing typed is left to
+  undo. The Conditions and Scripted target boxes wrap long lines. Results'
+  copy button shows a check mark. History's preview starts 2 s before its
+  search's passes. Clicking a box or pose of another target in the race
+  view no longer switches the target. Input scripts take TMInterface's
+  times in whole milliseconds (`78130 steer 65536`).
+- **MCP:** configure_search takes `devices` (cpu, cuda, hip, remote, ticked
+  together), the GPU's attempts at once, the autorestart limits and the
+  preview extent (`preview_after_last_input_ms`); get_status gives each
+  device's speed.
+- **Older processors:** processors without AVX2 (the Intel Core i7-2600
+  and other Sandy Bridge or Ivy Bridge, AMD FX) now take the fast collision
+  path of CPU searches, which ran on AVX2 only; in our tests that path makes
+  CPU searches up to 1.4 times faster. Processors without AVX take it too,
+  as SSE2, for a smaller gain. The results are the same bit for bit.
+- **Conditions:** `car.burnout` is 1 while the car is in a burnout
+  (spinning, a donut, or fading out of one), and `car.burnout_phase` says
+  which: 0 none, 1 spinning, 2 donut, 3 fading out. Both work in custom
+  targets and telemetry too.
+
+### Fixes
+
+- A custom target's time (Results' "At") was the end of its time window
+  instead of when the best was reached: with `max car.y`, the moment the car
+  was highest. It is now that moment, on the CPU and the graphics card, and
+  the race view and telemetry show the car there. With several objectives,
+  it is when the first one reached its best.
+
+- Searches on the graphics card with the Distance target set to the finish
+  stopped with "The GPU and the CPU got different results" as soon as a run
+  reached the finish (most often when hunting a bug finish). A run that
+  reaches the finish now counts the tick it does so, on the graphics card
+  and the CPU alike, as the Checkpoint time target does. Precise finish
+  time remains the target that times a finish within its tick.
+- When the graphics card and the CPU disagree on a run, its inputs are no
+  longer lost: "Keep inputs" makes them your base, "Copy inputs" copies
+  them, and the details say what each one got.
+- ForeverTAS closed when In-game drew its first race with some graphics
+  drivers (an AMD driver from 2022 among them). The first race on a new
+  driver is now drawn apart from the window: if the driver crashes there,
+  In-game draws without the shader code it crashed on, and if it still
+  crashes, Simplified shows the race and Graphics says to update the driver.
+- A search with Approximate physics on a run it cannot follow (water, dirt
+  slides, unusual collisions) said the graphics card did not support it and
+  to search on the CPU, even on the CPU: it now says to choose Exact physics.
+- When approximate physics never reaches the end of your base run (it gives
+  it no score), the search stopped at every Tolerance with a message saying
+  to raise it. The message now says no Tolerance helps there: drag Tolerance
+  to Off (the far right) to search anyway, or use Exact physics.
+- While driving, In-game could show the car somewhere other than where it
+  was driven, with the camera looking at the empty spot. It happened after
+  taking over twice at the same moment: a key pressed, released and pressed
+  again in one tick counted as released for In-game. The same went for
+  video export, taking over a run you watch, and a state saved on it.
+- On Linux with an AMD card that also drives the screen, a search could
+  pick batches bigger than the card had room for beside In-game, the
+  desktop and a browser: the card then searched up to twenty times slower
+  until ForeverTAS was restarted. Batches now fit in the memory the card
+  really has free.
+- On Windows, after ForeverTAS lent this computer (to a group, the public
+  pool, or someone in TAS together), Chrome, Spotify, Steam and other apps
+  built on Chromium showed a white window and closed when started, until the
+  next restart. Lending no longer does this.
+- On Windows, ForeverTAS could stay running in the background after its
+  window closed, and the In-game check could hang as it ended, which turned
+  In-game off. ForeverTAS now ends at once when it has saved everything.
+
 ## 0.4.3
 
 ### Fixes

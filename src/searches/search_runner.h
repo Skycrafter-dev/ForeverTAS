@@ -3,12 +3,15 @@
 
 #include "input_timeline_time.h"
 #include "conditions/condition_program.h"
+#include "evaluators/iteration_evaluator.h"
 #include "mutations/input_event_formatter.h"
 #include "physics_backend.h"
 #include "searches/algorithm_registry.h"
 #include "searches/search_algorithm.h"
 
 #include <algorithm>
+#include <array>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -106,6 +109,23 @@ std::function<bool(const SearchLiveUpdate &, const SearchLiveUpdate &)> LiveImpr
 
 std::optional<SearchResult> EvaluateBaseline(
         const SearchRequest &request, const SearchRunControl *control = nullptr);
+
+// What a search on `request` would try, shown while its settings change: the
+// base run scored as the search scores it, and `count` attempts the passes
+// make from it (iterations 0 to count - 1, as the search's first ones), each
+// simulated from the earliest input a pass may change and scored. On this
+// computer's CPU with exact physics; each run's car positions every tick.
+struct PreviewedRun {
+    std::vector<std::array<float, 3>> positions;
+    std::optional<EvaluationSample> sample;
+};
+struct AttemptsPreview {
+    PreviewedRun base;
+    // best first; the ones without a score last
+    std::vector<PreviewedRun> attempts;
+};
+AttemptsPreview PreviewAttempts(const SearchRequest &request, std::size_t count,
+                                const SearchRunControl *control = nullptr);
 
 // Where a search starts judging its target: the earliest input any pass may
 // change (what came before is the base run's, the same in every iteration).

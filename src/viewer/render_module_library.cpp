@@ -9,6 +9,7 @@
 #include <QStandardPaths>
 #include <QStringList>
 #include <QVersionNumber>
+#include <QVulkanFunctions>
 #include <QVulkanInstance>
 
 #include <array>
@@ -59,6 +60,7 @@ const RenderModuleLibrary &LoadedRenderModule() {
             result.setControls = reinterpret_cast<FtrmSetControlsFunction>(resolve("ftrm_set_controls"));
             result.release = reinterpret_cast<FtrmReleaseFunction>(resolve("ftrm_release"));
             result.destroy = reinterpret_cast<FtrmDestroyFunction>(resolve("ftrm_destroy"));
+            result.allowFloat64 = reinterpret_cast<FtrmAllowFloat64Function>(resolve("ftrm_allow_float64"));
             result.exportVideo = reinterpret_cast<FtrmExportVideoFunction>(resolve("ftrm_export_video"));
             result.carState = reinterpret_cast<FtrmCarStateFunction>(resolve("ftrm_car_state"));
             result.deviceNotice = reinterpret_cast<FtrmDeviceNoticeFunction>(resolve("ftrm_device_notice"));
@@ -95,6 +97,7 @@ const RenderModuleLibrary &LoadedRenderModule() {
                 continue;
             }
             result.label = QString::fromUtf8(label());
+            result.fileName = module->fileName();
             result.path = module->fileName();
             result.loaded = true;
             diagnostics::Log("render module %s: loaded (%s, version %d)%s",
@@ -118,6 +121,7 @@ struct ModuleVulkan {
     FtrmVulkanDevice device{};
     bool ready = false;
     QString problem;
+    QString driver;
     std::set<const QQuickWindow *> windows;
 };
 
@@ -194,8 +198,16 @@ bool StartRenderModuleVulkan() {
         delete instance;
         return false;
     }
+    VkPhysicalDeviceProperties properties{};
+    instance->functions()->vkGetPhysicalDeviceProperties(static_cast<VkPhysicalDevice>(device.physicalDevice),
+                                                         &properties);
+    vulkan.driver = QStringLiteral("%1 (%2:%3, driver %4)")
+                            .arg(QString::fromUtf8(properties.deviceName))
+                            .arg(properties.vendorID, 4, 16, QLatin1Char('0'))
+                            .arg(properties.deviceID, 4, 16, QLatin1Char('0'))
+                            .arg(properties.driverVersion, 8, 16, QLatin1Char('0'));
     diagnostics::Log("in-game: Vulkan %u.%u on %s (queue family %u)", VK_API_VERSION_MAJOR(apiVersion),
-                     VK_API_VERSION_MINOR(apiVersion), device.name, device.queueFamily);
+                     VK_API_VERSION_MINOR(apiVersion), qUtf8Printable(vulkan.driver), device.queueFamily);
     vulkan.instance = instance;
     vulkan.device = device;
     vulkan.ready = true;
@@ -208,6 +220,10 @@ bool RenderModuleVulkanReady() {
 
 QString RenderModuleVulkanProblem() {
     return Vulkan().problem;
+}
+
+QString RenderModuleDriver() {
+    return Vulkan().driver;
 }
 
 bool UseRenderModuleDevice(QQuickWindow *window) {

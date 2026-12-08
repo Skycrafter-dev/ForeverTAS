@@ -82,6 +82,7 @@ HistoryRow RowOf(const QVariantMap &session, const QVariantMap &cycle) {
     row.target = session.value(QStringLiteral("targetLabel")).toString();
     row.settings = SettingsWords(session);
     row.passes = session.value(QStringLiteral("passes")).toStringList();
+    row.changesFromMs = session.value(QStringLiteral("changesFromMs"), -1).toLongLong();
     row.packsDirectory = session.value(QStringLiteral("packsDirectory")).toString();
     row.replayPath = session.value(QStringLiteral("replayPath")).toString();
     row.inputFile = cycle.value(QStringLiteral("inputFile")).toString();
@@ -724,6 +725,7 @@ QVariant HistoryModel::value(const HistoryRow &row, int role) const {
     case AttemptsExactTextRole: return row.attemptsExactText;
     case ElapsedRole: return row.elapsedMs;
     case RaceAtRole: return IsValue(row.raceAtMs) ? QVariant(row.raceAtMs) : QVariant();
+    case ChangesFromRole: return row.changesFromMs;
     case AtRole: return row.at;
     case SourceRole: return row.source;
     case KeptRole: return kept_.value(row.key);
@@ -759,7 +761,7 @@ QHash<int, QByteArray> HistoryModel::roleNames() const {
             {ResultKindRole, "resultKind"}, {BetterRole, "better"}, {ResultRole, "result"},
             {ResultTextRole, "resultText"}, {ChangeRole, "change"}, {ChangeTextRole, "changeText"},
             {GainRole, "gain"}, {AttemptsRole, "attempts"}, {AttemptsTextRole, "attemptsText"},
-            {AttemptsExactTextRole, "attemptsExactText"}, {ElapsedRole, "elapsedMs"}, {AtRole, "at"}, {RaceAtRole, "raceAtMs"},
+            {AttemptsExactTextRole, "attemptsExactText"}, {ElapsedRole, "elapsedMs"}, {AtRole, "at"}, {RaceAtRole, "raceAtMs"}, {ChangesFromRole, "changesFromMs"},
             {SourceRole, "source"}, {KeptRole, "kept"}, {BestRole, "best"}, {RecordRole, "record"},
             {ResultCellRole, "resultCell"}, {ResultCellUnitRole, "resultCellUnit"}, {ChangeCellRole, "changeCell"},
             {DirectionRole, "direction"}};
@@ -786,8 +788,23 @@ int HistoryModel::indexOf(const QString &session, qint64 restart) const {
 
 QString HistoryModel::inputsOf(int row) const {
     const HistoryRow *const entry = visibleRow(row);
-    if (entry == nullptr || !entry->local || entry->running || entry->session.isEmpty()) return {};
+    if (entry == nullptr || !entry->local || entry->session.isEmpty()) return {};
+    if (entry->running) {
+        const int tab = runningTab(row);
+        return tab >= 0 ? tabs_->tabAt(tab)->controller()->bestInputsText() : QString();
+    }
     return SearchSessionStore::Inputs(entry->session, entry->inputFile);
+}
+
+int HistoryModel::runningTab(int row) const {
+    const HistoryRow *const entry = visibleRow(row);
+    if (entry == nullptr || !entry->local || !entry->running || entry->session.isEmpty() || tabs_ == nullptr)
+        return -1;
+    for (int index = 0; index < tabs_->count(); ++index) {
+        const SearchController *const controller = tabs_->tabAt(index)->controller();
+        if (controller->running() && controller->searchSessionDirectory() == entry->session) return index;
+    }
+    return -1;
 }
 
 QVariantMap HistoryModel::bestOfTas(const QString &tasId) const {

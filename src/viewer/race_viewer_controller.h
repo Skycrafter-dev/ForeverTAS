@@ -542,6 +542,10 @@ public slots:
     // The other tabs' runs as ghost cars (runs "ghost:<id>"), replacing the
     // last ones; none: no ghosts.
     void setGhosts(std::vector<RaceViewerGhost> ghosts);
+    // A search's sample attempts (app::AttemptPreview): faint lines, each in
+    // its colour, listed with the trajectories as "Sample attempts"; none
+    // clears them.
+    void setAttemptLines(const std::vector<std::vector<QVector3D>> &lines, const std::vector<QColor> &colors);
     // A small picture of the tab's runs (the tab's preview card): seen from
     // above, the base inputs' run ("base") and the search's latest best
     // ("best"), each at most maxPoints points as x, z, x, z..., and the
@@ -799,6 +803,8 @@ private:
     std::vector<ImprovementPreview> improvementPreviews_;
     RaceGeometry latestImprovementGeometry_;
     RaceGeometry earlierImprovementGeometry_;
+    RaceGeometry attemptGeometry_;
+    QVariantMap attemptPath_;
     CarInstancing improvementCars_;
     std::map<QString, std::unique_ptr<RaceGeometry>> timeRangeGeometries_;
     struct TimeRangeCacheState {

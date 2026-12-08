@@ -146,6 +146,8 @@ Popup {
             visible: available && card.row.local === true
             viewer: card.viewer
             inputs: card.rowInputs
+            // 2 s before its search's passes start changing the run
+            startMs: Math.max(0, (card.row.changesFromMs ?? -1) - 2000)
             running: card.visible && visible && card.viewer.loaded
             emptyText: card.row.running ? qsTr("Running") : !card.viewer.loaded ? qsTr("No map loaded")
                        : card.rowInputs.length === 0 ? qsTr("Its inputs are not kept") : ""

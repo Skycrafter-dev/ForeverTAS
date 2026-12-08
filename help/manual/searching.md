@@ -32,31 +32,33 @@ Building climbs fast, but it commits: the search follows the first direction tha
 
 With **Build on each new best** on and several threads or graphics cards, each one can follow its own improvements for a while (**Share the best every**, in seconds), then all take the best one found. Threads exploring separately for a time end up in different places; sharing then keeps the best. At 0, every new best is shared at once. Off, there is nothing to share: every attempt starts from the base.
 
-## Backends {#backends}
+## Devices {#devices}
 
-What simulates the attempts (**Physics backend**):
+What simulates the attempts: under **Devices**, a row for this computer's CPU, one for each graphics card ForeverTAS can search on, and one for the other computers in your room and groups (TAS together, groups) when there are some. Tick the ones to use: a tab searches on all its ticked devices at once, and they share their best runs.
 
-- **Reference**: the slowest; runs every environment.
-- **CPU Optimized**: one CPU thread, fast; made for Stadium.
-- **CPU Multi-threaded**: CPU Optimized on every worker thread; the usual choice without a graphics card.
-- **CUDA** (NVIDIA) and **HIP** (AMD): the graphics card, by far the most attempts per second.
-- **GPU**: the cards ticked below it, together, when the computer has more than one.
+- **CPU**: its **Worker threads** (for every tab), and its **Physics engine**: **Optimized**, the usual, or **Reference**, the game's physics as first written, on one thread and several times slower, to check a result.
+- **Graphics cards** (NVIDIA, AMD): by far the most attempts per second; **Calibrate** picks how many attempts each batch holds, or you set the number.
+- **Other computers**: which of them search, and what they lend, is set under Edit > Preferences > Remote.
 
-They all simulate the game the same way and give the same results; they differ in speed, so in how many attempts a search makes. As a safety check, every best a graphics card finds is simulated again on the CPU before it is shown. Every strategy and target runs on every backend, except the **Gates** target: CPU backends with exact physics only (Start says so otherwise).
+A row's line says how the device is set; while a search runs, how many attempts a second it makes; the arrow at its end opens its settings. A device that can't search here says why.
+
+They all simulate the game the same way and give the same results; they differ in speed, so in how many attempts a search makes. As a safety check, every best a graphics card or another computer finds is simulated again on this computer's CPU before it is shown. Every strategy and target runs on every device, except the **Gates** target: the CPU alone, with exact physics (Start says so otherwise).
 
 ## Search end {#end}
 
 No attempt is simulated past the search end. Set it just past the moment your target looks at: every tick after it costs time and finds nothing.
 
+**Preview extent** is how far the race view shows your base run, the best runs and History rows; it never limits a search. By default it reaches 3 s after the base's last input, so it follows the base as you add to it; change the time after, or choose **At this time** for a time of the race.
+
 ## Several searches at once {#sharing}
 
-Every tab can search at the same time. CPU threads are shared equally between the tabs searching on the CPU; tabs on the same graphics card take turns on it, one batch each.
+Every tab can search at the same time. CPU threads are shared equally between the tabs searching on the CPU; tabs on the same graphics card take turns on it, one batch each. Under Devices, a device's row names the other tabs searching on it.
 
 ## Graphics cards {#gpu}
 
 A graphics card runs thousands of attempts at once, in batches. **Calibrate** tries batch sizes for a few seconds the first time a setup runs on a card, and keeps the fastest; later searches and restarts with the same setup start at that size right away. If that size no longer fits (less memory free on the card), it calibrates again.
 
-The GPU module for your card (about 6 to 15 MB) is downloaded from ForeverTAS's releases the first time, and checked before it is used; without the internet, the graphics card backends stay unavailable until it is. CUDA needs an NVIDIA card (compute capability 5.0 or later) with an up-to-date driver; HIP needs an AMD Radeon RX 7000 or 9000. The Search panel says why a card can't be used.
+The GPU module for your card (about 6 to 15 MB) is downloaded from ForeverTAS's releases the first time, and checked before it is used; without the internet, the graphics cards can't search until it is. CUDA needs an NVIDIA card (compute capability 5.0 or later) with an up-to-date driver; HIP needs an AMD Radeon RX 7000 or 9000. The Search panel says why a card can't be used.
 
 ## Restarts {#restarts}
 
@@ -64,11 +66,26 @@ A search follows its first improvements and can settle on a run that only looks 
 
 [[diagram:restarts]]
 
-**Autorestart** ends each search after a time or a number of attempts (or once its best reaches a value), saves its result in History, and starts again from the base. Each restart gets new seeds when **Randomize pass seeds on Start** is on; off, a restart from the same base repeats the one before. Run it for a while and pick the best restart: many short searches are often better than one long one, as long as each is long enough to get past its first quick improvements.
+**Autorestart** ends each search after a time, after a number of attempts, after a time without a better run, or once its best reaches a value (tick any of them: the first one reached counts), saves its result in History, and starts again from the base. Each restart gets new seeds when **Randomize pass seeds on Start** is on; off, a restart from the same base repeats the one before. Run it for a while and pick the best restart: many short searches are often better than one long one, as long as each is long enough to get past its first quick improvements.
 
-## Built-in setups {#setups}
+## Preview {#preview}
 
-Ready-made passes, target and search for common jobs, on any map. Some leave one thing to set first; the list says which.
+**Preview** (Results panel, on by default) shows what a search would try before you start it. A moment after each change to the passes, target, conditions or search, the base run is scored and 16 attempts the passes make from it are tried and scored as the search scores them. Results says the base's score and the best attempt's, and the race view draws the attempts faintly, greener the better: attempts that all look alike mean passes that change too little; none scoring means a target or conditions out of reach. It works on this computer's CPU with exact physics, and waits while the tab searches.
+
+## Setups {#setups}
+
+A setup sets some parts of a tab: its passes, its target (and the target's place and time window), conditions, search, search end, autorestart or physics. Using a setup in a tab replaces those parts and leaves the others as the tab has them: **Finish time** sets the target and the search, and keeps your passes.
+
+**Setups** (Search panel, or the Edit menu) lists yours, then the built-in ones: choose one to use it in the tab shown. **Manage setups** opens the Setups window:
+
+- The list on the left holds your setups, then the built-in ones. **New setup** makes one of yours from this tab's settings, setting every part; **Paste code** makes one from a settings code you copied.
+- A setup's parts each have a page: ✓ on a page's tab means the setup sets that part, – that it doesn't. Each page says what using the setup does to that part. Tick or untick **Sets the passes** (and so on) to choose; yours are edited on the page with the panels' own settings, and saved as you go.
+- While the window is open, the race view shows the setup's target (move its box, point or pose there), and the tab's own settings and Start wait until it closes.
+- Built-in setups (with a lock) can't be changed: **Make a copy to edit** makes one of yours from it. The eye beside a built-in setup, or **In the Setups menu**, shows or hides it in the Setups menu; hidden ones stay in the window.
+- The target's place and time window (its box, point, pose, checkpoint or direction, and the time it looks at) belong to the map they were made on: on another map, a tab using the setup keeps its own.
+- A setup's settings code leaves out autorestart and physics, like any settings code.
+
+The built-in setups:
 
 - **Start trick**: the most speed at 2.10 s, from steering inserted, changed and deleted in the first 2 seconds (steering in the first seconds can raise the speed).
 - **Finish time**: the earliest finish, building on each new best. It keeps your passes: set their window on the end of the run.

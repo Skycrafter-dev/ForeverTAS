@@ -1,6 +1,12 @@
 #include "searches/hip_calibration_limits.h"
 
+#include <algorithm>
+#include <cctype>
+#include <cstdint>
+#include <fstream>
+#include <optional>
 #include <stdexcept>
+#include <string>
 
 #if defined(__clang__)
 #pragma clang diagnostic push
@@ -26,6 +32,33 @@
 #endif
 
 namespace forevertas {
+
+namespace {
+
+// The card's own count of its free memory (Linux amdgpu, by the card's PCI
+// bus id). HIP's leaves out what graphics hold (the desktop, In-game, a
+// browser): batches calibrated on it alone overfilled the card, which then
+// searched many times slower.
+std::optional<std::uint64_t> CardFreeMemoryBytes(int device) {
+    char busId[32] = {};
+    if (hipDeviceGetPCIBusId(busId, static_cast<int>(sizeof(busId)), device) != hipSuccess) {
+        return std::nullopt;
+    }
+    std::string folder = std::string("/sys/bus/pci/devices/") + busId + "/";
+    for (char &c : folder) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    const auto read = [&folder](const char *name) -> std::optional<std::uint64_t> {
+        std::ifstream file(folder + name);
+        std::uint64_t value = 0;
+        if (!(file >> value)) return std::nullopt;
+        return value;
+    };
+    const auto total = read("mem_info_vram_total");
+    const auto used = read("mem_info_vram_used");
+    if (!total || !used || *used > *total) return std::nullopt;
+    return *total - *used;
+}
+
+}  // namespace
 
 void ClearHipError() { static_cast<void>(hipGetLastError()); }
 
@@ -54,6 +87,9 @@ CudaCalibrationDeviceLimits QueryHipCalibrationDeviceLimits() {
         throw std::runtime_error(
                 std::string("querying HIP calibration safety limits failed: ") +
                 hipGetErrorString(error));
+    }
+    if (const auto card = CardFreeMemoryBytes(device)) {
+        freeMemory = static_cast<std::size_t>(std::min<std::uint64_t>(freeMemory, *card));
     }
     CudaCalibrationDeviceLimits limits;
     limits.totalMemoryBytes = totalMemory;

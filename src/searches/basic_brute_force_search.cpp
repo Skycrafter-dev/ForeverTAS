@@ -4,6 +4,7 @@
 #include "searches/gpu_segment_escalation.h"
 
 #include "evaluators/evaluator_utils.h"
+#include "mutations/input_event_formatter.h"
 #include "mutations/input_event_utils.h"
 #include "physics_backend.h"
 #include "searches/cuda_batch_calibrator.h"
@@ -908,7 +909,7 @@ SearchResult RunGpuBasicBruteForce(
                     "GPU search rejected before probe: insufficient memory headroom (" +
                     std::to_string(initialLimits.freeMemoryBytes / mib) + " MiB free of " +
                     std::to_string(initialLimits.totalMemoryBytes / mib) + " MiB, " +
-                    std::to_string(headroom / mib) + " MiB kept free); reduce GPU memory use or choose CPU Optimized");
+                    std::to_string(headroom / mib) + " MiB kept free); reduce GPU memory use or search on the CPU");
         }
     }
     // A card with the display watchdog (Windows ends a GPU run of ~2 s on a
@@ -1281,20 +1282,44 @@ SearchResult RunGpuBasicBruteForce(
                     const bool preciseFinish = std::holds_alternative<
                                 PhysicsSandboxCudaFinishTimeEvaluator>(
                                 *context.cudaEvaluator);
+                    // (what each one got, and the GPU's inputs: not lost)
+                    const auto parityError = [&](const char *what) {
+                        std::ostringstream message;
+                        message.precision(17);
+                        message << "GPU/optimized CPU parity error: winner " << what << '\n';
+                        if (preciseFinish) {
+                            message << "GPU: finish at " << batch.bestScore / 1e9 << " s\n"
+                                    << "CPU: ";
+                            if (best.view.finishTime)
+                                message << "finish at "
+                                        << static_cast<double>(best.view.finishTime->estimatedNs) / 1e9
+                                        << " s\n";
+                            else
+                                message << "no finish\n";
+                        } else {
+                            message << "GPU: score " << batch.bestScore << " at " << batch.bestTimeMs
+                                    << " ms\nCPU: ";
+                            if (resolved.evaluation)
+                                message << "score " << resolved.evaluation->score << " at "
+                                        << resolved.evaluation->timeMs << " ms ("
+                                        << resolved.evaluation->description << ")\n";
+                            else
+                                message << "the target is not reached\n";
+                        }
+                        message << kParityErrorInputsLine << '\n'
+                                << FormatInputScript(batch.bestInputs);
+                        return std::runtime_error(message.str());
+                    };
                     if (preciseFinish) {
                         if (!best.view.finishTime ||
                             static_cast<double>(
                                     best.view.finishTime->estimatedNs) !=
                                     batch.bestScore) {
-                            throw std::runtime_error(
-                                "GPU/optimized CPU parity error: winner "
-                                "finish time disagrees");
+                            throw parityError("finish time disagrees");
                         }
                     }
                     if (!resolved.evaluation) {
-                        throw std::runtime_error(
-                                "GPU/optimized CPU parity error: winner "
-                                "has no optimized CPU evaluation");
+                        throw parityError("has no optimized CPU evaluation");
                     }
                     const auto agrees = [](double cpu, double gpu) {
                         return std::isfinite(cpu) && std::isfinite(gpu) &&
@@ -1306,9 +1331,7 @@ SearchResult RunGpuBasicBruteForce(
                                  batch.bestScore) ||
                          !agrees(resolved.evaluation->timeMs,
                                  batch.bestTimeMs))) {
-                        throw std::runtime_error(
-                                "GPU/optimized CPU parity error: winner "
-                                "metric disagrees");
+                        throw parityError("metric disagrees");
                     }
                     if (std::holds_alternative<
                                 PhysicsSandboxCudaScriptedEvaluator>(
@@ -1317,9 +1340,7 @@ SearchResult RunGpuBasicBruteForce(
                                     batch.bestObjectiveScores.size() ||
                             resolved.evaluation->metricValues.size() !=
                                     batch.bestMetricValues.size()) {
-                            throw std::runtime_error(
-                                    "GPU/optimized CPU parity error: scripted "
-                                    "objective count disagrees");
+                            throw parityError("scripted objective count disagrees");
                         }
                         for (std::size_t i = 0u;
                              i < batch.bestObjectiveScores.size(); ++i) {
@@ -1329,9 +1350,7 @@ SearchResult RunGpuBasicBruteForce(
                                 !agrees(
                                         resolved.evaluation->metricValues[i],
                                         batch.bestMetricValues[i])) {
-                                throw std::runtime_error(
-                                        "GPU/optimized CPU parity error: scripted "
-                                        "objective metric disagrees");
+                                throw parityError("scripted objective metric disagrees");
                             }
                         }
                     }
@@ -1425,7 +1444,7 @@ SearchResult RunGpuBasicBruteForce(
                 queryLimits());
         if (!decision.safe)
             throw std::runtime_error("Manual GPU safety probe rejected: " + decision.reason +
-                    "; choose one parallel sample or CPU Optimized");
+                    "; choose one attempt at once or search on the CPU");
         auto probeConfiguration = configuration;
         probeConfiguration.maximumBatchSize = 2u;
         auto probe = Require(CreatePhysicsSandboxCudaSearchSession(context.sandbox, probeConfiguration),
@@ -1588,7 +1607,7 @@ SearchResult RunGpuBasicBruteForce(
                 if (!calibrator)
                     throw std::runtime_error("Manual GPU batch rejected before allocation/dispatch (" +
                             std::to_string(batchSize) + " samples): " + decision.reason +
-                            "; reduce parallel samples, shorten the horizon, or use CPU Optimized");
+                            "; lower the attempts at once, shorten the horizon, or search on the CPU");
                 ReportRejectedCudaCalibrationBatch(
                         batchSize, decision);
                 if (calibrator->Complete()) {
@@ -2289,8 +2308,11 @@ SearchResult BasicBruteForceSearch::Run(
                         "iteration evaluator returned a non-finite result");
             }
             if (context.evaluator.CompareAtEndOnly()) {
+                // the state where the best was reached
+                if (sample->timeMs == static_cast<double>(state.timeMs)) {
+                    cumulativeView = state;
+                }
                 cumulativeSample = sample;
-                cumulativeView = state;
                 if (state.raceCompleted) break;
                 continue;
             }

@@ -163,7 +163,7 @@ tab stays: panels, graphics, the glass look.
 | Graphics styles, scripted telemetry, gamepad, whiteboards | app (whiteboards by map) | the app's settings |
 | Results history | map | `<results folder>/<map>/<session>/` |
 | Base inputs and lineage, default setup, name, map file, origin | TAS | `<results folder>/<map>/tases/<id>/tas.json`, `base-NNNNNN.txt` |
-| Passes, target and its shapes, conditions, search and its settings, physics backend and cards, Approximate, randomize seeds, search end, preview extent, window chains, autorestart | tab | `<results folder>/tabs.json` |
+| Passes, target and its shapes, conditions, search and its settings, devices and the CPU's physics engine, Approximate, randomize seeds, search end, preview extent, window chains, autorestart | tab | `<results folder>/tabs.json` |
 | Tab name, order, the tab shown, camera | tab | `<results folder>/tabs.json` |
 | A running search, its results, the History row chosen, base evaluation | tab | not saved (History is) |
 

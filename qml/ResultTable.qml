@@ -113,14 +113,27 @@ ColumnLayout {
                         height: 28
                         visible: width > 0
                         ThemedIconButton {
+                            id: copyButton
+                            // a check mark for a moment once copied
+                            property bool copied: false
+                            objectName: "resultCopyButton"
                             visible: cell.column.id === "copy"
                             anchors.centerIn: parent
                             implicitWidth: 26
                             implicitHeight: 26
-                            icon.source: "qrc:/icons/copy.svg"
+                            icon.source: copied ? "qrc:/icons/check.svg" : "qrc:/icons/copy.svg"
                             ToolTip.visible: hovered
-                            ToolTip.text: qsTr("Copy inputs")
-                            onClicked: root.copyRequested(line.entry.source)
+                            ToolTip.text: copied ? qsTr("Copied") : qsTr("Copy inputs")
+                            onClicked: {
+                                root.copyRequested(line.entry.source)
+                                copied = true
+                                copiedTimer.restart()
+                            }
+                            Timer {
+                                id: copiedTimer
+                                interval: 1500
+                                onTriggered: copyButton.copied = false
+                            }
                         }
                         Label {
                             visible: cell.column.id !== "copy"

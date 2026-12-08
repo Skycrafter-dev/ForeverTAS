@@ -7,7 +7,8 @@ import QtQuick.Layouts
 ColumnLayout {
     id: root
 
-    // A map from SearchDiagnostic: reason, guidance, details and text.
+    // A map from SearchDiagnostic: reason, guidance, details and text (and
+    // inputs: a script the failure found, which can be kept).
     property var failure: ({})
     // Names the action that failed when the surrounding panel does not.
     property string title: ""
@@ -16,6 +17,10 @@ ColumnLayout {
     property color detailsColor: AppTheme.textMuted
     property bool detailsShown: false
     readonly property string reason: failure ? (failure.reason ?? "") : ""
+    readonly property string inputs: failure ? (failure.inputs ?? "") : ""
+
+    // "Keep inputs": the failure's inputs become the base.
+    signal keepInputs(string script)
 
     visible: reason.length > 0
     spacing: 4
@@ -59,6 +64,25 @@ ColumnLayout {
             objectName: root.objectName + "DetailsToggle"
             text: root.detailsShown ? qsTr("Hide details") : qsTr("Show details")
             onClicked: root.detailsShown = !root.detailsShown
+        }
+
+        ThemedButton {
+            objectName: root.objectName + "KeepInputs"
+            visible: root.inputs.length > 0
+            text: qsTr("Keep inputs")
+            onClicked: root.keepInputs(root.inputs)
+        }
+
+        ThemedButton {
+            objectName: root.objectName + "CopyInputs"
+            visible: root.inputs.length > 0
+            text: qsTr("Copy inputs")
+            onClicked: {
+                clipboardSource.text = root.inputs
+                clipboardSource.selectAll()
+                clipboardSource.copy()
+                clipboardSource.deselect()
+            }
         }
 
         ThemedButton {

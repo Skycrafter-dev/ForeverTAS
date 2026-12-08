@@ -21,6 +21,8 @@ struct RenderModuleLibrary {
     QString path;
     bool loaded = false;
     QString label;
+    // The library's file.
+    QString fileName;
     // FTRM_API_VERSION of the module (4: the window draws on its device).
     int version = 0;
     FtrmCreateFunction create = nullptr;
@@ -29,6 +31,8 @@ struct RenderModuleLibrary {
     FtrmSetControlsFunction setControls = nullptr;
     FtrmReleaseFunction release = nullptr;
     FtrmDestroyFunction destroy = nullptr;
+    // (null in modules without it)
+    FtrmAllowFloat64Function allowFloat64 = nullptr;
     // Null when the module cannot export video.
     FtrmExportVideoFunction exportVideo = nullptr;
     FtrmCarStateFunction carState = nullptr;
@@ -71,6 +75,9 @@ bool StartRenderModuleVulkan();
 bool RenderModuleVulkanReady();
 // Why In-game cannot draw on this computer (empty when it can).
 QString RenderModuleVulkanProblem();
+// The graphics card and driver the module's device is on ("" before it is
+// made): its name, vendor and device ids, and the driver's version.
+QString RenderModuleDriver();
 // The window that shows In-game: drawn on the module's device. Call before
 // its native window exists (before it is first shown). False when it cannot be (it then draws on a device of
 // its own and In-game is unavailable in it).

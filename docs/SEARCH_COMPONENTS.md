@@ -180,9 +180,10 @@ supportsMultiThreadedCpu (search algorithms only)
 ```
 
 The two search-algorithm capability flags replace ID checks: the runner and
-controller reject a GPU backend or the multi-threaded CPU backend for an
-algorithm that does not declare support, and the controller reports
-"<display name> currently requires a CPU physics backend." before Start.
+controller reject a graphics card, several devices or the multi-threaded
+CPU for an algorithm that does not declare support, and the controller
+reports "<display name> searches on the CPU alone: untick the graphics cards
+and the other computers." before Start.
 
 Stable IDs use lowercase hyphen-separated names. Released IDs must not be
 silently reused for a different behavior. Renames require an alias in

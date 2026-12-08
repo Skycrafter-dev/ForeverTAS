@@ -20,6 +20,7 @@
 #include "viewer/race_timeline_item.h"
 #include "viewer/race_viewer_controller.h"
 #include "viewer/render_module_library.h"
+#include "viewer/race_drawing_check.h"
 #include "viewer/video_export_process.h"
 
 #include <QApplication>
@@ -36,10 +37,32 @@
 #include <QVariant>
 #include <QJSValue>
 #include <QLockFile>
+#include <cstdio>
 #include <iostream>
 #include <cstdlib>
 
-int main(int argc, char **argv) {
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+namespace {
+
+// Ends the process once ForeverTAS has saved everything. On Windows the DLLs
+// are not unloaded: unloading them at exit can hang the process there for
+// good (the In-game module's thread-local cleanup waits for a lock that a
+// thread the exit ended still holds).
+[[noreturn]] void EndProcess(int exitCode) {
+    std::fflush(nullptr);
+#if defined(_WIN32)
+    TerminateProcess(GetCurrentProcess(), static_cast<UINT>(exitCode));
+#endif
+    std::_Exit(exitCode);
+}
+
+int Run(int argc, char **argv) {
     // The stdio MCP server an MCP client runs (no window; see app/mcp_relay.h).
     if (argc >= 2 && QString::fromLocal8Bit(argv[1]) == QStringLiteral("--mcp-stdio")) {
         return forevertas::app::RunMcpRelay(argc, argv, QStringLiteral(FOREVERTAS_VERSION));
@@ -67,6 +90,23 @@ int main(int argc, char **argv) {
                   << (module.exportVideo != nullptr ? ", video export" : "") << '\n';
         return 0;
     }
+    // The first race the render module draws on this graphics card and
+    // driver, drawn in a process of its own (viewer/race_drawing_check.h): a
+    // driver's crash there leaves the window open.
+    if (argc >= 4 && QString::fromLocal8Bit(argv[1]) ==
+                             QLatin1String(forevertas::viewer::kRaceDrawingCheckArgument)) {
+        QGuiApplication checker(argc, argv);
+        QCoreApplication::setOrganizationName(QStringLiteral("ForeverTAS"));
+        QCoreApplication::setOrganizationDomain(QStringLiteral("forevertas.local"));
+        QCoreApplication::setApplicationName(QStringLiteral("ForeverTAS"));
+        QCoreApplication::setApplicationVersion(QStringLiteral(FOREVERTAS_VERSION));
+        forevertas::app::StartDiagnostics(QStringLiteral("RaceDrawingCheck"));
+        const int exitCode = forevertas::viewer::RunRaceDrawingCheck(argc, argv);
+        forevertas::diagnostics::Log("closed (%d)", exitCode);
+        forevertas::app::FinishDiagnostics();
+        // (no teardown: a driver's, once the frame is drawn, says nothing)
+        EndProcess(exitCode);
+    }
     // The Export dialog's video, made in a process of its own (see
     // viewer/video_export_process.h): a crash there leaves the window open.
     if (argc == 3 && QString::fromLocal8Bit(argv[1]) ==
@@ -81,7 +121,7 @@ int main(int argc, char **argv) {
         forevertas::diagnostics::Log("closed (%d)", exitCode);
         forevertas::app::FinishDiagnostics();
         // (no teardown: the driver's, after the file is written, cannot change it)
-        std::_Exit(exitCode);
+        EndProcess(exitCode);
     }
 #if defined(Q_OS_LINUX)
     if (argc == 4 && QString::fromLocal8Bit(argv[1]) ==
@@ -164,6 +204,8 @@ int main(int argc, char **argv) {
     if (forevertas::viewer::LoadedRenderModule().loaded && forevertas::viewer::StartRenderModuleVulkan()) {
         forevertas::diagnostics::Log("render module loaded: the window draws with Vulkan on the module's device");
         QQuickWindow::setGraphicsApi(QSGRendererInterface::Vulkan);
+        // (what this graphics driver is known to do with the module's races, applied to it)
+        forevertas::viewer::KnownRaceDrawing();
     }
     // Other machines searching for this one (docs/REMOTE.md): off until a room is opened
     forevertas::app::remote::RemoteSearch remote;
@@ -252,4 +294,15 @@ int main(int argc, char **argv) {
     forevertas::diagnostics::Log("closed (%d)", exitCode);
     forevertas::app::FinishDiagnostics();
     return exitCode;
+}
+
+}  // namespace
+
+int main(int argc, char **argv) {
+    const int exitCode = Run(argc, argv);
+#if defined(_WIN32)
+    EndProcess(exitCode);
+#else
+    return exitCode;
+#endif
 }

@@ -235,6 +235,18 @@ std::vector<SearchDevice> RemoteSearch::devices(const QString &mapKey) const {
     return devices;
 }
 
+QString RemoteSearch::deviceMachineName(const QString &device) const {
+    if (device.startsWith(kGroupDevice)) {
+        const auto group = groups_.find(device.mid(kGroupDevice.size()));
+        return group != groups_.end() ? tr("group %1").arg(group->second.name) : QString();
+    }
+    const bool session = device.startsWith(kSessionDevice);
+    const QJsonObject hello = session ? sessionHub_.workerHello(device.mid(kSessionDevice.size()))
+                                      : hub_.workerHello(device);
+    const QString machine = hello.value("machine").toString();
+    return machine.isEmpty() ? device : machine;
+}
+
 // ---- groups (ForeverTAS@home) ----
 
 QNetworkAccessManager *RemoteSearch::network() {

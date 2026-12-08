@@ -1255,31 +1255,21 @@ std::uint32_t McpBridge::configuredHorizonMs() const {
 }
 
 QJsonObject McpBridge::configurationObject() const {
-    QJsonArray backends;
-    for (const QVariant &option : controller().simulationBackendOptions()) {
-        QJsonObject backend = QJsonObject::fromVariantMap(option.toMap());
-        const QString id = backend.value(QStringLiteral("id")).toString();
-        if (id == QLatin1String("cuda")) {
-            backend.insert(QStringLiteral("available"), AppPreferences::Instance().cudaAvailable());
-            backend.insert(QStringLiteral("status"), AppPreferences::Instance().cudaStatusText());
-        } else if (id == QLatin1String("hip")) {
-            backend.insert(QStringLiteral("available"), AppPreferences::Instance().hipAvailable());
-            backend.insert(QStringLiteral("status"), AppPreferences::Instance().hipStatusText());
-        } else if (id == QLatin1String("gpus")) {
-            backend.insert(QStringLiteral("available"), AppPreferences::Instance().multipleGpus());
-        } else if (!backend.contains(QStringLiteral("available"))) {
-            backend.insert(QStringLiteral("available"), true);
-        }
-        backends.append(backend);
-    }
+    // the devices the tab can search on (ticked: "used")
+    QJsonArray devices;
+    for (const QVariant &device : controller().searchDevices()) devices.append(QJsonObject::fromVariantMap(device.toMap()));
     return QJsonObject{
+            {QStringLiteral("devices"), devices},
+            {QStringLiteral("cpu_reference"), controller().cpuReference()},
             {QStringLiteral("backend"), controller().simulationBackendId()},
-            {QStringLiteral("backend_options"), backends},
             {QStringLiteral("approximate_physics"), controller().approximatePhysics()},
             {QStringLiteral("approximate_physics_available"), AppPreferences::Instance().approximatePhysicsAvailable()},
             {QStringLiteral("approximate_tolerance_percent"), controller().approximateTolerance()},
             {QStringLiteral("simulation_horizon_ms"), controller().simulationHorizonMs()},
             {QStringLiteral("preview_extent_ms"), controller().previewExtentMs()},
+            {QStringLiteral("preview_after_last_input_ms"),
+             controller().previewExtentAfterInputs() ? QJsonValue(controller().previewExtentAfterMs()) : QJsonValue()},
+            {QStringLiteral("preview_end_ms"), controller().previewEndMs()},
             {QStringLiteral("required_horizon_ms"), static_cast<qint64>(controller().requiredSimulationHorizonMs())},
             {QStringLiteral("condition_script"), controller().conditionScript()},
             {QStringLiteral("algorithm"),
@@ -1298,9 +1288,13 @@ QJsonObject McpBridge::configurationObject() const {
             {QStringLiteral("hip_calibration"), AppPreferences::Instance().hipCalibrationEnabled()},
             {QStringLiteral("randomize_seeds"), controller().randomizeSeedsOnStart()},
             {QStringLiteral("autorestart"),
-             QJsonObject{{QStringLiteral("mode"), controller().autoRestartMode()},
+             QJsonObject{{QStringLiteral("after_time"), controller().autoRestartTimeEnabled()},
                          {QStringLiteral("duration"), controller().autoRestartDuration()},
-                         {QStringLiteral("attempts"), controller().autoRestartAttempts()}}}};
+                         {QStringLiteral("after_attempts"), controller().autoRestartAttemptsEnabled()},
+                         {QStringLiteral("attempts"), controller().autoRestartAttempts()},
+                         {QStringLiteral("without_improvement"), controller().autoRestartStallEnabled()},
+                         {QStringLiteral("without_improvement_duration"), controller().autoRestartStall()},
+                         {QStringLiteral("goal"), controller().autoRestartGoalEnabled()}}}};
 }
 
 QJsonObject McpBridge::searchProgressObject() const {
@@ -1310,6 +1304,8 @@ QJsonObject McpBridge::searchProgressObject() const {
             {QStringLiteral("status_text"), controller().statusText()},
             {QStringLiteral("attempts"), controller().iterationCountRawText()},
             {QStringLiteral("attempts_per_second"), controller().throughputText()},
+            // (each ticked device's, while several search)
+            {QStringLiteral("device_speeds"), QJsonObject::fromVariantMap(controller().deviceSpeeds())},
             {QStringLiteral("elapsed"), controller().elapsedText()},
             {QStringLiteral("best_summary"), controller().resultText()},
             {QStringLiteral("failure"), QJsonObject::fromVariantMap(controller().failureDiagnostic())}};
@@ -1881,13 +1877,26 @@ void McpBridge::toolConfigureSearch(const QJsonObject &arguments, Reply reply) {
     };
 
     if (arguments.contains(QStringLiteral("backend"))) {
+        // (the backends of before: their devices; the CPU's threads are this computer's)
         const QString backend = arguments.value(QStringLiteral("backend")).toString();
         controller().setSimulationBackendId(backend);
-        if (controller().simulationBackendId() != backend) {
-            note(QStringLiteral("backend '%1' is not available here (kept '%2')")
-                         .arg(backend, controller().simulationBackendId()));
-        }
+        const QString now = controller().simulationBackendId();
+        const auto cpu = [](const QString &id) {
+            return id == QLatin1String("optimized-cpu") || id == QLatin1String("multi-threaded-cpu");
+        };
+        if (now != backend && !(cpu(now) && cpu(backend)))
+            note(QStringLiteral("backend '%1' is not available here (kept '%2')").arg(backend, now));
     }
+    if (arguments.contains(QStringLiteral("devices"))) {
+        QStringList ids;
+        for (const QJsonValue &value : arguments.value(QStringLiteral("devices")).toArray()) ids << value.toString();
+        controller().setSearchDeviceIds(ids.join(QLatin1Char(',')));
+        for (const QString &id : ids)
+            if (!controller().searchDeviceIds().split(QLatin1Char(',')).contains(id))
+                note(QStringLiteral("device '%1' is not one of cpu, cuda, hip, remote").arg(id));
+    }
+    if (arguments.contains(QStringLiteral("cpu_reference")))
+        controller().setCpuReference(arguments.value(QStringLiteral("cpu_reference")).toBool());
     if (arguments.contains(QStringLiteral("approximate_physics"))) {
         const bool wanted = arguments.value(QStringLiteral("approximate_physics")).toBool();
         controller().setApproximatePhysics(wanted);
@@ -1901,6 +1910,10 @@ void McpBridge::toolConfigureSearch(const QJsonObject &arguments, Reply reply) {
     }
     if (arguments.contains(QStringLiteral("preview_extent_ms"))) {
         controller().setPreviewExtentMs(SettingString(arguments.value(QStringLiteral("preview_extent_ms"))));
+    }
+    if (arguments.contains(QStringLiteral("preview_after_last_input_ms"))) {
+        controller().setPreviewExtentAfterMs(SettingString(arguments.value(QStringLiteral("preview_after_last_input_ms"))));
+        controller().setPreviewExtentAfterInputs(true);
     }
     if (arguments.contains(QStringLiteral("condition_script"))) {
         controller().setConditionScript(arguments.value(QStringLiteral("condition_script")).toString());
@@ -1995,8 +2008,21 @@ void McpBridge::toolConfigureSearch(const QJsonObject &arguments, Reply reply) {
     }
     if (arguments.value(QStringLiteral("autorestart")).isObject()) {
         const QJsonObject restart = arguments.value(QStringLiteral("autorestart")).toObject();
-        if (restart.contains(QStringLiteral("mode")))
-            controller().setAutoRestartMode(restart.value(QStringLiteral("mode")).toString());
+        if (restart.contains(QStringLiteral("mode"))) {
+            const QString mode = restart.value(QStringLiteral("mode")).toString();
+            controller().setAutoRestartTimeEnabled(mode == QLatin1String("duration"));
+            controller().setAutoRestartAttemptsEnabled(mode == QLatin1String("attempts"));
+            controller().setAutoRestartStallEnabled(false);
+            controller().setAutoRestartGoalEnabled(false);
+        }
+        if (restart.contains(QStringLiteral("after_time")))
+            controller().setAutoRestartTimeEnabled(restart.value(QStringLiteral("after_time")).toBool());
+        if (restart.contains(QStringLiteral("after_attempts")))
+            controller().setAutoRestartAttemptsEnabled(restart.value(QStringLiteral("after_attempts")).toBool());
+        if (restart.contains(QStringLiteral("without_improvement")))
+            controller().setAutoRestartStallEnabled(restart.value(QStringLiteral("without_improvement")).toBool());
+        if (restart.contains(QStringLiteral("without_improvement_duration")))
+            controller().setAutoRestartStall(restart.value(QStringLiteral("without_improvement_duration")).toString());
         if (restart.contains(QStringLiteral("duration")))
             controller().setAutoRestartDuration(restart.value(QStringLiteral("duration")).toString());
         if (restart.contains(QStringLiteral("attempts")))

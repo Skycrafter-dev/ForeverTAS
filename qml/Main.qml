@@ -19,6 +19,35 @@ ApplicationWindow {
     readonly property var viewer: session.viewer
     // Run codes and settings codes (docs/TABS.md): copy, paste, built-in setups
     readonly property var shareCodes: tabs.shareCodes
+    // Yours and the built-in setups; the Setups window edits one through
+    // setups.editor
+    readonly property var setups: tabs.setups
+    // What the settings being edited would try (the tab's, or the setup's in
+    // the Setups window): the base's score, attempts drawn on the race view
+    readonly property var attemptPreview: tabs.attemptPreview
+    readonly property string attemptPreviewText: !attemptPreview || !attemptPreview.enabled ? ""
+        : attemptPreview.working ? qsTr("Trying a few attempts...")
+        : attemptPreview.attempts === 0 ? ""
+        : attemptPreview.scoredAttempts === 0
+          ? qsTr("Base: %1 · none of %2 attempts scored").arg(attemptPreview.baseText).arg(attemptPreview.attempts)
+          : qsTr("Base: %1 · best of %2 attempts: %3").arg(attemptPreview.baseText)
+                .arg(attemptPreview.attempts).arg(attemptPreview.bestText)
+    Binding {
+        target: window.attemptPreview
+        property: "controller"
+        value: window.targetController
+    }
+    Binding {
+        target: window.attemptPreview
+        property: "viewer"
+        value: window.viewer
+    }
+    // While the Setups window is open, this tab's own settings and Start wait
+    // (disabled), and the race view shows and edits the setup's target
+    // (its shapes, windows and point).
+    readonly property bool setupsEditing: setupsDialog.visible
+    readonly property var targetController: setupsEditing && setups && setups.editor ? setups.editor
+                                                                                    : window.controller
     property var updater: null
     property var shutdown: null
     // The session log (Help > Open log folder).
@@ -30,10 +59,6 @@ ApplicationWindow {
     // TAS together (TogetherLink, docs/REMOTE.md): the session, tied to the tabs
     property var together: null
     // a GPU's own settings: its backend, or "GPU" with its card ticked
-    readonly property bool cudaSettingsShown: controller.simulationBackendId === "cuda"
-            || (controller.simulationBackendId === "gpus" && controller.cudaCardEnabled)
-    readonly property bool hipSettingsShown: controller.simulationBackendId === "hip"
-            || (controller.simulationBackendId === "gpus" && controller.hipCardEnabled)
     onClosing: close => {
         dockSpace.flushState()
         window.saveShownView()
@@ -208,12 +233,17 @@ ApplicationWindow {
         return item && typeof item.undo === "function" ? item : null
     }
 
+    // In the base's box with nothing typed to take back, the base's own
+    // earlier version (a kept result, a run used as base), not the app's
+    // last edit.
+    readonly property bool baseUndoFocused:
+        window.activeFocusItem === baseInputScriptArea && !baseInputScriptArea.canUndo
     readonly property bool canUndoEdit:
         !window.controller.running
         && !window.viewer.manualDriving
         && editHistory.gestureDepth === 0
-        && (editHistory.canUndo
-            || (window.focusedTextEditor()?.canUndo ?? false))
+        && (window.baseUndoFocused ? window.controller.canUndoBaseInputScript
+            : editHistory.canUndo || (window.focusedTextEditor()?.canUndo ?? false))
     readonly property bool canRedoEdit:
         !window.controller.running
         && !window.viewer.manualDriving
@@ -225,6 +255,8 @@ ApplicationWindow {
         const editor = window.focusedTextEditor()
         if (editor?.canUndo)
             editor.undo()
+        else if (window.baseUndoFocused)
+            window.controller.undoBaseInputScript()
         else
             editHistory.undo()
     }
@@ -739,7 +771,7 @@ ApplicationWindow {
 
     Shortcut {
         objectName: "redoEditShortcut"
-        sequence: "Ctrl+Shift+Z"
+        sequences: ["Ctrl+Shift+Z", "Ctrl+Y"]
         context: Qt.ApplicationShortcut
         enabled: window.canRedoEdit
         onActivated: window.redoEdit()
@@ -847,7 +879,6 @@ ApplicationWindow {
     }
 
     // ---- run codes and settings codes ----
-    readonly property var builtInSetups: window.shareCodes ? window.shareCodes.builtInSetups() : []
     ShareCodeDialog {
         id: shareCodeDialog
         parent: Overlay.overlay
@@ -1360,6 +1391,21 @@ ApplicationWindow {
         }
     }
 
+    SetupsDialog {
+        id: setupsDialog
+        parent: Overlay.overlay
+        library: window.setups
+        tabs: window.tabs
+        viewer: window.viewer
+        viewport: viewport
+        previewText: window.attemptPreviewText
+    }
+    Connections {
+        target: window.setups
+        function onUsed(message) { shareCodeNotice.show(message, false) }
+        function onRefused(reason) { shareCodeNotice.show(reason, true) }
+    }
+
     PreferencesDialog {
         id: preferencesDialog
         objectName: "preferencesDialog"
@@ -1370,6 +1416,8 @@ ApplicationWindow {
         remote: window.remote
         raceControls: raceControls
         gamepad: window.viewer.gamepad
+        tabs: window.tabs
+        controller: window.controller
     }
 
     // m:ss.cc
@@ -1637,7 +1685,7 @@ ApplicationWindow {
                 property bool orbitalCamera: false
                 property bool pointPlacementActive: false
                 readonly property bool targetMouseEditingAllowed:
-                    !window.controller.running && !Preferences.targetMouseEditingLocked
+                    !window.targetController.running && !Preferences.targetMouseEditingLocked
                 onTargetMouseEditingAllowedChanged: {
                     if (!targetMouseEditingAllowed) {
                         endCuboidInteraction()
@@ -1649,13 +1697,13 @@ ApplicationWindow {
                     }
                 }
                 Connections {
-                    target: window.controller
+                    target: window.targetController
                     function onEvaluationTargetIdChanged() {
                         if (!evaluationOverlay.showsPoint)
                             viewport.pointPlacementActive = false
                     }
                     function onRunningChanged() {
-                        if (window.controller.running)
+                        if (window.targetController.running)
                             viewport.pointPlacementActive = false
                     }
                 }
@@ -2354,12 +2402,24 @@ ApplicationWindow {
                 // see-through body of a box, volume or pose around it (seen
                 // from inside or behind it, the handles lie within its
                 // outline), but not over the map in front of both.
+                // Whether a hit shape belongs to the target chosen: another
+                // target's shape is not edited, and a click on it does not
+                // change the target (choose it in the Target panel).
+                function editorHitInTarget(hit) {
+                    const id = window.targetController.evaluationTargetId
+                    if (hit.editorKind && hit.editorKind.indexOf("pose-") === 0)
+                        return id === "pose-target"
+                    return id === "volume-entry-time" || id === "custom-volume-entry-time"
+                }
+
                 function editorPick(view, x, y) {
                     const bodies = ["select", "custom-select", "pose-select"]
                     let first = null
                     for (const result of window.framedPickAll(view, x, y)) {
                         const hit = result.objectHit
                         if (!hit)
+                            continue
+                        if (hit.targetIndex !== undefined && !editorHitInTarget(hit))
                             continue
                         if (hit.targetIndex === undefined)
                             return first !== null ? first : hit   // in front of the rest
@@ -2429,19 +2489,19 @@ ApplicationWindow {
                         return
                     const dx = x - cuboidDragX
                     const dy = y - cuboidDragY
-                    const target = window.controller.cuboidTargets.selectedTarget
+                    const target = window.targetController.cuboidTargets.selectedTarget
                     const amount = axisDragAmount(target.center, cuboidDragAxis, dx, dy)
                     if (cuboidDragKind === "resize") {
-                        window.controller.cuboidTargets.resizeSelected(
+                        window.targetController.cuboidTargets.resizeSelected(
                             cuboidDragAxis, amount)
                     } else if (cuboidDragAxis === "x") {
-                        window.controller.cuboidTargets.translateSelected(
+                        window.targetController.cuboidTargets.translateSelected(
                             amount, 0, 0)
                     } else if (cuboidDragAxis === "y") {
-                        window.controller.cuboidTargets.translateSelected(
+                        window.targetController.cuboidTargets.translateSelected(
                             0, amount, 0)
                     } else {
-                        window.controller.cuboidTargets.translateSelected(
+                        window.targetController.cuboidTargets.translateSelected(
                             0, 0, amount)
                     }
                     cuboidDragX = x
@@ -2456,7 +2516,7 @@ ApplicationWindow {
 
                 function customPlanePoint(x, y) {
                     const target =
-                        window.controller.customVolumeTargets.selectedTarget
+                        window.targetController.customVolumeTargets.selectedTarget
                     const view = rasterMapView
                     const ray = window.framedRay(view, x, y)
                     const nearPoint = ray.origin
@@ -2481,7 +2541,7 @@ ApplicationWindow {
 
                 function beginCustomInteraction(kind, index, x, y) {
                     if (!targetMouseEditingAllowed
-                        || window.controller.customVolumeDrawing)
+                        || window.targetController.customVolumeDrawing)
                         return false
                     cuboidDragX = x
                     cuboidDragY = y
@@ -2496,21 +2556,21 @@ ApplicationWindow {
                     if (!targetMouseEditingAllowed) return
                     if (customVertexDragActive) {
                         const point = customPlanePoint(x, y)
-                        window.controller.customVolumeTargets.setVertexWorld(
+                        window.targetController.customVolumeTargets.setVertexWorld(
                             customVertexDragIndex,
                             point.x,
                             point.y,
                             point.z)
                     } else if (customDepthDragActive) {
                         const target =
-                            window.controller.customVolumeTargets.selectedTarget
+                            window.targetController.customVolumeTargets.selectedTarget
                         const dx = x - cuboidDragX
                         const dy = y - cuboidDragY
                         // the depth runs along the axis across the volume's plane
                         const axis = target.plane === "xy" ? "z"
                                    : target.plane === "yz" ? "x" : "y"
                         const amount = axisDragAmount(target.origin, axis, dx, dy)
-                        window.controller.customVolumeTargets
+                        window.targetController.customVolumeTargets
                               .resizeDepthSelected(amount)
                     }
                     cuboidDragX = x
@@ -2548,12 +2608,12 @@ ApplicationWindow {
                             degrees = -dy * 0.5
                         else
                             degrees = (dx - dy) * 0.35
-                        window.controller.poseTargets.rotateSelected(
+                        window.targetController.poseTargets.rotateSelected(
                             poseDragAxis, degrees)
                     } else {
-                        const target = window.controller.poseTargets.selectedTarget
+                        const target = window.targetController.poseTargets.selectedTarget
                         const amount = axisDragAmount(target.position, poseDragAxis, dx, dy)
-                        window.controller.poseTargets.translateSelected(
+                        window.targetController.poseTargets.translateSelected(
                             poseDragAxis === "x" ? amount : 0,
                             poseDragAxis === "y" ? amount : 0,
                             poseDragAxis === "z" ? amount : 0)
@@ -2574,7 +2634,7 @@ ApplicationWindow {
                     property bool throughPass: false
 
                     Repeater3D {
-                        model: window.controller.cuboidTargets
+                        model: window.targetController.cuboidTargets
 
                         delegate: Node {
                             id: cuboidRoot
@@ -2594,7 +2654,7 @@ ApplicationWindow {
                                                          Preferences.drawTargetsThroughBlocks })
                             readonly property bool targetActive:
                                 targetSelected
-                                && window.controller.evaluationTargetId
+                                && window.targetController.evaluationTargetId
                                    === "volume-entry-time"
                             position: targetCenter
                             visible: layerStyle.visible
@@ -2630,7 +2690,7 @@ ApplicationWindow {
 
                             Node {
                                 visible: cuboidRoot.targetActive
-                                         && !window.controller.running
+                                         && !window.targetController.running
                                 readonly property real barLength:
                                     Math.max(1.6,
                                              viewport.orbitDistance * 0.055)
@@ -2771,7 +2831,7 @@ ApplicationWindow {
 
                     Repeater3D {
                         model:
-                            window.controller.customVolumeTargets.targets
+                            window.targetController.customVolumeTargets.targets
 
                         delegate: Node {
                             id: customVolumeRoot
@@ -2789,7 +2849,7 @@ ApplicationWindow {
                                 modelData.selected
                             readonly property bool targetActive:
                                 targetSelected
-                                && window.controller.evaluationTargetId
+                                && window.targetController.evaluationTargetId
                                    === "custom-volume-entry-time"
                             visible: layerStyle.visible
                                      && (customVolumeScene.throughPass
@@ -2825,7 +2885,7 @@ ApplicationWindow {
                                 visible:
                                     window.viewer.loaded
                                     && customVolumeRoot.targetActive
-                                    && window.controller.customVolumeDrawing
+                                    && window.targetController.customVolumeDrawing
                                 position: customVolumeRoot.modelData.origin
                                 source: "#Cube"
                                 scale:
@@ -2847,9 +2907,9 @@ ApplicationWindow {
                                 visible:
                                     window.viewer.loaded
                                     && customVolumeRoot.targetSelected
-                                    && window.controller.evaluationTargetId
+                                    && window.targetController.evaluationTargetId
                                        === "custom-volume-entry-time"
-                                    && !window.controller
+                                    && !window.targetController
                                               .customVolumeDrawing
 
                                 Model {
@@ -2975,7 +3035,7 @@ ApplicationWindow {
                                 visible:
                                     window.viewer.loaded
                                     && customVolumeRoot.targetActive
-                                    && !window.controller.customVolumeDrawing
+                                    && !window.targetController.customVolumeDrawing
                                 position:
                                     customVolumeRoot.modelData.depthHandle
                                 source: "#Cube"
@@ -3049,7 +3109,7 @@ ApplicationWindow {
                     property bool throughPass: false
 
                     Repeater3D {
-                        model: window.controller.poseTargets.targets
+                        model: window.targetController.poseTargets.targets
 
                         delegate: Node {
                             id: poseRoot
@@ -3065,7 +3125,7 @@ ApplicationWindow {
                                                          Preferences.drawTargetsThroughBlocks })
                             readonly property bool targetActive:
                                 modelData.selected
-                                && window.controller.evaluationTargetId
+                                && window.targetController.evaluationTargetId
                                    === "pose-target"
                             position: modelData.position
                             visible: window.viewer.loaded
@@ -3126,7 +3186,7 @@ ApplicationWindow {
                                 id: poseHandleRoot
 
                                 visible: poseRoot.targetActive
-                                         && !window.controller.running
+                                         && !window.targetController.running
                                 readonly property real barLength:
                                     Math.max(
                                         1.8,
@@ -3640,7 +3700,7 @@ ApplicationWindow {
                     Model {
                         objectName: "occludedEvaluationEventMarker"
                         readonly property var event:
-                            window.controller.evaluationTargetId === "stunt-points"
+                            window.targetController.evaluationTargetId === "stunt-points"
                             ? evaluationOverlay.sampleAt(
                                 evaluationOverlay.stuntTime())
                             : evaluationOverlay.summary.event
@@ -3683,7 +3743,7 @@ ApplicationWindow {
                         readonly property var layerStyle:
                             evaluationOverlay.pointStyle
                         visible: window.viewer.loaded
-                                 && window.controller.evaluationTargetId
+                                 && window.targetController.evaluationTargetId
                                     === "point-target"
                                  && !!evaluationOverlay.summary.event
                                  && layerStyle.visible
@@ -3717,7 +3777,7 @@ ApplicationWindow {
                                         start.y + direction.y * length,
                                         start.z + direction.z * length)
                         visible: window.viewer.loaded
-                                 && window.controller.evaluationTargetId
+                                 && window.targetController.evaluationTargetId
                                     === "velocity"
                                  && layerStyle.visible
                                  && !layerStyle.throughBlocks
@@ -4168,7 +4228,7 @@ ApplicationWindow {
                 }
 
                 Connections {
-                    target: window.controller
+                    target: window.targetController
 
                     function onCuboidFocusRequested(center, size) {
                         viewport.focusCuboid(center, size)
@@ -4229,11 +4289,11 @@ ApplicationWindow {
                         previousX = mouse.x
                         previousY = mouse.y
                         viewport.beginViewRotation()
-                        if (window.controller.customVolumeDrawing
+                        if (window.targetController.customVolumeDrawing
                             && viewport.targetMouseEditingAllowed) {
                             const point = viewport.customPlanePoint(
                                 mouse.x, mouse.y)
-                            window.controller.customVolumeTargets
+                            window.targetController.customVolumeTargets
                                   .addVertexWorld(
                                       point.x, point.y, point.z)
                             viewport.cuboidPointerCaptured = true
@@ -4264,11 +4324,11 @@ ApplicationWindow {
                                           ? picked.scenePosition
                                           : viewport.customPlanePoint(
                                                 mouse.x, mouse.y)
-                            window.controller.setEvaluationTargetSetting(
+                            window.targetController.setEvaluationTargetSetting(
                                 "x", String(point.x))
-                            window.controller.setEvaluationTargetSetting(
+                            window.targetController.setEvaluationTargetSetting(
                                 "y", String(point.y))
-                            window.controller.setEvaluationTargetSetting(
+                            window.targetController.setEvaluationTargetSetting(
                                 "z", String(point.z))
                             viewport.pointPlacementActive = false
                             viewport.cuboidPointerCaptured = true
@@ -4281,9 +4341,9 @@ ApplicationWindow {
                             if (hit.editorKind
                                 && hit.editorKind.indexOf("pose-")
                                    === 0) {
-                                window.controller.poseTargets
+                                window.targetController.poseTargets
                                       .selectTarget(hit.targetIndex)
-                                window.controller.evaluationTargetId =
+                                window.targetController.evaluationTargetId =
                                     "pose-target"
                                 viewport.beginPoseInteraction(
                                     hit.editorKind,
@@ -4293,12 +4353,12 @@ ApplicationWindow {
                             } else if (hit.editorKind
                                 && hit.editorKind.indexOf("custom-")
                                    === 0) {
-                                window.controller.customVolumeTargets
+                                window.targetController.customVolumeTargets
                                       .selectTarget(hit.targetIndex)
-                                window.controller.evaluationTargetId =
+                                window.targetController.evaluationTargetId =
                                     "custom-volume-entry-time"
                                 if (hit.editorKind === "custom-plane") {
-                                    window.controller.customVolumeTargets
+                                    window.targetController.customVolumeTargets
                                           .setPlane(
                                               hit.targetIndex,
                                               hit.planeChoice)
@@ -4309,9 +4369,9 @@ ApplicationWindow {
                                     mouse.x,
                                     mouse.y)
                             } else {
-                                window.controller.cuboidTargets
+                                window.targetController.cuboidTargets
                                       .selectTarget(hit.targetIndex)
-                                window.controller.evaluationTargetId =
+                                window.targetController.evaluationTargetId =
                                     "volume-entry-time"
                             }
                             if (hit.editorKind === "move"
@@ -4434,7 +4494,7 @@ ApplicationWindow {
                 EvaluationOverlay {
                     id: evaluationOverlay
                     anchors.fill: parent
-                    controller: window.controller
+                    controller: window.targetController
                     viewer: window.viewer
                     projector: rasterMapView
                     pickAt: (x, y) => window.framedPick(rasterMapView, x, y)
@@ -4722,6 +4782,7 @@ ApplicationWindow {
                     moduleRenderLabel: moduleRenderView.available
                                        ? moduleRenderView.label : ""
                     moduleRenderStatus: moduleRenderView.status
+                    moduleRenderProblem: moduleRenderView.problem
                     moduleRenderLoading: moduleRenderView.loading
                     moduleRenderLoadingSeconds: moduleRenderView.loadingSeconds
                     moduleGameCar: window.moduleGameCar
@@ -5237,8 +5298,8 @@ ApplicationWindow {
                             implicitWidth: 42
                             implicitHeight: 42
                             text: ""
+                            // (while driving: pauses and goes on with the drive)
                             enabled: window.viewer.runCount > 0
-                                     && !window.viewer.manualDriving
                             palette.buttonText:
                                 AppTheme.viewerOverlayText
                             ToolTip.visible: hovered
@@ -5517,6 +5578,18 @@ ApplicationWindow {
                                     font.weight: Font.DemiBold
                                 }
                             }
+                        }
+
+                        // the way out without knowing the keys
+                        ThemedButton {
+                            objectName: "stopManualDriveButton"
+                            text: qsTr("Stop driving")
+                            implicitHeight: 24
+                            font.pixelSize: 11
+                            ToolTip.visible: hovered
+                            ToolTip.text: qsTr("Ends the drive: it stays in Driven runs. %1 plays the inputs from the start instead.")
+                                          .arg(raceControls.keyText("restart"))
+                            onClicked: window.viewer.stopManualDrive()
                         }
                     }
                 }
@@ -5834,6 +5907,20 @@ ApplicationWindow {
                                     wrapMode: Text.WordWrap
                                     font.pixelSize: 11
                                 }
+                                // other tabs on this TAS whose next restart takes this base
+                                Label {
+                                    objectName: "baseRestartingElsewhereLabel"
+                                    Layout.fillWidth: true
+                                    visible: window.controller.tasRestartingInOtherTabs.length > 0
+                                    text: window.controller.tasRestartingInOtherTabs.length === 1
+                                          ? qsTr("Tab %1 is searching this TAS: its next restart searches from this base.")
+                                                .arg(window.controller.tasRestartingInOtherTabs[0])
+                                          : qsTr("Tabs %1 are searching this TAS: their next restarts search from this base.")
+                                                .arg(window.controller.tasRestartingInOtherTabs.join(", "))
+                                    color: AppTheme.warning
+                                    wrapMode: Text.WordWrap
+                                    font.pixelSize: 11
+                                }
                             }
 
                             ColumnLayout {
@@ -5877,6 +5964,12 @@ ApplicationWindow {
                 title: qsTr("Target")
 
                 Rectangle {
+                    enabled: !window.setupsEditing
+
+                    SetupsEditingCover {
+                        visible: window.setupsEditing
+                    }
+
                     anchors.fill: parent
                     color: AppTheme.panel
 
@@ -5929,6 +6022,19 @@ ApplicationWindow {
                                 }
                             }
 
+                            ConfigurationSection {
+                                objectName: "conditionsSection"
+                                Layout.fillWidth: true
+                                Layout.leftMargin: 20
+                                Layout.rightMargin: 20
+                                title: qsTr("Conditions")
+
+                                ConditionsEditor {
+                                    controller: window.controller
+                                    locked: window.setupsEditing
+                                }
+                            }
+
                             Item {
                                 Layout.fillWidth: true
                                 Layout.preferredHeight: 16
@@ -5945,6 +6051,12 @@ ApplicationWindow {
                 title: qsTr("Passes")
 
                 Rectangle {
+                    enabled: !window.setupsEditing
+
+                    SetupsEditingCover {
+                        visible: window.setupsEditing
+                    }
+
                     anchors.fill: parent
                     color: AppTheme.panel
 
@@ -6024,6 +6136,12 @@ ApplicationWindow {
                 title: qsTr("Search")
 
                 Rectangle {
+                    enabled: !window.setupsEditing
+
+                    SetupsEditingCover {
+                        visible: window.setupsEditing
+                    }
+
                     anchors.fill: parent
                     color: AppTheme.panel
 
@@ -6063,7 +6181,7 @@ ApplicationWindow {
                                     id: builtInSetupsButton
                                     objectName: "builtInSetupsButton"
                                     Layout.fillWidth: true
-                                    text: qsTr("Built-in setups")
+                                    text: qsTr("Setups")
                                     icon.source: "qrc:/icons/chevron-down.svg"
                                     enabled: !window.controller.running
                                     onClicked: builtInSetupsPopup.popup(builtInSetupsButton, 0, builtInSetupsButton.height + 4)
@@ -6071,10 +6189,12 @@ ApplicationWindow {
                                         id: builtInSetupsPopup
                                         objectName: "builtInSetupsPopup"
                                         width: 340
+                                        // yours, then the built-in ones shown
                                         Repeater {
-                                            model: window.builtInSetups
+                                            model: window.setups ? window.setups.menuSetups : []
                                             delegate: ThemedMenuItem {
                                                 required property var modelData
+                                                objectName: "setupMenuItem_" + modelData.id
                                                 implicitHeight: setupText.implicitHeight + 12
                                                 contentItem: Column {
                                                     id: setupText
@@ -6086,14 +6206,21 @@ ApplicationWindow {
                                                     }
                                                     Label {
                                                         width: parent.width
+                                                        visible: text.length > 0
                                                         text: modelData.description
                                                         color: AppTheme.textMuted
                                                         font.pixelSize: 11
                                                         wrapMode: Text.WordWrap
                                                     }
                                                 }
-                                                onTriggered: window.shareCodes.useBuiltInSetup(modelData.id)
+                                                onTriggered: window.setups.use(modelData.id, window.tabs.currentIndex)
                                             }
+                                        }
+                                        MenuSeparator {}
+                                        ThemedMenuItem {
+                                            objectName: "manageSetupsMenuItem"
+                                            text: qsTr("Manage setups...")
+                                            onTriggered: setupsDialog.open()
                                         }
                                     }
                                 }
@@ -6112,179 +6239,11 @@ ApplicationWindow {
                                 Layout.rightMargin: 20
                                 spacing: 6
 
-                                Label {
-                                    text: qsTr("Physics backend")
-                                    font.weight: Font.Medium
+                                PhysicsModeSettings {
+                                    controller: window.controller
+                                    viewer: window.viewer
+                                    locked: window.setupsEditing
                                 }
-
-                                StyledComboBox {
-                                    id: simulationBackendCombo
-
-                                    objectName: "simulationBackendCombo"
-                                    Layout.fillWidth: true
-                                    model: window.controller.simulationBackendOptions
-                                    textRole: "label"
-                                    valueRole: "id"
-                                    enabled: !window.controller.running
-                                             && !window.viewer.loading
-
-                                    function synchronizeSelection() {
-                                        const selected = indexOfValue(
-                                            window.controller.simulationBackendId)
-                                        if (selected >= 0 && currentIndex !== selected)
-                                            currentIndex = selected
-                                    }
-
-                                    Component.onCompleted: synchronizeSelection()
-                                    onModelChanged: Qt.callLater(synchronizeSelection)
-                                    onActivated: selectedIndex =>
-                                        window.controller.simulationBackendId =
-                                            valueAt(selectedIndex)
-
-                                    Connections {
-                                        target: window.controller
-
-                                        function onSimulationBackendIdChanged() {
-                                            simulationBackendCombo.synchronizeSelection()
-                                        }
-                                    }
-                                }
-
-                                Label {
-                                    Layout.fillWidth: true
-                                    text: window.controller.simulationBackendId
-                                          === "gpus"
-                                          ? qsTr("The ticked graphics cards search at the same time and share their best runs")
-                                          : window.controller.simulationBackendId
-                                          === "cuda"
-                                          ? qsTr("NVIDIA CUDA; compute capability 5.0+")
-                                          : window.controller.simulationBackendId === "hip"
-                                            ? qsTr("HIP Compute on compatible GPUs")
-                                          : window.controller.simulationBackendId
-                                            === "optimized-cpu"
-                                            ? qsTr("Faster runtime optimized for Stadium, may break compatibility in other environments")
-                                            : window.controller.simulationBackendId
-                                              === "multi-threaded-cpu"
-                                              ? qsTr("Runs independent optimized CPU simulations across multiple worker threads")
-                                            : qsTr("Broadest compatibility")
-                                    color: AppTheme.textMuted
-                                    wrapMode: Text.WordWrap
-                                    font.pixelSize: 11
-                                }
-
-                                ThemedCheckBox {
-                                    objectName: "cudaCardCheckBox"
-                                    visible: window.controller.simulationBackendId === "gpus"
-                                    text: Preferences.cudaCardName
-                                    checked: window.controller.cudaCardEnabled
-                                    enabled: !window.controller.running
-                                    onToggled: window.controller.cudaCardEnabled = checked
-                                }
-
-                                ThemedCheckBox {
-                                    objectName: "hipCardCheckBox"
-                                    visible: window.controller.simulationBackendId === "gpus"
-                                    text: Preferences.hipCardName
-                                    checked: window.controller.hipCardEnabled
-                                    enabled: !window.controller.running
-                                    onToggled: window.controller.hipCardEnabled = checked
-                                }
-
-                                Label {
-                                    objectName: "remoteMachinesLabel"
-                                    readonly property int machines: window.remote === null ? 0
-                                        : new Set(window.remote.workers.filter(worker => worker.used).map(worker => worker.id)).size
-                                    readonly property var groups: window.remote === null ? []
-                                        : window.remote.groups.filter(group => group.search && group.connected).map(group => group.name)
-                                    Layout.fillWidth: true
-                                    visible: machines > 0 || groups.length > 0
-                                    text: [machines > 0 ? qsTr("+ %n other machine(s) searching too", "", machines) : "",
-                                           groups.length > 0 ? qsTr("+ the machines lent to %1").arg(groups.join(", ")) : ""]
-                                          .filter(part => part.length > 0).join("; ") + qsTr(" (Edit > Preferences > Remote)")
-                                    wrapMode: Text.WordWrap
-                                    color: AppTheme.textMuted
-                                    font.pixelSize: 11
-                                }
-
-                                Label {
-                                    visible: physicsModeCombo.visible
-                                    text: qsTr("Physics")
-                                    font.weight: Font.Medium
-                                }
-
-                                StyledComboBox {
-                                    id: physicsModeCombo
-
-                                    objectName: "physicsModeCombo"
-                                    Layout.fillWidth: true
-                                    visible: window.controller.approximatePhysicsOnGpu
-                                             || (window.controller.simulationBackendId === "multi-threaded-cpu"
-                                                 && Preferences.approximatePhysicsCpuAvailable
-                                                 && Number(Preferences.cpuWorkerCount) >= 2)
-                                    model: [
-                                        { id: "exact", label: qsTr("Exact") },
-                                        { id: "approximate", label: qsTr("Approximate") }
-                                    ]
-                                    textRole: "label"
-                                    valueRole: "id"
-                                    selectedValue: window.controller.approximatePhysics
-                                                   ? "approximate" : "exact"
-                                    enabled: !window.controller.running
-                                             && !window.viewer.loading
-                                    onActivated: selectedIndex =>
-                                        window.controller.approximatePhysics =
-                                            valueAt(selectedIndex) === "approximate"
-                                }
-
-                                Label {
-                                    Layout.fillWidth: true
-                                    visible: physicsModeCombo.visible
-                                    text: window.controller.approximatePhysics
-                                          ? qsTr("Searches with faster approximate physics and rebuilds each new best with exact physics. Results are the exact runs; History adds the approximate score and the drift between the two runs.")
-                                          : qsTr("Searches with the game's exact physics")
-                                    color: AppTheme.textMuted
-                                    wrapMode: Text.WordWrap
-                                    font.pixelSize: 11
-                                }
-
-                                RowLayout {
-                                    Layout.fillWidth: true
-                                    visible: physicsModeCombo.visible && window.controller.approximatePhysics
-
-                                    Label {
-                                        text: qsTr("Tolerance")
-                                    }
-
-                                    ThemedSlider {
-                                        objectName: "approximateToleranceSlider"
-                                        Layout.fillWidth: true
-                                        from: 1
-                                        to: 51
-                                        stepSize: 1
-                                        snapMode: Slider.SnapAlways
-                                        value: window.controller.approximateTolerance === 0
-                                               ? 51 : window.controller.approximateTolerance
-                                        enabled: !window.controller.running
-                                        onMoved: window.controller.approximateTolerance = value >= 51 ? 0 : value
-                                    }
-
-                                    Label {
-                                        text: window.controller.approximateTolerance === 0
-                                              ? qsTr("Off") : window.controller.approximateTolerance + "%"
-                                    }
-                                }
-
-                                Label {
-                                    Layout.fillWidth: true
-                                    visible: physicsModeCombo.visible && window.controller.approximatePhysics
-                                    text: window.controller.approximateTolerance === 0
-                                          ? qsTr("The search never checks how well approximate physics follows your base run. Where it can't follow, its \"bests\" can be worse than your base.")
-                                          : qsTr("The search stops if approximate physics scores your base run more than this far from exact physics.")
-                                    color: AppTheme.textMuted
-                                    wrapMode: Text.WordWrap
-                                    font.pixelSize: 11
-                                }
-
                                 Label {
                                     objectName: "computeModuleStatus"
                                     Layout.fillWidth: true
@@ -6295,26 +6254,11 @@ ApplicationWindow {
                                     font.pixelSize: 11
                                 }
 
-                                Label {
-                                    objectName: "cudaCompatibilityStatus"
+                                SearchDevices {
+                                    objectName: "searchDevices"
                                     Layout.fillWidth: true
-                                    visible: window.cudaSettingsShown
-                                    text: Preferences.cudaStatusText
-                                    color: Preferences.cudaAvailable
-                                           ? AppTheme.success : AppTheme.error
-                                    wrapMode: Text.WordWrap
-                                    font.pixelSize: 11
-                                }
-
-                                Label {
-                                    objectName: "hipCompatibilityStatus"
-                                    Layout.fillWidth: true
-                                    visible: window.hipSettingsShown
-                                    text: Preferences.hipStatusText
-                                    color: Preferences.hipAvailable
-                                           ? AppTheme.success : AppTheme.error
-                                    wrapMode: Text.WordWrap
-                                    font.pixelSize: 11
+                                    Layout.topMargin: 6
+                                    controller: window.controller
                                 }
 
                                 RowLayout {
@@ -6352,19 +6296,65 @@ ApplicationWindow {
 
                                 RowLayout {
                                     Layout.fillWidth: true
-                                    DurationField {
+                                    // after the base's last input (a time after it), or to a time
+                                    ColumnLayout {
                                         Layout.fillWidth: true
-                                        objectName: "previewExtentSettings"
-                                        fieldObjectName: "previewExtentField"
-                                        label: qsTr("Preview extent")
-                                        helpId: "search.previewExtent"
-                                        value: window.controller.previewExtentMs
-                                        minimum: 10
-                                        maximum: 2147481040
-                                        dragStep: 1000
-                                        liveScrub: false
-                                        onEdited: value =>
-                                            window.controller.previewExtentMs = value
+                                        spacing: 2
+                                        DurationField {
+                                            Layout.fillWidth: true
+                                            objectName: "previewExtentSettings"
+                                            fieldObjectName: "previewExtentField"
+                                            label: qsTr("Preview extent")
+                                            helpId: "search.previewExtent"
+                                            value: window.controller.previewExtentAfterInputs
+                                                   ? window.controller.previewExtentAfterMs
+                                                   : window.controller.previewExtentMs
+                                            minimum: window.controller.previewExtentAfterInputs ? 0 : 10
+                                            maximum: 2147481040
+                                            dragStep: 1000
+                                            liveScrub: false
+                                            onEdited: value => {
+                                                if (window.controller.previewExtentAfterInputs)
+                                                    window.controller.previewExtentAfterMs = value
+                                                else
+                                                    window.controller.previewExtentMs = value
+                                            }
+                                        }
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 6
+                                            StyledComboBox {
+                                                objectName: "previewExtentModeCombo"
+                                                property string helpId: "search.previewExtent"
+                                                Layout.fillWidth: true
+                                                model: [
+                                                    { id: "after", label: qsTr("After the last input") },
+                                                    { id: "time", label: qsTr("At this time") }
+                                                ]
+                                                textRole: "label"
+                                                valueRole: "id"
+                                                selectedValue: window.controller.previewExtentAfterInputs ? "after" : "time"
+                                                onActivated: index => {
+                                                    if (valueAt(index) === "after") {
+                                                        window.controller.previewExtentAfterInputs = true
+                                                    } else if (window.controller.previewEndMs >= 10) {
+                                                        // the time it reaches now, kept
+                                                        window.controller.previewExtentMs = String(window.controller.previewEndMs)
+                                                    } else {
+                                                        window.controller.previewExtentAfterInputs = false
+                                                    }
+                                                }
+                                            }
+                                            Label {
+                                                objectName: "previewEndLabel"
+                                                visible: window.controller.previewExtentAfterInputs
+                                                         && window.controller.previewEndMs >= 0
+                                                text: qsTr("to %1").arg(DurationDisplay.text(window.controller.previewEndMs,
+                                                                                            DurationDisplay.unit))
+                                                color: AppTheme.textMuted
+                                                font.pixelSize: 11
+                                            }
+                                        }
                                     }
                                     WindowChainButton {
                                         Layout.alignment: Qt.AlignTop
@@ -6395,86 +6385,6 @@ ApplicationWindow {
                                             checked
                                 }
 
-                                SettingTextField {
-                                    objectName: "cpuWorkerSettings"
-                                    visible: window.controller.simulationBackendId
-                                             === "multi-threaded-cpu"
-                                    fieldObjectName: "cpuWorkerCountField"
-                                    label: qsTr("Worker threads")
-                                    helpId: "search.cpuThreads"
-                                    value: Preferences.cpuWorkerCount
-                                    running: window.controller.running
-                                    minimum: 1
-                                    maximum: 256
-                                    onEdited: value =>
-                                        Preferences.cpuWorkerCount = value
-                                }
-
-                                Label {
-                                    Layout.fillWidth: true
-                                    visible: window.controller.simulationBackendId === "multi-threaded-cpu"
-                                             && text.length > 0
-                                    text: Preferences.cpuWorkerWarning
-                                    color: AppTheme.warning
-                                    wrapMode: Text.WordWrap
-                                    font.pixelSize: 11
-                                }
-
-                                SettingTextField {
-                                    objectName: "cudaParallelSampleSettings"
-                                    visible: window.cudaSettingsShown
-                                    fieldObjectName: "cudaParallelSampleCountField"
-                                    helpId: "search.cudaBatch"
-                                    label: window.controller.simulationBackendId === "gpus"
-                                           ? qsTr("%1: parallel samples at a time").arg(Preferences.cudaCardName)
-                                           : qsTr("Parallel samples at a time")
-                                    value: Preferences.cudaParallelSampleCount
-                                    running: window.controller.running
-                                    minimum: 1
-                                    onEdited: value =>
-                                        Preferences.cudaParallelSampleCount = value
-                                }
-
-                                SettingTextField {
-                                    objectName: "hipParallelSampleSettings"
-                                    visible: window.hipSettingsShown
-                                    fieldObjectName: "hipParallelSampleCountField"
-                                    helpId: "search.hipBatch"
-                                    label: window.controller.simulationBackendId === "gpus"
-                                           ? qsTr("%1: parallel samples at a time").arg(Preferences.hipCardName)
-                                           : qsTr("Parallel samples at a time")
-                                    value: Preferences.hipParallelSampleCount
-                                    running: window.controller.running
-                                    minimum: 1
-                                    onEdited: value =>
-                                        Preferences.hipParallelSampleCount = value
-                                }
-
-                                ThemedCheckBox {
-                                    objectName: "cudaCalibrationCheckBox"
-                                    visible: window.cudaSettingsShown
-                                    text: window.controller.simulationBackendId === "gpus"
-                                          ? qsTr("%1: calibrate for maximum throughput").arg(Preferences.cudaCardName)
-                                          : qsTr("Calibrate for maximum throughput")
-                                    checked: Preferences.cudaCalibrationEnabled
-                                    enabled: !window.controller.running
-                                    onToggled:
-                                        Preferences.cudaCalibrationEnabled =
-                                            checked
-                                }
-
-                                ThemedCheckBox {
-                                    objectName: "hipCalibrationCheckBox"
-                                    visible: window.hipSettingsShown
-                                    text: window.controller.simulationBackendId === "gpus"
-                                          ? qsTr("%1: calibrate for maximum throughput").arg(Preferences.hipCardName)
-                                          : qsTr("Calibrate for maximum throughput")
-                                    checked: Preferences.hipCalibrationEnabled
-                                    enabled: !window.controller.running
-                                    onToggled:
-                                        Preferences.hipCalibrationEnabled =
-                                            checked
-                                }
                             }
 
                             Rectangle {
@@ -6483,74 +6393,6 @@ ApplicationWindow {
                                 Layout.leftMargin: 20
                                 Layout.rightMargin: 20
                                 color: AppTheme.border
-                            }
-
-                            ConfigurationSection {
-                                objectName: "conditionsSection"
-                                Layout.fillWidth: true
-                                Layout.leftMargin: 20
-                                Layout.rightMargin: 20
-                                title: qsTr("Conditions")
-
-                                ScrollView {
-                                    id: conditionScriptScroll
-                                    objectName: "conditionScriptScrollView"
-                                    Layout.fillWidth: true
-                                    Layout.preferredHeight: 110
-                                    clip: true
-                                    ScrollBar.horizontal.policy: ScrollBar.AsNeeded
-                                    ScrollBar.vertical.policy: ScrollBar.AsNeeded
-
-                                    TextArea {
-                                        id: conditionScriptArea
-                                        objectName: "conditionScriptTextArea"
-                                        width: Math.max(
-                                            conditionScriptScroll.availableWidth,
-                                            contentWidth + leftPadding + rightPadding)
-                                        text: window.controller.conditionScript
-                                        enabled: !window.controller.running
-                                        selectByMouse: true
-                                        wrapMode: TextEdit.NoWrap
-                                        textFormat: TextEdit.PlainText
-                                        font.family: "monospace"
-                                        font.pixelSize: 12
-                                        color: enabled ? AppTheme.text
-                                                       : AppTheme.disabledText
-                                        placeholderText: enabled ? qsTr("No conditions") : ""
-                                        Keys.onPressed: event => {
-                                            if (event.key === Qt.Key_Space && (event.modifiers & Qt.ControlModifier)) {
-                                                conditionReference.complete()
-                                                event.accepted = true
-                                            }
-                                        }
-                                        onTextChanged: {
-                                            if (window.controller.conditionScript !== text)
-                                                window.controller.conditionScript = text
-                                        }
-                                        background: Rectangle {
-                                            color: enabled ? AppTheme.surface
-                                                           : AppTheme.disabledSurface
-                                            border.width: 1
-                                            border.color: conditionScriptArea.activeFocus
-                                                          ? AppTheme.focus
-                                                          : AppTheme.border
-                                            radius: 6
-                                        }
-                                    }
-                                }
-                                Label {
-                                    objectName: "emptyConditionsStatus"
-                                    visible: !conditionScriptArea.enabled
-                                             && conditionScriptArea.text.trim().length === 0
-                                    text: qsTr("No conditions")
-                                    color: AppTheme.textMuted
-                                }
-                                ConditionReference {
-                                    id: conditionReference
-                                    objectName: "conditionReference"
-                                    controller: window.controller
-                                    editor: conditionScriptArea
-                                }
                             }
 
                             ConfigurationSection {
@@ -6572,242 +6414,9 @@ ApplicationWindow {
                                         window.controller.searchAlgorithmId = id
                                 }
 
-                                Label {
-                                    text: qsTr("Autorestart")
-                                    font.weight: Font.Medium
-                                }
-
-                                StyledComboBox {
-                                    id: autoRestartModeCombo
-                                    objectName: "autoRestartModeCombo"
-                                    Layout.fillWidth: true
-                                    model: [
-                                        { "id": "off", "label": qsTr("Off") },
-                                        { "id": "duration", "label": qsTr("Duration") },
-                                        { "id": "attempts", "label": qsTr("Attempts") }
-                                    ]
-                                    textRole: "label"
-                                    valueRole: "id"
-                                    enabled: !window.controller.running
-                                    selectedValue: window.controller.autoRestartMode
-                                    onActivated: selectedIndex =>
-                                        window.controller.autoRestartMode =
-                                            valueAt(selectedIndex)
-                                }
-
-                                TextField {
-                                    objectName: "autoRestartDurationField"
-                                    Layout.fillWidth: true
-                                    visible: window.controller.autoRestartMode
-                                             === "duration"
-                                    enabled: !window.controller.running
-                                    text: window.controller.autoRestartDuration
-                                    placeholderText: qsTr("HH:MM:SS")
-                                    onTextEdited:
-                                        window.controller.autoRestartDuration = text
-                                }
-
-                                TextField {
-                                    objectName: "autoRestartAttemptsField"
-                                    Layout.fillWidth: true
-                                    visible: window.controller.autoRestartMode
-                                             === "attempts"
-                                    enabled: !window.controller.running
-                                    text: window.controller.autoRestartAttempts
-                                    placeholderText: qsTr("Individual attempts")
-                                    inputMethodHints: Qt.ImhDigitsOnly
-                                    onTextEdited:
-                                        window.controller.autoRestartAttempts = text
-                                }
-
-                                ThemedCheckBox {
-                                    objectName: "autoRestartFromFirstValidCheckBox"
-                                    Layout.fillWidth: true
-                                    visible: window.controller.autoRestartMode === "duration"
-                                    text: qsTr("Start the timer at the first valid run")
-                                    checked: window.controller.autoRestartFromFirstValid
-                                    enabled: !window.controller.running
-                                    onToggled: window.controller.autoRestartFromFirstValid = checked
-                                }
-
-                                // Also restart when the best reaches a value of one of
-                                // the target's results.
-                                ColumnLayout {
-                                    id: restartGoalSettings
-                                    objectName: "restartGoalSettings"
-                                    Layout.fillWidth: true
-                                    visible: window.controller.autoRestartMode !== "off"
-                                    spacing: 6
-
-                                    readonly property var columns: {
-                                        window.controller.evaluationTargetId
-                                        window.controller.evaluationTargetSettings
-                                        return window.controller.restartGoalColumns()
-                                    }
-                                    readonly property int chosen: {
-                                        for (let index = 0; index < columns.length; ++index) {
-                                            if (columns[index].index === window.controller.autoRestartGoalColumn)
-                                                return index
-                                        }
-                                        return 0
-                                    }
-                                    readonly property var column: columns.length > 0 ? columns[chosen] : null
-
-                                    ThemedCheckBox {
-                                        objectName: "autoRestartGoalCheckBox"
-                                        Layout.fillWidth: true
-                                        text: restartGoalSettings.columns.length > 0
-                                              ? qsTr("Also restart when the best reaches")
-                                              : qsTr("Also restart when the best reaches (not for this target)")
-                                        checked: window.controller.autoRestartGoalEnabled
-                                        enabled: !window.controller.running
-                                                 && restartGoalSettings.columns.length > 0
-                                        onToggled: window.controller.autoRestartGoalEnabled = checked
-                                    }
-
-                                    RowLayout {
-                                        Layout.fillWidth: true
-                                        visible: window.controller.autoRestartGoalEnabled
-                                                 && restartGoalSettings.column !== null
-                                        spacing: 6
-
-                                        StyledComboBox {
-                                            objectName: "autoRestartGoalColumnCombo"
-                                            Layout.fillWidth: true
-                                            visible: restartGoalSettings.columns.length > 1
-                                            model: restartGoalSettings.columns.map(column => column.label)
-                                            currentIndex: restartGoalSettings.chosen
-                                            enabled: !window.controller.running
-                                            onActivated: index =>
-                                                window.controller.autoRestartGoalColumn =
-                                                    restartGoalSettings.columns[index].index
-                                        }
-                                        Label {
-                                            visible: restartGoalSettings.columns.length === 1
-                                            Layout.fillWidth: true
-                                            text: restartGoalSettings.column
-                                                  ? restartGoalSettings.column.label : ""
-                                            color: AppTheme.textMuted
-                                        }
-                                        Label {
-                                            text: restartGoalSettings.column
-                                                  ? (restartGoalSettings.column.better === "higher"
-                                                     ? "\u2265" : "\u2264")
-                                                  : ""
-                                            color: AppTheme.textMuted
-                                        }
-                                        TextField {
-                                            objectName: "autoRestartGoalField"
-                                            Layout.preferredWidth: 96
-                                            enabled: !window.controller.running
-                                            text: window.controller.autoRestartGoal
-                                            placeholderText: restartGoalSettings.column
-                                                             && restartGoalSettings.column.unit.length > 0
-                                                             ? restartGoalSettings.column.unit : qsTr("value")
-                                            onTextEdited: window.controller.autoRestartGoal = text
-                                        }
-                                        Label {
-                                            text: restartGoalSettings.column ? restartGoalSettings.column.unit : ""
-                                            color: AppTheme.textMuted
-                                        }
-                                    }
-                                }
-
-                                // Where every search's result is saved, and its name.
-                                Label {
-                                    Layout.topMargin: 6
-                                    text: qsTr("Save results to")
-                                    font.weight: Font.Medium
-                                }
-                                Label {
-                                    objectName: "resultsFolderLabel"
-                                    Layout.fillWidth: true
-                                    text: Preferences.resultsFolder
-                                    color: AppTheme.textMuted
-                                    elide: Text.ElideMiddle
-                                    font.pixelSize: 11
-                                    HoverHandler { id: resultsFolderHover }
-                                    ToolTip.visible: resultsFolderHover.hovered
-                                    ToolTip.text: text
-                                }
-                                RowLayout {
-                                    Layout.fillWidth: true
-                                    spacing: 6
-
-                                    ThemedButton {
-                                        objectName: "chooseResultsFolderButton"
-                                        text: qsTr("Choose...")
-                                        enabled: !window.controller.running
-                                        onClicked: Preferences.browseForResultsFolder()
-                                    }
-                                    ThemedButton {
-                                        objectName: "openResultsFolderButton"
-                                        text: qsTr("Open")
-                                        onClicked: window.controller.openResultsFolder()
-                                    }
-                                    ThemedButton {
-                                        objectName: "defaultResultsFolderButton"
-                                        visible: Preferences.resultsFolderChosen
-                                        text: qsTr("Default")
-                                        enabled: !window.controller.running
-                                        onClicked: Preferences.setResultsFolder("")
-                                    }
-                                    Item { Layout.fillWidth: true }
-                                }
-                                RowLayout {
-                                    Layout.fillWidth: true
-                                    spacing: 4
-
-                                    Label { text: qsTr("File name") }
-                                    TextField {
-                                        id: resultFileNameField
-                                        objectName: "resultFileNameField"
-                                        Layout.fillWidth: true
-                                        enabled: !window.controller.running
-                                        text: Preferences.resultFileName
-                                        placeholderText: "restart-{restart}"
-                                        onTextEdited: Preferences.resultFileName = text
-                                    }
-                                }
-                                Label {
-                                    objectName: "resultFileNameExample"
-                                    Layout.fillWidth: true
-                                    text: {
-                                        window.controller.evaluationTargetId
-                                        return qsTr("For example: %1").arg(
-                                                    window.controller.resultFileNameExample(resultFileNameField.text))
-                                    }
-                                    color: AppTheme.textMuted
-                                    elide: Text.ElideRight
-                                    font.pixelSize: 11
-                                }
-
-                                RowLayout {
-                                    Layout.fillWidth: true
-                                    Layout.topMargin: 6
-                                    spacing: 6
-
-                                    SettingCombo {
-                                        comboObjectName: "improvementSoundCombo"
-                                        Layout.fillWidth: true
-                                        label: qsTr("Sound on improvement")
-                                        helpId: "preferences.improvementSound"
-                                        options: [
-                                            { label: qsTr("Off"), value: "off" },
-                                            { label: qsTr("First improvement"), value: "first" },
-                                            { label: qsTr("Every improvement"), value: "every" }
-                                        ]
-                                        value: Preferences.improvementSound
-                                        onSelected: value => Preferences.improvementSound = value
-                                    }
-                                    ThemedButton {
-                                        objectName: "playImprovementSoundButton"
-                                        text: qsTr("Play")
-                                        ToolTip.visible: hovered
-                                        ToolTip.delay: 300
-                                        ToolTip.text: qsTr("Play the sound now")
-                                        onClicked: Preferences.playImprovementSound()
-                                    }
+                                AutoRestartSettings {
+                                    controller: window.controller
+                                    locked: window.setupsEditing
                                 }
                             }
 
@@ -6900,7 +6509,7 @@ ApplicationWindow {
                                     Layout.fillWidth: true
                                     text: qsTr("Start")
                                     highlighted: true
-                                    enabled: window.controller.canStart
+                                    enabled: window.controller.canStart && !window.setupsEditing
                                     // (what is typed in the base counts, however the click took the keyboard;
                                     // a drive going on ends, kept as an attempt)
                                     onClicked: {
@@ -6931,7 +6540,7 @@ ApplicationWindow {
                                     objectName: "evaluateBaseButton"
                                     text: qsTr("Evaluate base")
                                     icon.source: "qrc:/icons/gauge.svg"
-                                    enabled: window.controller.canEvaluateBase
+                                    enabled: window.controller.canEvaluateBase && !window.setupsEditing
                                     // (what is typed in the base counts, however the click took the keyboard)
                                     onClicked: {
                                         window.commitBaseInputScript()
@@ -6942,6 +6551,31 @@ ApplicationWindow {
                                     visible: window.controller.evaluatingBase
                                     text: qsTr("Cancel")
                                     onClicked: window.controller.cancelBaseEvaluation()
+                                }
+                            }
+
+                            // what the search would try: the base's score and the best of a few attempts
+                            RowLayout {
+                                Layout.fillWidth: true
+                                Layout.leftMargin: 20
+                                Layout.rightMargin: 20
+                                spacing: 8
+                                ThemedCheckBox {
+                                    objectName: "previewAttemptsCheckBox"
+                                    text: qsTr("Preview")
+                                    checked: window.attemptPreview ? window.attemptPreview.enabled : false
+                                    onToggled: window.attemptPreview.enabled = checked
+                                }
+                                Label {
+                                    objectName: "attemptPreviewText"
+                                    Layout.fillWidth: true
+                                    text: window.attemptPreviewText
+                                    color: AppTheme.textMuted
+                                    elide: Text.ElideRight
+                                    font.pixelSize: 11
+                                    HoverHandler { id: previewTextHover }
+                                    ToolTip.visible: previewTextHover.hovered && truncated
+                                    ToolTip.text: text
                                 }
                             }
 
@@ -7006,7 +6640,7 @@ ApplicationWindow {
                                         return (last.tabName ?? "").length > 0 ? qsTr("Tab %1 changed the TAS's base").arg(last.tabName)
                                                                                : qsTr("The TAS's base changed")
                                     }
-                                    text: window.controller.autoRestartMode !== "off"
+                                    text: window.controller.autoRestarts
                                           ? qsTr("%1: the next restart searches from it.").arg(changedBy)
                                           : qsTr("%1: this search goes on from the base it started with; start again to search from the new one.").arg(changedBy)
                                     color: AppTheme.warning
@@ -7178,6 +6812,9 @@ ApplicationWindow {
                                                      === qsTr("Search failed")
                                              ? window.controller.failureDiagnostic
                                              : ({})
+                                    onKeepInputs: function(script) {
+                                        window.controller.keepInputs(script, { search: "gpu-parity" })
+                                    }
                                 }
 
                                 SearchInputs {
@@ -7444,17 +7081,24 @@ ApplicationWindow {
                 }
                 GlassMenu {
                     objectName: "builtInSetupsMenu"
-                    title: qsTr("Built-in setups")
+                    title: qsTr("Setups")
                     Repeater {
-                        model: window.builtInSetups
+                        model: window.setups ? window.setups.menuSetups : []
                         delegate: ThemedMenuItem {
                             required property var modelData
                             text: modelData.name
-                            ToolTip.visible: hovered
+                            enabled: !window.controller.running && !window.setupsEditing
+                            ToolTip.visible: hovered && modelData.description.length > 0
                             ToolTip.delay: 400
                             ToolTip.text: modelData.description
-                            onTriggered: window.shareCodes.useBuiltInSetup(modelData.id)
+                            onTriggered: window.setups.use(modelData.id, window.tabs.currentIndex)
                         }
+                    }
+                    MenuSeparator {}
+                    ThemedMenuItem {
+                        objectName: "manageSetupsEditMenuItem"
+                        text: qsTr("Manage setups...")
+                        onTriggered: setupsDialog.open()
                     }
                 }
                 MenuSeparator {}

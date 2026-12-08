@@ -37,8 +37,11 @@ class RenderModuleRenderer;
 class RenderModuleView : public QQuickItem {
     Q_OBJECT
     // Whether a module was found next to the executable and its Vulkan
-    // device started (StartRenderModuleVulkan).
-    Q_PROPERTY(bool available READ available CONSTANT)
+    // device started (StartRenderModuleVulkan), and this graphics driver can
+    // draw its races (race_drawing_check.h).
+    Q_PROPERTY(bool available READ available NOTIFY availableChanged)
+    // Why a module that was found offers no In-game view ("" when it does).
+    Q_PROPERTY(QString problem READ problem NOTIFY availableChanged)
     // The mode's name in the Render list; empty without a module.
     Q_PROPERTY(QString label READ label CONSTANT)
     Q_PROPERTY(bool active READ active WRITE setActive NOTIFY activeChanged)
@@ -97,6 +100,7 @@ public:
     ~RenderModuleView() override;
 
     bool available() const;
+    QString problem() const;
     QString label() const;
     bool active() const;
     void setActive(bool active);
@@ -140,6 +144,7 @@ public:
     QSGTextureProvider *textureProvider() const override;
 
 signals:
+    void availableChanged();
     void activeChanged();
     void sourceChanged();
     void viewerChanged();

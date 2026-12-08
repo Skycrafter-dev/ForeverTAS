@@ -5,7 +5,7 @@ if(CMAKE_HOST_APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Darwin")
 endif()
 
 project(ForeverTAS
-    VERSION 0.4.3
+    VERSION 0.4.5
     DESCRIPTION "Native TrackMania Nations Forever tool-assisted search tool"
     HOMEPAGE_URL "https://github.com/Skycrafter-dev/ForeverTAS"
     LANGUAGES CXX)
@@ -247,7 +247,7 @@ else()
     FetchContent_Declare(
         ForeverValidator
         GIT_REPOSITORY https://github.com/Skycrafter-dev/ForeverValidator.git
-        GIT_TAG d0fe93cc1b66a0994e69ec90042a6217da694853
+        GIT_TAG 0f92aa076093fb0a256d78b4b3ee3d2baa226e47
         GIT_SHALLOW FALSE)
     FetchContent_MakeAvailable(ForeverValidator)
 endif()
@@ -397,6 +397,8 @@ add_library(forevertas_gui STATIC
     src/viewer/render_module_api.h
     src/viewer/render_module_library.cpp
     src/viewer/render_module_library.h
+    src/viewer/race_drawing_check.cpp
+    src/viewer/race_drawing_check.h
     src/viewer/render_module_view.cpp
     src/viewer/module_run_preview.cpp
     src/viewer/race_controls.cpp
@@ -472,6 +474,10 @@ add_library(forevertas_gui STATIC
     src/app/built_in_setups.h
     src/app/share_codes.cpp
     src/app/share_codes.h
+    src/app/setup_library.cpp
+    src/app/setup_library.h
+    src/app/attempt_preview.cpp
+    src/app/attempt_preview.h
     src/app/setup_store.cpp
     src/app/setup_store.h
     src/app/app_preferences.cpp
@@ -786,8 +792,10 @@ qt_add_qml_module(forevertas_qml
     VERSION 1.0
     OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin/qml/ForeverTAS"
     QML_FILES
+        qml/AutoRestartSettings.qml
         qml/ConditionReference.qml
         qml/AppTheme.qml
+        qml/ConditionsEditor.qml
         qml/DockFrame.qml
         qml/DockHeaderButton.qml
         qml/DockPanel.qml
@@ -812,6 +820,7 @@ qt_add_qml_module(forevertas_qml
         qml/GraphicsInspector.qml
         qml/VideoExportDialog.qml
         qml/Main.qml
+        qml/PhysicsModeSettings.qml
         qml/PreferencesDialog.qml
         qml/RemoteSettings.qml
         qml/HistoryPanel.qml
@@ -824,6 +833,9 @@ qt_add_qml_module(forevertas_qml
         qml/TasesPanel.qml
         qml/TasPreviewCard.qml
         qml/ResultTable.qml
+        qml/SearchDevices.qml
+        qml/SetupsDialog.qml
+        qml/SetupsEditingCover.qml
         qml/SearchInputs.qml
         qml/SimulationDebuggerPanel.qml
         qml/SliderValueField.qml
@@ -1898,6 +1910,17 @@ if(BUILD_TESTING)
         set_tests_properties(forevertas-qml-module PROPERTIES
             ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QSG_RHI_BACKEND=software"
             TIMEOUT 60)
+        # The race drawing check (viewer/race_drawing_check.h): needs the render module
+        # (FOREVERTAS_RENDER_MODULE) and Vulkan, skipped without them
+        add_executable(forevertas-race-drawing-check-tests tests/race_drawing_check_tests.cpp)
+        target_link_libraries(forevertas-race-drawing-check-tests PRIVATE forevertas_gui Qt6::Gui)
+        if(FOREVERTAS_WARNING_OPTIONS)
+            target_compile_options(forevertas-race-drawing-check-tests PRIVATE ${FOREVERTAS_WARNING_OPTIONS})
+        endif()
+        add_test(NAME forevertas-race-drawing-check
+                 COMMAND forevertas-race-drawing-check-tests
+                     "${FOREVERTAS_TEST_PACK_DIRECTORY}" "${FOREVERTAS_TEST_REPLAY}" works)
+        set_tests_properties(forevertas-race-drawing-check PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
         # MCP: the bridge and relay in process, and on a map.
         # Remote searching (docs/REMOTE.md): workers, rooms and groups
         add_executable(forevertas-remote-tests tests/remote_tests.cpp)

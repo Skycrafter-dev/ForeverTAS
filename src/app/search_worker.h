@@ -8,6 +8,7 @@
 #include "searches/search_runner.h"
 
 #include <QObject>
+#include <QVector>
 #include <QVariantMap>
 #include <QString>
 
@@ -20,15 +21,21 @@
 
 namespace forevertas::app {
 
+// Each limit set ends a restart, and the first one reached starts the next;
+// none set: one search, until it is stopped.
 struct AutoRestartPolicy {
-    enum class Mode { Off, Duration, Attempts } mode = Mode::Off;
-    std::chrono::seconds duration{0};
-    std::uint64_t attempts = 0;
-    bool randomizeSeeds = false;
-    // Also restart as soon as the restart's best reaches this.
+    std::optional<std::chrono::seconds> duration;
+    std::optional<std::uint64_t> attempts;
+    // As soon as the restart's best reaches this.
     std::optional<RestartGoal> goal;
-    // Duration: counted from the restart's first valid run, not its start.
-    bool durationFromFirstValid = false;
+    // This long without a better run (counted from the restart's start, then
+    // from each improvement).
+    std::optional<std::chrono::seconds> withoutImprovement;
+    bool randomizeSeeds = false;
+    // The clocks start at the restart's first valid run, not its start.
+    bool fromFirstValid = false;
+
+    bool restarts() const { return duration || attempts || goal || withoutImprovement; }
 };
 
 QString SearchStageStatus(SearchProgressStage stage,
@@ -73,6 +80,8 @@ signals:
                         const QString &throughputText,
                         const QString &elapsedText);
     void iterationCountChanged(qulonglong count);
+    // A search on several devices: each one's attempts so far, in its devices' order.
+    void deviceIterationsChanged(const QVector<qulonglong> &counts);
     // Attempts per second, as the metrics show it.
     void throughputChanged(double attemptsPerSecond);
     // A restart searches from this revision of the TAS's base.

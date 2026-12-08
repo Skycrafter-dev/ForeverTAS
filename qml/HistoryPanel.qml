@@ -44,6 +44,11 @@ FocusScope {
     readonly property var selected: selectedIndex >= 0 && rowsRevision >= 0 ? history.get(selectedIndex) : null
     property int rowsRevision: 0
     property bool inputsShown: false
+    // the selected row's search, while it runs: its current best
+    readonly property int runningTab: selected !== null && selected.running === true
+                                      ? history.runningTab(selectedIndex) : -1
+    readonly property var runningController: runningTab >= 0 ? tabs.tabAt(runningTab).controller : null
+    readonly property string runningBest: runningController !== null ? runningController.bestInputsText : ""
     // Shows another TAS's rows (the TASes panel's "Show its History").
     function showTas(id) {
         scope = id === tasId ? "this" : id
@@ -105,6 +110,11 @@ FocusScope {
             viewer.refreshInputPreview()
     }
     function canKeep(row) {
+        // (the running search of this tab: its current best)
+        if (!!row && row.running === true)
+            return root.runningController === root.controller && root.selected !== null
+                   && row.key === root.selected.key && root.runningBest.length > 0
+                   && root.runningBest !== root.controller.baseInputScript
         return !!row && row.local === true && row.running !== true && root.tasId.length > 0
                && root.controller.selectedInputsText.length > 0
                && root.controller.selectedInputsText !== root.controller.baseInputScript
@@ -114,7 +124,10 @@ FocusScope {
     function keep(row) {
         if (!canKeep(row))
             return
-        root.controller.keepInputs(root.controller.selectedInputsText, { session: row.session, restart: row.restart })
+        if (row.running === true)
+            root.controller.keepInputs(root.runningBest, { search: "best" })
+        else
+            root.controller.keepInputs(root.controller.selectedInputsText, { session: row.session, restart: row.restart })
     }
     // someone else's row (TAS together): its inputs are asked of its owner
     function canBranch(row) {
@@ -786,7 +799,8 @@ FocusScope {
                     objectName: "historyCopyButton"
                     text: qsTr("Copy")
                     implicitHeight: 26
-                    enabled: root.selected !== null && root.selected.local && !root.selected.running
+                    enabled: root.selected !== null && root.selected.local
+                             && (!root.selected.running || root.runningBest.length > 0)
                     onClicked: root.copyInputs(root.selectedIndex)
                 }
                 ThemedButton {
@@ -794,9 +808,15 @@ FocusScope {
                     text: qsTr("Share run")
                     icon.source: "qrc:/icons/link.svg"
                     implicitHeight: 26
-                    enabled: root.selected !== null && root.selected.local && !root.selected.running
+                    enabled: root.selected !== null && root.selected.local
+                             && (!root.selected.running || root.runningBest.length > 0)
                              && root.tabs.shareCodes !== null
-                    onClicked: root.tabs.shareCodes.copyRunCodeOfHistory(root.selected.session, root.selected.restart)
+                    onClicked: {
+                        if (root.selected.running)
+                            root.tabs.shareCodes.copyRunCodeOfBest(root.runningTab)
+                        else
+                            root.tabs.shareCodes.copyRunCodeOfHistory(root.selected.session, root.selected.restart)
+                    }
                 }
                 ThemedButton {
                     objectName: "historyOnlySearchButton"
@@ -822,7 +842,8 @@ FocusScope {
                     checked: root.inputsShown
                     implicitHeight: 26
                     text: qsTr("Inputs")
-                    enabled: root.selected !== null && root.selected.local && !root.selected.running
+                    enabled: root.selected !== null && root.selected.local
+                             && (!root.selected.running || root.runningBest.length > 0)
                     onToggled: root.inputsShown = checked
                 }
             }
@@ -831,7 +852,8 @@ FocusScope {
                 Layout.fillWidth: true
                 Layout.preferredHeight: 150
                 Layout.topMargin: 4
-                visible: root.inputsShown && root.selected !== null && root.selected.local && !root.selected.running
+                visible: root.inputsShown && root.selected !== null && root.selected.local
+                         && (!root.selected.running || root.runningBest.length > 0)
                 clip: true
                 TextArea {
                     objectName: "historyInputsText"
@@ -842,8 +864,9 @@ FocusScope {
                     font.family: "monospace"
                     font.pixelSize: 11
                     color: AppTheme.text
-                    text: root.selected && root.controller.selectedSessionDirectory === root.selected.session
-                          && root.controller.selectedCycleRestart === root.selected.restart
+                    text: root.selected && root.selected.running ? root.runningBest
+                          : root.selected && root.controller.selectedSessionDirectory === root.selected.session
+                            && root.controller.selectedCycleRestart === root.selected.restart
                           ? root.controller.selectedInputsText : ""
                     background: Rectangle {
                         color: AppTheme.codeSurface
@@ -879,6 +902,8 @@ FocusScope {
             popup()
         }
         readonly property bool saved: row.local === true && row.running !== true
+        // a running restart: its search's current best
+        readonly property int runningTab: row.running === true ? root.history.runningTab(index) : -1
         ThemedMenuItem {
             text: qsTr("Show in the race view")
             enabled: rowMenu.saved
@@ -905,14 +930,19 @@ FocusScope {
         ThemedMenuItem {
             text: qsTr("Copy inputs")
             shortcutText: "Ctrl+C"
-            enabled: rowMenu.saved
+            enabled: rowMenu.saved || rowMenu.runningTab >= 0
             onTriggered: root.copyInputs(rowMenu.index)
         }
         ThemedMenuItem {
             objectName: "historyMenuCopyRunCode"
             text: qsTr("Share run")
-            enabled: rowMenu.saved && root.tabs.shareCodes !== null
-            onTriggered: root.tabs.shareCodes.copyRunCodeOfHistory(rowMenu.row.session, rowMenu.row.restart)
+            enabled: (rowMenu.saved || rowMenu.runningTab >= 0) && root.tabs.shareCodes !== null
+            onTriggered: {
+                if (rowMenu.runningTab >= 0)
+                    root.tabs.shareCodes.copyRunCodeOfBest(rowMenu.runningTab)
+                else
+                    root.tabs.shareCodes.copyRunCodeOfHistory(rowMenu.row.session, rowMenu.row.restart)
+            }
         }
         ThemedMenuItem {
             text: qsTr("Copy exact attempt count")

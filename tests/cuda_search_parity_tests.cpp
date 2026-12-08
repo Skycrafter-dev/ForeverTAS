@@ -1112,7 +1112,8 @@ bool CheckCheckpointConditionParity(const char *packs,
 
 // car.localvel in a condition: a velocity search at 1 s that only counts a
 // car driving forward (its velocity along its own +Z) finds the same best on
-// every backend (the CPU backends read it as 0 everywhere).
+// every backend (the CPU backends read it as 0 everywhere). Then the other
+// condition values, burnouts, and a custom target's time.
 bool CheckLocalVelocityConditionParity(const char *packs, const char *replay) {
     OptionConfiguration velocity = DefaultEvaluator(forevertas::kVelocityEvaluationId);
     velocity.settings["minTimeMs"] = "1000";
@@ -1160,6 +1161,50 @@ bool CheckLocalVelocityConditionParity(const char *packs, const char *replay) {
         std::cout << "time condition \"" << condition << "\": " << reference.bestEvaluationDescription << "\n";
         okay &= SameAuthoritativeResult(reference, optimized, "time optimized CPU: " + condition) &&
                 SameAuthoritativeResult(reference, cuda, "time CUDA: " + condition);
+    }
+    // car.burnout and car.burnout_phase: throttle and brake from the start (a
+    // burnout: spinning for 1 s, then fading out), the earliest tick of each
+    const forevertas::InputScriptParseResult burnout = forevertas::ParseInputScript(
+            forevertas::ExtractReplayInputScript(packs, replay) + "\n0 press up\n0 press down\n0.60 rel down\n");
+    if (!burnout) throw std::runtime_error(*burnout.error);
+    for (const std::string condition : {"car.burnout = 1 AND input.steer > 0", "car.burnout_phase = 3",
+                                        "car.burnout = 0 AND race.time > 0.2"}) {
+        const auto timed = [&](forevertas::PhysicsBackend backend) {
+            return Run(packs, replay, backend, backend == forevertas::PhysicsBackend::Cuda ? 32u : 1u, 32u,
+                       {random}, time, false, nullptr, false, std::nullopt, nullptr, false, false, 2010u, condition,
+                       nullptr, &burnout.commands);
+        };
+        const SearchResult reference = timed(forevertas::PhysicsBackend::Reference);
+        const SearchResult optimized = timed(forevertas::PhysicsBackend::OptimizedCpu);
+        const SearchResult cuda = timed(forevertas::PhysicsBackend::Cuda);
+        std::cout << "burnout condition \"" << condition << "\": " << reference.bestEvaluationDescription << "\n";
+        okay &= SameAuthoritativeResult(reference, optimized, "burnout optimized CPU: " + condition) &&
+                SameAuthoritativeResult(reference, cuda, "burnout CUDA: " + condition);
+    }
+    // a custom target's time is when its best was reached: the top speed of a
+    // run braking from 1 s comes before the end of its window
+    const forevertas::InputScriptParseResult braking = forevertas::ParseInputScript(
+            forevertas::ExtractReplayInputScript(packs, replay) + "\n1.00 press down\n");
+    if (!braking) throw std::runtime_error(*braking.error);
+    OptionConfiguration custom = DefaultEvaluator(forevertas::kScriptedTargetEvaluationId);
+    custom.settings["minTimeMs"] = "500";
+    custom.settings["maxTimeMs"] = "1500";
+    custom.settings["script"] = "max car.speed";
+    const auto topSpeed = [&](forevertas::PhysicsBackend backend) {
+        return Run(packs, replay, backend, backend == forevertas::PhysicsBackend::Cuda ? 32u : 1u, 32u, {random},
+                   custom, false, nullptr, false, std::nullopt, nullptr, false, false, 1510u, {}, nullptr,
+                   &braking.commands);
+    };
+    const SearchResult reference = topSpeed(forevertas::PhysicsBackend::Reference);
+    const SearchResult optimized = topSpeed(forevertas::PhysicsBackend::OptimizedCpu);
+    const SearchResult cuda = topSpeed(forevertas::PhysicsBackend::Cuda);
+    std::cout << "custom target time: " << reference.bestEvaluationTimeMs << " ms ("
+              << reference.bestEvaluationDescription << ")\n";
+    okay &= SameAuthoritativeResult(reference, optimized, "custom target time optimized CPU") &&
+            SameAuthoritativeResult(reference, cuda, "custom target time CUDA");
+    if (!(reference.bestEvaluationTimeMs < 1500.0)) {
+        std::cerr << "custom target time was the end of its window\n";
+        okay = false;
     }
     return okay;
 }
@@ -1664,7 +1709,86 @@ bool CheckEnvironmentSample(const char *packs, const char *replay,
 
 }  // namespace
 
+// A precise-finish GPU search (FTAS_HUNT_TARGET: another target) steering hard in [fromMs, toMs]: when the car
+// meets the finish arch, a GPU winner the CPU does not confirm ends it with a
+// parity error (what the CPU and the GPU got).
+bool HuntFinishParity(const char *packs, const char *replay,
+                      std::uint32_t fromMs, std::uint32_t toMs,
+                      std::uint64_t iterations, std::uint32_t seed) {
+    OptionConfiguration steering =
+            DefaultModifier(forevertas::kRandomSteeringModifierId);
+    steering.settings["minTimeMs"] = std::to_string(fromMs);
+    steering.settings["maxTimeMs"] = std::to_string(toMs);
+    steering.settings["seed"] = std::to_string(seed);
+    // FTAS_HUNT_MODIFIERS: more passes (ids, comma-separated; their window as the steering's)
+    std::vector<OptionConfiguration> passes{steering};
+    if (const char *more = std::getenv("FTAS_HUNT_MODIFIERS")) {
+        std::stringstream list(more);
+        for (std::string id; std::getline(list, id, ',');) {
+            OptionConfiguration pass = DefaultModifier(id);
+            if (pass.settings.count("minTimeMs") != 0u) pass.settings["minTimeMs"] = std::to_string(fromMs);
+            if (pass.settings.count("maxTimeMs") != 0u) pass.settings["maxTimeMs"] = std::to_string(toMs);
+            if (pass.settings.count("seed") != 0u) pass.settings["seed"] = std::to_string(seed + 17u);
+            passes.push_back(pass);
+        }
+    }
+    OptionConfiguration target = DefaultEvaluator(
+            std::getenv("FTAS_HUNT_TARGET") != nullptr
+                    ? std::getenv("FTAS_HUNT_TARGET")
+                    : forevertas::kPreciseFinishTimeEvaluationId);
+    if (target.id == forevertas::kDistanceTargetEvaluationId) {
+        target.settings["eventType"] = "finish";
+        target.settings["minTimeMs"] = std::to_string(fromMs);
+        target.settings["maxTimeMs"] = std::to_string(toMs + 2000u);
+    }
+    // FTAS_HUNT_SCRIPT: the base inputs (an input script), else the replay's
+    std::vector<forevertas::ParsedInputCommand> base;
+    if (const char *path = std::getenv("FTAS_HUNT_SCRIPT")) {
+        std::ifstream file(path, std::ios::binary);
+        const forevertas::InputScriptParseResult parsed = forevertas::ParseInputScript(
+                std::string(std::istreambuf_iterator<char>(file), {}));
+        if (!parsed) throw std::runtime_error(*parsed.error);
+        base = parsed.commands;
+    }
+    try {
+        // FTAS_HUNT_BACKEND=hip: on an AMD GPU
+        const forevertas::PhysicsBackend backend =
+                std::getenv("FTAS_HUNT_BACKEND") != nullptr &&
+                                std::string(std::getenv("FTAS_HUNT_BACKEND")) == "hip"
+                        ? forevertas::PhysicsBackend::Hip
+                        : forevertas::PhysicsBackend::Cuda;
+        const SearchResult result = Run(
+                packs, replay, backend, 4096u,
+                iterations, passes, target,
+                false, nullptr, false, std::nullopt, nullptr, false,
+                std::getenv("FTAS_HUNT_PROMOTE") == nullptr ||
+                        std::string(std::getenv("FTAS_HUNT_PROMOTE")) != "0",
+                (toMs / 1000u + 8u) * 1000u, {}, nullptr,
+                std::getenv("FTAS_HUNT_SCRIPT") != nullptr ? &base : nullptr);
+        std::cout << "HUNT " << fromMs << "-" << toMs << " seed " << seed
+                  << ": no disagreement, best " << std::setprecision(12)
+                  << result.bestScore / 1e9 << " s after "
+                  << result.iterations << " attempts" << std::endl;
+        return true;
+    } catch (const std::exception &error) {
+        std::cout << "HUNT " << fromMs << "-" << toMs << " seed " << seed
+                  << ": " << error.what() << std::endl;
+        return std::string(error.what()).find("parity error") ==
+                std::string::npos;
+    }
+}
+
 int main(int argc, char **argv) {
+    // --hunt-finish PACKS REPLAY FROM_MS TO_MS ITERATIONS [SEED]
+    if ((argc == 7 || argc == 8) && std::string(argv[1]) == "--hunt-finish") {
+        return HuntFinishParity(
+                       argv[2], argv[3],
+                       static_cast<std::uint32_t>(std::stoul(argv[4])),
+                       static_cast<std::uint32_t>(std::stoul(argv[5])),
+                       std::stoull(argv[6]),
+                       argc == 8 ? static_cast<std::uint32_t>(std::stoul(argv[7])) : 1u)
+                ? 0 : 1;
+    }
     // --trace HORIZON_MS PACKS REPLAY...: the replay's inputs, reference
     // against CUDA tick by tick
     if (argc >= 5 && std::string(argv[1]) == "--trace") {

@@ -78,6 +78,8 @@ The race view's Scripted telemetry is text with values in braces, each an expres
 | `car.turning_rate` | `car.tr` | scalar | native engine value | conditions, custom targets and telemetry | Turning-rate telemetry |
 | `car.turbo_type` | `car.tt` | integer | engine enum | conditions, custom targets and telemetry | Turbo type |
 | `car.turbo_boost_factor` | `car.tbf` | scalar | factor | conditions, custom targets and telemetry | Turbo boost multiplier |
+| `car.burnout` |  | boolean | 0 or 1 | conditions, custom targets and telemetry | Burnout flag: spinning, donut or fading out |
+| `car.burnout_phase` |  | integer | 0..3 | conditions, custom targets and telemetry | Burnout phase: 0 none, 1 spinning, 2 donut, 3 fading out |
 | `car.cps` |  | integer | checkpoints | conditions, custom targets and telemetry | Cumulative accepted ordinary checkpoints across laps; excludes finish passages |
 | `car.completed_laps` | `car.laps` | integer | laps | conditions, custom targets and telemetry | Completed laps, including the final finish passage; separate from car.cps |
 | `input.steer` |  | scalar | -65536..65536 | conditions, custom targets and telemetry | The tick's steering as the car takes it, in script units (left negative) |

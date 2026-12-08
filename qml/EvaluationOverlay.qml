@@ -86,11 +86,15 @@ Item {
             "target.summary": summary.label,
             "target.now": current,
             "target.readout": detail,
-            "conditions.acceptance": {
-                text: hasCondition
-                    ? qsTr("Conditions: ") + (condition.message ?? "") : "",
+            // each value in the colour of the lines reading it
+            "conditions.acceptance": !hasCondition ? "" : [{
+                text: qsTr("Conditions: ") + (condition.available
+                    ? (condition.passed ? qsTr("Pass") : qsTr("Fail")) : (condition.message ?? "")),
                 color: conditionColor
-            }
+            }].concat((condition.segments ?? []).map(segment => ({
+                text: " \u00b7 " + segment.text,
+                color: segment.passed ? AppTheme.success : AppTheme.error
+            })))
         }
         if (Number.isFinite(score))
             context["target.score"] = score

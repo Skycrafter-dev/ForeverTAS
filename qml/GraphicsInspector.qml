@@ -18,6 +18,8 @@ Rectangle {
     property string moduleRenderLabel: ""
     // Loading, or why that mode is not showing yet.
     property string moduleRenderStatus: ""
+    // Why In-game is not in the Render list ("" when it is, or without it).
+    property string moduleRenderProblem: ""
     // While it loads a map, and for how many seconds so far.
     property bool moduleRenderLoading: false
     property int moduleRenderLoadingSeconds: 0
@@ -130,6 +132,20 @@ Rectangle {
                 Component.onCompleted: root.syncRenderMode()
                 onActivated: root.renderModeRequested(currentValue)
             }
+        }
+
+        Label {
+            objectName: "moduleRenderProblem"
+            Layout.fillWidth: true
+            Layout.leftMargin: 12
+            Layout.rightMargin: 12
+            Layout.topMargin: -4
+            Layout.bottomMargin: 10
+            visible: root.renderMode !== "module" && root.moduleRenderProblem.length > 0
+            text: root.moduleRenderProblem
+            wrapMode: Text.WordWrap
+            color: AppTheme.textMuted
+            font.pixelSize: 11
         }
 
         Label {

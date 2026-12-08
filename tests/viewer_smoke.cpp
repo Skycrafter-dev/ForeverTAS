@@ -11,6 +11,7 @@
 #include <QGuiApplication>
 #include <QFileInfo>
 #include <QFile>
+#include <QJsonDocument>
 #include <QTemporaryDir>
 #include <QImage>
 #include <QMouseEvent>
@@ -377,7 +378,18 @@ int main(int argc, char **argv) {
                     true) !=
                     QStringLiteral("Target: &lt;finish&gt;<br/>"
                                    "<span style=\"color:#168040\">"
-                                   "Conditions: Passed</span>")) {
+                                   "Conditions: Passed</span>") ||
+            // pieces in colours of their own
+            settingsProbe.renderTelemetryWithContext(
+                    QStringLiteral("{conditions.acceptance}"), {},
+                    {{QStringLiteral("conditions.acceptance"),
+                      QVariantList{QVariantMap{{QStringLiteral("text"), QStringLiteral("Conditions: Fail")},
+                                               {QStringLiteral("color"), QColor(QStringLiteral("#c03030"))}},
+                                   QVariantMap{{QStringLiteral("text"), QStringLiteral(" 1 km/h")},
+                                               {QStringLiteral("color"), QColor(QStringLiteral("#168040"))}}}}},
+                    true) !=
+                    QStringLiteral("<span style=\"color:#c03030\">Conditions: Fail</span>"
+                                   "<span style=\"color:#168040\"> 1 km/h</span>")) {
             std::cerr << "scripted telemetry defaults are invalid\n";
             return 1;
         }
@@ -1838,7 +1850,27 @@ int main(int argc, char **argv) {
                                     "car.rpm >= 0"));
                     const QVariantMap booleanCondition = viewer.conditionPreview(
                             QStringLiteral("# retained\n(car.speed >= 0 OR car.laps != 0) AND car.x >= -10000000 // valid"));
+                    // each line's own status: a value shared by lines fails with one of them, a
+                    // failing line with no value shows as its text
+                    const QVariantList lineSegments = viewer.conditionPreview(QStringLiteral(
+                            "car.x >= -10000000\nkmh(car.speed) < 0\ncar.rpm < 0 # never\ncar.x < 10000000"))
+                            .value(QStringLiteral("segments")).toList();
+                    const auto segmentAt = [&](qsizetype index) {
+                        return index < lineSegments.size() ? lineSegments[index].toMap() : QVariantMap{};
+                    };
+                    const bool perLineValid =
+                            lineSegments.size() == 3 &&
+                            segmentAt(0).value(QStringLiteral("text")).toString().startsWith(QStringLiteral("X ")) &&
+                            segmentAt(0).value(QStringLiteral("passed")).toBool() &&
+                            segmentAt(1).value(QStringLiteral("text")).toString().endsWith(QStringLiteral("km/h")) &&
+                            !segmentAt(1).value(QStringLiteral("passed")).toBool() &&
+                            segmentAt(2).value(QStringLiteral("text")).toString() == QStringLiteral("car.rpm < 0") &&
+                            !segmentAt(2).value(QStringLiteral("passed")).toBool();
+                    if (!perLineValid)
+                        std::cerr << "condition lines: " << QJsonDocument::fromVariant(lineSegments).toJson(
+                                QJsonDocument::Compact).toStdString() << '\n';
                     const bool overlayDataValid =
+                            perLineValid &&
                             distanceTargetValid &&
                             !overlaySamples.isEmpty() &&
                             viewer.conditionPreview(QStringLiteral("# disabled\n// disabled")).isEmpty() &&

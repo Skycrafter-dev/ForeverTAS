@@ -58,6 +58,7 @@ struct HistoryRow {
     QString attemptsExactText;
     qint64 elapsedMs = -1;
     double raceAtMs = kNone;  // the race time of its best (its "At" column)
+    qint64 changesFromMs = -1;  // where its search's passes start changing the run
     qint64 at = 0;          // when it was saved (ms since the epoch)
     QString source;         // where it came from, as its owner shows it
     QString inputFile;
@@ -118,7 +119,7 @@ public:
         SearchNumberRole, RestartRole, RunningRole, AbortedRole, BaseRevisionRole, TargetIdRole,
         TargetRole, SettingsRole, PassesRole, ResultLabelRole, ResultKindRole, BetterRole,
         ResultRole, ResultTextRole, ChangeRole, ChangeTextRole, GainRole, AttemptsRole,
-        AttemptsTextRole, AttemptsExactTextRole, ElapsedRole, AtRole, RaceAtRole, SourceRole, KeptRole,
+        AttemptsTextRole, AttemptsExactTextRole, ElapsedRole, AtRole, RaceAtRole, ChangesFromRole, SourceRole, KeptRole,
         BestRole, RecordRole,
         // the History panel's figures, formatted (as HistoryFormat does): for each row, formatted from a row the
         // view would pass whole (every role, records included) cost a second over many rows
@@ -165,8 +166,11 @@ public:
     Q_INVOKABLE int indexOfKey(const QString &key) const;
     // The visible row of a session's restart (-1 when not shown).
     Q_INVOKABLE int indexOf(const QString &session, qint64 restart) const;
-    // A row's inputs ("" when they cannot be read: someone else's row).
+    // A row's inputs ("" when they cannot be read: someone else's row); a
+    // running restart's are its search's current best.
     Q_INVOKABLE QString inputsOf(int row) const;
+    // The tab whose search runs a running restart's row (-1 for any other row).
+    Q_INVOKABLE int runningTab(int row) const;
     // A TAS's best: of its rows for the target it searched last, {key,
     // result, resultKind, resultLabel, target, restart, searchNumber,
     // running}; {} when it has none.

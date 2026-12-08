@@ -6,6 +6,7 @@
 //   forevertas-built-in-setups-tests PACKS REPLAY SETUP_ID [SECONDS]
 #include "app/app_preferences.h"
 #include "app/app_settings.h"
+#include "app/history_model.h"
 #include "app/share_codes.h"
 #include "app/tab_manager.h"
 #include "app/tas_library.h"
@@ -158,11 +159,25 @@ int main(int argc, char **argv) {
     const qulonglong count = improvements();
     // the best as History shows it (its first column: the target's value)
     const QVariantMap row = search->liveRow();
+    // its History row while it runs: the search's current best, to copy and share
+    bool runningRowOk = count == 0u;
+    if (count > 0u) {
+        HistoryModel &history = *tabs.history();
+        WaitFor([&] {
+            return history.indexOf(search->searchSessionDirectory(), row.value(QStringLiteral("restart")).toLongLong()) >= 0;
+        }, 5000);
+        const int at = history.indexOf(search->searchSessionDirectory(), row.value(QStringLiteral("restart")).toLongLong());
+        const QString inputs = at >= 0 ? history.inputsOf(at) : QString();
+        runningRowOk = at >= 0 && history.get(at).value(QStringLiteral("running")).toBool() &&
+                       history.runningTab(at) == tabs.indexOf(tab->id()) && !inputs.isEmpty() &&
+                       inputs == search->bestInputsText();
+        if (!runningRowOk) std::printf("FAIL the running row's inputs are not the current best (row %d)\n", at);
+    }
     std::printf("     base: %s; best score: %s\n", qPrintable(baseScore),
                 qPrintable(QString::number(row.value(QStringLiteral("score")).toDouble(), 'g', 12)));
     search->stopSearch();
     WaitFor([&] { return !search->running(); }, 20000);
     std::printf("%s %s: %s; %llu improvement(s) in %.1f s, %.0f attempts\n", count > 0u ? "ok  " : "FAIL",
                 qPrintable(setup), qPrintable(placed), count, found, search->attemptCount());
-    return count > 0u ? 0 : 1;
+    return count > 0u && runningRowOk ? 0 : 1;
 }

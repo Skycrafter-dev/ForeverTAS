@@ -65,8 +65,10 @@ int main(int argc, char **argv) {
         const std::uint64_t attempts = argc > 5 ? std::stoull(argv[5]) : 200000u;
         const bool exactOnly = argc > 6 && std::string(argv[6]) == "exact";
         bool onCpu = argc > 6 && std::string(argv[6]) == "cpu";
-        forevertas::InputScriptParseResult base =
-                forevertas::ParseInputScript(forevertas::ExtractReplayInputScript(packs, replay));
+        // FTAS_BASE_EXTRA: input lines added to the replay's (e.g. "0 press down" for a burnout)
+        const char *extra = std::getenv("FTAS_BASE_EXTRA");
+        forevertas::InputScriptParseResult base = forevertas::ParseInputScript(
+                forevertas::ExtractReplayInputScript(packs, replay) + "\n" + (extra != nullptr ? extra : ""));
         if (!base) throw std::runtime_error(*base.error);
 
         forevertas::OptionConfiguration insertion = Defaults(forevertas::kInputInsertionModifierId, false);

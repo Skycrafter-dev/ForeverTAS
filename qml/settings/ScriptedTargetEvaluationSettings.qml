@@ -45,18 +45,18 @@ ColumnLayout {
         Layout.fillWidth: true
         Layout.preferredHeight: 160
         clip: true
-        ScrollBar.horizontal.policy: ScrollBar.AsNeeded
+        ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
         ScrollBar.vertical.policy: ScrollBar.AsNeeded
 
+        // long lines wrap: the panel is narrow
         TextArea {
             id: scriptArea
             objectName: "scriptedTargetTextArea"
-            width: Math.max(scriptScroll.availableWidth,
-                            contentWidth + leftPadding + rightPadding)
+            width: scriptScroll.availableWidth
             text: root.settings["script"] ?? ""
             enabled: !root.controller.running
             selectByMouse: true
-            wrapMode: TextEdit.NoWrap
+            wrapMode: TextEdit.WrapAtWordBoundaryOrAnywhere
             textFormat: TextEdit.PlainText
             font.family: "monospace"
             font.pixelSize: 12

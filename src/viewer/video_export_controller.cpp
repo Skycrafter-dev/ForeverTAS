@@ -3,6 +3,7 @@
 #include "diagnostics/diagnostics_log.h"
 
 #include "app/system_file_dialog.h"
+#include "viewer/race_drawing_check.h"
 #include "viewer/race_viewer_controller.h"
 #include "viewer/render_module_library.h"
 #include "viewer/video_export_process.h"
@@ -54,7 +55,7 @@ VideoExportController::~VideoExportController() {
 }
 
 bool VideoExportController::available() const {
-    return LoadedRenderModule().exportVideo != nullptr;
+    return LoadedRenderModule().exportVideo != nullptr && KnownRaceDrawing() != RaceDrawing::Fails;
 }
 
 QObject *VideoExportController::viewer() const { return viewer_; }
@@ -187,6 +188,7 @@ bool VideoExportController::start() {
             {QStringLiteral("height"), videoHeight_},
             {QStringLiteral("framesPerSecond"), framesPerSecond_},
             {QStringLiteral("format"), format_},
+            {QStringLiteral("float64"), KnownRaceDrawing() != RaceDrawing::WorksWithoutFloat64},
             {QStringLiteral("controls"), controls}};
     return launch(request);
 }

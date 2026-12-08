@@ -2,10 +2,12 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import "settings"
+import ForeverTAS.Viewer 1.0
 
 // Edit > Preferences: the race's keys and gamepad buttons (click one to
 // change it, then press the new key or button; Esc keeps the old one), the
-// gamepad, and MCP (AI assistants driving ForeverTAS).
+// gamepad, MCP (AI assistants driving ForeverTAS), lending, and where
+// results are saved.
 GlassDialog {
     id: dialog
 
@@ -14,7 +16,11 @@ GlassDialog {
     // The MCP bridge (null in tests that do not make one).
     property var mcp: null
     property var remote: null
-    // 0: Controls, 1: Gamepad, 2: MCP, 3: Remote.
+    // The tabs (any searching: the folder stays) and the tab shown (its target
+    // names the example file).
+    property var tabs: null
+    property var controller: null
+    // 0: Controls, 1: Gamepad, 2: MCP, 3: Remote, 4: Results.
     property alias section: sections.currentIndex
     // [action, index] while waiting for a key.
     property var capturing: null
@@ -41,6 +47,7 @@ GlassDialog {
             ThemedTabButton { text: qsTr("Gamepad") }
             ThemedTabButton { text: qsTr("MCP") }
             ThemedTabButton { text: qsTr("Remote") }
+            ThemedTabButton { text: qsTr("Results") }
         }
 
         StackLayout {
@@ -328,6 +335,110 @@ GlassDialog {
             remote: dialog.remote
             Layout.preferredWidth: 720
             Layout.preferredHeight: Math.min(640, dialog.parent ? dialog.parent.height - 160 : 640)
+        }
+
+        ColumnLayout {
+            objectName: "resultsSection"
+            spacing: 6
+
+            // where every search's result is saved, and its name (all tabs)
+            Label {
+                text: qsTr("Save results to")
+                font.weight: Font.Medium
+            }
+            Label {
+                objectName: "resultsFolderLabel"
+                Layout.fillWidth: true
+                text: Preferences.resultsFolder
+                color: AppTheme.textMuted
+                elide: Text.ElideMiddle
+                font.pixelSize: 11
+                HoverHandler { id: resultsFolderHover }
+                ToolTip.visible: resultsFolderHover.hovered
+                ToolTip.text: text
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 6
+
+                ThemedButton {
+                    objectName: "chooseResultsFolderButton"
+                    text: qsTr("Choose...")
+                    enabled: dialog.tabs === null || dialog.tabs.searchingCount === 0
+                    onClicked: Preferences.browseForResultsFolder()
+                }
+                ThemedButton {
+                    objectName: "openResultsFolderButton"
+                    text: qsTr("Open")
+                    onClicked: Preferences.openResultsFolder()
+                }
+                ThemedButton {
+                    objectName: "defaultResultsFolderButton"
+                    visible: Preferences.resultsFolderChosen
+                    text: qsTr("Default")
+                    enabled: dialog.tabs === null || dialog.tabs.searchingCount === 0
+                    onClicked: Preferences.setResultsFolder("")
+                }
+                Item { Layout.fillWidth: true }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 4
+
+                Label { text: qsTr("File name") }
+                TextField {
+                    id: resultFileNameField
+                    objectName: "resultFileNameField"
+                    Layout.fillWidth: true
+                    enabled: dialog.tabs === null || dialog.tabs.searchingCount === 0
+                    text: Preferences.resultFileName
+                    placeholderText: "restart-{restart}"
+                    onTextEdited: Preferences.resultFileName = text
+                }
+            }
+            Label {
+                objectName: "resultFileNameExample"
+                Layout.fillWidth: true
+                visible: dialog.controller !== null
+                text: {
+                    if (dialog.controller === null) return ""
+                    dialog.controller.evaluationTargetId
+                    return qsTr("For example: %1").arg(
+                                dialog.controller.resultFileNameExample(resultFileNameField.text))
+                }
+                color: AppTheme.textMuted
+                elide: Text.ElideRight
+                font.pixelSize: 11
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.topMargin: 6
+                spacing: 6
+
+                SettingCombo {
+                    comboObjectName: "improvementSoundCombo"
+                    Layout.fillWidth: true
+                    label: qsTr("Sound on improvement")
+                    helpId: "preferences.improvementSound"
+                    options: [
+                        { label: qsTr("Off"), value: "off" },
+                        { label: qsTr("First improvement"), value: "first" },
+                        { label: qsTr("Every improvement"), value: "every" }
+                    ]
+                    value: Preferences.improvementSound
+                    onSelected: value => Preferences.improvementSound = value
+                }
+                ThemedButton {
+                    objectName: "playImprovementSoundButton"
+                    text: qsTr("Play")
+                    ToolTip.visible: hovered
+                    ToolTip.delay: 300
+                    ToolTip.text: qsTr("Play the sound now")
+                    onClicked: Preferences.playImprovementSound()
+                }
+            }
+            Item { Layout.fillHeight: true }
         }
         }
 

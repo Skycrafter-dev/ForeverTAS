@@ -14,8 +14,8 @@ of its own: the CPU backends work everywhere, and the GPU backends come as a
 At start, ForeverTAS looks at the graphics card (NVIDIA: its compute
 capability, through the driver; AMD: an RX 7000 or 9000) and, if it has no
 module for it yet, downloads the one for it in the background (a few MB to a
-few tens of MB), checks its SHA-256, unpacks it and loads it: CUDA or HIP
-appears in the physics backends, no restart. The Search settings show the
+few tens of MB), checks its SHA-256, unpacks it and loads it: the card
+appears under Devices, no restart. The Search settings show the
 progress, and the log says what happened.
 
 - NVIDIA: one module per GPU generation (sm 5.0, 6.0, 7.0, 8.0, 9.0, 10.0,

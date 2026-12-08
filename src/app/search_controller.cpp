@@ -1,5 +1,6 @@
 #include "app/search_controller.h"
 #include "app/remote/remote_search.h"
+#include "app/remote/remote_worker.h"
 #include "app/app_preferences.h"
 #include "app/stall_watch.h"
 #include "app/app_settings.h"
@@ -77,6 +78,10 @@ bool BoxUnplaced(const OptionSettings &settings) {
 }
 
 // A tab's setup (SetupStore): its keys.
+// the devices ticked ("cpu,cuda,remote"), the CPU's physics ("reference" or none)
+constexpr char kSearchDevicesKey[] = "physics/devices";
+constexpr char kCpuEngineKey[] = "physics/cpuEngine";
+// 0.4.3 and before: one backend (and the GPU backend's two cards), read once
 constexpr char kSimulationBackendKey[] = "physics/backend";
 constexpr char kApproximatePhysicsKey[] = "physics/approximate";
 constexpr char kApproximateToleranceKey[] = "physics/approximateTolerance";
@@ -84,18 +89,35 @@ constexpr char kCudaCardEnabledKey[] = "physics/cudaCard";
 constexpr char kHipCardEnabledKey[] = "physics/hipCard";
 constexpr char kSimulationHorizonKey[] = "search/simulationHorizonMs";
 constexpr char kPreviewExtentKey[] = "viewer/previewExtentMs";
+constexpr char kPreviewExtentAfterInputsKey[] = "viewer/previewExtentAfterInputs";
+constexpr char kPreviewExtentAfterMsKey[] = "viewer/previewExtentAfterMs";
 constexpr char kConditionScriptKey[] = "search/conditionScript";
-// the backend id of "GPU" (an NVIDIA and an AMD card, a box per card)
+// the backend id of both graphics cards at once (simulationBackendId)
 constexpr char kGpusBackendId[] = "gpus";
+// the devices a tab can search on, in the Search panel's order
+const QStringList kDeviceOrder{QStringLiteral("cpu"), QStringLiteral("cuda"), QStringLiteral("hip"),
+                               QStringLiteral("remote")};
+
+QStringList CanonicalDevices(const QStringList &ids) {
+    QStringList devices;
+    for (const QString &id : kDeviceOrder)
+        if (ids.contains(id)) devices << id;
+    return devices;
+}
 constexpr char kRandomizeSeedsOnStartKey[] =
         "search/randomizeSeedsOnStart";
 constexpr char kAutoRestartGoalEnabledKey[] = "search/autoRestartGoalEnabled";
 constexpr char kAutoRestartGoalColumnKey[] = "search/autoRestartGoalColumn";
 constexpr char kAutoRestartGoalKey[] = "search/autoRestartGoal";
 constexpr char kAutoRestartFromFirstValidKey[] = "search/autoRestartFromFirstValid";
+// the one autorestart mode of 0.4.3 and before ("off", "duration", "attempts")
 constexpr char kAutoRestartModeKey[] = "search/autoRestartMode";
+constexpr char kAutoRestartTimeEnabledKey[] = "search/autoRestartTimeEnabled";
 constexpr char kAutoRestartDurationKey[] = "search/autoRestartDuration";
+constexpr char kAutoRestartAttemptsEnabledKey[] = "search/autoRestartAttemptsEnabled";
 constexpr char kAutoRestartAttemptsKey[] = "search/autoRestartAttempts";
+constexpr char kAutoRestartStallEnabledKey[] = "search/autoRestartStallEnabled";
+constexpr char kAutoRestartStallKey[] = "search/autoRestartStall";
 
 AppPreferences &Preferences() {
     return AppPreferences::Instance();
@@ -152,6 +174,40 @@ ReplayInputExtractionResult ExtractReplayInputScript(
 QString BackendId(PhysicsBackend backend) {
     const std::string_view id = PhysicsBackendId(backend);
     return QString::fromLatin1(id.data(), static_cast<qsizetype>(id.size()));
+}
+
+// Why the base inputs have no score: they never reach the target, a line of
+// the Conditions never holds where the target looks (each line tried alone),
+// or the lines never hold all at once.
+QString WhyBaseHasNoScore(SearchRequest request, const QString &script, const ConditionVariables &variables,
+                          SearchRunControl control) {
+    // (the map stays loaded between the runs)
+    control.reuseLoadedSandbox = true;
+    // (the Time target is its conditions)
+    if (request.evaluationTarget.id != kTimeEvaluationId) {
+        request.condition.reset();
+        if (!EvaluateBaseline(request, &control)) return QStringLiteral("No score: the base inputs don't reach the target.");
+    }
+    QStringList never;
+    const QStringList lines = script.split(QLatin1Char('\n'));
+    for (qsizetype index = 0; index < lines.size(); ++index) {
+        const std::string line = lines[index].toStdString();
+        const std::string_view stripped = StripScriptComment(line);
+        const QString rule = QString::fromUtf8(stripped.data(), static_cast<qsizetype>(stripped.size())).trimmed();
+        if (rule.isEmpty()) continue;
+        auto compiled = CompileConditionScript(rule.toStdString(), variables);
+        if (!compiled.program) continue;
+        request.condition = std::move(compiled.program);
+        if (!EvaluateBaseline(request, &control)) never.push_back(QStringLiteral("line %1: %2").arg(index + 1).arg(rule));
+    }
+    if (never.size() == 1)
+        return QStringLiteral("No score: this line of the Conditions never holds where the target looks.\n%1")
+                .arg(never.front());
+    if (!never.isEmpty())
+        return QStringLiteral("No score: these lines of the Conditions never hold where the target looks.\n%1")
+                .arg(never.join(QLatin1Char('\n')));
+    return QStringLiteral("No score: each line of the Conditions holds where the target looks, but never all "
+                          "of them at once.");
 }
 
 }  // namespace
@@ -218,6 +274,8 @@ void SearchController::initialize() {
     AppPreferences &preferences = Preferences();
     connect(&preferences, &AppPreferences::searchPreferencesChanged, this,
             &SearchController::refreshValidation);
+    // (the devices' lines: their threads, their batches)
+    connect(&preferences, &AppPreferences::searchPreferencesChanged, this, &SearchController::searchDevicesChanged);
     connect(&preferences, &AppPreferences::packsDirectoryChanged, this, [this] {
         emit replayInputStateChanged();
         refreshSessions();
@@ -246,33 +304,61 @@ void SearchController::loadSetup() {
     // The preview extent starts at the search end, then only changes when
     // the user edits it.
     previewExtentMs_ = setup.value(QLatin1String(kPreviewExtentKey), simulationHorizonMs_).toString();
+    // after the last input unless a time is chosen (a tab from before too)
+    previewExtentAfterInputs_ = setup.value(QLatin1String(kPreviewExtentAfterInputsKey), true).toBool();
+    previewExtentAfterMs_ = setup.value(QLatin1String(kPreviewExtentAfterMsKey), QStringLiteral("3000")).toString();
     conditionScript_ = setup.value(QLatin1String(kConditionScriptKey)).toString();
     approximatePhysics_ = setup.value(QLatin1String(kApproximatePhysicsKey), false).toBool();
     approximateTolerance_ = std::clamp(setup.value(QLatin1String(kApproximateToleranceKey), 1).toInt(), 0, 50);
     randomizeSeedsOnStart_ = setup.value(QLatin1String(kRandomizeSeedsOnStartKey), true).toBool();
-    autoRestartMode_ = setup.value(QLatin1String(kAutoRestartModeKey), QStringLiteral("off")).toString();
     autoRestartDuration_ =
             setup.value(QLatin1String(kAutoRestartDurationKey), QStringLiteral("00:05:00")).toString();
     autoRestartAttempts_ =
             setup.value(QLatin1String(kAutoRestartAttemptsKey), QStringLiteral("1000")).toString();
+    autoRestartStall_ = setup.value(QLatin1String(kAutoRestartStallKey), QStringLiteral("00:01:00")).toString();
     autoRestartGoalEnabled_ = setup.value(QLatin1String(kAutoRestartGoalEnabledKey), false).toBool();
+    if (setup.contains(QLatin1String(kAutoRestartTimeEnabledKey)) ||
+        setup.contains(QLatin1String(kAutoRestartAttemptsEnabledKey)) ||
+        setup.contains(QLatin1String(kAutoRestartStallEnabledKey))) {
+        autoRestartTimeEnabled_ = setup.value(QLatin1String(kAutoRestartTimeEnabledKey), false).toBool();
+        autoRestartAttemptsEnabled_ = setup.value(QLatin1String(kAutoRestartAttemptsEnabledKey), false).toBool();
+        autoRestartStallEnabled_ = setup.value(QLatin1String(kAutoRestartStallEnabledKey), false).toBool();
+    } else {
+        // the mode of 0.4.3 and before, whose goal only counted with a mode
+        const QString mode = setup.value(QLatin1String(kAutoRestartModeKey)).toString();
+        autoRestartTimeEnabled_ = mode == QLatin1String("duration");
+        autoRestartAttemptsEnabled_ = mode == QLatin1String("attempts");
+        autoRestartStallEnabled_ = false;
+        autoRestartGoalEnabled_ = autoRestartGoalEnabled_ && (autoRestartTimeEnabled_ || autoRestartAttemptsEnabled_);
+    }
     autoRestartGoalColumn_ = setup.value(QLatin1String(kAutoRestartGoalColumnKey), 0).toInt();
     autoRestartGoal_ = setup.value(QLatin1String(kAutoRestartGoalKey)).toString();
     autoRestartFromFirstValid_ = setup.value(QLatin1String(kAutoRestartFromFirstValidKey), false).toBool();
-    cudaCardEnabled_ = setup.value(QLatin1String(kCudaCardEnabledKey), true).toBool();
-    hipCardEnabled_ = setup.value(QLatin1String(kHipCardEnabledKey), true).toBool();
-    const QString storedBackend = setup.value(QLatin1String(kSimulationBackendKey),
-                                              BackendId(PhysicsBackend::Reference)).toString();
-    const std::optional<PhysicsBackend> parsedBackend =
-            ParsePhysicsBackend(storedBackend.toStdString());
-    // a GPU backend whose module is not installed (yet): Reference until it is
-    gpusMode_ = false;
-    simulationBackend_ = parsedBackend && ComputeModules::Instance().Has(*parsedBackend)
-            ? *parsedBackend : PhysicsBackend::Reference;
-    // both cards: "GPU", whichever of the two was chosen
-    if (Preferences().multipleGpus() && (storedBackend == QLatin1String(kGpusBackendId) ||
-                                         (parsedBackend && IsGpuBackend(*parsedBackend)))) {
-        setGpusChosen(true);
+    cpuReference_ = setup.value(QLatin1String(kCpuEngineKey)).toString() == QLatin1String("reference");
+    deviceIds_.clear();
+    deviceIdsSet_ = false;
+    if (setup.contains(QLatin1String(kSearchDevicesKey))) {
+        deviceIds_ = CanonicalDevices(
+                setup.value(QLatin1String(kSearchDevicesKey)).toString().split(QLatin1Char(','), Qt::SkipEmptyParts));
+        deviceIdsSet_ = true;
+    } else if (setup.contains(QLatin1String(kSimulationBackendKey))) {
+        // the backend of 0.4.3 and before: its devices (with the other computers, which always joined)
+        const QString backend = setup.value(QLatin1String(kSimulationBackendKey)).toString();
+        deviceIdsSet_ = true;
+        if (backend == QLatin1String("reference")) {
+            deviceIds_ = {QStringLiteral("cpu")};
+            cpuReference_ = true;
+        } else if (backend == QLatin1String("optimized-cpu") || backend == QLatin1String("multi-threaded-cpu")) {
+            deviceIds_ = {QStringLiteral("cpu")};
+        } else if (backend == QLatin1String("cuda") || backend == QLatin1String("hip")) {
+            deviceIds_ = {backend};
+        } else if (backend == QLatin1String(kGpusBackendId)) {
+            if (setup.value(QLatin1String(kCudaCardEnabledKey), true).toBool()) deviceIds_ << QStringLiteral("cuda");
+            if (setup.value(QLatin1String(kHipCardEnabledKey), true).toBool()) deviceIds_ << QStringLiteral("hip");
+        } else {
+            deviceIdsSet_ = false;
+        }
+        if (deviceIdsSet_) deviceIds_ << QStringLiteral("remote");
     }
 }
 
@@ -290,8 +376,7 @@ void SearchController::reloadSetup() {
     synchronizeSelectedCustomVolume();
     synchronizeSelectedPoseTarget();
     ++windowChainRevision_;
-    emit simulationBackendIdChanged();
-    emit gpuCardsChanged();
+    emit searchDevicesChanged();
     emit approximatePhysicsChanged();
     emit approximateToleranceChanged();
     emit simulationHorizonMsChanged();
@@ -357,6 +442,7 @@ void SearchController::parseBaseInputScript() {
 void SearchController::onTasBaseChanged(int, const QString &) {
     parseBaseInputScript();
     emit baseInputScriptChanged();
+    if (previewExtentAfterInputs_) emit previewExtentMsChanged();
     emit searchBaseChanged();
     refreshValidation();
 }
@@ -416,24 +502,9 @@ QString SearchController::replayInputStatusText() const {
 }
 
 void SearchController::refreshComputeBackends() {
-    // back to the GPU backend chosen before its module was installed
-    const QString storedId = setup_->value(QLatin1String(kSimulationBackendKey),
-                                           BackendId(PhysicsBackend::Reference)).toString();
-    const std::optional<PhysicsBackend> stored = ParsePhysicsBackend(storedId.toStdString());
-    if (Preferences().multipleGpus() && !gpusChosen() &&
-        (storedId == QLatin1String(kGpusBackendId) || (stored && IsGpuBackend(*stored)))) {
-        setGpusChosen(true);
-        emit simulationBackendIdChanged();
-    } else if (!Preferences().multipleGpus() && gpusMode_) {
-        setGpusChosen(false);
-        emit simulationBackendIdChanged();
-    } else if (stored && IsGpuBackend(*stored) && simulationBackend_ != *stored &&
-               !gpusChosen() && ComputeModules::Instance().Has(*stored)) {
-        simulationBackend_ = *stored;
-        emit simulationBackendIdChanged();
-    }
+    // (a GPU module installed or gone: the tab's ticks stay, its rows change)
     emit computeBackendsChanged();
-    emit gpuCardsChanged();
+    emit searchDevicesChanged();
     refreshValidation();
 }
 
@@ -441,108 +512,219 @@ void SearchController::setRemoteSearch(remote::RemoteSearch *remoteSearch) {
     if (remoteSearch_ == remoteSearch) return;
     if (remoteSearch_ != nullptr) disconnect(remoteSearch_, nullptr, this, nullptr);
     remoteSearch_ = remoteSearch;
+    emit searchDevicesChanged();
     if (remoteSearch_ != nullptr)
-        connect(remoteSearch_, &remote::RemoteSearch::devicesChanged, this, &SearchController::refreshValidation);
+        connect(remoteSearch_, &remote::RemoteSearch::devicesChanged, this, [this] {
+            emit searchDevicesChanged();
+            refreshValidation();
+        });
     refreshValidation();
 }
 
-bool SearchController::gpusChosen() const {
-    return gpusMode_ && Preferences().multipleGpus();
+QStringList SearchController::usedDeviceIds() const {
+    if (deviceIdsSet_) return deviceIds_;
+    // the graphics cards that can search here, or else the CPU (and the other computers)
+    QStringList devices;
+    if (Preferences().cudaAvailable()) devices << QStringLiteral("cuda");
+    if (Preferences().hipAvailable()) devices << QStringLiteral("hip");
+    if (devices.isEmpty()) devices << QStringLiteral("cpu");
+    devices << QStringLiteral("remote");
+    return devices;
 }
 
-void SearchController::setGpusChosen(bool chosen) {
-    gpusMode_ = chosen && Preferences().multipleGpus();
-    if (gpusMode_) {
-        // the first ticked card's backend runs the request (the other joins it)
-        simulationBackend_ = cudaCardEnabled_ || !hipCardEnabled_ ? PhysicsBackend::Cuda
-                                                                  : PhysicsBackend::Hip;
-    } else if (IsGpuBackend(simulationBackend_) &&
-               !ComputeModules::Instance().Has(simulationBackend_)) {
-        simulationBackend_ = ComputeModules::Instance().Has(PhysicsBackend::Cuda) ? PhysicsBackend::Cuda
-                : ComputeModules::Instance().Has(PhysicsBackend::Hip)              ? PhysicsBackend::Hip
-                                                                                   : PhysicsBackend::Reference;
+bool SearchController::deviceAvailable(const QString &id, QString *reason) const {
+    const AppPreferences &preferences = Preferences();
+    QString why;
+    if (id == QLatin1String("cuda") && !preferences.cudaAvailable()) why = preferences.cudaStatusText();
+    if (id == QLatin1String("hip") && !preferences.hipAvailable()) why = preferences.hipStatusText();
+    if (id == QLatin1String("remote") && remoteMachineNames().isEmpty())
+        why = tr("No other computer is in this computer's room or groups.");
+    if (reason != nullptr) *reason = why;
+    return why.isEmpty();
+}
+
+QString SearchController::approximateBlocker(const QString &id) const {
+    const AppPreferences &preferences = Preferences();
+    if (id == QLatin1String("cpu")) {
+        if (cpuReference_) return tr("Reference runs exact physics only.");
+        if (!preferences.approximatePhysicsCpuAvailable()) return tr("This build has no Approximate physics.");
+        const std::optional<std::uint32_t> threads = preferences.cpuThreads();
+        if (!threads || *threads < 2u) return tr("Approximate physics on the CPU needs 2 threads or more.");
     }
+    if (id == QLatin1String("cuda") && !preferences.cudaApproximate())
+        return tr("%1 runs exact physics only.").arg(preferences.cudaCardName());
+    if (id == QLatin1String("hip") && !preferences.hipApproximate())
+        return tr("%1 runs exact physics only.").arg(preferences.hipCardName());
+    return {};
 }
 
-bool SearchController::cudaCardEnabled() const {
-    return cudaCardEnabled_;
+QStringList SearchController::remoteMachineNames() const {
+    QStringList names;
+    if (remoteSearch_ == nullptr) return names;
+    for (const SearchDevice &device : remoteSearch_->devices(tas_ != nullptr ? tas_->mapKey() : QString())) {
+        const QString name = remoteSearch_->deviceMachineName(QString::fromStdString(device.remote));
+        if (!names.contains(name)) names << name;
+    }
+    return names;
 }
 
-bool SearchController::hipCardEnabled() const {
-    return hipCardEnabled_;
+QStringList SearchController::searchDeviceRows() const {
+    QStringList ids;
+    for (const QVariant &row : searchDevices()) ids << row.toMap().value(QStringLiteral("id")).toString();
+    return ids;
 }
 
-void SearchController::setCudaCardEnabled(bool value) {
-    if (cudaCardEnabled_ == value) return;
-    cudaCardEnabled_ = value;
-    persist(kCudaCardEnabledKey, value);
-    diagnostics::Log("settings: CUDA card %s", value ? "on" : "off");
-    if (gpusChosen()) setGpusChosen(true);
-    emit gpuCardsChanged();
-    refreshValidation();
-}
-
-void SearchController::setHipCardEnabled(bool value) {
-    if (hipCardEnabled_ == value) return;
-    hipCardEnabled_ = value;
-    persist(kHipCardEnabledKey, value);
-    diagnostics::Log("settings: HIP card %s", value ? "on" : "off");
-    if (gpusChosen()) setGpusChosen(true);
-    emit gpuCardsChanged();
-    refreshValidation();
-}
-
-QVariantList SearchController::simulationBackendOptions() const {
-    QVariantList options{
-            QVariantMap{
-                    {QStringLiteral("id"),
-                     BackendId(PhysicsBackend::Reference)},
-                    {QStringLiteral("label"), QStringLiteral("Reference")},
-                    {QStringLiteral("description"),
-                     QStringLiteral("Broadest compatibility")}},
-            QVariantMap{
-                    {QStringLiteral("id"),
-                     BackendId(PhysicsBackend::OptimizedCpu)},
-                    {QStringLiteral("label"),
-                     QStringLiteral("CPU Optimized")},
-                    {QStringLiteral("description"),
-                     QStringLiteral(
-                             "Faster runtime optimized for Stadium, may "
-                             "break compatibility in other environments")}},
-            QVariantMap{
-                    {QStringLiteral("id"),
-                     BackendId(PhysicsBackend::MultiThreadedCpu)},
-                    {QStringLiteral("label"),
-                     QStringLiteral("CPU Multi-threaded")},
-                    {QStringLiteral("description"),
-                     QStringLiteral(
-                             "Runs independent optimized CPU simulations "
-                             "across multiple worker threads")}},
+QVariantList SearchController::searchDevices() const {
+    const AppPreferences &preferences = Preferences();
+    const QStringList used = usedDeviceIds();
+    QVariantList rows;
+    const auto add = [&](const QString &id, const QString &name, const QString &summary) {
+        QString reason;
+        const bool available = deviceAvailable(id, &reason);
+        rows.push_back(QVariantMap{{QStringLiteral("id"), id},
+                                   {QStringLiteral("name"), name},
+                                   {QStringLiteral("summary"), summary},
+                                   {QStringLiteral("used"), used.contains(id)},
+                                   {QStringLiteral("available"), available},
+                                   {QStringLiteral("reason"), reason},
+                                   {QStringLiteral("approximate"), approximateBlocker(id).isEmpty()},
+                                   {QStringLiteral("sharedWith"), devicesInOtherTabs_.value(id).toStringList().join(
+                                                                          QStringLiteral(", "))}});
     };
-    if (Preferences().multipleGpus()) {
-        options.push_back(QVariantMap{
-                {QStringLiteral("id"), QString::fromLatin1(kGpusBackendId)},
-                {QStringLiteral("label"), QStringLiteral("GPU")},
-                {QStringLiteral("description"),
-                 QStringLiteral("The graphics cards ticked below, together")}});
-        return options;
-    }
-    if (ComputeModules::Instance().Has(PhysicsBackend::Cuda)) options.push_back(QVariantMap{
-            {QStringLiteral("id"),
-             BackendId(PhysicsBackend::Cuda)},
-            {QStringLiteral("label"), QStringLiteral("CUDA")},
-            {QStringLiteral("description"),
-             QStringLiteral("NVIDIA CUDA; compute capability 5.0+")}});
-    if (ComputeModules::Instance().Has(PhysicsBackend::Hip)) options.push_back(QVariantMap{
-            {QStringLiteral("id"), BackendId(PhysicsBackend::Hip)},
-            {QStringLiteral("label"), QStringLiteral("HIP")},
-            {QStringLiteral("description"),
-             QStringLiteral("HIP Compute on compatible GPUs")}});
-    return options;
+    const std::optional<std::uint32_t> threads = preferences.cpuThreads();
+    add(QStringLiteral("cpu"), remote::CpuName(),
+        cpuReference_ ? tr("Reference, one thread")
+        : threads     ? (*threads == 1u ? tr("1 thread") : tr("%1 threads").arg(*threads))
+                      : tr("threads not set"));
+    const auto gpuSummary = [](bool calibrate, const QString &count) {
+        return calibrate ? (count.trimmed().isEmpty() || count.trimmed() == QLatin1String("0")
+                                    ? tr("attempts at once: automatic")
+                                    : tr("attempts at once: automatic (%1)").arg(count.trimmed()))
+                         : tr("%1 attempts at once").arg(count.trimmed());
+    };
+    if (ComputeModules::Instance().Has(PhysicsBackend::Cuda))
+        add(QStringLiteral("cuda"), preferences.cudaCardName(),
+            gpuSummary(preferences.cudaCalibrationEnabled(), preferences.cudaParallelSampleCount()));
+    if (ComputeModules::Instance().Has(PhysicsBackend::Hip))
+        add(QStringLiteral("hip"), preferences.hipCardName(),
+            gpuSummary(preferences.hipCalibrationEnabled(), preferences.hipParallelSampleCount()));
+    const QStringList machines = remoteMachineNames();
+    if (!machines.isEmpty())
+        add(QStringLiteral("remote"), tr("Other computers"), machines.join(QStringLiteral(", ")));
+    return rows;
+}
+
+QString SearchController::searchDeviceIds() const {
+    return usedDeviceIds().join(QLatin1Char(','));
+}
+
+void SearchController::setSearchDeviceIds(const QString &ids) {
+    const QStringList devices = CanonicalDevices(ids.split(QLatin1Char(','), Qt::SkipEmptyParts));
+    if (deviceIdsSet_ && deviceIds_ == devices) return;
+    deviceIds_ = devices;
+    deviceIdsSet_ = true;
+    persist(kSearchDevicesKey, devices.join(QLatin1Char(',')));
+    diagnostics::Log("settings: search devices %s", qUtf8Printable(devices.join(QLatin1Char(','))));
+    emit searchDevicesChanged();
+    refreshValidation();
+}
+
+void SearchController::setDeviceUsed(const QString &id, bool used) {
+    QStringList devices = usedDeviceIds();
+    if (used == devices.contains(id) || !kDeviceOrder.contains(id)) return;
+    if (used) devices << id;
+    else devices.removeAll(id);
+    setSearchDeviceIds(devices.join(QLatin1Char(',')));
+}
+
+void SearchController::setCpuReference(bool reference) {
+    if (cpuReference_ == reference) return;
+    cpuReference_ = reference;
+    persist(kCpuEngineKey, reference ? QStringLiteral("reference") : QString());
+    diagnostics::Log("settings: CPU physics %s", reference ? "reference" : "optimized");
+    emit searchDevicesChanged();
+    refreshValidation();
 }
 
 QString SearchController::simulationBackendId() const {
-    return gpusChosen() ? QString::fromLatin1(kGpusBackendId) : BackendId(simulationBackend_);
+    QStringList devices = usedDeviceIds();
+    devices.removeAll(QStringLiteral("remote"));
+    if (devices == QStringList{QStringLiteral("cpu")}) {
+        if (cpuReference_) return BackendId(PhysicsBackend::Reference);
+        const std::optional<std::uint32_t> threads = Preferences().cpuThreads();
+        return BackendId(threads && *threads > 1u ? PhysicsBackend::MultiThreadedCpu : PhysicsBackend::OptimizedCpu);
+    }
+    if (devices.size() == 1) return devices.front();
+    if (devices == QStringList{QStringLiteral("cuda"), QStringLiteral("hip")}) return QString::fromLatin1(kGpusBackendId);
+    return QStringLiteral("devices");
+}
+
+void SearchController::setSimulationBackendId(const QString &value) {
+    // (as the backends of before: the CPU's threads are this computer's)
+    const bool remote = usedDeviceIds().contains(QStringLiteral("remote"));
+    QStringList devices;
+    bool reference = false;
+    if (value == QLatin1String("reference")) {
+        devices << QStringLiteral("cpu");
+        reference = true;
+    } else if (value == QLatin1String("optimized-cpu") || value == QLatin1String("multi-threaded-cpu")) {
+        devices << QStringLiteral("cpu");
+    } else if (value == QLatin1String("cuda") || value == QLatin1String("hip")) {
+        if (!ComputeModules::Instance().Has(value == QLatin1String("cuda") ? PhysicsBackend::Cuda
+                                                                           : PhysicsBackend::Hip)) return;
+        devices << value;
+    } else if (value == QLatin1String(kGpusBackendId)) {
+        if (!Preferences().multipleGpus()) return;
+        devices << QStringLiteral("cuda") << QStringLiteral("hip");
+    } else {
+        return;
+    }
+    if (remote) devices << QStringLiteral("remote");
+    setCpuReference(reference);
+    setSearchDeviceIds(devices.join(QLatin1Char(',')));
+}
+
+void SearchController::noteDeviceIterations(const QVector<qulonglong> &counts) {
+    // attempts a second per device (other computers: added up), at most once a second, over the last 8 s: a
+    // graphics card counts a batch at a time, seconds apart
+    constexpr qint64 kWindowMs = 8000;
+    if (!running_ || static_cast<std::size_t>(counts.size()) != deviceCounts_.size()) return;
+    const qint64 now = deviceClock_.elapsed();
+    if (!deviceCounts_.empty() && !deviceCounts_.front().empty() && now - deviceCounts_.front().back().first < 1000)
+        return;
+    QVariantMap speeds = deviceSpeeds_;
+    std::map<QString, double> sums;
+    for (std::size_t index = 0; index < deviceCounts_.size(); ++index) {
+        auto &samples = deviceCounts_[index];
+        const qulonglong count = counts[static_cast<qsizetype>(index)];
+        if (!samples.empty() && count < samples.back().second) samples.clear();   // (a new restart)
+        samples.emplace_back(now, count);
+        while (samples.size() > 2 && now - samples[1].first >= kWindowMs) samples.pop_front();
+        const auto &[since, from] = samples.front();
+        sums[runningDeviceIds_[static_cast<qsizetype>(index)]] +=
+                now > since ? static_cast<double>(count - from) * 1000.0 / static_cast<double>(now - since) : 0.0;
+    }
+    if (deviceCounts_.empty() || deviceCounts_.front().size() < 2) return;
+    for (const auto &[id, rate] : sums) speeds.insert(id, tr("%1/s").arg(FormatCompactNumber(rate)));
+    deviceSpeeds_ = speeds;
+    emit deviceSpeedsChanged();
+}
+
+void SearchController::setDevicesInOtherTabs(const QVariantMap &tabsByDevice) {
+    if (devicesInOtherTabs_ == tabsByDevice) return;
+    devicesInOtherTabs_ = tabsByDevice;
+    emit searchDevicesChanged();
+}
+
+void SearchController::setTasRestartingInOtherTabs(const QStringList &names) {
+    if (tasRestartingInOtherTabs_ == names) return;
+    tasRestartingInOtherTabs_ = names;
+    emit tasRestartingInOtherTabsChanged();
+}
+
+bool SearchController::searchingOnLocalGpu() const {
+    return running_ && (runningDeviceIds_.contains(QStringLiteral("cuda")) ||
+                        runningDeviceIds_.contains(QStringLiteral("hip")));
 }
 
 QString SearchController::simulationHorizonMs() const {
@@ -605,14 +787,10 @@ bool SearchController::approximatePhysics() const {
     return approximatePhysics_;
 }
 
-bool SearchController::approximatePhysicsOnGpu() const {
-    if (gpusChosen()) {
-        return (cudaCardEnabled_ || hipCardEnabled_) &&
-                (!cudaCardEnabled_ || Preferences().cudaApproximate()) &&
-                (!hipCardEnabled_ || Preferences().hipApproximate());
-    }
-    return (simulationBackend_ == PhysicsBackend::Cuda && Preferences().cudaApproximate()) ||
-            (simulationBackend_ == PhysicsBackend::Hip && Preferences().hipApproximate());
+bool SearchController::approximateOffered() const {
+    for (const QString &id : usedDeviceIds())
+        if (deviceAvailable(id) && approximateBlocker(id).isEmpty()) return true;
+    return false;
 }
 
 bool SearchController::randomizeSeedsOnStart() const {
@@ -688,7 +866,9 @@ void SearchController::evaluateBase() {
     const auto generation = baselineEvaluationGeneration_;
     baseEvaluationResult_.clear();
     baseEvaluationText_ = QStringLiteral("Evaluating base inputs...");
-    QThread *const thread = QThread::create([this, request = *validation.request, cancelled, generation] {
+    QThread *const thread = QThread::create([this, request = *validation.request, cancelled, generation,
+                                             script = conditionScript_,
+                                             variables = std::move(validation.conditionVariables)] {
         QVariantMap data{{QStringLiteral("backend"), QStringLiteral("optimized-cpu")},
                          {QStringLiteral("targetId"), QString::fromStdString(request.evaluationTarget.id)},
                          {QStringLiteral("horizonMs"), request.simulationHorizonMs}};
@@ -712,7 +892,7 @@ void SearchController::evaluateBase() {
                              QString::number(result->bestScore, 'g', 17),
                              QString::number(result->bestEvaluationTimeMs, 'g', 17));
             } else {
-                text = QStringLiteral("Base evaluation\nThe base inputs do not reach the target, or its conditions are never met.");
+                text = QStringLiteral("Base evaluation\n%1").arg(WhyBaseHasNoScore(request, script, variables, control));
             }
         } catch (const SearchCancelled &) {
             text = QStringLiteral("Base evaluation cancelled.");
@@ -841,10 +1021,6 @@ QString SearchController::bestInputsText() const {
     return bestInputsText_;
 }
 
-QString SearchController::autoRestartMode() const {
-    return autoRestartMode_;
-}
-
 QString SearchController::autoRestartDuration() const {
     return autoRestartDuration_;
 }
@@ -853,10 +1029,51 @@ QString SearchController::autoRestartAttempts() const {
     return autoRestartAttempts_;
 }
 
+// The ticks are saved together, and the mode of 0.4.3 and before goes.
+void SearchController::persistAutoRestartTicks() {
+    persist(kAutoRestartTimeEnabledKey, autoRestartTimeEnabled_);
+    persist(kAutoRestartAttemptsEnabledKey, autoRestartAttemptsEnabled_);
+    persist(kAutoRestartStallEnabledKey, autoRestartStallEnabled_);
+    persist(kAutoRestartGoalEnabledKey, autoRestartGoalEnabled_);
+    setup_->remove(QLatin1String(kAutoRestartModeKey));
+}
+
+void SearchController::setAutoRestartTimeEnabled(bool value) {
+    if (autoRestartTimeEnabled_ == value) return;
+    autoRestartTimeEnabled_ = value;
+    persistAutoRestartTicks();
+    emit autoRestartChanged();
+    refreshValidation();
+}
+
+void SearchController::setAutoRestartAttemptsEnabled(bool value) {
+    if (autoRestartAttemptsEnabled_ == value) return;
+    autoRestartAttemptsEnabled_ = value;
+    persistAutoRestartTicks();
+    emit autoRestartChanged();
+    refreshValidation();
+}
+
+void SearchController::setAutoRestartStallEnabled(bool value) {
+    if (autoRestartStallEnabled_ == value) return;
+    autoRestartStallEnabled_ = value;
+    persistAutoRestartTicks();
+    emit autoRestartChanged();
+    refreshValidation();
+}
+
+void SearchController::setAutoRestartStall(const QString &value) {
+    if (autoRestartStall_ == value) return;
+    autoRestartStall_ = value;
+    persist(kAutoRestartStallKey, value);
+    emit autoRestartChanged();
+    refreshValidation();
+}
+
 void SearchController::setAutoRestartGoalEnabled(bool value) {
     if (autoRestartGoalEnabled_ == value) return;
     autoRestartGoalEnabled_ = value;
-    persist(kAutoRestartGoalEnabledKey, value);
+    persistAutoRestartTicks();
     emit autoRestartChanged();
     refreshValidation();
 }
@@ -975,14 +1192,6 @@ QString SearchController::selectedInputsText() const {
     return selectedInputsText_;
 }
 
-void SearchController::setAutoRestartMode(const QString &value) {
-    if (autoRestartMode_ == value) return;
-    autoRestartMode_ = value;
-    persist(kAutoRestartModeKey, value);
-    emit autoRestartChanged();
-    refreshValidation();
-}
-
 void SearchController::setAutoRestartDuration(const QString &value) {
     if (autoRestartDuration_ == value) return;
     autoRestartDuration_ = value;
@@ -1067,32 +1276,6 @@ void SearchController::setSearchAlgorithmId(const QString &value) {
     refreshValidation();
 }
 
-void SearchController::setSimulationBackendId(const QString &value) {
-    if (value == QLatin1String(kGpusBackendId)) {
-        if (!Preferences().multipleGpus() || gpusChosen()) return;
-        setGpusChosen(true);
-        diagnostics::Log("settings: physics backend %s", qUtf8Printable(value));
-        persist(kSimulationBackendKey, value);
-        emit simulationBackendIdChanged();
-        emit gpuCardsChanged();
-        refreshValidation();
-        return;
-    }
-    const std::optional<PhysicsBackend> parsed =
-            ParsePhysicsBackend(value.toStdString());
-    if (!parsed || (!gpusChosen() && simulationBackend_ == *parsed) ||
-        !ComputeModules::Instance().Has(*parsed)) {
-        return;
-    }
-    gpusMode_ = false;
-    simulationBackend_ = *parsed;
-    diagnostics::Log("settings: physics backend %s", qUtf8Printable(value));
-    persist(kSimulationBackendKey, BackendId(simulationBackend_));
-    emit simulationBackendIdChanged();
-    emit gpuCardsChanged();
-    refreshValidation();
-}
-
 void SearchController::setSimulationHorizonMs(const QString &value) {
     if (simulationHorizonMs_ == value) {
         return;
@@ -1104,12 +1287,47 @@ void SearchController::setSimulationHorizonMs(const QString &value) {
     propagateWindowChain(QStringLiteral("searchEnd"));
 }
 
+// A time set: the base run is drawn to it (not after its last input).
 void SearchController::setPreviewExtentMs(const QString &value) {
-    if (previewExtentMs_ == value) return;
+    const bool wasAfterInputs = previewExtentAfterInputs_;
+    if (previewExtentMs_ == value && !wasAfterInputs) return;
     previewExtentMs_ = value;
+    previewExtentAfterInputs_ = false;
     persist(kPreviewExtentKey, value);
+    persist(kPreviewExtentAfterInputsKey, false);
     emit previewExtentMsChanged();
     propagateWindowChain(QStringLiteral("previewExtent"));
+}
+
+void SearchController::setPreviewExtentAfterInputs(bool value) {
+    if (previewExtentAfterInputs_ == value) return;
+    previewExtentAfterInputs_ = value;
+    persist(kPreviewExtentAfterInputsKey, value);
+    emit previewExtentMsChanged();
+    propagateWindowChain(QStringLiteral("previewExtent"));
+}
+
+void SearchController::setPreviewExtentAfterMs(const QString &value) {
+    if (previewExtentAfterMs_ == value) return;
+    previewExtentAfterMs_ = value;
+    persist(kPreviewExtentAfterMsKey, value);
+    emit previewExtentMsChanged();
+    propagateWindowChain(QStringLiteral("previewExtent"));
+}
+
+qint64 SearchController::previewEndMs() const {
+    bool ok = false;
+    if (!previewExtentAfterInputs_) {
+        const qint64 time = previewExtentMs_.toLongLong(&ok);
+        return ok ? time : -1;
+    }
+    const qint64 after = previewExtentAfterMs_.toLongLong(&ok);
+    if (!ok || after < 0) return -1;
+    qint64 last = 0;
+    for (const ParsedInputCommand &command : parsedBaseInputCommands_) last = std::max<qint64>(last, command.userTimeMs);
+    // on the 10 ms tick
+    const qint64 end = (last + after + 9) / 10 * 10;
+    return std::clamp<qint64>(end, 10, kMaximumSimulationHorizonMs);
 }
 
 void SearchController::setConditionScript(const QString &value) {
@@ -1310,7 +1528,7 @@ std::optional<SearchController::ChainWindow> SearchController::chainWindow(
                            QStringLiteral("fixed")};
     }
     if (key == QStringLiteral("previewExtent")) {
-        return ChainWindow{false, {}, previewExtentMs_, QStringLiteral("fixed")};
+        return ChainWindow{false, {}, QString::number(previewEndMs()), QStringLiteral("fixed")};
     }
     const QVariantMap settings = key == QStringLiteral("target")
             ? configuration_.evaluationTargetSettings()
@@ -1693,6 +1911,8 @@ void SearchController::startSearch() {
     diagnostics::Log("search %llu: start", static_cast<unsigned long long>(searchSerial_));
     setStatusText(QStringLiteral("Starting search..."));
     setStopping(false);
+    // (before running is announced: the other tabs and lending read them then)
+    runningDeviceIds_ = validation.deviceIds;
     setRunning(true);
 
     stopRequested_ = std::make_shared<std::atomic_bool>(false);
@@ -1700,16 +1920,12 @@ void SearchController::startSearch() {
     iterationPhase_ = std::make_shared<std::atomic<SearchIterationPhase>>(
             SearchIterationPhase::Pending);
     AutoRestartPolicy restartPolicy;
-    if (autoRestartMode_ == QLatin1String("duration")) {
-        restartPolicy.mode = AutoRestartPolicy::Mode::Duration;
-        restartPolicy.duration = *ParseRestartDuration(autoRestartDuration_);
-    } else if (autoRestartMode_ == QLatin1String("attempts")) {
-        restartPolicy.mode = AutoRestartPolicy::Mode::Attempts;
-        restartPolicy.attempts = autoRestartAttempts_.toULongLong();
-    }
-    if (restartPolicy.mode != AutoRestartPolicy::Mode::Off) restartPolicy.goal = restartGoal(nullptr);
-    restartPolicy.durationFromFirstValid =
-            restartPolicy.mode == AutoRestartPolicy::Mode::Duration && autoRestartFromFirstValid_;
+    if (autoRestartTimeEnabled_) restartPolicy.duration = ParseRestartDuration(autoRestartDuration_);
+    if (autoRestartAttemptsEnabled_) restartPolicy.attempts = autoRestartAttempts_.toULongLong();
+    if (autoRestartStallEnabled_) restartPolicy.withoutImprovement = ParseRestartDuration(autoRestartStall_);
+    restartPolicy.goal = restartGoal(nullptr);
+    restartPolicy.fromFirstValid =
+            autoRestartFromFirstValid_ && (restartPolicy.duration || restartPolicy.withoutImprovement);
     restartPolicy.randomizeSeeds = randomizeSeedsOnStart_;
     QThread *const thread = new QThread(this);
     thread->setObjectName(QStringLiteral("Search"));
@@ -1729,6 +1945,11 @@ void SearchController::startSearch() {
     remoteDevices_.clear();
     for (const SearchDevice &device : validation.devices)
         if (!device.remote.empty()) remoteDevices_ << QString::fromStdString(device.remote);
+    // (each device's speed, while it runs)
+    deviceCounts_.assign(static_cast<std::size_t>(runningDeviceIds_.size()), {});
+    deviceSpeeds_.clear();
+    deviceClock_.start();
+    emit deviceSpeedsChanged();
     worker->followBase(tas_->feed(), tas_->baseRevision());
     if (controlHooks_) worker->setControlHooks(controlHooks_(searchSerial_, *validation.request, validation.devices));
     worker->moveToThread(thread);
@@ -1741,6 +1962,10 @@ void SearchController::startSearch() {
     searchActivityWatch_.start();
     connect(worker, &SearchWorker::metricsChanged, this, &SearchController::noteSearchActivity);
     connect(worker, &SearchWorker::iterationCountChanged, this, &SearchController::noteSearchActivity);
+    connect(worker, &SearchWorker::deviceIterationsChanged, this, &SearchController::noteDeviceIterations);
+    connect(worker, &SearchWorker::iterationCountChanged, this, [this](qulonglong count) {
+        if (runningDeviceIds_.size() == 1) noteDeviceIterations({count});
+    });
     connect(worker, &SearchWorker::progressChanged, this, &SearchController::noteSearchActivity);
     connect(worker,
             &SearchWorker::stageChanged,
@@ -1785,7 +2010,11 @@ void SearchController::startSearch() {
             this,
             [this](std::uint32_t batchSize) {
                 diagnostics::Log("search: batch size %u", batchSize);
-                if (PhysicsBackendId(simulationBackend_) == "hip") {
+                // (the graphics card it calibrated: the first of its devices that is one)
+                const auto gpu = std::find_if(runningDeviceIds_.begin(), runningDeviceIds_.end(), [](const QString &id) {
+                    return id == QLatin1String("cuda") || id == QLatin1String("hip");
+                });
+                if (gpu != runningDeviceIds_.end() && *gpu == QLatin1String("hip")) {
                     Preferences().setHipParallelSampleCount(QString::number(batchSize));
                 } else {
                     Preferences().setCudaParallelSampleCount(QString::number(batchSize));
@@ -1929,22 +2158,20 @@ void SearchController::stopSearch() {
 }
 
 SearchController::ValidationResult SearchController::validate(bool baselineOnly) const {
-    if (!baselineOnly && autoRestartMode_ != QLatin1String("off") &&
-        autoRestartMode_ != QLatin1String("duration") &&
-        autoRestartMode_ != QLatin1String("attempts")) {
-        return {{}, QStringLiteral("Choose an autorestart mode.")};
-    }
-    if (!baselineOnly && autoRestartMode_ == QLatin1String("duration") &&
-        !ParseRestartDuration(autoRestartDuration_)) {
+    if (!baselineOnly && autoRestartTimeEnabled_ && !ParseRestartDuration(autoRestartDuration_)) {
         return {{}, QStringLiteral(
                 "Autorestart duration must be HH:MM:SS and greater than zero.")};
     }
-    if (!baselineOnly && autoRestartMode_ != QLatin1String("off")) {
+    if (!baselineOnly && autoRestartStallEnabled_ && !ParseRestartDuration(autoRestartStall_)) {
+        return {{}, QStringLiteral(
+                "Autorestart: the time without improvement must be HH:MM:SS and greater than zero.")};
+    }
+    if (!baselineOnly && autoRestartGoalEnabled_) {
         QString goalError;
         if (!restartGoal(&goalError) && !goalError.isEmpty())
             return {{}, QStringLiteral("Autorestart: %1").arg(goalError)};
     }
-    if (!baselineOnly && autoRestartMode_ == QLatin1String("attempts")) {
+    if (!baselineOnly && autoRestartAttemptsEnabled_) {
         bool valid = false;
         const qulonglong attempts =
                 autoRestartAttempts_.toULongLong(&valid);
@@ -2004,30 +2231,84 @@ SearchController::ValidationResult SearchController::validate(bool baselineOnly)
     }
     const SearchComponentConfiguration &configuration =
             *configurationValidation.configuration;
-    if (!baselineOnly && IsGpuBackend(simulationBackend_)) {
+    // What it runs on: the ticked devices that can search here (the graphics cards first: the first one
+    // runs the request, the others join it), and the other computers' (in a TAS together session: on its
+    // map only).
+    std::vector<SearchDevice> devices;
+    QStringList deviceIds;
+    bool otherComputers = false;
+    const bool approximate = !baselineOnly && approximatePhysics_ && approximateOffered();
+    if (!baselineOnly) {
+        const QStringList used = usedDeviceIds();
+        for (const QString &id : {QStringLiteral("cuda"), QStringLiteral("hip")}) {
+            if (!used.contains(id) || !deviceAvailable(id)) continue;
+            SearchDevice device;
+            if (const QString error = deviceSettings(id == QLatin1String("cuda") ? PhysicsBackend::Cuda
+                                                                                : PhysicsBackend::Hip,
+                                                     &device);
+                !error.isEmpty()) {
+                return {{}, error};
+            }
+            devices.push_back(device);
+            deviceIds << id;
+        }
+        if (used.contains(QStringLiteral("cpu"))) {
+            SearchDevice device;
+            device.backend = PhysicsBackend::Reference;
+            if (!cpuReference_) {
+                const std::optional<std::uint32_t> threads = Preferences().cpuThreads();
+                if (!threads) {
+                    return {{}, tr("CPU worker threads must be a whole number between 1 and %1.")
+                                        .arg(kMaximumCpuWorkerCount)};
+                }
+                device.backend = *threads > 1u ? PhysicsBackend::MultiThreadedCpu : PhysicsBackend::OptimizedCpu;
+                device.parallelSampleCount = *threads;
+            }
+            devices.push_back(device);
+            deviceIds << QStringLiteral("cpu");
+        }
+        if (used.contains(QStringLiteral("remote")) && remoteSearch_ != nullptr) {
+            for (const SearchDevice &device : remoteSearch_->devices(tas_ != nullptr ? tas_->mapKey() : QString())) {
+                devices.push_back(device);
+                deviceIds << QStringLiteral("remote");
+                otherComputers = true;
+            }
+        }
+        if (devices.empty()) {
+            // (the other computers' tick, without their row, is not one shown)
+            const bool shown = std::any_of(used.begin(), used.end(), [this](const QString &id) {
+                return id != QLatin1String("remote") || !remoteMachineNames().isEmpty();
+            });
+            return {{}, shown ? tr("None of the ticked devices can search here: tick another one under Devices.")
+                              : tr("Tick a device to search on, under Devices.")};
+        }
+        if (approximate) {
+            for (const QString &id : used) {
+                if (!deviceAvailable(id)) continue;
+                if (const QString blocker = approximateBlocker(id); !blocker.isEmpty())
+                    return {{}, tr("%1 Untick it, or choose Exact physics.").arg(blocker)};
+            }
+        }
+        // several devices search through the GPU path, as a graphics card does
+        const bool pool = devices.size() > 1u || otherComputers;
+        const bool gpu = std::any_of(devices.begin(), devices.end(),
+                                     [](const SearchDevice &device) { return IsGpuBackend(device.backend); });
         const SearchAlgorithmRegistration *const searchRegistration =
                 FindSearchAlgorithm(configuration.searchAlgorithm.id);
-        if (searchRegistration != nullptr &&
-            !searchRegistration->supportsGpuBackends) {
-            return {{},
-                    QStringLiteral(
-                            "%1 currently requires a CPU physics backend.")
-                            .arg(QString::fromStdString(
-                                    searchRegistration->displayName))};
+        if ((pool || gpu) && searchRegistration != nullptr && !searchRegistration->supportsGpuBackends) {
+            return {{}, tr("%1 searches on the CPU alone: untick the graphics cards and the other computers.")
+                                .arg(QString::fromStdString(searchRegistration->displayName))};
+        }
+        // The Gates target has no GPU or twin version.
+        if (configuration.evaluationTarget.id == kGateEntryEvaluationId && (pool || gpu || approximate)) {
+            return {{}, tr("The Gates target runs on this computer's CPU with exact physics: untick the "
+                           "graphics cards and the other computers, and choose Exact physics.")};
         }
     }
     // A box never placed sits at the map's origin, outside the map.
     if (configuration.evaluationTarget.id == kVolumeEntryEvaluationId && BoxUnplaced(configuration.evaluationTarget.settings)) {
         return {{}, QStringLiteral("Place the box first: in the Target panel, Move to > Car puts it where "
                                    "the car is; then move and size it.")};
-    }
-    // The Gates target has no GPU or twin version.
-    if (!baselineOnly && configuration.evaluationTarget.id == kGateEntryEvaluationId &&
-        (IsGpuBackend(simulationBackend_) || approximatePhysics_ ||
-         (remoteSearch_ != nullptr && !remoteSearch_->devices(tas_ != nullptr ? tas_->mapKey() : QString()).empty()))) {
-        return {{}, QStringLiteral("The Gates target runs on the CPU backends with exact physics: "
-                                   "choose CPU Optimized, CPU Multi-threaded or Reference, and turn "
-                                   "Approximate physics off.")};
     }
     ConditionVariables conditionVariables;
     if (configuration.evaluationTarget.id == kPointTargetEvaluationId) {
@@ -2052,73 +2333,26 @@ SearchController::ValidationResult SearchController::validate(bool baselineOnly)
     if (configuration.evaluationTarget.id == kTimeEvaluationId && !condition.program) {
         return {{}, QStringLiteral(
                 "The Time target needs at least one condition. Add one under "
-                "Conditions in the Search panel.")};
+                "Conditions in the Target panel.")};
     }
     if (!baseInputScriptError_.isEmpty()) {
         return {{}, baseInputScriptError_};
     }
 
+    // one device: the request runs on it alone
     std::uint32_t parallelSampleCount = 1u;
     bool calibrateCudaParallelSampleCount = false;
-    if (!baselineOnly && simulationBackend_ == PhysicsBackend::MultiThreadedCpu) {
-        const std::optional<std::uint32_t> value = Preferences().cpuThreads();
-        if (!value) {
-            return {
-                    {},
-                    QStringLiteral(
-                            "CPU worker threads must be a whole number "
-                            "between 1 and %1.")
-                            .arg(kMaximumCpuWorkerCount)};
-        }
-        parallelSampleCount = *value;
-    }
-    std::vector<SearchDevice> devices;
-    if (!baselineOnly && IsGpuBackend(simulationBackend_)) {
-        if (gpusChosen() && !cudaCardEnabled_ && !hipCardEnabled_) {
-            return {{}, QStringLiteral("Tick at least one graphics card.")};
-        }
-        for (const PhysicsBackend backend : {PhysicsBackend::Cuda, PhysicsBackend::Hip}) {
-            const bool used = gpusChosen() ? (backend == PhysicsBackend::Cuda ? cudaCardEnabled_ : hipCardEnabled_)
-                                           : backend == simulationBackend_;
-            if (!used) continue;
-            SearchDevice device;
-            if (const QString error = deviceSettings(backend, &device); !error.isEmpty()) {
-                return {{}, error};
-            }
-            devices.push_back(device);
-        }
-    }
-    // Machines that joined the room (docs/REMOTE.md): devices too, beside this computer's GPUs, or alone
-    // when this computer searches on a CPU backend. (Those lent in a TAS together session: on its map only.)
-    const std::vector<SearchDevice> remoteDevices =
-            !baselineOnly && remoteSearch_ != nullptr ? remoteSearch_->devices(tas_ != nullptr ? tas_->mapKey() : QString())
-                                                      : std::vector<SearchDevice>{};
-    // on a CPU backend this computer's CPU searches beside them, one device on all its threads (approximate
-    // physics on the CPU needs two: one rebuilds)
-    const bool localCpu = !remoteDevices.empty() && !IsGpuBackend(simulationBackend_) &&
-            (!approximatePhysics_ || (Preferences().approximatePhysicsCpuAvailable() && parallelSampleCount >= 2u));
-    if (localCpu) devices.push_back(SearchDevice{simulationBackend_, parallelSampleCount, false, {}});
-    devices.insert(devices.end(), remoteDevices.begin(), remoteDevices.end());
+    PhysicsBackend backend = kAuxiliarySimulationBackend;
     if (!devices.empty()) {
-        // the first device runs the request, the others join it
         parallelSampleCount = devices.front().parallelSampleCount;
         calibrateCudaParallelSampleCount = devices.front().calibrate;
-        if (devices.size() < 2u && remoteDevices.empty()) devices.clear();
+        backend = devices.front().backend;
+        if (devices.size() == 1u && !otherComputers) devices.clear();
     }
-
-    // Approximate physics: the twin on the GPU, or on every multi-threaded CPU
-    // worker but the one that rebuilds.
-    const bool approximateOnCpu = Preferences().approximatePhysicsCpuAvailable() &&
-            simulationBackend_ == PhysicsBackend::MultiThreadedCpu &&
-            parallelSampleCount >= 2u;
-    const bool approximate = !baselineOnly && approximatePhysics_ &&
-            (approximatePhysicsOnGpu() || approximateOnCpu || !remoteDevices.empty());
     SearchRequest request{
             packsInfo.absoluteFilePath().toUtf8().toStdString(),
             replayInfo.absoluteFilePath().toUtf8().toStdString()};
-    request.backend = baselineOnly ? kAuxiliarySimulationBackend
-            : !remoteDevices.empty() && !IsGpuBackend(simulationBackend_) && !localCpu ? remoteDevices.front().backend
-                                                                          : simulationBackend_;
+    request.backend = backend;
     request.approximatePhysics = approximate;
     request.approximateTolerancePercent = static_cast<std::uint32_t>(approximateTolerance_);
     request.parallelSampleCount = parallelSampleCount;
@@ -2133,7 +2367,7 @@ SearchController::ValidationResult SearchController::validate(bool baselineOnly)
     // a map rebuilt from a run code: the run's seed, for this computer's
     // searches and the room's and group's machines alike
     request.validationSeed = validationSeed();
-    return {std::move(request), {}, std::move(devices)};
+    return {std::move(request), {}, std::move(devices), deviceIds, std::move(conditionVariables)};
 }
 
 QString SearchController::deviceSettings(PhysicsBackend backend, SearchDevice *device) const {
@@ -2150,8 +2384,8 @@ QString SearchController::deviceSettings(PhysicsBackend backend, SearchDevice *d
         const QString trimmed = text.trimmed();
         const uint value = trimmed.toUInt(&parsed);
         if (!parsed || trimmed != text || value == 0u) {
-            return cuda ? QStringLiteral("CUDA parallel samples must be a positive whole number.")
-                        : QStringLiteral("HIP parallel samples must be a positive whole number.");
+            return tr("%1: \"Attempts at once\" must be a whole number above 0.")
+                    .arg(cuda ? preferences.cudaCardName() : preferences.hipCardName());
         }
         device->parallelSampleCount = value;
     }
@@ -2348,6 +2582,10 @@ void SearchController::setRunning(bool value) {
     }
     const bool oldCanStart = canStart();
     running_ = value;
+    if (!value && !deviceSpeeds_.isEmpty()) {
+        deviceSpeeds_.clear();
+        emit deviceSpeedsChanged();
+    }
     cuboidTargets_.setEditingEnabled(!value);
     customVolumeTargets_.setEditingEnabled(!value);
     poseTargets_.setEditingEnabled(!value);

@@ -432,8 +432,9 @@ public:
     }
 
 private:
-    // As the Checkpoint time target selects events; the finish takes its
-    // precise time.
+    // As the Checkpoint time target selects and times events: the tick of the
+    // event, the finish's too (as GPUs time it; Precise finish time is the
+    // target that times a finish within its tick).
     std::optional<double> ReachTime(
             const sandbox::PhysicsSandboxStateView &current) const {
         for (const auto &event : current.acceptedCheckpointEvents) {
@@ -446,11 +447,6 @@ private:
                 (settings_.eventIndex != 0u &&
                  event.eventIndex != settings_.eventIndex)) {
                 continue;
-            }
-            if (event.finish && current.finishTime &&
-                current.finishTime->IsValid()) {
-                return static_cast<double>(current.finishTime->upperBoundNs) /
-                       1000000.0;
             }
             return static_cast<double>(event.timeMs);
         }

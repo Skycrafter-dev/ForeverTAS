@@ -1,6 +1,7 @@
 #include "viewer/render_module_view.h"
 #include "diagnostics/diagnostics_log.h"
 
+#include "viewer/race_drawing_check.h"
 #include "viewer/race_viewer_controller.h"
 #include "viewer/render_module_library.h"
 #include "viewer/return_freed_memory.h"
@@ -406,8 +407,16 @@ RenderModuleView::~RenderModuleView() {
 }
 
 bool RenderModuleView::available() const {
-    // (a module whose device could not start here offers no In-game view)
-    return LoadedRenderModule().loaded && RenderModuleVulkanReady();
+    // (a module whose device could not start here offers no In-game view, nor
+    // one whose races this graphics driver cannot draw)
+    return LoadedRenderModule().loaded && RenderModuleVulkanReady() &&
+            KnownRaceDrawing() != RaceDrawing::Fails;
+}
+
+QString RenderModuleView::problem() const {
+    if (!LoadedRenderModule().loaded) return QString();
+    if (!RenderModuleVulkanReady()) return RenderModuleVulkanProblem();
+    return KnownRaceDrawing() == RaceDrawing::Fails ? RaceDrawingProblem() : QString();
 }
 
 QString RenderModuleView::label() const { return LoadedRenderModule().label; }
@@ -821,7 +830,9 @@ void RenderModuleView::startLoad() {
     loadingIdentity_ = identity_;
     setReady(false);
     setLoading(true);
-    setStatus(tr("Loading the map…"));
+    // (the first race on this graphics driver: drawn in a process of its own first)
+    setStatus(KnownRaceDrawing() == RaceDrawing::Unknown ? tr("Checking In-game on this graphics card…")
+                                                         : tr("Loading the map…"));
     const QByteArray packs = packsDirectory_.toUtf8();
     const QByteArray map = mapPath_.toUtf8();
     const QByteArray cache = RenderModuleCacheDirectory().toUtf8();
@@ -829,6 +840,15 @@ void RenderModuleView::startLoad() {
     loader_ = QThread::create([this, packs, map, cache, source] {
         const RenderModuleLibrary &library = LoadedRenderModule();
         std::array<char, 1024> error{};
+        if (CheckRaceDrawing(QString::fromUtf8(packs), QString::fromUtf8(map)) == RaceDrawing::Fails) {
+            QMetaObject::invokeMethod(
+                    this, [this, source] {
+                        loadPrepared(nullptr, RaceDrawingProblem(), source);
+                        emit availableChanged();
+                    },
+                    Qt::QueuedConnection);
+            return;
+        }
         // (on the window's device, which the module made at the start)
         FtrmModule *module =
                 library.create(packs.constData(), cache.constData(),

@@ -299,29 +299,24 @@ std::shared_ptr<ComputeShares::Participant> ComputeShares::join(std::uint64_t se
     std::uint32_t cpuThreads = 0u;
     std::uint32_t cpuBatchThreads = 0u;
     std::vector<Resource> gpus;
-    const auto addDevice = [&](PhysicsBackend backend) {
+    const auto addDevice = [&](PhysicsBackend backend, std::uint32_t threads) {
         if (backend == PhysicsBackend::Cuda) gpus.push_back(Resource::Cuda);
         else if (backend == PhysicsBackend::Hip) gpus.push_back(Resource::Hip);
         else if (backend == PhysicsBackend::MultiThreadedCpu) {
-            if (request.approximatePhysics && request.parallelSampleCount >= 2u)
-                cpuBatchThreads = request.parallelSampleCount - 1u;
+            if (request.approximatePhysics && threads >= 2u)
+                cpuBatchThreads = threads - 1u;
             else
-                cpuThreads = std::max(cpuThreads, request.parallelSampleCount);
+                cpuThreads = std::max(cpuThreads, threads);
         } else {
             cpuThreads = std::max(cpuThreads, 1u);
         }
     };
     if (devices.empty()) {
-        addDevice(request.backend);
+        addDevice(request.backend, request.parallelSampleCount);
     } else {
-        for (const SearchDevice &device : devices) {
-            if (!device.remote.empty()) continue;   // another computer's
-            if (device.backend == PhysicsBackend::MultiThreadedCpu) {
-                cpuThreads = std::max(cpuThreads, device.parallelSampleCount);
-            } else {
-                addDevice(device.backend);
-            }
-        }
+        // (the CPU beside graphics cards: its threads as alone)
+        for (const SearchDevice &device : devices)
+            if (device.remote.empty()) addDevice(device.backend, device.parallelSampleCount);
     }
     return join(searchId, cpuThreads, cpuBatchThreads, std::move(gpus));
 }

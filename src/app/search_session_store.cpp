@@ -327,6 +327,9 @@ SearchSessionLocation SearchSessionStore::Create(
                                               : QString::fromStdString(modifier.id));
     }
     metadata.insert("passes", passes);
+    // where its passes start changing the run (History's preview starts near it)
+    if (const auto changesFrom = EvaluationStartMs(request.modifiers, request.simulationHorizonMs))
+        metadata.insert("changesFromMs", static_cast<qint64>(*changesFrom));
     metadata.insert("backend", QString::fromLatin1(PhysicsBackendId(request.backend).data(),
                                                    static_cast<qsizetype>(PhysicsBackendId(request.backend).size())));
     if (!tags.tasId.isEmpty()) {
@@ -590,6 +593,7 @@ QVariantMap SearchSessionStore::Session(const QString &directory) {
             {"targetName", metadata.value("targetName").toString()},
             {"searchName", metadata.value("searchName").toString()},
             {"passes", metadata.value("passes").toArray().toVariantList()},
+            {"changesFromMs", metadata.value("changesFromMs").toInteger(-1)},
             {"backend", metadata.value("backend").toString()},
             {"approximate", metadata.value("approximate").toBool()},
             {"createdUtc", metadata.value("createdUtc").toString()}};

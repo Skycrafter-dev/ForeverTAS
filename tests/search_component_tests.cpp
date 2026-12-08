@@ -1556,6 +1556,7 @@ bool TestInputScriptParsingAndBaseline() {
                 "invalid input script did not report the expected error");
     };
     expectError("0.001 press up", "10 ms-aligned");
+    expectError("78135 press up", "10 ms-aligned");   // milliseconds, as TMInterface's
     expectError("-0.10 press up", "non-negative");
     expectError("0,10 press up", "10 ms-aligned");
     expectError("0.10.0 press up", "10 ms-aligned");
@@ -1575,7 +1576,7 @@ bool TestInputScriptParsingAndBaseline() {
     }
     for (const auto &[time, milliseconds] :
          {std::pair{"1:23.450", 83450LL}, {"01:02:03.010", 3723010LL},
-          {"100:00", 6000000LL}, {"0:00.00", 0LL},
+          {"100:00", 6000000LL}, {"0:00.00", 0LL}, {"78130", 78130LL}, {"0", 0LL},
           {"9223372036854775.800", 9223372036854775800LL}}) {
         const auto clock = forevertas::ParseInputScript(std::string(time) + " press up");
         okay &= Check(clock && clock.commands.size() == 1u &&
@@ -1687,16 +1688,23 @@ bool TestAnalogInputRepresentation() {
     return okay;
 }
 
-// MergeInputEvents gives what the quadratic merge it replaced gave (the
-// viewer's run inputs), and stays linear on a run of half a million events.
+// MergeInputEvents (the viewer's run inputs) keeps the fixed events and the
+// others not among them, each fixed event standing for one of the others; it
+// stays linear on a run of half a million events.
 bool TestInputEventMerge() {
     const auto reference = [](const std::vector<SandboxInputEvent> &fixed,
                               const std::vector<SandboxInputEvent> &others) {
         std::vector<SandboxInputEvent> result = fixed;
+        std::vector<bool> matched(fixed.size(), false);
         for (const SandboxInputEvent &event : others) {
-            if (std::none_of(result.begin(), result.end(), [&event](const SandboxInputEvent &existing) {
-                    return forevertas::SameInputEvent(existing, event);
-                })) {
+            std::size_t index = 0u;
+            while (index < fixed.size() &&
+                   (matched[index] || !forevertas::SameInputEvent(fixed[index], event))) {
+                ++index;
+            }
+            if (index < fixed.size()) {
+                matched[index] = true;
+            } else {
                 result.push_back(event);
             }
         }
@@ -1730,8 +1738,19 @@ bool TestInputEventMerge() {
                                          [](const SandboxInputEvent &left, const SandboxInputEvent &right) {
                                              return forevertas::SameInputEvent(left, right);
                                          }),
-                      "merged run inputs match the quadratic merge's");
+                      "merged run inputs match the reference merge's");
     }
+    // Taken over twice in one tick: left pressed, released and pressed again
+    // stays held (the In-game car once drove straight on there).
+    const std::vector<SandboxInputEvent> taps = forevertas::MergeInputEvents(
+            {Switch(0, SandboxInputAction::Accelerate, true)},
+            {Switch(0, SandboxInputAction::Accelerate, true),
+             Switch(4240, SandboxInputAction::SteerLeft, true),
+             Switch(4240, SandboxInputAction::SteerLeft, false),
+             Switch(4240, SandboxInputAction::SteerLeft, true)});
+    okay &= Check(taps.size() == 4u && taps[0].action == SandboxInputAction::Accelerate &&
+                          forevertas::SwitchStateAt(taps, SandboxInputAction::SteerLeft, 4240),
+                  "a press, release and press again in one tick keeps the control held");
     std::vector<SandboxInputEvent> longRun;
     for (std::int32_t tick = 0; tick < 550000; ++tick) longRun.push_back(Steering(tick * 10, tick % 65536));
     const auto started = std::chrono::steady_clock::now();
@@ -2490,6 +2509,8 @@ bool TestConditionLanguageParity() {
             "car.tr = 0.25\n"
             "car.tt = 2\n"
             "car.tbf = 1.5\n"
+            "car.burnout = 1\n"
+            "car.burnout_phase = 2\n"
             "car.cps = 2\n"
             "car.completed_laps = 1\n"
             "car.laps = 1\n"
@@ -2527,6 +2548,7 @@ bool TestConditionLanguageParity() {
     current.car.turningRate = 0.25f;
     current.car.turboType = 2u;
     current.car.turboBoostFactor = 1.5f;
+    current.car.burnoutPhase = 2u;
     current.checkpointsCollected = 2u;
     current.completedLaps = 1u;
     current.car.wheelContact[0] = true;
@@ -2684,6 +2706,20 @@ bool TestScriptedTarget() {
                           accumulated->metricValues[1] == 5.0 &&
                           accumulated->metricValues[2] == 95.0,
                   "custom target did not accumulate per-objective bests");
+    // its time: when the first objective was best (1000), not the last tick
+    okay &= Check(accumulated && accumulated->timeMs == 1000.0,
+                  "custom target time was not when its first objective was best");
+    previous = current;
+    current.timeMs = 1020;
+    current.car.linearSpeed = {11.0f, 0.0f, 0.0f};
+    const auto faster = session->Observe(previous, current);
+    okay &= Check(faster && faster->timeMs == 1020.0,
+                  "custom target time did not follow its first objective's new best");
+    previous = current;
+    current.timeMs = 1030;
+    const auto level = session->Observe(previous, current);
+    okay &= Check(level && level->timeMs == 1020.0,
+                  "custom target time moved on an equal value");
     EvaluationSample better = *accumulated;
     better.objectiveScores[2] += 1.0;
     okay &= Check(evaluator->IsBetter(better, *accumulated),

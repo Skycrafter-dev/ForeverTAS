@@ -16,13 +16,13 @@ QMetaObject::Connection BindInputPreview(
                 viewer.clearSearchResults();
                 viewer.setPreviewInputScript(controller.baseInputScript());
             });
-    // The preview extent is the user's own value, independent of the search
-    // end and of any session's horizon. An invalid entry keeps the last valid
-    // extent while the field shows the error.
+    // The preview extent is the user's own (after the base's last input, or
+    // a time), independent of the search end and of any session's horizon.
+    // An invalid entry keeps the last valid extent while the field shows the
+    // error.
     const auto updatePreviewHorizon = [&controller, &viewer]() {
-        bool ok = false;
-        const qint64 extent = controller.previewExtentMs().toLongLong(&ok);
-        if (!ok || extent < 10 || extent > kMaximumSimulationHorizonMs || extent % 10 != 0) return;
+        const qint64 extent = controller.previewEndMs();
+        if (extent < 10 || extent > kMaximumSimulationHorizonMs || extent % 10 != 0) return;
         viewer.setSimulationHorizonMs(extent);
     };
     updatePreviewHorizon();

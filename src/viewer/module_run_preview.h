@@ -31,6 +31,8 @@ class ModuleRunPreview : public QQuickItem {
     Q_PROPERTY(QString inputs READ inputs WRITE setInputs NOTIFY sourceChanged)
     // Plays while true (a card shown).
     Q_PROPERTY(bool running READ running WRITE setRunning NOTIFY runningChanged)
+    // The race time each loop starts at (ms).
+    Q_PROPERTY(double startMs READ startMs WRITE setStartMs NOTIFY sourceChanged)
     // A first picture is shown.
     Q_PROPERTY(bool ready READ ready NOTIFY readyChanged)
     // What it is doing or why it shows nothing, for the card.
@@ -47,6 +49,8 @@ public:
     void setInputs(const QString &inputs);
     bool running() const { return running_; }
     void setRunning(bool running);
+    double startMs() const { return startMs_; }
+    void setStartMs(double startMs);
     bool ready() const { return ready_; }
     QString status() const { return status_; }
 
@@ -81,6 +85,7 @@ private:
     std::vector<FtrmControl> controls_;
     quint64 controlsRevision_ = 0;
     double loopMs_ = 0.0;
+    double startMs_ = 0.0;
     double raceTimeMs_ = 0.0;
     quint64 request_ = 0;
     bool inFlight_ = false;

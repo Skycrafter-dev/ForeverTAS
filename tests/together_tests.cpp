@@ -1099,7 +1099,7 @@ void Link(const QString &relayDir, const QString &packs, const QString &replay) 
     SearchController *const search = tab->controller();
     search->setSimulationBackendId(QStringLiteral("optimized-cpu"));
     search->setRandomizeSeedsOnStart(true);
-    search->setAutoRestartMode(QStringLiteral("attempts"));
+    search->setAutoRestartAttemptsEnabled(true);
     search->setAutoRestartAttempts(QStringLiteral("40"));
     search->startSearch();
     Expect("her search runs", WaitFor([&] { return search->running(); }, 20000));

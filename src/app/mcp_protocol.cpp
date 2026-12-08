@@ -134,21 +134,24 @@ R"json({
  "name": "configure_search",
  "description": "Configures the search exactly as the GUI would (every change is visible to the user and persisted). Only the provided fields change. Setting 'modifiers' replaces the whole ordered pass list. Settings maps take string or numeric values; omitted keys keep their current value (start from list_components defaults). Input-modifier times (minTimeMs/maxTimeMs/...TimeMs) are on the input timeline (same clock as the script); evaluation-target times are simulation times. Returns the resulting configuration, the validation message and whether a search can start.",
  "inputSchema": {"type": "object", "properties": {
-   "backend": {"type": "string", "description": "reference | optimized-cpu | multi-threaded-cpu | cuda | hip | gpus (every GPU at once); see get_status for what this computer has."},
+   "devices": {"type": "array", "items": {"type": "string", "enum": ["cpu", "cuda", "hip", "remote"]}, "description": "What the search runs on, together: cpu (this computer's CPU on its worker threads), cuda (the NVIDIA card), hip (the AMD card), remote (the other computers in its room and groups). See get_status's devices for what this computer has."},
+   "cpu_reference": {"type": "boolean", "description": "The CPU runs Reference physics (the original engine, one thread, slower, the same results) instead of Optimized."},
+   "backend": {"type": "string", "description": "Shortcut for devices: reference | optimized-cpu | multi-threaded-cpu (the CPU) | cuda | hip | gpus (both cards)."},
    "approximate_physics": {"type": "boolean", "description": "Search on the faster approximate physics (each new best rebuilt and confirmed on exact physics). Not with the gate-entry target."},
    "approximate_tolerance_percent": {"type": "integer", "minimum": 0, "maximum": 50, "description": "Approximate physics: how far (percent) its score of the base run may be from the exact score before the search stops (default 1). 0: it never stops."},
    "simulation_horizon_ms": {"type": "integer", "description": "Search end: simulation time bound for every attempt (multiple of 10)."},
-   "preview_extent_ms": {"type": "integer", "description": "How far the base inputs' run is shown in the race view (multiple of 10)."},
+   "preview_extent_ms": {"type": "integer", "description": "How far the base inputs' run is shown in the race view: to this time (multiple of 10)."},
+   "preview_after_last_input_ms": {"type": "integer", "description": "How far the base inputs' run is shown in the race view: this long after the base's last input (the default, 3000)."},
    "extend_horizon": {"type": "boolean", "description": "Raise the search end to cover every configured window."},
    "condition_script": {"type": "string", "description": "Conditions filtering which ticks are eligible for evaluation, one ANDed comparison per line (see get_documentation conditions). Empty string clears."},
    "algorithm": {"type": "object", "properties": {"id": {"type": "string"}, "settings": {"type": "object"}}},
    "modifiers": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}, "enabled": {"type": "boolean"}, "settings": {"type": "object"}}, "required": ["id"]}},
    "target": {"type": "object", "description": "Evaluation target. 'gate-entry' scores the honest, interpolated crossing of the last of an ordered list of gates (earlier gates are waypoints with their own limits) and, with soft=true, ranks candidates that miss by how close they came, so a search progresses even when nothing reaches the gate yet; its 'gates' setting accepts an array of gate objects (see get_documentation gates).", "properties": {"id": {"type": "string"}, "settings": {"type": "object"}}},
    "cpu_workers": {"type": "integer"},
-   "gpu_batch_size": {"type": "integer", "description": "Parallel samples per GPU batch (CUDA and HIP)."},
+   "gpu_batch_size": {"type": "integer", "description": "Attempts at once on a graphics card (CUDA and HIP): its batch size."},
    "gpu_calibration": {"type": "boolean", "description": "Let the GPU backend calibrate its batch size."},
    "randomize_seeds": {"type": "boolean", "description": "Randomise modifier seeds on every start."},
-   "autorestart": {"type": "object", "properties": {"mode": {"type": "string", "enum": ["off", "duration", "attempts"]}, "duration": {"type": "string", "description": "HH:MM:SS"}, "attempts": {"type": "integer"}}}
+   "autorestart": {"type": "object", "description": "Each ticked limit ends a restart and the first one reached starts the next; none ticked: no restarts.", "properties": {"after_time": {"type": "boolean", "description": "Restart after duration."}, "duration": {"type": "string", "description": "HH:MM:SS"}, "after_attempts": {"type": "boolean", "description": "Restart after attempts."}, "attempts": {"type": "integer"}, "without_improvement": {"type": "boolean", "description": "Restart after without_improvement_duration with no better run."}, "without_improvement_duration": {"type": "string", "description": "HH:MM:SS"}, "mode": {"type": "string", "enum": ["off", "duration", "attempts"], "description": "Ticks only that limit (off: none)."}}}
  }}
 })json",
 R"json({

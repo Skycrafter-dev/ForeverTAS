@@ -141,6 +141,8 @@ public slots:
     Q_INVOKABLE bool browseForPacksDirectory();
     Q_INVOKABLE void applyAutoDetectedPacksDirectory();
     Q_INVOKABLE bool browseForResultsFolder();
+    // The results folder in the system's file manager (made if missing).
+    Q_INVOKABLE void openResultsFolder() const;
     // GPU backends again (after a GPU module was installed)
     Q_INVOKABLE void refreshComputeBackends();
     // The improvement sound, now (to hear it).

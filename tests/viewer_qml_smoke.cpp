@@ -2,6 +2,7 @@
 #include "app/input_preview_binding.h"
 #include "app/app_preferences.h"
 #include "app/help_catalog.h"
+#include "app/setup_library.h"
 #include "app/search_controller.h"
 #include "test_tabs.h"
 #include "app/search_diagnostic.h"
@@ -47,6 +48,7 @@
 #include <QWheelEvent>
 
 #include <algorithm>
+#include <functional>
 #include <array>
 #include <cmath>
 #include <cstdlib>
@@ -108,6 +110,16 @@ QObject *FindVisualChild(QQuickItem *parent, const QString &name) {
     for (QQuickItem *item : parent->childItems()) {
         if (item->objectName() == name) return item;
     }
+    return nullptr;
+}
+
+// An item anywhere under `root` in the visual tree (a Repeater's rows are
+// not QObject children of what holds them).
+QQuickItem *FindVisualItem(QQuickItem *root, const QString &name) {
+    if (root == nullptr) return nullptr;
+    if (root->objectName() == name) return root;
+    for (QQuickItem *child : root->childItems())
+        if (QQuickItem *found = FindVisualItem(child, name)) return found;
     return nullptr;
 }
 
@@ -336,7 +348,7 @@ int main(int argc, char **argv) {
     const bool nativeBrowseDialogsValid = false;
 #endif
     if (qEnvironmentVariableIsSet("FOREVERTAS_PASS_UI_ONLY"))
-        controller.setAutoRestartMode(QStringLiteral("duration"));
+        controller.setAutoRestartTimeEnabled(true);
     forevertas::viewer::RegisterRaceViewerQmlTypes();
     QQmlApplicationEngine engine;
     QObject::connect(
@@ -686,33 +698,105 @@ int main(int argc, char **argv) {
             QCoreApplication::processEvents();
             QCoreApplication::processEvents();
         };
-        QObject *restartCombo = root->findChild<QObject *>(
-                QStringLiteral("autoRestartModeCombo"));
-        if (restartCombo) {
+        // the autorestart ticks follow the tab's, and set them
+        QObject *timeTick = root->findChild<QObject *>(QStringLiteral("autoRestartTimeCheckBox"));
+        QObject *attemptsTick = root->findChild<QObject *>(QStringLiteral("autoRestartAttemptsCheckBox"));
+        QObject *attemptsField = root->findChild<QObject *>(QStringLiteral("autoRestartAttemptsField"));
+        if (timeTick && attemptsTick && attemptsField) {
             settle();
-            passManagementValid &= PassCheck(680, restartCombo->property("currentIndex").toInt() == 1);
-            QQmlExpression chooseOff(QQmlEngine::contextForObject(restartCombo),
-                    restartCombo, QStringLiteral("currentIndex = 0; activated(0)"));
-            chooseOff.evaluate();
-            passManagementValid &= PassCheck(684, !chooseOff.hasError() &&
-                    controller.autoRestartMode() == QStringLiteral("off"));
-            controller.setAutoRestartMode(QStringLiteral("attempts"));
+            passManagementValid &= PassCheck(680, timeTick->property("checked").toBool() &&
+                    !attemptsTick->property("checked").toBool() && !attemptsField->property("enabled").toBool());
+            QQmlExpression untick(QQmlEngine::contextForObject(timeTick), timeTick,
+                                  QStringLiteral("toggle(); toggled()"));
+            untick.evaluate();
+            passManagementValid &= PassCheck(684, !untick.hasError() && !controller.autoRestartTimeEnabled() &&
+                                                  !controller.autoRestarts());
+            controller.setAutoRestartAttemptsEnabled(true);
             settle();
-            passManagementValid &= PassCheck(688, restartCombo->property("currentIndex").toInt() == 2);
-            restartCombo->setProperty("model", QVariantList{
-                    QVariantMap{{"id", "attempts"}, {"label", "Attempts"}},
-                    QVariantMap{{"id", "off"}, {"label", "Off"}},
-                    QVariantMap{{"id", "duration"}, {"label", "Duration"}}});
+            passManagementValid &= PassCheck(688, attemptsTick->property("checked").toBool() &&
+                                                  attemptsField->property("enabled").toBool());
+            controller.setAutoRestartAttemptsEnabled(false);
+        } else {
+            passManagementValid = false;
+        }
+        // a dropdown follows its value when its list changes order
+        QObject *physicsCombo = root->findChild<QObject *>(QStringLiteral("physicsModeCombo"));
+        if (physicsCombo) {
+            controller.setApproximatePhysics(true);
             settle();
-            passManagementValid &= PassCheck(694, restartCombo->property("currentIndex").toInt() == 0);
-            controller.setAutoRestartMode(QStringLiteral("off"));
+            passManagementValid &= PassCheck(694, physicsCombo->property("currentIndex").toInt() == 1);
+            physicsCombo->setProperty("model", QVariantList{
+                    QVariantMap{{"id", "approximate"}, {"label", "Approximate"}},
+                    QVariantMap{{"id", "exact"}, {"label", "Exact"}}});
             settle();
-            passManagementValid &= PassCheck(697, restartCombo->property("currentIndex").toInt() == 1);
+            passManagementValid &= PassCheck(697, physicsCombo->property("currentIndex").toInt() == 0);
+            controller.setApproximatePhysics(false);
+            settle();
+            passManagementValid &= PassCheck(698, physicsCombo->property("currentIndex").toInt() == 1);
         } else {
             passManagementValid = false;
         }
         if (!passManagementValid)
             std::cerr << "autorestart selector/model synchronization regression\n";
+        // the Setups window: the tab's own settings and Start wait while it is
+        // open, the race view follows the setup's target, a part is edited
+        // with the window's own editor and saved to the setup
+        {
+            auto *const setups = qobject_cast<forevertas::app::SetupLibrary *>(testTabs.tabs().setups());
+            QObject *const dialog = root->findChild<QObject *>(QStringLiteral("setupsDialog"));
+            QMetaObject::invokeMethod(dialog, "open");
+            settle();
+            const QString made = setups->createFromTab(0, QStringLiteral("Smoke setup"));
+            QMetaObject::invokeMethod(dialog, "choose", Q_ARG(QVariant, made));
+            settle();
+            // the panels' covers: each panel under one waits (disabled)
+            int coverCount = 0;
+            bool covered = true;
+            std::function<void(QQuickItem *)> covers = [&](QQuickItem *item) {
+                if (item->objectName() == QStringLiteral("setupsEditingCover")) {
+                    ++coverCount;
+                    covered &= item->parentItem() != nullptr && !item->parentItem()->isEnabled();
+                }
+                for (QQuickItem *child : item->childItems()) covers(child);
+            };
+            covers(qobject_cast<QQuickWindow *>(root)->contentItem());
+            covered &= coverCount == 3;
+            QObject *const start = root->findChild<QObject *>(QStringLiteral("startSearchButton"));
+            const bool editing = root->property("setupsEditing").toBool() && setups->editable() &&
+                    setups->editingId() == made;
+            const bool startWaits = start != nullptr && !start->property("enabled").toBool();
+            const bool followed = root->property("targetController").value<QObject *>() == setups->editor();
+            if (!editing || !covered || !startWaits || !followed)
+                std::cerr << "setups window: editing=" << editing << " covered=" << covered << " (" << coverCount
+                          << " covers) startWaits="
+                          << startWaits << " targetFollows=" << followed << '\n';
+            passManagementValid &= PassCheck(699, editing && covered && startWaits && followed);
+            auto *const popupItem = qobject_cast<QQuickItem *>(dialog->property("contentItem").value<QObject *>());
+            // a part's editor is on its page: the Conditions page (passes, target, conditions, ...)
+            dialog->setProperty("pageIndex", 2);
+            settle();
+            QQuickItem *const conditions = popupItem ? FindVisualItem(popupItem, QStringLiteral("conditionScriptTextArea")) : nullptr;
+            passManagementValid &= PassCheck(700, conditions != nullptr);
+            if (conditions != nullptr) {
+                conditions->setProperty("text", QStringLiteral("car.cps >= 1\ncar.cps < 9"));
+                const auto summary = [&] {
+                    for (const QVariant &row : setups->setups())
+                        if (row.toMap().value(QStringLiteral("id")) == made)
+                            return row.toMap().value(QStringLiteral("summaries")).toMap().value(QStringLiteral("conditions")).toString();
+                    return QString();
+                };
+                passManagementValid &= PassCheck(701, WaitUntil([&] { settle(); return summary() == QStringLiteral("2 lines"); }, 3000) &&
+                        controller.conditionScript() != QStringLiteral("car.cps >= 1\ncar.cps < 9"));
+            }
+            QMetaObject::invokeMethod(dialog, "close");
+            settle();
+            // the page's editor goes with the window (deleted later, as the event loop does)
+            QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+            settle();
+            passManagementValid &= PassCheck(702, !root->property("setupsEditing").toBool() && setups->editor() == nullptr &&
+                    start->property("enabled").toBool() == controller.canStart());
+            setups->remove(made);
+        }
         const auto click = [&](const char *name) {
             QObject *button = root->findChild<QObject *>(
                     QString::fromLatin1(name));
@@ -785,7 +869,7 @@ int main(int argc, char **argv) {
                 QStringLiteral("conditionScriptTextArea"));
         QObject *emptyConditions = root->findChild<QObject *>(
                 QStringLiteral("emptyConditionsStatus"));
-        selectPage(3);
+        selectPage(1);   // the Conditions are in the Target panel
         if (conditionEditor && emptyConditions) {
             {
                 conditionEditor->setProperty("enabled", false);
@@ -1671,16 +1755,9 @@ int main(int argc, char **argv) {
                     QObject *const searchAlgorithmCombo =
                             root->findChild<QObject *>(
                                     QStringLiteral("searchAlgorithmCombo"));
-                    QObject *const simulationBackendCombo =
+                    QObject *const searchDevices =
                             root->findChild<QObject *>(
-                                    QStringLiteral("simulationBackendCombo"));
-                    auto *const cpuWorkerSettings =
-                            qobject_cast<QQuickItem *>(
-                                    root->findChild<QObject *>(QStringLiteral(
-                                            "cpuWorkerSettings")));
-                    QObject *const cpuWorkerCountField =
-                            root->findChild<QObject *>(QStringLiteral(
-                                    "cpuWorkerCountField"));
+                                    QStringLiteral("searchDevices"));
                     QObject *const simulationHorizonField =
                             root->findChild<QObject *>(QStringLiteral(
                                     "simulationHorizonField"));
@@ -1688,23 +1765,6 @@ int main(int argc, char **argv) {
                             qobject_cast<QQuickItem *>(
                                     root->findChild<QObject *>(QStringLiteral(
                                             "randomizeSeedsOnStartCheckBox")));
-#if FOREVERVALIDATOR_HAS_CUDA
-                    auto *const cudaParallelSampleSettings =
-                            qobject_cast<QQuickItem *>(
-                                    root->findChild<QObject *>(QStringLiteral(
-                                            "cudaParallelSampleSettings")));
-                    QObject *const cudaParallelSampleCountField =
-                            root->findChild<QObject *>(QStringLiteral(
-                                    "cudaParallelSampleCountField"));
-                    auto *const cudaCalibrationCheckBox =
-                            qobject_cast<QQuickItem *>(
-                                    root->findChild<QObject *>(QStringLiteral(
-                                            "cudaCalibrationCheckBox")));
-                    auto *const cudaCompatibilityStatus =
-                            qobject_cast<QQuickItem *>(
-                                    root->findChild<QObject *>(QStringLiteral(
-                                            "cudaCompatibilityStatus")));
-#endif
                     QObject *const settingsWheelRedirector =
                             root->property("settingsWheelRedirectorObject")
                                     .value<QObject *>();
@@ -2941,17 +3001,20 @@ int main(int argc, char **argv) {
                                     QStringLiteral("Apply");
                     selectPage(3);
                     QCoreApplication::processEvents();
+                    // Devices: a row each (the CPU first), its settings opened from its row
+                    const auto deviceItem = [root](const QString &name) {
+                        return FindVisualItem(qobject_cast<QQuickWindow *>(root)->contentItem(), name);
+                    };
+                    QQuickItem *const cpuRow = deviceItem(QStringLiteral("searchDevice_cpu"));
+                    QQuickItem *const cpuName = deviceItem(QStringLiteral("searchDeviceName_cpu"));
+                    QQuickItem *const cpuSummary = deviceItem(QStringLiteral("searchDeviceSummary_cpu"));
+                    QQuickItem *const cpuCheck = deviceItem(QStringLiteral("searchDeviceCheck_cpu"));
                     bool backendSelectorValid =
-                            simulationBackendCombo != nullptr &&
-                            simulationBackendCombo->property("count").toInt() ==
-                                    3 + FOREVERVALIDATOR_HAS_CUDA +
-                                            FOREVERVALIDATOR_HAS_HIP &&
-                            simulationBackendCombo->property("currentValue")
-                                            .toString() ==
-                                    QStringLiteral("reference") &&
-                            simulationBackendCombo->property("displayText")
-                                            .toString() ==
-                                    QStringLiteral("Reference") &&
+                            searchDevices != nullptr && cpuRow != nullptr && cpuRow->isVisible() &&
+                            cpuName != nullptr && !cpuName->property("text").toString().isEmpty() &&
+                            cpuCheck != nullptr &&
+                            cpuCheck->property("checked").toBool() ==
+                                    controller.searchDeviceIds().split(',').contains(QStringLiteral("cpu")) &&
                             randomizeSeedsOnStartCheckBox != nullptr &&
                             randomizeSeedsOnStartCheckBox
                                     ->property("checked")
@@ -2963,77 +3026,67 @@ int main(int argc, char **argv) {
                             !simulationHorizonField
                                      ->property("liveScrub")
                                      .toBool();
+                    if (!backendSelectorValid)
+                        std::cerr << "devices: the CPU row is missing or wrong: list " << (searchDevices != nullptr)
+                                  << ", row " << (cpuRow != nullptr) << (cpuRow && cpuRow->isVisible())
+                                  << ", name " << (cpuName ? qPrintable(cpuName->property("text").toString()) : "none")
+                                  << ", tick " << (cpuCheck ? cpuCheck->property("checked").toBool() : false)
+                                  << " devices " << qPrintable(controller.searchDeviceIds()) << '\n';
                     if (backendSelectorValid) {
                         controller.setSimulationBackendId(
-                                QStringLiteral("optimized-cpu"));
-                        QCoreApplication::processEvents();
+                                QStringLiteral("multi-threaded-cpu"));
+                        forevertas::app::AppPreferences::Instance().setCpuWorkerCount(
+                                QStringLiteral("2"));
+                        searchDevices->setProperty("openId", QStringLiteral("cpu"));
+                        SettleQuickLayout();
+                        QQuickItem *const cpuWorkerSettings = deviceItem(QStringLiteral("cpuWorkerSettings"));
+                        QQuickItem *const cpuWorkerCountField = deviceItem(QStringLiteral("cpuWorkerCountField"));
                         backendSelectorValid =
-                                simulationBackendCombo
-                                                ->property("currentValue")
-                                                .toString() ==
-                                        QStringLiteral("optimized-cpu") &&
-                                simulationBackendCombo
-                                                ->property("displayText")
-                                                .toString() ==
-                                        QStringLiteral("CPU Optimized") &&
-                                ContainsText(
-                                        root,
-                                        QStringLiteral(
-                                                "Faster runtime optimized for "
-                                                "Stadium, may break "
-                                                "compatibility in other "
-                                                "environments"));
-                        if (backendSelectorValid) {
-                            controller.setSimulationBackendId(
-                                    QStringLiteral(
-                                            "multi-threaded-cpu"));
-                            forevertas::app::AppPreferences::Instance().setCpuWorkerCount(
-                                    QStringLiteral("2"));
-                            QCoreApplication::processEvents();
-                            backendSelectorValid =
-                                    simulationBackendCombo
-                                                    ->property("currentValue")
-                                                    .toString() ==
-                                            QStringLiteral(
-                                                    "multi-threaded-cpu") &&
-                                    simulationBackendCombo
-                                                    ->property("displayText")
-                                                    .toString() ==
-                                            QStringLiteral(
-                                                    "CPU Multi-threaded") &&
-                                    cpuWorkerSettings != nullptr &&
-                                    cpuWorkerSettings->isVisible() &&
-                                    cpuWorkerCountField != nullptr &&
-                                    cpuWorkerCountField
-                                                    ->property("text")
-                                                    .toString() ==
-                                            QStringLiteral("2") &&
-                                    ContainsText(
-                                            root,
-                                            QStringLiteral(
-                                                    "Runs independent "
-                                                    "optimized CPU "
-                                                    "simulations across "
-                                                    "multiple worker "
-                                                    "threads"));
-                        }
+                                cpuCheck->property("checked").toBool() &&
+                                cpuSummary != nullptr &&
+                                cpuSummary->property("text").toString().contains(QStringLiteral("2 threads")) &&
+                                cpuWorkerSettings != nullptr &&
+                                cpuWorkerSettings->isVisible() &&
+                                cpuWorkerCountField != nullptr &&
+                                cpuWorkerCountField->property("text").toString() ==
+                                        QStringLiteral("2");
+                        if (!backendSelectorValid)
+                            std::cerr << "devices: the CPU row's settings: summary "
+                                      << (cpuSummary ? qPrintable(cpuSummary->property("text").toString()) : "none")
+                                      << ", workers shown " << (cpuWorkerSettings && cpuWorkerSettings->isVisible())
+                                      << ", tick " << cpuCheck->property("checked").toBool() << ", field "
+                                      << (cpuWorkerCountField ? qPrintable(cpuWorkerCountField->property("text").toString()) : "none")
+                                      << '\n';
+                        // Reference: one thread, no thread setting
+                        controller.setCpuReference(true);
+                        SettleQuickLayout();
+                        backendSelectorValid &=
+                                cpuSummary->property("text").toString().contains(QStringLiteral("Reference")) &&
+                                !cpuWorkerSettings->isVisible();
+                        if (!backendSelectorValid) std::cerr << "devices: Reference on the CPU row\n";
+                        controller.setCpuReference(false);
+                        // unticked: no search
+                        controller.setDeviceUsed(QStringLiteral("cpu"), false);
+                        QCoreApplication::processEvents();
+                        backendSelectorValid &= !cpuCheck->property("checked").toBool() && !controller.canStart();
+                        if (!backendSelectorValid) std::cerr << "devices: unticking the CPU\n";
+                        controller.setDeviceUsed(QStringLiteral("cpu"), true);
+                        QCoreApplication::processEvents();
 #if FOREVERVALIDATOR_HAS_CUDA
                         if (backendSelectorValid) {
                             controller.setSimulationBackendId(
                                     QStringLiteral("cuda"));
+                            searchDevices->setProperty("openId", QStringLiteral("cuda"));
                             // The settings shown for CUDA are placed at the
-                            // next polish: the checkbox's place below the
-                            // batch size is read after it.
+                            // next polish: the field's place below the
+                            // checkbox is read after it.
                             SettleQuickLayout();
+                            QQuickItem *const cudaParallelSampleSettings =
+                                    deviceItem(QStringLiteral("cudaParallelSampleSettings"));
+                            QQuickItem *const cudaParallelSampleCountField =
+                                    deviceItem(QStringLiteral("cudaParallelSampleCountField"));
+                            QQuickItem *const cudaCalibrationCheckBox = deviceItem(QStringLiteral("cudaCalibrationCheckBox"));
                             backendSelectorValid =
-                                    simulationBackendCombo
-                                                    ->property("currentValue")
-                                                    .toString() ==
-                                            QStringLiteral("cuda") &&
-                                    simulationBackendCombo
-                                                    ->property("displayText")
-                                                    .toString() ==
-                                            QStringLiteral("CUDA") &&
                                     cudaParallelSampleSettings != nullptr &&
                                     cudaParallelSampleSettings->isVisible() &&
                                     cudaParallelSampleCountField != nullptr &&
@@ -3043,24 +3096,12 @@ int main(int argc, char **argv) {
                                             QStringLiteral("256") &&
                                     cudaCalibrationCheckBox != nullptr &&
                                     cudaCalibrationCheckBox->isVisible() &&
-                                    cudaCalibrationCheckBox->y() >=
-                                            cudaParallelSampleSettings->y() +
-                                                    cudaParallelSampleSettings
-                                                            ->height() &&
+                                    cudaParallelSampleSettings->y() >=
+                                            cudaCalibrationCheckBox->y() +
+                                                    cudaCalibrationCheckBox->height() &&
                                     !cudaCalibrationCheckBox
                                              ->property("checked")
-                                             .toBool() &&
-                                    cudaCompatibilityStatus != nullptr &&
-                                    cudaCompatibilityStatus->isVisible() &&
-                                    cudaCompatibilityStatus
-                                                    ->property("text")
-                                                    .toString() ==
-                                            forevertas::app::AppPreferences::Instance().cudaStatusText() &&
-                                    !forevertas::app::AppPreferences::Instance().cudaStatusText().isEmpty() &&
-                                    ContainsText(
-                                            root,
-                                            QStringLiteral(
-                                                    "NVIDIA CUDA; compute capability 5.0+"));
+                                             .toBool();
                             forevertas::app::AppPreferences::Instance().setCudaCalibrationEnabled(true);
                             forevertas::app::AppPreferences::Instance().setCudaParallelSampleCount(
                                     QStringLiteral("512"));
@@ -3069,6 +3110,7 @@ int main(int argc, char **argv) {
                                     cudaCalibrationCheckBox
                                             ->property("checked")
                                             .toBool() &&
+                                    !cudaParallelSampleSettings->isEnabled() &&
                                     cudaParallelSampleCountField
                                                     ->property("text")
                                                     .toString() ==
@@ -3078,34 +3120,18 @@ int main(int argc, char **argv) {
 #if FOREVERVALIDATOR_HAS_HIP
                         controller.setSimulationBackendId(
                                 QStringLiteral("hip"));
+                        searchDevices->setProperty("openId", QStringLiteral("hip"));
                         forevertas::app::AppPreferences::Instance().setHipParallelSampleCount(
                                 QStringLiteral("128"));
-                        QCoreApplication::processEvents();
-                        auto *const hipBatch = root->findChild<QQuickItem *>(
-                                QStringLiteral("hipParallelSampleSettings"));
-                        auto *const hipStatus = root->findChild<QQuickItem *>(
-                                QStringLiteral("hipCompatibilityStatus"));
-                        auto *const hipCalibration =
-                                root->findChild<QQuickItem *>(
-                                        QStringLiteral("hipCalibrationCheckBox"));
-                        auto *const hipBatchField = root->findChild<QObject *>(
-                                QStringLiteral("hipParallelSampleCountField"));
+                        SettleQuickLayout();
+                        auto *const hipBatch = deviceItem(QStringLiteral("hipParallelSampleSettings"));
+                        auto *const hipCalibration = deviceItem(QStringLiteral("hipCalibrationCheckBox"));
+                        auto *const hipBatchField = deviceItem(QStringLiteral("hipParallelSampleCountField"));
                         backendSelectorValid &=
-                                simulationBackendCombo
-                                                ->property("currentValue")
-                                                .toString() ==
-                                        QStringLiteral("hip") &&
-                                simulationBackendCombo
-                                                ->property("displayText")
-                                                .toString() ==
-                                        QStringLiteral("HIP") &&
                                 hipBatch && hipBatch->isVisible() &&
                                 hipBatchField &&
                                 hipBatchField->property("text").toString() ==
                                         QStringLiteral("128") &&
-                                hipStatus && hipStatus->isVisible() &&
-                                hipStatus->property("text").toString() ==
-                                        forevertas::app::AppPreferences::Instance().hipStatusText() &&
                                 hipCalibration && hipCalibration->isVisible();
                         if (hipCalibration) {
                             forevertas::app::AppPreferences::Instance().setHipCalibrationEnabled(true);
@@ -3115,20 +3141,11 @@ int main(int argc, char **argv) {
                                                             .toBool();
                             forevertas::app::AppPreferences::Instance().setHipCalibrationEnabled(false);
                         }
-#if FOREVERVALIDATOR_HAS_CUDA
-                        backendSelectorValid &=
-                                !cudaParallelSampleSettings->isVisible() &&
-                                !cudaCompatibilityStatus->isVisible();
 #endif
-#endif
+                        searchDevices->setProperty("openId", QString());
                         controller.setSimulationBackendId(
                                 QStringLiteral("reference"));
                         QCoreApplication::processEvents();
-#if FOREVERVALIDATOR_HAS_CUDA
-                        backendSelectorValid &=
-                                cudaCompatibilityStatus != nullptr &&
-                                !cudaCompatibilityStatus->isVisible();
-#endif
                     }
                     const bool algorithmSelectorsValid =
                             searchAlgorithmCombo != nullptr &&
@@ -3317,7 +3334,9 @@ int main(int argc, char **argv) {
                                     modifierSection->parentItem() &&
                             modifierSection->parentItem() !=
                                     searchSection->parentItem() &&
-                            conditionsSection->isVisible() &&
+                            // the Conditions with the target
+                            conditionsSection->parentItem() == evaluationSection->parentItem() &&
+                            !conditionsSection->isVisible() &&
                             searchSection->isVisible() &&
                             !evaluationSection->isVisible() &&
                             !modifierSection->isVisible() &&
@@ -3330,6 +3349,7 @@ int main(int argc, char **argv) {
                     QCoreApplication::processEvents();
                     configurationSectionsValid &=
                             evaluationSection->isVisible() &&
+                            conditionsSection->isVisible() &&
                             !searchSection->isVisible();
                     selectPage(2);
                     QCoreApplication::processEvents();
@@ -3339,12 +3359,9 @@ int main(int argc, char **argv) {
                     selectPage(3);
                     QCoreApplication::processEvents();
                     const bool comboSlotsStyled =
-                            simulationBackendCombo != nullptr &&
                             searchAlgorithmCombo != nullptr &&
                             evaluationTargetCombo != nullptr &&
                             modifierPassSelector != nullptr &&
-                            simulationBackendCombo->property("slotStyled")
-                                    .toBool() &&
                             searchAlgorithmCombo->property("slotStyled")
                                     .toBool() &&
                             evaluationTargetCombo->property("slotStyled")

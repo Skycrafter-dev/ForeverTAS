@@ -230,14 +230,18 @@ TelemetryRenderResult RenderTelemetryTemplate(
                 return result;
             }
             const QVariant value = names.texts.value(textName);
-            if (value.typeId() == QMetaType::QVariantMap) {
-                // text with its colour (conditions.acceptance)
-                const QVariantMap colored = value.toMap();
-                QString text = escape(colored.value(QStringLiteral("text")).toString());
-                const QColor color = colored.value(QStringLiteral("color")).value<QColor>();
-                if (richText && color.isValid() && !text.isEmpty())
-                    text = QStringLiteral("<span style=\"color:%1\">%2</span>").arg(color.name(QColor::HexRgb), text);
-                result.text += text;
+            if (value.typeId() == QMetaType::QVariantMap || value.typeId() == QMetaType::QVariantList) {
+                // text with its colour, or pieces each with its own (conditions.acceptance)
+                const QVariantList pieces = value.typeId() == QMetaType::QVariantList ? value.toList()
+                                                                                      : QVariantList{value};
+                for (const QVariant &piece : pieces) {
+                    const QVariantMap colored = piece.toMap();
+                    QString text = escape(colored.value(QStringLiteral("text")).toString());
+                    const QColor color = colored.value(QStringLiteral("color")).value<QColor>();
+                    if (richText && color.isValid() && !text.isEmpty())
+                        text = QStringLiteral("<span style=\"color:%1\">%2</span>").arg(color.name(QColor::HexRgb), text);
+                    result.text += text;
+                }
             } else {
                 result.text += escape(value.toString());
             }
@@ -2461,7 +2465,54 @@ double RaceViewerController::distanceToTrigger(
 }
 
 QVariantList RaceViewerController::trajectoryPaths() const {
-    return trajectoryPaths_;
+    if (attemptPath_.isEmpty()) return trajectoryPaths_;
+    QVariantList paths = trajectoryPaths_;
+    paths.append(attemptPath_);
+    return paths;
+}
+
+void RaceViewerController::setAttemptLines(const std::vector<std::vector<QVector3D>> &lines,
+                                           const std::vector<QColor> &colors) {
+    QByteArray vertices;
+    QVector3D boundsMin, boundsMax;
+    bool hasBounds = false;
+    for (std::size_t line = 0; line < lines.size(); ++line) {
+        const std::vector<QVector3D> &points = lines[line];
+        const QColor color = line < colors.size() ? colors[line] : QColor(Qt::white);
+        for (std::size_t index = 1; index < points.size(); ++index) {
+            for (const QVector3D &point : {points[index - 1], points[index]}) {
+                const FilledVertex vertex{point.x(), point.y(), point.z(), static_cast<float>(color.redF()),
+                                          static_cast<float>(color.greenF()), static_cast<float>(color.blueF()),
+                                          static_cast<float>(color.alphaF())};
+                vertices.append(reinterpret_cast<const char *>(&vertex), sizeof(vertex));
+                boundsMin = hasBounds ? QVector3D(std::min(boundsMin.x(), point.x()), std::min(boundsMin.y(), point.y()),
+                                                  std::min(boundsMin.z(), point.z()))
+                                      : point;
+                boundsMax = hasBounds ? QVector3D(std::max(boundsMax.x(), point.x()), std::max(boundsMax.y(), point.y()),
+                                                  std::max(boundsMax.z(), point.z()))
+                                      : point;
+                hasBounds = true;
+            }
+        }
+    }
+    const bool had = !attemptPath_.isEmpty();
+    if (vertices.isEmpty()) {
+        attemptGeometry_.clearMesh();
+        attemptPath_.clear();
+        if (had) emit trajectoriesChanged();
+        return;
+    }
+    attemptGeometry_.setMesh(std::move(vertices), static_cast<int>(sizeof(FilledVertex)),
+                             QQuick3DGeometry::PrimitiveType::Lines, true, boundsMin, boundsMax);
+    attemptPath_ = {{QStringLiteral("kind"), QStringLiteral("attempts")},
+                    {QStringLiteral("visualId"), QStringLiteral("trajectory:attempts")},
+                    {QStringLiteral("name"), tr("Sample attempts")},
+                    {QStringLiteral("color"), QStringLiteral("#ffffff")},
+                    {QStringLiteral("vertexColors"), true},
+                    {QStringLiteral("opacity"), 0.7},
+                    {QStringLiteral("visible"), true},
+                    {QStringLiteral("geometry"), QVariant::fromValue(static_cast<QObject *>(&attemptGeometry_))}};
+    emit trajectoriesChanged();
 }
 
 quint64 RaceViewerController::visualStyleRevision() const {
@@ -2981,106 +3032,141 @@ QVariantMap RaceViewerController::conditionPreview(
             ConditionStateOf(previous), ConditionStateOf(current),
             ConditionExecutionContext{
                     0u, 0.0, 0.0, static_cast<double>(timeMs_) / 1000.0});
-    QStringList readouts;
-    for (const auto &instruction : instructions) {
-        if (instruction.opcode != Opcode::Scalar &&
-            instruction.opcode != Opcode::Vector) {
-            continue;
-        }
-        if (instruction.value == Value::Position ||
-            instruction.value == Value::PreviousPosition) {
-            const bool prior = instruction.value == Value::PreviousPosition;
-            const QVector3D position = prior ? previous.position
-                                             : current.position;
-            const QString prefix = prior ? QStringLiteral("Prev ") : QString();
-            const int component = static_cast<int>(instruction.x);
-            if (component >= 1 && component <= 3) {
-                const char axis = "XYZ"[component - 1];
-                const float value = component == 1 ? position.x()
-                        : component == 2 ? position.y() : position.z();
-                readouts.push_back(QStringLiteral("%1%2 %3 m")
-                                           .arg(prefix)
-                                           .arg(QChar(axis))
-                                           .arg(value, 0, 'f', 1));
-            } else {
-                readouts.push_back(QStringLiteral("%1position %2, %3, %4 m")
-                                           .arg(prefix)
-                                           .arg(position.x(), 0, 'f', 1)
-                                           .arg(position.y(), 0, 'f', 1)
-                                           .arg(position.z(), 0, 'f', 1));
+    // the values an instruction list reads, as the race view shows them
+    const auto readoutsOf = [&](const auto &list) {
+        QStringList readouts;
+        for (const auto &instruction : list) {
+            if (instruction.opcode != Opcode::Scalar &&
+                instruction.opcode != Opcode::Vector) {
+                continue;
             }
-        } else if (instruction.value == Value::Speed ||
-                   instruction.value == Value::PreviousSpeed) {
-            const bool prior = instruction.value == Value::PreviousSpeed;
-            const float speed = (prior ? previous.linearSpeed
-                                       : current.linearSpeed).length() * 3.6f;
-            readouts.push_back(QStringLiteral("%1%2 km/h")
-                                       .arg(prior ? QStringLiteral("Prev ")
-                                                  : QString())
-                                       .arg(speed, 0, 'f', 1));
-        } else if (instruction.value == Value::CheckpointCount) {
-            readouts.push_back(QStringLiteral("%1 checkpoints")
-                                       .arg(current.checkpointsCollected));
-        } else if (instruction.value == Value::CompletedLaps) {
-            readouts.push_back(QStringLiteral("%1 completed laps")
-                                       .arg(current.completedLaps));
-        } else if (instruction.value == Value::Velocity ||
-                   instruction.value == Value::PreviousVelocity) {
-            const bool prior = instruction.value == Value::PreviousVelocity;
-            const QVector3D velocity = prior ? previous.linearSpeed
-                                             : current.linearSpeed;
-            readouts.push_back(QStringLiteral("%1velocity %2, %3, %4 m/s")
-                                       .arg(prior ? QStringLiteral("Prev ")
-                                                  : QString())
-                                       .arg(velocity.x(), 0, 'f', 1)
-                                       .arg(velocity.y(), 0, 'f', 1)
-                                       .arg(velocity.z(), 0, 'f', 1));
-        } else if (instruction.value >= Value::Yaw &&
-                   instruction.value <= Value::PreviousRoll) {
-            const int raw = static_cast<int>(instruction.value);
-            const bool prior = raw >= static_cast<int>(Value::PreviousYaw);
-            const int component = prior
-                    ? raw - static_cast<int>(Value::PreviousYaw)
-                    : raw - static_cast<int>(Value::Yaw);
-            const QQuaternion rotation = prior ? previous.rotation
-                                               : current.rotation;
-            const double x = rotation.x();
-            const double y = rotation.y();
-            const double z = rotation.z();
-            const double w = rotation.scalar();
-            const double sinPitch = 2.0 * (w * x - y * z);
-            const double radians = component == 0
-                    ? std::atan2(2.0 * (w * y + x * z),
-                                 1.0 - 2.0 * (x * x + y * y))
-                    : component == 1
-                    ? std::asin(std::clamp(sinPitch, -1.0, 1.0))
-                    : std::atan2(2.0 * (w * z + x * y),
-                                 1.0 - 2.0 * (x * x + z * z));
-            const double angle = radians * 180.0 / 3.14159265358979323846;
-            readouts.push_back(QStringLiteral("%1%2 %3°")
-                                       .arg(prior ? QStringLiteral("Prev ")
-                                                  : QString())
-                                       .arg(QStringList{
-                                               QStringLiteral("yaw"),
-                                               QStringLiteral("pitch"),
-                                               QStringLiteral("roll")}
-                                                    .at(component))
-                                       .arg(angle, 0, 'f', 1));
-        } else if (instruction.value >= Value::WheelGroundContact0 &&
-                   instruction.value <= Value::WheelGroundContact3) {
-            const int wheel = static_cast<int>(instruction.value) -
-                    static_cast<int>(Value::WheelGroundContact0);
-            readouts.push_back(QStringLiteral("Wheel %1 %2")
-                                       .arg(wheel + 1)
-                                       .arg(current.wheelContact[wheel]
-                                                    ? QStringLiteral("grounded")
-                                                    : QStringLiteral("airborne")));
+            if (instruction.value == Value::Position ||
+                instruction.value == Value::PreviousPosition) {
+                const bool prior = instruction.value == Value::PreviousPosition;
+                const QVector3D position = prior ? previous.position
+                                                 : current.position;
+                const QString prefix = prior ? QStringLiteral("Prev ") : QString();
+                const int component = static_cast<int>(instruction.x);
+                if (component >= 1 && component <= 3) {
+                    const char axis = "XYZ"[component - 1];
+                    const float value = component == 1 ? position.x()
+                            : component == 2 ? position.y() : position.z();
+                    readouts.push_back(QStringLiteral("%1%2 %3 m")
+                                               .arg(prefix)
+                                               .arg(QChar(axis))
+                                               .arg(value, 0, 'f', 1));
+                } else {
+                    readouts.push_back(QStringLiteral("%1position %2, %3, %4 m")
+                                               .arg(prefix)
+                                               .arg(position.x(), 0, 'f', 1)
+                                               .arg(position.y(), 0, 'f', 1)
+                                               .arg(position.z(), 0, 'f', 1));
+                }
+            } else if (instruction.value == Value::Speed ||
+                       instruction.value == Value::PreviousSpeed) {
+                const bool prior = instruction.value == Value::PreviousSpeed;
+                const float speed = (prior ? previous.linearSpeed
+                                           : current.linearSpeed).length() * 3.6f;
+                readouts.push_back(QStringLiteral("%1%2 km/h")
+                                           .arg(prior ? QStringLiteral("Prev ")
+                                                      : QString())
+                                           .arg(speed, 0, 'f', 1));
+            } else if (instruction.value == Value::CheckpointCount) {
+                readouts.push_back(QStringLiteral("%1 checkpoints")
+                                           .arg(current.checkpointsCollected));
+            } else if (instruction.value == Value::CompletedLaps) {
+                readouts.push_back(QStringLiteral("%1 completed laps")
+                                           .arg(current.completedLaps));
+            } else if (instruction.value == Value::Velocity ||
+                       instruction.value == Value::PreviousVelocity) {
+                const bool prior = instruction.value == Value::PreviousVelocity;
+                const QVector3D velocity = prior ? previous.linearSpeed
+                                                 : current.linearSpeed;
+                readouts.push_back(QStringLiteral("%1velocity %2, %3, %4 m/s")
+                                           .arg(prior ? QStringLiteral("Prev ")
+                                                      : QString())
+                                           .arg(velocity.x(), 0, 'f', 1)
+                                           .arg(velocity.y(), 0, 'f', 1)
+                                           .arg(velocity.z(), 0, 'f', 1));
+            } else if (instruction.value >= Value::Yaw &&
+                       instruction.value <= Value::PreviousRoll) {
+                const int raw = static_cast<int>(instruction.value);
+                const bool prior = raw >= static_cast<int>(Value::PreviousYaw);
+                const int component = prior
+                        ? raw - static_cast<int>(Value::PreviousYaw)
+                        : raw - static_cast<int>(Value::Yaw);
+                const QQuaternion rotation = prior ? previous.rotation
+                                                   : current.rotation;
+                const double x = rotation.x();
+                const double y = rotation.y();
+                const double z = rotation.z();
+                const double w = rotation.scalar();
+                const double sinPitch = 2.0 * (w * x - y * z);
+                const double radians = component == 0
+                        ? std::atan2(2.0 * (w * y + x * z),
+                                     1.0 - 2.0 * (x * x + y * y))
+                        : component == 1
+                        ? std::asin(std::clamp(sinPitch, -1.0, 1.0))
+                        : std::atan2(2.0 * (w * z + x * y),
+                                     1.0 - 2.0 * (x * x + z * z));
+                const double angle = radians * 180.0 / 3.14159265358979323846;
+                readouts.push_back(QStringLiteral("%1%2 %3°")
+                                           .arg(prior ? QStringLiteral("Prev ")
+                                                      : QString())
+                                           .arg(QStringList{
+                                                   QStringLiteral("yaw"),
+                                                   QStringLiteral("pitch"),
+                                                   QStringLiteral("roll")}
+                                                        .at(component))
+                                           .arg(angle, 0, 'f', 1));
+            } else if (instruction.value >= Value::WheelGroundContact0 &&
+                       instruction.value <= Value::WheelGroundContact3) {
+                const int wheel = static_cast<int>(instruction.value) -
+                        static_cast<int>(Value::WheelGroundContact0);
+                readouts.push_back(QStringLiteral("Wheel %1 %2")
+                                           .arg(wheel + 1)
+                                           .arg(current.wheelContact[wheel]
+                                                        ? QStringLiteral("grounded")
+                                                        : QStringLiteral("airborne")));
+            }
+        }
+        readouts.removeDuplicates();
+        return readouts;
+    };
+    const QStringList readouts = readoutsOf(instructions);
+    // Each line on its own: whether it holds now, and the values it reads.
+    // A value read by several lines shows once, failing if one of them fails;
+    // a failing line that reads none shows as its text.
+    QVariantList segments;
+    QHash<QString, qsizetype> shown;
+    const QStringList scriptLines = script.split(QLatin1Char('\n'));
+    for (const QString &line : scriptLines) {
+        const std::string text = line.toStdString();
+        const std::string_view stripped = StripScriptComment(text);
+        const QString rule = QString::fromUtf8(stripped.data(), static_cast<qsizetype>(stripped.size())).trimmed();
+        if (rule.isEmpty()) continue;
+        const auto one = CompileConditionScript(rule.toStdString());
+        if (!one.program) continue;
+        const bool holds = one.program->Evaluate(
+                ConditionStateOf(previous), ConditionStateOf(current),
+                ConditionExecutionContext{0u, 0.0, 0.0, static_cast<double>(timeMs_) / 1000.0});
+        QStringList values = readoutsOf(one.program->cuda.instructions);
+        if (values.isEmpty() && !holds) values.push_back(rule);
+        for (const QString &value : values) {
+            if (shown.contains(value)) {
+                QVariantMap segment = segments[shown.value(value)].toMap();
+                segment.insert(QStringLiteral("passed"), segment.value(QStringLiteral("passed")).toBool() && holds);
+                segments[shown.value(value)] = segment;
+                continue;
+            }
+            shown.insert(value, segments.size());
+            segments.push_back(QVariantMap{{QStringLiteral("text"), value}, {QStringLiteral("passed"), holds}});
         }
     }
-    readouts.removeDuplicates();
     QVariantMap result{
             {QStringLiteral("available"), true},
             {QStringLiteral("passed"), passed},
+            {QStringLiteral("segments"), segments},
             {QStringLiteral("message"),
              QStringLiteral("%1 · %2")
                      .arg(passed ? QStringLiteral("Pass")

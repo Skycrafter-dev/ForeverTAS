@@ -287,6 +287,12 @@ typedef void (*FtrmFlatMapDestroyFunction)(FtrmFlatMap *map);
 /* No OpenGL; frees the module. */
 typedef void (*FtrmDestroyFunction)(FtrmModule *module);
 
+/* ftrm_allow_float64: whether modules created from now on may compute in
+ * 64-bit floats on the graphics card where it supports them (the default).
+ * Some drivers' shader compilers crash on such code; with 0, those values
+ * are computed on the CPU instead (the same pictures). */
+typedef void (*FtrmAllowFloat64Function)(int allowed);
+
 /* Renders a run to an MP4 file as TMUF shows a replay: countdown, race
  * camera, HUD and the game's car. Any thread; blocks until done. Version 2
  * modules draw with the context current on the calling thread when

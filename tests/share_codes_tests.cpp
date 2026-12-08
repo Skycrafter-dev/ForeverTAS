@@ -15,6 +15,8 @@
 //   forevertas-share-codes-tests --variant PACKS REPLAY
 #include "app/app_preferences.h"
 #include "app/app_settings.h"
+#include "app/search_controller.h"
+#include "app/setup_library.h"
 #include "app/share_codes.h"
 #include "app/tab_manager.h"
 #include "app/tas.h"
@@ -169,6 +171,90 @@ void TestSettingsCodes(const QString &root) {
                   other->searchAlgorithmSettings().value(QStringLiteral("autoPromoteBest")).toString() == "false" &&
                   QString::number(other->modifierPasses().size()) == passesBefore,
           "the Uberbug setup keeps the tab's passes, base improvement off");
+
+    // setups: yours from a tab (every part ticked), parts ticked or not,
+    // edited, built-in ones copied and hidden, codes in and out
+    auto *const setups = qobject_cast<SetupLibrary *>(tabs.setups());
+    const auto rowOf = [setups](const QString &id) {
+        for (const QVariant &row : setups->setups())
+            if (row.toMap().value(QStringLiteral("id")).toString() == id) return row.toMap();
+        return QVariantMap{};
+    };
+    for (const QVariant &row : setups->setups())
+        if (!row.toMap().value(QStringLiteral("builtIn")).toBool()) setups->remove(row.toMap().value(QStringLiteral("id")).toString());
+    first->setConditionScript(QStringLiteral("car.cps >= 1"));
+    first->setAutoRestartAttemptsEnabled(true);
+    first->setAutoRestartAttempts(QStringLiteral("77"));
+    const QString mine = setups->createFromTab(0, QStringLiteral("  My   corner "));
+    Check(!mine.isEmpty() && rowOf(mine).value(QStringLiteral("name")) == QStringLiteral("My corner") &&
+                  rowOf(mine).value(QStringLiteral("parts")).toStringList() == SetupLibrary::Parts() &&
+                  setups->setups().first().toMap().value(QStringLiteral("id")) == mine,
+          "a tab's setup is yours, every part ticked, before the built-in ones");
+    const QString second2 = setups->createFromTab(0, QStringLiteral("my corner"));
+    Check(rowOf(second2).value(QStringLiteral("name")) == QStringLiteral("my corner 2"), "a name taken gets a number");
+    setups->remove(second2);
+    other->setConditionScript(QStringLiteral("car.cps >= 3"));
+    other->setAutoRestartAttemptsEnabled(false);
+    setups->setPart(mine, QStringLiteral("conditions"), false);
+    Check(!rowOf(mine).value(QStringLiteral("included")).toMap().value(QStringLiteral("conditions")).toBool() &&
+                  rowOf(mine).value(QStringLiteral("included")).toMap().value(QStringLiteral("passes")).toBool(),
+          "a part unticked is left out of the setup's pages");
+    Check(setups->use(mine, second) && other->conditionScript() == QStringLiteral("car.cps >= 3") &&
+                  other->autoRestartAttemptsEnabled() && other->autoRestartAttempts() == QStringLiteral("77"),
+          "a setup sets its ticked parts (autorestart too) and leaves the others as the tab has them");
+    // edited through its editor, saved a moment later, reverted
+    const QString endBefore = rowOf(mine).value(QStringLiteral("summaries")).toMap().value(QStringLiteral("end")).toString();
+    Check(setups->edit(mine, 0) && setups->editable() && setups->editor() != nullptr, "your setup opens in its editor");
+    auto *const editor = qobject_cast<SearchController *>(setups->editor());
+    editor->setSimulationHorizonMs(QStringLiteral("4200"));
+    Check(WaitFor([&] { return rowOf(mine).value(QStringLiteral("summaries")).toMap().value(QStringLiteral("end")) ==
+                               QStringLiteral("4.20 s"); }, 3000) &&
+                  first->simulationHorizonMs() != QStringLiteral("4200"),
+          "an edit is saved to the setup, not to the tab");
+    setups->revert();
+    Check(rowOf(mine).value(QStringLiteral("summaries")).toMap().value(QStringLiteral("end")).toString() == endBefore &&
+                  setups->editingId() == mine && setups->editor() != nullptr,
+          "Revert brings the setup back as it was when shown");
+    setups->stopEditing();
+    // the built-in ones: shown, not changed; copied as yours; hidden
+    Check(setups->edit(QStringLiteral("start-trick"), 0) && !setups->editable(), "a built-in setup is not editable");
+    setups->stopEditing();
+    const QString copy = setups->duplicate(QStringLiteral("start-trick"));
+    Check(!rowOf(copy).value(QStringLiteral("builtIn")).toBool() &&
+                  rowOf(copy).value(QStringLiteral("parts")) == rowOf(QStringLiteral("start-trick")).value(QStringLiteral("parts")),
+          "a built-in setup copied is yours, with its parts");
+    const auto inMenu = [&](const QString &id) {
+        for (const QVariant &row : setups->menuSetups())
+            if (row.toMap().value(QStringLiteral("id")) == id) return true;
+        return false;
+    };
+    setups->setHidden(QStringLiteral("start-trick"), true);
+    Check(!inMenu(QStringLiteral("start-trick")) && rowOf(QStringLiteral("start-trick")).value(QStringLiteral("hidden")).toBool(),
+          "a hidden built-in setup leaves the Setups menu and stays in the window's list");
+    setups->setHidden(QStringLiteral("start-trick"), false);
+    Check(inMenu(QStringLiteral("start-trick")), "shown again, it is back in the Setups menu");
+    // a code out (its ticked parts) and back in
+    Check(setups->copyCode(mine), "a setup's code is copied");
+    const QString pastedSetup = setups->paste(QGuiApplication::clipboard()->text());
+    const QStringList pastedParts = rowOf(pastedSetup).value(QStringLiteral("parts")).toStringList();
+    Check(!pastedSetup.isEmpty() && !pastedParts.contains(QStringLiteral("conditions")) &&
+                  !pastedParts.contains(QStringLiteral("autorestart")) && pastedParts.contains(QStringLiteral("passes")),
+          "a pasted code is a setup of its parts (codes leave out autorestart and physics)");
+    Check(setups->paste(QStringLiteral("hello")).isEmpty(), "text that is no settings code is refused");
+    // yours move one place at a time; deleting the one shown shows the next
+    const QString last = setups->createFromTab(0, QStringLiteral("Last"));
+    Check(setups->edit(last, 0) && setups->shown().value(QStringLiteral("canMoveUp")).toBool() &&
+                  !setups->shown().value(QStringLiteral("canMoveDown")).toBool(),
+          "the last of yours can move up, not down");
+    setups->moveBy(last, -1);
+    Check(setups->own().at(setups->own().size() - 2).toMap().value(QStringLiteral("id")) == last &&
+                  setups->shown().value(QStringLiteral("canMoveDown")).toBool(),
+          "a setup moved up one place");
+    const QString after = setups->own().last().toMap().value(QStringLiteral("id")).toString();
+    setups->remove(last);
+    Check(setups->editingId() == after && setups->editor() != nullptr, "deleting the setup shown shows the next one");
+    setups->stopEditing();
+    for (const QString &id : {mine, copy, pastedSetup}) setups->remove(id);
 
     // refused
     QSignalSpy refused(&codes, &ShareCodes::pasteRefused);

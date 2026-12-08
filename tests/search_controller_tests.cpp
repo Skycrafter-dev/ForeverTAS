@@ -42,6 +42,7 @@
 #include <functional>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <string>
 
 namespace {
@@ -105,6 +106,7 @@ bool TestSearchDiagnostics() {
         {"GPU/optimized CPU parity error: winner finish time disagrees", "gpu-parity"},
         {"Applying baseline inputs to CUDA...\nremote worker: this worker's Resource.pak is another version of the game's", "remote-game"},
         {"approximate physics misjudges the base run on this setup (approximate 61.8, exact 115.2); run this search with exact physics", "approximate-base"},
+        {"approximate physics misjudges the base run on this setup (approximate: no result, exact 6297502944.000000); run this search with exact physics", "approximate-base-unscored"},
         {"the graphics card is unusable until ForeverTAS starts again", "gpu-restart"},
         {"executing GPU search batch failed: GPU search batch failed: the GPU's batch result is invalid (status 3735928559): its driver probably reset it", "gpu-reset"},
         {"the graphics card is unusable until ForeverTAS starts again (the driver reset the card; executing GPU search batch failed)", "gpu-reset"},
@@ -114,6 +116,7 @@ bool TestSearchDiagnostics() {
         {"creating resident GPU search session failed: CUDA search host allocation failed", "memory"},
         {"std::bad_alloc", "memory"},
         {"executing GPU search batch failed: CUDA search batch failed: CUDA search batch status: unsupported_physics_transition", "gpu-physics"},
+        {"evaluating GPU baseline failed: GPU search batch failed: twin search batch status: unsupported_physics_transition", "approximate-physics"},
         {"executing GPU search batch failed: CUDA search batch failed: CUDA search batch status: capacity_exceeded", "gpu-capacity"},
         {"loading scenario into cached sandbox failed: CUDA simulation scope is unsupported", "gpu-map"},
         {"loading scenario into cached sandbox failed: sandbox simulation could not start", "gpu-unavailable"},
@@ -149,6 +152,21 @@ bool TestSearchDiagnostics() {
             std::cerr << raw << " -> " << diagnostic.value("category").toString().toStdString() << '\n';
             return false;
         }
+    }
+    // A GPU winner the CPU did not confirm: its inputs are kept.
+    const auto parity = forevertas::app::SearchDiagnostic(
+            "Searching...",
+            "executing GPU search batch failed: GPU/optimized CPU parity error: winner finish time disagrees\n"
+            "GPU: finish at 23.105 s\nCPU: no finish\nInputs the GPU found:\n0-23.11 press up\n1.5 steer -65536\n");
+    if (!Check(parity.value("category") == "gpu-parity" &&
+                       parity.value("inputs") == "0-23.11 press up\n1.5 steer -65536\n",
+               "a GPU parity failure lost the inputs the GPU found")) {
+        std::cerr << parity.value("inputs").toString().toStdString() << '\n';
+        return false;
+    }
+    if (!Check(!forevertas::app::SearchDiagnostic("Searching...", "mystery error").contains("inputs"),
+               "a failure without inputs offered some")) {
+        return false;
     }
     // A script mistake names the line in plain words.
     const auto script = forevertas::app::SearchDiagnostic(
@@ -223,19 +241,9 @@ bool HasOption(const QVariantList &options,
     return false;
 }
 
-bool HasBackendOption(const QVariantList &options,
-                      const QString &id,
-                      const QString &label,
-                      const QString &description) {
-    for (const QVariant &value : options) {
-        const QVariantMap option = value.toMap();
-        if (option.value(QStringLiteral("id")).toString() == id &&
-            option.value(QStringLiteral("label")).toString() == label &&
-            option.value(QStringLiteral("description")).toString() ==
-                    description) {
-            return true;
-        }
-    }
+[[maybe_unused]] bool HasDevice(const SearchController &controller, const QString &id) {
+    for (const QVariant &device : controller.searchDevices())
+        if (device.toMap().value(QStringLiteral("id")).toString() == id) return true;
     return false;
 }
 
@@ -1317,26 +1325,41 @@ bool TestRegistryAndValidation(const QString &packsDirectory,
     controller.setBaseInputScript({});
     okay &= Check(controller.canStart(),
                   "empty base input script did not restore Start");
-    constexpr qsizetype expectedBackendCount =
-            3 + FOREVERVALIDATOR_HAS_CUDA + FOREVERVALIDATOR_HAS_HIP;
-    okay &= Check(controller.simulationBackendOptions().size() ==
-                          expectedBackendCount,
-                  "unexpected physics backend count");
-    okay &= Check(controller.simulationBackendId() ==
-                          QStringLiteral("reference"),
-                  "Reference was not the default physics backend");
+    // a new tab: the graphics cards that can search, or else the CPU (Optimized)
+    const QVariantList devices = controller.searchDevices();
+    okay &= Check(!devices.isEmpty() && devices.front().toMap().value("id") == QStringLiteral("cpu") &&
+                          !devices.front().toMap().value("name").toString().isEmpty() &&
+                          devices.front().toMap().value("summary").toString().contains(QStringLiteral("thread")),
+                  "the CPU was not the first device, with its name and threads");
+    okay &= Check(Prefs().cudaAvailable() || Prefs().hipAvailable()
+                          ? !controller.searchDeviceIds().contains(QStringLiteral("cpu"))
+                          : controller.searchDeviceIds().startsWith(QStringLiteral("cpu")) && !controller.cpuReference(),
+                  "a new tab did not search on its graphics cards, or else on the CPU");
     okay &= Check(controller.simulationHorizonMs() ==
                           QStringLiteral("6000"),
                   "Simulation horizon did not default to 6000 ms");
     okay &= Check(controller.previewExtentMs() == QStringLiteral("6000"),
                   "Preview extent did not start at the search end");
+    // after the base's last input by default: 3 s, changed, following the base
+    const QString baseBefore = controller.baseInputScript();
+    controller.setBaseInputScript(QStringLiteral("0.00 press up\n1.20 steer 100\n"));
+    okay &= Check(controller.previewExtentAfterInputs() && controller.previewEndMs() == 4200,
+                  "the preview did not end 3 s after the base's last input");
+    controller.setPreviewExtentAfterMs(QStringLiteral("500"));
+    controller.setBaseInputScript(QStringLiteral("0.00 press up\n2.00 steer 100\n"));
+    okay &= Check(controller.previewEndMs() == 2500, "the preview end did not follow the base and its time after");
+    controller.setBaseInputScript(baseBefore);
+    controller.setPreviewExtentAfterMs(QStringLiteral("3000"));
     controller.setPreviewExtentMs(QStringLiteral("2500"));
+    okay &= Check(!controller.previewExtentAfterInputs() && controller.previewEndMs() == 2500,
+                  "a time set did not end the preview at it");
     {
         SearchController restored(&Setup(), &TestTas());
-        okay &= Check(restored.previewExtentMs() == QStringLiteral("2500") &&
+        okay &= Check(restored.previewExtentMs() == QStringLiteral("2500") && !restored.previewExtentAfterInputs() &&
                               restored.simulationHorizonMs() == QStringLiteral("6000"),
                       "Preview extent was not saved independently of the search end");
     }
+    controller.setPreviewExtentAfterInputs(true);
     controller.setPreviewExtentMs(QStringLiteral("6000"));
     controller.setSimulationHorizonMs(QStringLiteral("5999"));
     okay &= Check(!controller.canStart() &&
@@ -1378,40 +1401,31 @@ bool TestRegistryAndValidation(const QString &packsDirectory,
     controller.setConditionScript({});
     okay &= Check(controller.canStart(),
                   "clearing the condition script did not restore Start");
-    okay &= Check(HasBackendOption(
-                          controller.simulationBackendOptions(),
-                          QStringLiteral("reference"),
-                          QStringLiteral("Reference"),
-                          QStringLiteral("Broadest compatibility")) &&
-                          HasBackendOption(
-                                  controller.simulationBackendOptions(),
-                                  QStringLiteral("optimized-cpu"),
-                                  QStringLiteral("CPU Optimized"),
-                                  QStringLiteral(
-                                          "Faster runtime optimized for "
-                                          "Stadium, may break compatibility "
-                                          "in other environments")) &&
-                          HasBackendOption(
-                                  controller.simulationBackendOptions(),
-                                  QStringLiteral("multi-threaded-cpu"),
-                                  QStringLiteral("CPU Multi-threaded"),
-                                  QStringLiteral(
-                                          "Runs independent optimized CPU "
-                                          "simulations across multiple "
-                                          "worker threads")),
-                  "physics backend metadata was not exposed");
+    // the backends of before, as devices
+    controller.setSimulationBackendId(QStringLiteral("reference"));
+    okay &= Check(controller.searchDeviceIds().split(',').contains(QStringLiteral("cpu")) && controller.cpuReference() &&
+                          controller.simulationBackendId() == QStringLiteral("reference") && controller.canStart(),
+                  "the Reference backend was not the CPU with Reference physics");
+    controller.setCpuReference(false);
+    okay &= Check(controller.simulationBackendId() == QStringLiteral("multi-threaded-cpu") ||
+                          controller.simulationBackendId() == QStringLiteral("optimized-cpu"),
+                  "the CPU with Optimized physics was not an optimized CPU backend");
+    // no device ticked: no search
+    controller.setDeviceUsed(QStringLiteral("cpu"), false);
+    controller.setDeviceUsed(QStringLiteral("cuda"), false);
+    controller.setDeviceUsed(QStringLiteral("hip"), false);
+    okay &= Check(!controller.canStart() && controller.validationMessage().contains(QStringLiteral("Tick a device")),
+                  "a tab with no device ticked could start");
+    controller.setDeviceUsed(QStringLiteral("cpu"), true);
+    okay &= Check(controller.canStart() &&
+                          Setup().value(QStringLiteral("physics/devices")).toString().contains(QStringLiteral("cpu")),
+                  "ticking the CPU again did not restore Start, or was not saved");
     okay &= Check(
             Prefs().cpuWorkerCount() ==
                     QString::number(forevertas::DefaultCpuWorkerCount()),
             "unexpected default CPU worker count");
 #if FOREVERVALIDATOR_HAS_CUDA
-    okay &= Check(HasBackendOption(
-                          controller.simulationBackendOptions(),
-                          QStringLiteral("cuda"),
-                          QStringLiteral("CUDA"),
-                          QStringLiteral(
-                                  "NVIDIA CUDA; compute capability 5.0+")),
-                  "CUDA metadata was not exposed");
+    okay &= Check(HasDevice(controller, QStringLiteral("cuda")), "the NVIDIA card was not a device");
     const forevervalidator::CudaBackendDiagnostics cudaDiagnostics =
             forevervalidator::QueryCudaBackendDiagnostics();
     okay &= Check(Prefs().cudaAvailable() == cudaDiagnostics.IsReady() &&
@@ -1420,12 +1434,7 @@ bool TestRegistryAndValidation(const QString &packsDirectory,
 #endif
 #if FOREVERVALIDATOR_HAS_HIP
     const auto hipDiagnostics = forevervalidator::QueryHipBackendDiagnostics();
-    okay &= Check(HasBackendOption(
-                          controller.simulationBackendOptions(),
-                          QStringLiteral("hip"), QStringLiteral("HIP"),
-                          QStringLiteral(
-                                  "HIP Compute on compatible GPUs")),
-                  "HIP option was not exposed alongside existing backends");
+    okay &= Check(HasDevice(controller, QStringLiteral("hip")), "the AMD card was not a device");
     okay &= Check(Prefs().hipAvailable() == hipDiagnostics.IsReady() &&
                           !Prefs().hipStatusText().isEmpty(),
                   "HIP status did not match its own runtime diagnostics");
@@ -1506,8 +1515,7 @@ bool TestRegistryAndValidation(const QString &packsDirectory,
                   "default modifier pass was incorrect");
 
     controller.setSimulationBackendId(QStringLiteral("optimized-cpu"));
-    okay &= Check(controller.simulationBackendId() ==
-                          QStringLiteral("optimized-cpu") &&
+    okay &= Check(controller.searchDeviceIds().split(',').contains(QStringLiteral("cpu")) && !controller.cpuReference() &&
                           controller.canStart(),
                   "CPU Optimized backend was not selectable");
     const auto previousTarget = controller.evaluationTargetId();
@@ -1522,7 +1530,7 @@ bool TestRegistryAndValidation(const QString &packsDirectory,
     controller.setEvaluationTargetSetting("lap", "0");
     okay &= Check(!controller.canStart(), "invalid checkpoint lap enabled Start");
     controller.setEvaluationTargetSetting("lap", "1");
-    for (const auto &option : controller.simulationBackendOptions()) {
+    for (const auto &option : controller.searchDevices()) {
         const auto id = option.toMap().value("id").toString();
         if (id != "cuda" && id != "hip") continue;
         controller.setSimulationBackendId(id);
@@ -1530,7 +1538,7 @@ bool TestRegistryAndValidation(const QString &packsDirectory,
                       "checkpoint target was rejected on CUDA/HIP");
     }
     controller.setEvaluationTargetId(QStringLiteral("custom-volume-entry-time"));
-    for (const auto &option : controller.simulationBackendOptions()) {
+    for (const auto &option : controller.searchDevices()) {
         const auto id = option.toMap().value("id").toString();
         if (id != "cuda" && id != "hip") continue;
         controller.setSimulationBackendId(id);
@@ -1543,9 +1551,7 @@ bool TestRegistryAndValidation(const QString &packsDirectory,
         controller.setEvaluationTargetSetting(setting.key(), setting.value().toString());
     controller.setSimulationBackendId(
             QStringLiteral("multi-threaded-cpu"));
-    okay &= Check(controller.simulationBackendId() ==
-                          QStringLiteral("multi-threaded-cpu") &&
-                          controller.canStart(),
+    okay &= Check(controller.searchDeviceIds().split(',').contains(QStringLiteral("cpu")) && controller.canStart(),
                   "CPU Multi-threaded backend was not selectable");
     Prefs().setCpuWorkerCount(QStringLiteral("0"));
     okay &= Check(!controller.canStart(),
@@ -1621,9 +1627,9 @@ bool TestRegistryAndValidation(const QString &packsDirectory,
                   "HIP configuration overwrote CUDA preferences");
     controller.setSimulationBackendId(QStringLiteral("optimized-cpu"));
 #endif
+    const QString devicesBefore = controller.searchDeviceIds();
     controller.setSimulationBackendId(QStringLiteral("missing-backend"));
-    okay &= Check(controller.simulationBackendId() ==
-                          QStringLiteral("optimized-cpu"),
+    okay &= Check(controller.searchDeviceIds() == devicesBefore,
                   "invalid physics backend changed the selection");
     controller.setSimulationBackendId(QStringLiteral("reference"));
 
@@ -1733,6 +1739,65 @@ bool TestCompositionEditing(const QString &packsDirectory,
     return okay;
 }
 
+// A tab saved with one backend (0.4.3 and before) opens on its devices.
+bool TestDeviceMigration() {
+    bool okay = true;
+    const auto open = [](const QVariantMap &setup) {
+        Setup().replace(setup);
+        return std::make_unique<SearchController>(&Setup(), &TestTas());
+    };
+    auto tab = open({{QStringLiteral("physics/backend"), QStringLiteral("reference")}});
+    okay &= Check(tab->searchDeviceIds() == QStringLiteral("cpu,remote") && tab->cpuReference(),
+                  "a Reference tab did not open on the CPU with Reference physics");
+    tab = open({{QStringLiteral("physics/backend"), QStringLiteral("multi-threaded-cpu")}});
+    okay &= Check(tab->searchDeviceIds() == QStringLiteral("cpu,remote") && !tab->cpuReference(),
+                  "a multi-threaded CPU tab did not open on the CPU");
+    tab = open({{QStringLiteral("physics/backend"), QStringLiteral("gpus")},
+                {QStringLiteral("physics/cudaCard"), false}});
+    okay &= Check(tab->searchDeviceIds() == QStringLiteral("hip,remote"),
+                  "a two-card tab did not open on its ticked card");
+    tab = open({{QStringLiteral("physics/devices"), QStringLiteral("remote,cpu")}});
+    okay &= Check(tab->searchDeviceIds() == QStringLiteral("cpu,remote"), "saved devices did not open in order");
+    tab->setDeviceUsed(QStringLiteral("remote"), false);
+    okay &= Check(Setup().value(QStringLiteral("physics/devices")).toString() == QStringLiteral("cpu"),
+                  "an unticked device was still saved");
+    tab.reset();
+    Setup().replace({});
+    return okay;
+}
+
+// The one autorestart mode of 0.4.3 and before opens as its tick; its goal
+// only counted with a mode.
+bool TestAutorestartMigration() {
+    bool okay = true;
+    const auto open = [](const QVariantMap &setup) {
+        Setup().replace(setup);
+        return std::make_unique<SearchController>(&Setup(), &TestTas());
+    };
+    auto tab = open({{QStringLiteral("search/autoRestartMode"), QStringLiteral("duration")},
+                     {QStringLiteral("search/autoRestartGoalEnabled"), true}});
+    okay &= Check(tab->autoRestartTimeEnabled() && !tab->autoRestartAttemptsEnabled() &&
+                          !tab->autoRestartStallEnabled() && tab->autoRestartGoalEnabled(),
+                  "a Duration tab did not open with its time and goal ticked");
+    tab = open({{QStringLiteral("search/autoRestartMode"), QStringLiteral("off")},
+                {QStringLiteral("search/autoRestartGoalEnabled"), true}});
+    okay &= Check(!tab->autoRestarts(), "a tab with autorestart off opened restarting on its goal");
+    tab = open({{QStringLiteral("search/autoRestartMode"), QStringLiteral("attempts")}});
+    okay &= Check(tab->autoRestartAttemptsEnabled() && !tab->autoRestartTimeEnabled(),
+                  "an Attempts tab did not open with its attempts ticked");
+    tab->setAutoRestartStallEnabled(true);
+    okay &= Check(!Setup().contains(QStringLiteral("search/autoRestartMode")) &&
+                          Setup().value(QStringLiteral("search/autoRestartAttemptsEnabled")).toBool() &&
+                          Setup().value(QStringLiteral("search/autoRestartStallEnabled")).toBool(),
+                  "a tick changed did not save every tick in place of the mode");
+    tab = open(Setup().values());
+    okay &= Check(tab->autoRestartAttemptsEnabled() && tab->autoRestartStallEnabled() && !tab->autoRestartTimeEnabled(),
+                  "saved ticks did not open as they were");
+    tab.reset();
+    Setup().replace({});
+    return okay;
+}
+
 bool TestPersistence(const QString &packsDirectory,
                      const QString &replayPath) {
     ClearSettings();
@@ -1782,9 +1847,8 @@ bool TestPersistence(const QString &packsDirectory,
                     QStringLiteral("0.00 press up\n0.50 steer -16384") &&
                     restored.baseInputScriptError().isEmpty(),
             "base input script was not persisted");
-    okay &= Check(restored.simulationBackendId() ==
-                          QStringLiteral("optimized-cpu"),
-                  "physics backend selection was not persisted");
+    okay &= Check(restored.searchDeviceIds().split(',').contains(QStringLiteral("cpu")) && !restored.cpuReference(),
+                  "the devices were not persisted");
     okay &= Check(Prefs().cudaParallelSampleCount() ==
                           QStringLiteral("384"),
                   "CUDA parallel sample count was not persisted");
@@ -1817,12 +1881,9 @@ bool TestPersistence(const QString &packsDirectory,
     okay &= Check(Setup().contains(
                           QStringLiteral("composition/modifiers")),
                   "modifier composition JSON was not persisted");
-    okay &= Check(Setup().value(
-                                  QStringLiteral(
-                                          "physics/backend"))
-                                  .toString() ==
-                          QStringLiteral("optimized-cpu"),
-                  "physics backend setting was not stored canonically");
+    okay &= Check(Setup().value(QStringLiteral("physics/devices")).toString().startsWith(QStringLiteral("cpu")) &&
+                          !Setup().contains(QStringLiteral("physics/backend")),
+                  "the devices were not stored canonically");
     okay &= Check(forevertas::app::AppSettings::Instance().value(QStringLiteral(
                                   "backends/cuda/parallelSampleCount"))
                                   .toString() == QStringLiteral("384"),
@@ -1895,7 +1956,7 @@ bool TestAutorestartSettings(const QString &packsDirectory,
     ClearSettings();
     SearchController controller(&Setup(), &TestTas());
     SetValidPaths(controller, packsDirectory, replayPath);
-    controller.setAutoRestartMode(QStringLiteral("duration"));
+    controller.setAutoRestartTimeEnabled(true);
     controller.setAutoRestartDuration(QStringLiteral("00:00:00"));
     bool okay = Check(controller.validationMessage().contains(
                               QStringLiteral("HH:MM:SS")),
@@ -1906,7 +1967,12 @@ bool TestAutorestartSettings(const QString &packsDirectory,
                           !controller.validationMessage().contains(
                                   QStringLiteral("HH:MM:SS")),
                   "valid autorestart duration was rejected");
-    controller.setAutoRestartMode(QStringLiteral("attempts"));
+    controller.setAutoRestartTimeEnabled(false);
+    controller.setAutoRestartDuration(QStringLiteral("00:00:00"));
+    okay &= Check(!controller.validationMessage().contains(QStringLiteral("HH:MM:SS")),
+                  "an unticked autorestart time was checked");
+    controller.setAutoRestartDuration(QStringLiteral("00:00:02"));
+    controller.setAutoRestartAttemptsEnabled(true);
     controller.setAutoRestartAttempts(QStringLiteral("0"));
     okay &= Check(controller.validationMessage().contains(
                           QStringLiteral("positive whole number")),
@@ -1915,9 +1981,17 @@ bool TestAutorestartSettings(const QString &packsDirectory,
     okay &= Check(!controller.validationMessage().contains(
                           QStringLiteral("positive whole number")),
                   "valid autorestart attempt limit was rejected");
+    controller.setAutoRestartStallEnabled(true);
+    controller.setAutoRestartStall(QStringLiteral("1 minute"));
+    okay &= Check(controller.validationMessage().contains(QStringLiteral("without improvement")),
+                  "a time without improvement that is not HH:MM:SS was accepted");
+    controller.setAutoRestartStall(QStringLiteral("00:00:30"));
+    okay &= Check(controller.autoRestarts() && controller.canStart(), "valid autorestart ticks were rejected");
+    controller.setAutoRestartStallEnabled(false);
     SearchController restored(&Setup(), &TestTas());
-    okay &= Check(restored.autoRestartMode() ==
-                          QStringLiteral("attempts") &&
+    okay &= Check(restored.autoRestartAttemptsEnabled() && !restored.autoRestartTimeEnabled() &&
+                          !restored.autoRestartStallEnabled() &&
+                          restored.autoRestartStall() == QStringLiteral("00:00:30") &&
                           restored.autoRestartAttempts() ==
                                   QStringLiteral("3") &&
                           restored.autoRestartDuration() ==
@@ -2126,6 +2200,8 @@ bool TestIndefiniteSearchLifecycle(const QString &packsDirectory,
     SearchController controller(&Setup(), &TestTas());
     SetValidPaths(controller, packsDirectory, replayPath);
     controller.setSimulationBackendId(QStringLiteral("optimized-cpu"));
+    // (the CPU on one thread: CPU Optimized)
+    Prefs().setCpuWorkerCount(QStringLiteral("1"));
     controller.setModifierPassSetting(
             0,
             QStringLiteral("minTimeMs"),
@@ -2351,6 +2427,23 @@ bool TestBaseEvaluation(const QString &packsDirectory, const QString &replayPath
                       base->bestScore == ordinary.bestScore && base->bestEvaluationTimeMs == ordinary.bestEvaluationTimeMs &&
                       base->metricValues == ordinary.metricValues && base->objectiveScores == ordinary.objectiveScores,
                       "base evaluation differs from authoritative search baseline");
+    // what the search would try: the base and a few attempts, scored, best first
+    {
+        auto previewed = request;
+        OptionSettings steering = FindModifier(kRandomSteeringModifierId)->defaultSettings;
+        steering["minTimeMs"] = "0";
+        steering["maxTimeMs"] = "50";
+        previewed.modifiers = {{kRandomSteeringModifierId, steering}};
+        const AttemptsPreview preview = PreviewAttempts(previewed, 4u);
+        bool sorted = true;
+        for (std::size_t index = 1; index < preview.attempts.size(); ++index)
+            if (preview.attempts[index].sample && !preview.attempts[index - 1].sample) sorted = false;
+        okay &= Check(preview.base.sample && preview.base.sample->score == base->bestScore &&
+                              preview.attempts.size() == 4u && sorted &&
+                              std::all_of(preview.attempts.begin(), preview.attempts.end(),
+                                          [](const PreviewedRun &run) { return run.positions.size() >= 9u; }),
+                      "the preview did not score the base and its attempts");
+    }
     request.condition = CompileConditionScript("iterations > 0").program;
     okay &= Check(!EvaluateBaseline(request), "base evaluation ignored its condition");
     control.cancellationRequested = [] { return true; };
@@ -2371,7 +2464,7 @@ bool TestBaseEvaluation(const QString &packsDirectory, const QString &replayPath
                   "the Time target was accepted without a condition");
     controller.setConditionScript("car.speed >= 0");
     for (int i = 0; i < controller.modifierPasses().size(); ++i) controller.setModifierPassEnabled(i, false);
-    controller.setAutoRestartMode("attempts");
+    controller.setAutoRestartAttemptsEnabled(true);
     controller.setAutoRestartAttempts("invalid");
     const auto script = controller.baseInputScript();
     const auto passes = controller.modifierPasses();
@@ -2397,6 +2490,21 @@ bool TestBaseEvaluation(const QString &packsDirectory, const QString &replayPath
                           controller.baseEvaluationResult().contains("eligible") &&
                           !controller.baseEvaluationResult().value("eligible").toBool(),
                   "ineligible base was misreported as a score or a failure");
+    // the line at fault named (each line tried alone), or none of them
+    const auto baseText = [&](const QString &conditions) {
+        controller.setConditionScript(conditions);
+        controller.evaluateBase();
+        WaitUntil([&] { return !controller.evaluatingBase(); }, 30000);
+        return controller.baseEvaluationText();
+    };
+    QString text = baseText(QStringLiteral("car.speed >= 0\n\n# the impossible one\ncar.speed < 0 // never"));
+    okay &= Check(text.contains(QStringLiteral("this line of the Conditions never holds")) &&
+                          text.contains(QStringLiteral("line 4: car.speed < 0")) && !text.contains(QStringLiteral("line 1")),
+                  ("the base evaluation did not name the condition line that never holds: " + text.toStdString()).c_str());
+    text = baseText(QStringLiteral("race.time < 0.05\nrace.time > 0.08"));
+    okay &= Check(text.contains(QStringLiteral("never all of them at once")),
+                  ("lines that hold apart but never together were not told: " + text.toStdString()).c_str());
+    controller.setConditionScript(QString());
     return okay;
 }
 
@@ -2589,7 +2697,7 @@ bool TestTreeSearchWithNothingToChange(const QString &packsDirectory, const QStr
     controller.setModifierPassSetting(0, QStringLiteral("maxTimeMs"), QStringLiteral("500"));
     controller.setEvaluationTargetSetting(QStringLiteral("minTimeMs"), QStringLiteral("0"));
     controller.setEvaluationTargetSetting(QStringLiteral("maxTimeMs"), QStringLiteral("500"));
-    controller.setAutoRestartMode(QStringLiteral("attempts"));
+    controller.setAutoRestartAttemptsEnabled(true);
     controller.setAutoRestartAttempts(QStringLiteral("3"));
     if (!Check(controller.canStart(), "tree fixture with nothing to change was invalid")) return false;
     controller.startSearch();
@@ -2611,6 +2719,8 @@ bool TestAutorestartWithoutEligibleResult(const QString &packsDirectory,
     const std::pair<QString, QString> cases[] = {
             {QStringLiteral("attempts"), QString::fromLatin1(forevertas::kBasicBruteForceSearchId)},
             {QStringLiteral("duration"), QString::fromLatin1(forevertas::kBasicBruteForceSearchId)},
+            {QStringLiteral("stall"), QString::fromLatin1(forevertas::kBasicBruteForceSearchId)},
+            {QStringLiteral("duration,attempts"), QString::fromLatin1(forevertas::kBasicBruteForceSearchId)},
             {QStringLiteral("attempts"), QString::fromLatin1(forevertas::kTreeSearchId)},
             {QStringLiteral("attempts"), QString::fromLatin1(forevertas::kAdaptiveEscalationSearchId)}};
     for (const auto &[mode, algorithm] : cases) {
@@ -2635,9 +2745,12 @@ bool TestAutorestartWithoutEligibleResult(const QString &packsDirectory,
                 }
             }
             controller.setConditionScript(QStringLiteral("iterations > 1000000000000"));
-            controller.setAutoRestartMode(mode);
+            controller.setAutoRestartTimeEnabled(mode.contains(QStringLiteral("duration")));
+            controller.setAutoRestartAttemptsEnabled(mode.contains(QStringLiteral("attempts")));
+            controller.setAutoRestartStallEnabled(mode.contains(QStringLiteral("stall")));
             controller.setAutoRestartAttempts(QStringLiteral("3"));
             controller.setAutoRestartDuration(QStringLiteral("00:00:01"));
+            controller.setAutoRestartStall(QStringLiteral("00:00:01"));
             int restarts = 0;
             QSignalSpy completions(&controller, &SearchController::searchCompleted);
             QObject::connect(&controller, &SearchController::statusChanged, &controller, [&]() {
@@ -2682,7 +2795,7 @@ bool TestAutorestartHistory(const QString &packsDirectory,
                                           QStringLiteral("0"));
     controller.setEvaluationTargetSetting(QStringLiteral("maxTimeMs"),
                                           QStringLiteral("20"));
-    controller.setAutoRestartMode(QStringLiteral("attempts"));
+    controller.setAutoRestartAttemptsEnabled(true);
     controller.setAutoRestartAttempts(QStringLiteral("3"));
     int sessionResets = 0;
     QObject::connect(&controller, &SearchController::searchSessionReset,
@@ -2830,7 +2943,7 @@ bool TestDurationAutorestartAndSaveFailure(
                                           QStringLiteral("0"));
     controller.setEvaluationTargetSetting(QStringLiteral("maxTimeMs"),
                                           QStringLiteral("20"));
-    controller.setAutoRestartMode(QStringLiteral("duration"));
+    controller.setAutoRestartTimeEnabled(true);
     controller.setAutoRestartDuration(QStringLiteral("00:00:01"));
     const QString previousSession =
             controller.selectedSessionDirectory();
@@ -2910,6 +3023,8 @@ bool TestMetricsWhenConditionExcludesBaseline(
     SearchController controller(&Setup(), &TestTas());
     SetValidPaths(controller, packsDirectory, replayPath);
     controller.setSimulationBackendId(QStringLiteral("optimized-cpu"));
+    // (the CPU on one thread: CPU Optimized)
+    Prefs().setCpuWorkerCount(QStringLiteral("1"));
     controller.setModifierPassSetting(
             0,
             QStringLiteral("minTimeMs"),
@@ -3078,7 +3193,7 @@ bool TestRestartGoal(const QString &packsDirectory, const QString &replayPath) {
     ClearSettings();
     SearchController controller(&Setup(), &TestTas());
     SetImprovingSearch(controller, packsDirectory, replayPath);
-    controller.setAutoRestartMode(QStringLiteral("duration"));
+    controller.setAutoRestartTimeEnabled(true);
     controller.setAutoRestartDuration(QStringLiteral("01:00:00"));
     controller.setAutoRestartGoalEnabled(true);
     const QVariantList goalColumns = controller.restartGoalColumns();
@@ -3114,6 +3229,46 @@ bool TestRestartGoal(const QString &packsDirectory, const QString &replayPath) {
     return okay;
 }
 
+// "After a time without a better run": a restart ends that long after its
+// last improvement, not while it is still improving.
+bool TestRestartWithoutImprovement(const QString &packsDirectory, const QString &replayPath) {
+    ClearSettings();
+    SearchController controller(&Setup(), &TestTas());
+    SetImprovingSearch(controller, packsDirectory, replayPath);
+    controller.setAutoRestartStallEnabled(true);
+    controller.setAutoRestartStall(QStringLiteral("00:00:02"));
+    if (!Check(controller.canStart(), "the search without improvement could not start")) return false;
+    const auto started = std::chrono::steady_clock::now();
+    const auto since = [started](std::chrono::steady_clock::time_point when) {
+        return static_cast<qint64>(std::chrono::duration_cast<std::chrono::milliseconds>(when - started).count());
+    };
+    // each restart's start and its last improvement (ms since the start)
+    std::vector<std::pair<qint64, qint64>> restarts{{0, 0}};
+    QObject::connect(&controller, &SearchController::searchImprovement, &controller,
+                     [&](const forevertas::app::SearchImprovementPtr &improvement) {
+                         if (improvement && improvement->restartNumber + 1 == restarts.size())
+                             restarts.back().second = since(improvement->generatedAt);
+                     });
+    QObject::connect(&controller, &SearchController::statusChanged, &controller, [&]() {
+        if (controller.statusText() == QStringLiteral("Starting restart %1...").arg(restarts.size())) {
+            const qint64 now = since(std::chrono::steady_clock::now());
+            restarts.push_back({now, now});
+        }
+    });
+    controller.startSearch();
+    bool okay = Check(WaitUntil([&]() { return restarts.size() >= 3; }, 30000),
+                      "restarts did not end after 2 s without a better run");
+    controller.stopSearch();
+    okay &= Check(WaitUntil([&]() { return !controller.running(); }, 20000), "the search did not stop");
+    for (std::size_t index = 0; index + 1 < restarts.size() && index < 2; ++index) {
+        const qint64 quiet = restarts[index + 1].first - std::max(restarts[index].first, restarts[index].second);
+        std::cout << "restart " << index << ": last better run at " << restarts[index].second - restarts[index].first
+                  << " ms, ended " << quiet << " ms later\n";
+        okay &= Check(quiet >= 1900, "a restart ended before 2 s without a better run");
+    }
+    return okay;
+}
+
 // "Start the timer at the first valid run": with no valid run the restart
 // never ends; with a valid base it ends after its duration.
 bool TestDurationFromFirstValid(const QString &packsDirectory, const QString &replayPath) {
@@ -3123,7 +3278,7 @@ bool TestDurationFromFirstValid(const QString &packsDirectory, const QString &re
         SearchController controller(&Setup(), &TestTas());
         SetImprovingSearch(controller, packsDirectory, replayPath);
         if (!valid) controller.setConditionScript(QStringLiteral("iterations > 1000000000000"));
-        controller.setAutoRestartMode(QStringLiteral("duration"));
+        controller.setAutoRestartTimeEnabled(true);
         controller.setAutoRestartDuration(QStringLiteral("00:00:01"));
         controller.setAutoRestartFromFirstValid(true);
         bool restarted = false;
@@ -3159,7 +3314,7 @@ bool TestChosenResultsFolder(const QString &packsDirectory, const QString &repla
                       "results are not saved to the default folder");
         Prefs().setResultsFolder(folder.path());
         Prefs().setResultFileName(QStringLiteral("{map} r{restart} {result}"));
-        controller.setAutoRestartMode(QStringLiteral("attempts"));
+        controller.setAutoRestartAttemptsEnabled(true);
         controller.setAutoRestartAttempts(QStringLiteral("3"));
         okay &= Check(Prefs().resultsFolderChosen() &&
                               Prefs().resultsFolder() == QDir::toNativeSeparators(folder.path()),
@@ -3219,7 +3374,7 @@ int main(int argc, char **argv) {
         const QString packs = QString::fromLocal8Bit(argv[2]);
         const QString replay = QString::fromLocal8Bit(argv[3]);
         const bool okay = TestResultNamesAndGoals() && TestRestartGoal(packs, replay) &&
-                TestDurationFromFirstValid(packs, replay) && TestChosenResultsFolder(packs, replay);
+                TestRestartWithoutImprovement(packs, replay) && TestDurationFromFirstValid(packs, replay) && TestChosenResultsFolder(packs, replay);
         ClearSettings();
         std::cout << (okay ? "PASS" : "FAIL") << '\n';
         return okay ? 0 : 1;
@@ -3268,6 +3423,8 @@ int main(int argc, char **argv) {
             TestDescriptiveSearchStageStatuses() &&
             TestIterationBoundaryArbitration() &&
             TestUserTimelineConfigurationBoundary() &&
+            TestDeviceMigration() &&
+            TestAutorestartMigration() &&
             TestRegistryAndValidation(packsDirectory.path(), replayPath) &&
             TestScenarioInputExtractionAvailability(
                     packsDirectory.path(), replayPath) &&

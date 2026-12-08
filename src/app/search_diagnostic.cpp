@@ -1,8 +1,11 @@
 #include "app/search_diagnostic.h"
 
+#include "searches/search_algorithm.h"
+
 #include <QRegularExpression>
 
 #include <initializer_list>
+#include <string>
 
 namespace forevertas::app {
 namespace {
@@ -52,12 +55,18 @@ Explanation Explain(const QString &details) {
     if (details.contains(QLatin1String("parity error"))) {
         return {QStringLiteral("gpu-parity"),
                 QStringLiteral("The GPU and the CPU got different results for the same inputs."),
-                QStringLiteral("This is a bug in the GPU physics, so the result was not used. Choose CPU Optimized as the physics backend for this search, and please report the problem with the details.")};
+                QStringLiteral("This is a bug in the GPU physics, so the search stopped. The inputs the GPU found are not lost: \"Keep inputs\" makes them your base, and they drive as the CPU says in the details. Search on the CPU for this one (untick the graphics card under Devices), and please report the problem with the details.")};
     }
     if (details.contains(QLatin1String("is another version of the game's"))) {
         return {QStringLiteral("remote-game"),
                 QStringLiteral("The other PC has a different game install than yours."),
                 QStringLiteral("Its game files differ from yours (for example United Forever on one PC and Nations Forever on the other, or another game update), so it can't run your map the same way. Search on PCs with the same game, or stop using that PC for this search.")};
+    }
+    if (details.contains(QLatin1String("approximate physics misjudges the base run")) &&
+        details.contains(QLatin1String("approximate: no result"))) {
+        return {QStringLiteral("approximate-base-unscored"),
+                QStringLiteral("Approximate physics doesn't reach the end of your base run."),
+                QStringLiteral("It gives your base run no score at all, so no Tolerance helps. To search anyway, drag Tolerance under Physics to Off (the far right); its scores can then be wrong. Or search with exact physics, where only real improvements count.")};
     }
     if (details.contains(QLatin1String("approximate physics misjudges the base run"))) {
         return {QStringLiteral("approximate-base"),
@@ -68,18 +77,18 @@ Explanation Explain(const QString &details) {
         details.contains(QLatin1String("the driver reset the card"))) {
         return {QStringLiteral("gpu-reset"),
                 QStringLiteral("The graphics driver restarted the graphics card during the search."),
-                QStringLiteral("Close ForeverTAS and start it again before you search on the graphics card: your inputs, settings and results are kept. If it happens again, choose CPU Optimized and send the log.")};
+                QStringLiteral("Close ForeverTAS and start it again before you search on the graphics card: your inputs, settings and results are kept. If it happens again, search on the CPU and send the log.")};
     }
     if (details.contains(QLatin1String("the graphics card is unusable until ForeverTAS starts again"))) {
         return {QStringLiteral("gpu-restart"),
                 QStringLiteral("The graphics card hit an error that only restarting ForeverTAS clears."),
-                QStringLiteral("Close ForeverTAS and start it again: your inputs, settings and results are kept. If it happens again on this map, choose CPU Optimized for it.")};
+                QStringLiteral("Close ForeverTAS and start it again: your inputs, settings and results are kept. If it happens again on this map, search on the CPU for it.")};
     }
     if (ContainsAny(details, {"cudaErrorLaunchTimeout", "hipErrorLaunchTimeOut",
                               "launch timed out"})) {
         return {QStringLiteral("gpu-time-limit"),
                 QStringLiteral("The graphics card took too long on one step."),
-                QStringLiteral("The graphics card also draws your screen, so the system stops GPU work that runs too long. Turn on \"Calibrate for maximum throughput\", or lower \"Parallel samples at a time\". If it still happens, choose CPU Optimized.")};
+                QStringLiteral("The graphics card also draws your screen, so the system stops GPU work that runs too long. Under Devices, open the card's settings and tick \"Choose the number of attempts at once\", or lower \"Attempts at once\". If it still happens, search on the CPU.")};
     }
     const bool gpuText = ContainsAny(details, {"CUDA", "HIP", "GPU"});
     if (ContainsAny(details, {"memory headroom", "CUDA free memory", "GPU memory limits",
@@ -88,29 +97,35 @@ Explanation Explain(const QString &details) {
          !details.contains(QLatin1String("host allocation failed")))) {
         return {QStringLiteral("gpu-memory"),
                 QStringLiteral("The graphics card does not have enough free memory."),
-                QStringLiteral("Close other programs that use the graphics card, such as games, browsers or video players. The In-game view keeps the map of each open tab on the graphics card too: close tabs you don't need, or use the Simplified view. You can also lower \"Parallel samples at a time\", or choose CPU Optimized.")};
+                QStringLiteral("Close other programs that use the graphics card, such as games, browsers or video players. The In-game view keeps the map of each open tab on the graphics card too: close tabs you don't need, or use the Simplified view. You can also lower the card's \"Attempts at once\" (under Devices), or search on the CPU.")};
     }
     if (ContainsAny(details, {"bad_alloc", "allocation failed", "could not allocate"},
                     Qt::CaseInsensitive)) {
         return {QStringLiteral("memory"),
                 QStringLiteral("The computer ran out of memory."),
-                QStringLiteral("Close other programs and try again. Lowering \"Parallel samples at a time\" or \"Worker threads\" also uses less memory.")};
+                QStringLiteral("Close other programs and try again. Lowering a card's \"Attempts at once\" or the CPU's \"Worker threads\" (under Devices) also uses less memory.")};
+    }
+    // (approximate physics: the CPU's as well as the cards')
+    if (details.contains(QLatin1String("twin search batch status: unsupported_physics_transition"))) {
+        return {QStringLiteral("approximate-physics"),
+                QStringLiteral("Approximate physics can't follow this run."),
+                QStringLiteral("The run reaches physics that Approximate physics does not model yet (water, dirt slides, burnouts, donuts or unusual collisions can do it). Choose Exact physics for this search.")};
     }
     if (details.contains(QLatin1String("unsupported_physics_transition"))) {
         return {QStringLiteral("gpu-physics"),
                 QStringLiteral("The run reached physics that the GPU does not support yet."),
-                QStringLiteral("This can happen with water, dirt slides, burnouts, donuts or unusual collisions. Choose CPU Optimized as the physics backend for this search.")};
+                QStringLiteral("This can happen with water, dirt slides, burnouts, donuts or unusual collisions. Search on the CPU for this one (untick the graphics card under Devices).")};
     }
     if (details.contains(QLatin1String("capacity_exceeded"))) {
         return {QStringLiteral("gpu-capacity"),
                 QStringLiteral("An attempt needed more room than the GPU search has."),
-                QStringLiteral("Lower the input density or the insertion counts, or choose CPU Optimized as the physics backend.")};
+                QStringLiteral("Lower the input density or the insertion counts, or search on the CPU.")};
     }
     if (ContainsAny(details, {"simulation scope is unsupported",
                               "supports only certified map and vehicle"})) {
         return {QStringLiteral("gpu-map"),
                 QStringLiteral("GPU physics cannot simulate this map."),
-                QStringLiteral("Choose CPU Optimized as the physics backend for this map.")};
+                QStringLiteral("Search on the CPU for this map (untick the graphics card under Devices).")};
     }
     if (ContainsAny(details, {"search prerequisites are not ready", "support is not compiled",
                               "unavailable in a CPU-only build", "selected GPU backend is not compiled",
@@ -118,13 +133,13 @@ Explanation Explain(const QString &details) {
                               "sandbox simulation could not start"})) {
         return {QStringLiteral("gpu-unavailable"),
                 QStringLiteral("The graphics card backend could not start."),
-                QStringLiteral("Update the graphics driver and restart ForeverTAS, or choose CPU Optimized as the physics backend.")};
+                QStringLiteral("Update the graphics driver and restart ForeverTAS, or search on the CPU.")};
     }
     if (ContainsAny(details, {"cudaError", "CUDA error", "hipError", "HIP error",
                               "device_failure", "search batch status: unknown"})) {
         return {QStringLiteral("gpu-error"),
                 QStringLiteral("The graphics card reported an error."),
-                QStringLiteral("Restart ForeverTAS and try again. If it happens again, update the graphics driver or choose CPU Optimized, and report the problem with the details.")};
+                QStringLiteral("Restart ForeverTAS and try again. If it happens again, update the graphics driver or search on the CPU, and report the problem with the details.")};
     }
     if (StartsWithAny(details, {"unsupported "}, Qt::CaseInsensitive) ||
         ContainsAny(details, {"backend is not available", "backend is not supported",
@@ -134,8 +149,8 @@ Explanation Explain(const QString &details) {
                               "condition program must contain",
                               "smooth-steering weight table is too large"})) {
         return {QStringLiteral("capability"),
-                QStringLiteral("The selected physics backend cannot run this setup."),
-                QStringLiteral("Choose CPU Optimized as the physics backend, or change the target or modifier named in the details.")};
+                QStringLiteral("A ticked device can't run this setup."),
+                QStringLiteral("Search on the CPU alone, or change the target or modifier named in the details.")};
     }
     if (ContainsAny(details, {"-event limit", "-command limit", "128 MiB limit"})) {
         return {QStringLiteral("limits"),
@@ -185,7 +200,7 @@ Explanation Explain(const QString &details) {
                               "visual scene could not be built", "map collision scene"})) {
         return {QStringLiteral("map"),
                 QStringLiteral("The map could not be loaded."),
-                QStringLiteral("Check that the map opens in the game and that \"Packs directory\" belongs to the same game. If a graphics card backend is selected, try CPU Optimized.")};
+                QStringLiteral("Check that the map opens in the game and that \"Packs directory\" belongs to the same game. If a graphics card is ticked, try the CPU alone.")};
     }
     if (!details.contains(QLatin1String("deterministic execution mode is unavailable")) &&
         (StartsWithAny(details, {"decoding ", "reading replay", "reading cached replay",
@@ -226,6 +241,14 @@ QVariantMap SearchDiagnostic(const QString &stage, const QString &details) {
                            {"reason", explanation.reason},
                            {"guidance", explanation.guidance},
                            {"details", details}};
+    // a GPU winner the CPU did not confirm: its inputs, to keep
+    const qsizetype inputs = details.indexOf(QLatin1String(kParityErrorInputsLine));
+    if (inputs >= 0) {
+        const QString script =
+                details.mid(inputs + static_cast<qsizetype>(std::char_traits<char>::length(kParityErrorInputsLine)))
+                        .trimmed();
+        if (!script.isEmpty()) diagnostic.insert(QStringLiteral("inputs"), script + QLatin1Char('\n'));
+    }
     diagnostic.insert(QStringLiteral("text"), FormatSearchDiagnostic(diagnostic));
     return diagnostic;
 }

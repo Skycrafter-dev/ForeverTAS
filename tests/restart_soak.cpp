@@ -130,7 +130,7 @@ int main(int argc, char **argv) {
     controller.setModifierPassSetting(0, QStringLiteral("maxTimeMs"), QStringLiteral("1500"));
     controller.setEvaluationTargetSetting(QStringLiteral("minTimeMs"), QStringLiteral("0"));
     controller.setEvaluationTargetSetting(QStringLiteral("maxTimeMs"), QStringLiteral("2000"));
-    controller.setAutoRestartMode(QStringLiteral("attempts"));
+    controller.setAutoRestartAttemptsEnabled(true);
     controller.setAutoRestartAttempts(attempts);
     if (!controller.canStart()) {
         std::cerr << "cannot start: " << controller.validationMessage().toStdString() << '\n';

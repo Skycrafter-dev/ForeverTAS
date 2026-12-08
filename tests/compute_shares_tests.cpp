@@ -289,7 +289,7 @@ void Measure(const QString &packs, const QString &replay, const QString &backend
     SearchController *const first = tabs.current()->controller();
     first->setSimulationBackendId(backend == QLatin1String("cuda") ? QStringLiteral("cuda")
                                                                    : QStringLiteral("multi-threaded-cpu"));
-    first->setAutoRestartMode(QStringLiteral("off"));
+    first->setAutoRestartAttemptsEnabled(false);
     // short runs: batches of a fraction of a second, many turns in the
     // seconds measured
     first->setSimulationHorizonMs(QStringLiteral("2000"));
@@ -324,10 +324,24 @@ void Measure(const QString &packs, const QString &replay, const QString &backend
         return;
     }
     Spin(1500);
+    // each tab's row of the device says the other tab searches on it too
+    const QString device = backend == QLatin1String("cuda") ? QStringLiteral("cuda") : QStringLiteral("cpu");
+    const auto sharedWith = [&device](const SearchController *controller) {
+        for (const QVariant &row : controller->searchDevices())
+            if (row.toMap().value(QStringLiteral("id")).toString() == device)
+                return row.toMap().value(QStringLiteral("sharedWith")).toString();
+        return QString();
+    };
+    QString firstName;
+    for (int index = 0; index < tabs.count(); ++index)
+        if (tabs.tabAt(index)->controller() == first) firstName = tabs.tabAt(index)->name();
+    Check(sharedWith(first) == tabs.tabAt(other)->name() && sharedWith(second) == firstName,
+          "a device row did not name the other tab searching on it");
     const std::vector<double> both = Rates({first, second}, 10);
     first->stopSearch();
     second->stopSearch();
     Check(WaitFor([&] { return !first->running() && !second->running(); }, 20000), "both searches stop");
+    Check(sharedWith(first).isEmpty() && sharedWith(second).isEmpty(), "a stopped tab was still named on a device row");
     const double ratio = std::min(both[0], both[1]) / std::max(both[0], both[1]);
     std::printf("%s: alone %.0f attempts/s; together %.0f and %.0f attempts/s (ratio %.3f, total %.0f = %.0f%% of "
                 "alone)\n",
@@ -477,10 +491,10 @@ void MeasureRestarts(const QString &packs, const QString &replay) {
     first->setEvaluationTargetSetting(QStringLiteral("maxTimeMode"), QStringLiteral("horizon"));
     for (int pass = 0; pass < first->modifierPasses().size(); ++pass)
         first->setModifierPassSetting(pass, QStringLiteral("maxTimeMode"), QStringLiteral("horizon"));
-    first->setAutoRestartMode(QStringLiteral("off"));
+    first->setAutoRestartAttemptsEnabled(false);
     SearchController *const second = tabs.tabAt(tabs.duplicateTab(tabs.currentIndex()))->controller();
     first->setSimulationBackendId(QStringLiteral("multi-threaded-cpu"));
-    first->setAutoRestartMode(QStringLiteral("attempts"));
+    first->setAutoRestartAttemptsEnabled(true);
     first->setAutoRestartAttempts(QStringLiteral("1000"));
     second->setSimulationBackendId(QStringLiteral("optimized-cpu"));
     if (!first->canStart() || !second->canStart()) {

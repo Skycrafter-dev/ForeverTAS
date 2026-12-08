@@ -330,6 +330,9 @@ void SearchWorker::run() {
     control.cudaBatchSizeChanged = [this](std::uint32_t batchSize) {
         emit cudaBatchSizeChanged(batchSize);
     };
+    control.deviceIterationsChanged = [this](const std::vector<std::uint64_t> &counts) {
+        emit deviceIterationsChanged(QVector<qulonglong>(counts.begin(), counts.end()));
+    };
     control.statisticsChanged =
             [this, throughput = RollingThroughput()](
                     const SearchStatisticsUpdate &statistics) mutable {
@@ -374,15 +377,16 @@ void SearchWorker::run() {
     // The base inputs' own result in the running restart (its first
     // baseline report): what History's gain is from.
     std::optional<SearchLiveUpdate> restartBase;
-    // The running restart's clock (its first attempt, or its first valid run)
-    // and whether its best reached the restart goal.
+    // The running restart's clock (its first attempt, or its first valid run),
+    // its last better run and whether its best reached the restart goal.
     const auto attemptStartedNs = std::make_shared<std::atomic<std::int64_t>>(0);
+    const auto improvedNs = std::make_shared<std::atomic<std::int64_t>>(0);
     const auto goalReached = std::make_shared<std::atomic_bool>(false);
     const auto steadyNowNs = []() {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(
                        std::chrono::steady_clock::now().time_since_epoch()).count();
     };
-    control.liveChanged = [this, &retainedResult, &restartBase, attemptStartedNs, goalReached, steadyNowNs,
+    control.liveChanged = [this, &retainedResult, &restartBase, attemptStartedNs, improvedNs, goalReached, steadyNowNs,
                            latestInputsText = QString(),
                            latestSource = SearchWinnerSource::Baseline,
                            latestIteration =
@@ -399,6 +403,7 @@ void SearchWorker::run() {
         if (!retainedResult || latestInputsText.isEmpty() ||
             latestSource != live.winnerSource ||
             latestIteration != live.winningIterationIndex) {
+            if (live.winnerSource != SearchWinnerSource::Baseline) improvedNs->store(steadyNowNs());
             latestInputsText = QString::fromStdString(
                     FormatResultInputScript(live.bestInputs, request_.evaluationTarget.id,
                                             live.bestState));
@@ -418,7 +423,7 @@ void SearchWorker::run() {
         const QVariantMap row = SearchSessionStore::LiveRow(
                 request_, currentRestart->load(std::memory_order_relaxed), live, baseRevision_,
                 restartBase ? &*restartBase : nullptr);
-        if (restartPolicy_.durationFromFirstValid) {
+        if (restartPolicy_.fromFirstValid) {
             std::int64_t unset = 0;
             attemptStartedNs->compare_exchange_strong(unset, steadyNowNs());
         }
@@ -474,37 +479,33 @@ void SearchWorker::run() {
             restartBase.reset();
             cyclePersisted = false;
             attemptStartedNs->store(0);
+            improvedNs->store(0);
             goalReached->store(false);
             control.beginIteration = [phase = iterationPhase_,
                                       attemptStartedNs, steadyNowNs,
-                                      fromFirstValid = restartPolicy_.durationFromFirstValid]() {
+                                      fromFirstValid = restartPolicy_.fromFirstValid]() {
                 if (!TryBeginSearchIteration(phase)) return false;
                 std::int64_t expected = 0;
                 if (!fromFirstValid)
                     attemptStartedNs->compare_exchange_strong(expected, steadyNowNs());
                 return true;
             };
-            control.stopRequested = [flag = stopRequested_,
-                                     mode = restartPolicy_.mode,
-                                     duration = restartPolicy_.duration,
-                                     attemptStartedNs, goalReached]() {
+            control.stopRequested = [flag = stopRequested_, policy = restartPolicy_, attemptStartedNs, improvedNs,
+                                     goalReached, steadyNowNs]() {
                 if (flag->load(std::memory_order_relaxed)) return true;
                 if (goalReached->load(std::memory_order_relaxed)) return true;
-                if (mode != AutoRestartPolicy::Mode::Duration) return false;
+                if (!policy.duration && !policy.withoutImprovement) return false;
                 const std::int64_t started = attemptStartedNs->load();
                 if (started == 0) return false;
-                const auto nowNs = std::chrono::duration_cast<
-                        std::chrono::nanoseconds>(
-                        std::chrono::steady_clock::now()
-                                .time_since_epoch()).count();
-                return nowNs - started >=
-                        std::chrono::duration_cast<
-                                std::chrono::nanoseconds>(duration).count();
+                const std::int64_t now = steadyNowNs();
+                const auto passed = [now](std::int64_t since, std::chrono::seconds limit) {
+                    return now - since >= std::chrono::duration_cast<std::chrono::nanoseconds>(limit).count();
+                };
+                if (policy.duration && passed(started, *policy.duration)) return true;
+                return policy.withoutImprovement &&
+                       passed(std::max(started, improvedNs->load()), *policy.withoutImprovement);
             };
-            control.iterationLimit = restartPolicy_.mode ==
-                            AutoRestartPolicy::Mode::Attempts
-                    ? std::optional<std::uint64_t>(restartPolicy_.attempts)
-                    : std::nullopt;
+            control.iterationLimit = restartPolicy_.attempts;
             if (restartNumber > 0 && restartPolicy_.randomizeSeeds) {
                 std::mt19937 random(QRandomGenerator::system()->generate());
                 for (OptionConfiguration &modifier : request_.modifiers) {
@@ -553,7 +554,7 @@ void SearchWorker::run() {
             } catch (const NoEligibleEvaluation &) {
                 if (cancellationRequested_->load(std::memory_order_relaxed))
                     throw SearchCancelled();
-                if (restartPolicy_.mode == AutoRestartPolicy::Mode::Off) throw;
+                if (!restartPolicy_.restarts()) throw;
             }
             if (result) {
                 emit stageChanged(QStringLiteral("Saving search result..."), true);
@@ -564,8 +565,7 @@ void SearchWorker::run() {
                 emit cycleSaved(session.mapKey, session.directory,
                                 restartNumber);
             }
-            if (restartPolicy_.mode == AutoRestartPolicy::Mode::Off ||
-                stopRequested_->load(std::memory_order_relaxed)) break;
+            if (!restartPolicy_.restarts() || stopRequested_->load(std::memory_order_relaxed)) break;
             ++restartNumber;
             // The new restart has no best yet: not the last one's.
             emit bestChanged(QString(), QString());

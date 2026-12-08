@@ -265,12 +265,12 @@ void TestTabs(const QString &root) {
                       tabs.current()->name() == QStringLiteral("Shared"),
               "an empty tab takes the TAS opened in it (and its name)");
         tabs.current()->controller()->setConditionScript(QStringLiteral("speed > 5"));
-        const int second = tabs.duplicateTab(0);
+        const int second = tabs.openTas(sharedTasId, true);
         TabSession *const a = tabs.tabAt(0);
         TabSession *const b = tabs.tabAt(second);
         Check(tabs.count() == 2 && b->tas() == shared && b->controller()->conditionScript() == QStringLiteral("speed > 5") &&
                       tabs.currentIndex() == second && b->active() && !a->active(),
-              "a duplicated tab shows the same TAS with a copy of the setup, and is shown");
+              "a second tab on the TAS shows it with a copy of the setup, and is shown");
         Check(a->name() == QStringLiteral("Shared") && b->name() == QStringLiteral("Shared (2)") &&
                       b->copyNumber() == 2,
               "a second tab on a TAS is named apart: \"Shared (2)\"");
@@ -311,6 +311,18 @@ void TestTabs(const QString &root) {
         tabs.current()->setViewState({{QStringLiteral("orbitYaw"), 12.5}});
         tabs.closeTab(1);   // the empty tab
         Check(tabs.count() == 3, "a tab closes");
+        // Duplicate: a TAS of its own, branched from the tab's base, with a copy of its setup
+        const int copy = tabs.duplicateTab(tabs.currentIndex());
+        TabSession *const branched = tabs.tabAt(copy);
+        Check(tabs.count() == 4 && branched->tas() != nullptr && branched->tas()->stored() &&
+                      branched->tas()->id() != sharedTasId && branched->tas()->baseScript() == shared->baseScript() &&
+                      branched->tas()->name() == QStringLiteral("Shared 2") &&
+                      branched->controller()->conditionScript() == tabs.tabAt(copy - 1)->controller()->conditionScript() &&
+                      tabs.tabsOfTas(sharedTasId).size() == 3,
+              "a duplicated tab is a TAS of its own, branched from the tab's base, with a copy of its setup");
+        const QString branchId = branched->tas()->id();
+        tabs.closeTab(copy);
+        Check(tabs.count() == 3 && tabs.deleteTas(branchId), "the duplicate's TAS goes");
         tabs.flush();
         Check(QFile::exists(root + QStringLiteral("/tabs.json")), "the tabs are saved in the results folder");
     }
@@ -375,7 +387,7 @@ void TestWithMap(const QString &packs, const QString &replay) {
     SearchController *const search = tab->controller();
     search->setSimulationBackendId(QStringLiteral("optimized-cpu"));
     search->setRandomizeSeedsOnStart(true);
-    search->setAutoRestartMode(QStringLiteral("attempts"));
+    search->setAutoRestartAttemptsEnabled(true);
     search->setAutoRestartAttempts(QStringLiteral("40"));
     if (!search->canStart()) {
         std::printf("FAIL the search cannot start: %s\n", qPrintable(search->validationMessage()));
@@ -400,7 +412,9 @@ void TestWithMap(const QString &packs, const QString &replay) {
           "a TAS whose tab searches is not deleted, and says why");
     QObject::disconnect(refusedConnection);
     // another tab on the TAS keeps a result: the base changes under the search
-    const int other = tabs.duplicateTab(0);
+    const int other = tabs.openTas(tasId, true);
+    Check(tabs.tabAt(other)->controller()->tasRestartingInOtherTabs() == QStringList{tab->name()},
+          "the other tab on the TAS does not say the search restarts from its base");
     tabs.tabAt(other)->controller()->keepInputs(tab->tas()->baseScript() + QStringLiteral("# kept\n"),
                                                 {{QStringLiteral("search"), QStringLiteral("best")}});
     Check(tab->tas()->baseRevision() == 2 && (search->searchBaseBehind() || search->searchBaseRevision() == 2),

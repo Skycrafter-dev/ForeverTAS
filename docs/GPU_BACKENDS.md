@@ -21,10 +21,12 @@ CUDA needs its toolkit; HIP needs ROCm (or HIP on NVIDIA). Set either option to
 
 ## Runtime selection
 
-Choose **CUDA** or **HIP** in the physics-backend selector. Each has separate
-availability diagnostics, saved batch size and throughput-calibration settings.
-An unavailable engine displays its own diagnostic and does not silently run the
-search on another backend. GPU search winners are sampled with the existing
+Tick the card under **Devices** in the Search panel, beside the CPU and the
+other computers if wanted (they search together and share their best runs).
+Each card has its own availability diagnostic, saved batch size and
+throughput-calibration setting. A ticked card that cannot search shows its
+diagnostic and is left out; a search with no ticked device that can search
+does not start. GPU search winners are sampled with the existing
 reference path for presentation.
 
 The shared experimental search API retains legacy `Cuda`-named types and fields

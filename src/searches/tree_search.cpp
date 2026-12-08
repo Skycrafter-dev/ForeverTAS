@@ -491,8 +491,11 @@ void TreeSearchRun::ObserveTick(Branch &branch) {
                     "iteration evaluator returned a non-finite result");
         }
         if (context_.evaluator.CompareAtEndOnly()) {
+            // the state where the best was reached
+            if (sample->timeMs == static_cast<double>(branch.state.timeMs)) {
+                branch.cumulativeView = branch.state;
+            }
             branch.cumulativeSample = sample;
-            branch.cumulativeView = branch.state;
         } else if (!best_.evaluation ||
                    ImprovesSearchResult(context_.evaluator,
                                         *sample,

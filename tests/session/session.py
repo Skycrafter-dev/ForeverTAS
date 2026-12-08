@@ -426,7 +426,7 @@ class Session:
                  ("close tab", 1 if len(tabs) > 1 else 0),
                  ("play", 2 if has_map else 0), ("scrub", 2 if has_map else 0),
                  ("undo", 1), ("redo", 1),
-                 ("backend", 1 if has_map and not running else 0),
+                 ("devices", 1 if has_map and not running else 0),
                  ("render mode", 1 if has_map else 0),
                  ("use the shown run as base", 1 if has_map and not running else 0),
                  ("type a base input", 1 if has_map and not running else 0),
@@ -556,8 +556,8 @@ class Session:
         if self.wait_for(lambda: not self.desk.app.tool("race_view")["loading"], 30) is None:
             self.find("open", f"the race view was still loading {replay.name} after 30 s")
         time.sleep(0.5)
-        if self.args.backend and self.status()["configuration"]["backend"] != self.args.backend:
-            self.pick_backend(self.args.backend)
+        if self.args.devices and sorted(self.used_devices()) != sorted(self.args.devices.split(",")):
+            self.pick_devices(self.args.devices.split(","))
         self.look(f"opened {replay.name}")
 
     def move_new_tab_with_a_replay(self):
@@ -703,10 +703,16 @@ class Session:
         self.click_item(entries[0])
         time.sleep(0.3)
 
-    def pick_backend(self, backend_id):
-        options = {option["id"]: option for option in self.status()["configuration"]["backend_options"]}
-        if backend_id not in options or not options[backend_id]["available"]:
-            self.find("backend", f"the backend {backend_id} is not available")
+    def used_devices(self):
+        return [device["id"] for device in self.status()["configuration"]["devices"] if device["used"]]
+
+    def pick_devices(self, ids):
+        """Ticks the devices IDS under Search > Devices and unticks the others, as a person does: a click on each
+        row's tick that is not as wanted."""
+        devices = {device["id"]: device for device in self.status()["configuration"]["devices"]}
+        missing = [id for id in ids if id not in devices or not devices[id]["available"]]
+        if missing:
+            self.find("devices", f"the device {', '.join(missing)} is not available")
             return
         tab = self.tabs_named("Search")
         if not tab:
@@ -714,13 +720,17 @@ class Session:
         self.click_item(tab[0])
         self.settle()
         time.sleep(0.3)
-        self.choose("simulationBackendCombo", options[backend_id]["label"], below=tab[0])
-        if self.wait_for(lambda: self.status()["configuration"]["backend"] == backend_id, 2) is None:
-            self.find("backend", f'choosing {options[backend_id]["label"]} did not select it')
+        for id, device in devices.items():
+            if device["used"] != (id in ids):
+                self.click_item(self.scrolled_to(f"searchDeviceCheck_{id}", tab[0]))
+                time.sleep(0.2)
+        if self.wait_for(lambda: sorted(self.used_devices()) == sorted(ids), 2) is None:
+            self.find("devices", f"ticking {', '.join(ids)} left {', '.join(self.used_devices())} ticked")
 
-    def move_backend(self):
-        choices = [option["id"] for option in self.status()["configuration"]["backend_options"] if option["available"]]
-        self.pick_backend(self.rng.choice(choices))
+    def move_devices(self):
+        available = [device["id"] for device in self.status()["configuration"]["devices"] if device["available"]]
+        chosen = [id for id in available if self.rng.random() < 0.5] or [self.rng.choice(available)]
+        self.pick_devices(chosen)
 
     def move_render_mode(self):
         tab = self.tabs_named("Graphics")
@@ -959,7 +969,7 @@ class Session:
     def report(self):
         order = ["crash", "hang", "close", "lost GPU device", "failure", "car not drawn", "car not in sight", "race view",
                  "slow stop", "slow close", "slow", "slow window", "freeze", "search", "keep", "tabs", "restart",
-                 "open", "dialog", "layout", "backend", "render mode", "playback", "timeline", "evaluate", "no response", "flood", "Qt warning", "refused",
+                 "open", "dialog", "layout", "devices", "render mode", "playback", "timeline", "evaluate", "no response", "flood", "Qt warning", "refused",
                  "unclosed", "driver"]
         found = sorted(self.findings.values(), key=lambda f: (order.index(f["kind"]) if f["kind"] in order else 99,
                                                              f["step"]))
@@ -990,7 +1000,7 @@ def main():
     parser.add_argument("--height", type=int, default=1080)
     parser.add_argument("--scale", type=float, default=1.0)
     parser.add_argument("--env", action="append", default=[], help="NAME=VALUE for the app (modules' folders...)")
-    parser.add_argument("--backend", help="the search backend to pick in each new tab (its id: cuda, hip, ...)")
+    parser.add_argument("--devices", help="the devices to tick in each new tab (ids: cpu,cuda,hip,remote)")
     parser.add_argument("--desktop", choices=["wayland", "kde", "x11"], default="wayland",
                         help="Linux: sway, KDE (KWin) or X11")
     parser.add_argument("--drm", action="store_true", help="KDE: KWin draws on the GPU")

@@ -174,6 +174,10 @@ public:
                 nextValues[index] = *value;
             }
         }
+        // the time is when the first objective reached its best
+        if (nextScores.front() > scores_.front()) {
+            timeMs_ = static_cast<double>(current.timeMs);
+        }
         scores_ = std::move(nextScores);
         values_ = std::move(nextValues);
         std::ostringstream description;
@@ -188,8 +192,7 @@ public:
                                       ? "max " : "target ")
                         << objective.expression << "=" << values_[index];
         }
-        return EvaluationSample{scores_.front(),
-                                static_cast<double>(current.timeMs),
+        return EvaluationSample{scores_.front(), timeMs_,
                                 description.str(), scores_, values_};
     }
 
@@ -198,6 +201,7 @@ private:
     ConditionExecutionContext context_;
     std::vector<double> scores_;
     std::vector<double> values_;
+    double timeMs_ = 0.0;
 };
 
 class ScriptedEvaluator final : public IterationEvaluator {

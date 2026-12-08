@@ -10,6 +10,6 @@ Sort by result to compare restarts, filter by words, or show only the restarts t
 
 ## Files {#files}
 
-Searches are saved under `Documents/ForeverTAS/Scripts/Autorestarts` (or the folder you chose): one folder per map, and in it one folder per search (each Start), with each restart's inputs as a text file. The map's folder also holds its TASes. **File name** names each restart's file: `{map}`, `{restart}`, `{date}`, `{time}` and `{result}` are filled in.
+Searches are saved under `Documents/ForeverTAS/Scripts/Autorestarts`, or the folder chosen in Edit > Preferences > Results, for every tab: one folder per map, and in it one folder per search (each Start), with each restart's inputs as a text file. The map's folder also holds its TASes. **File name** names each restart's file: `{map}`, `{restart}`, `{date}`, `{time}` and `{result}` are filled in.
 
 Choosing another folder moves nothing: the old folder keeps what it has. The TASes open in tabs are saved in the new folder too, and History and the TASes panel show what the new folder holds.

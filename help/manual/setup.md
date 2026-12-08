@@ -29,7 +29,7 @@ Panels can be moved, tabbed together or hidden: see [Panels](panels).
 5. **Results**: press **Start**, let it run, then **Stop**.
 6. When the best is better than the base, **Keep** makes it the new base.
 
-**Built-in setups** (Search panel, or the Edit menu) fill in steps 3 and 4 for common jobs.
+**Setups** (Search panel, or the Edit menu) fill in steps 3 and 4 for common jobs, and keep your own.
 
 ## Guided first run {#guide}
 

@@ -73,6 +73,9 @@
  "attemptList": {
   "same": "attemptsPanel"
  },
+ "attemptPreviewText": {
+  "same": "previewAttemptsCheckBox"
+ },
  "attemptsPanel": {
   "manual": "viewer#live",
   "text": "Every race you drove from a takeover, newest first (the 30 latest), each with where you took over and how far it got.\n\nClick one to watch it from two seconds before its takeover. **Keep** makes it the base inputs.",
@@ -87,25 +90,26 @@
  "autoPromoteBestSwitch": {
   "same": "basic-brute-force.autoPromoteBest"
  },
- "autoRestartAttemptsField": {
+ "autoRestartAttemptsCheckBox": {
   "manual": "searching#restarts",
   "text": "How many attempts each restart makes. A GPU batch counts each of its attempts.",
-  "title": "Restart after"
+  "title": "Restart after attempts"
+ },
+ "autoRestartAttemptsField": {
+  "same": "autoRestartAttemptsCheckBox"
  },
  "autoRestartDurationField": {
-  "manual": "searching#restarts",
-  "text": "How long each restart searches, as hours:minutes:seconds.",
-  "title": "Restart after"
+  "same": "autoRestartTimeCheckBox"
  },
  "autoRestartFromFirstValidCheckBox": {
   "manual": "searching#restarts",
-  "text": "Each restart's time counts from its first run the target can score: one that passes the Conditions on some tick and, for a box, gate, checkpoint or finish target, reaches it. Until one is found, the restart goes on, with no limit.",
-  "title": "Start the timer at the first valid run"
+  "text": "The time limits (after a time, without a better run) count from the restart's first run the target can score: one that passes the Conditions on some tick and, for a box, gate, checkpoint or finish target, reaches it. Until one is found, the restart goes on, with no limit.",
+  "title": "Start the clock at the first valid run"
  },
  "autoRestartGoalCheckBox": {
   "manual": "searching#restarts",
   "text": "As soon as a run found in a restart reaches this score (as the Results table shows it), the restart ends, its result is saved, and the next one starts.",
-  "title": "Also restart when the best reaches"
+  "title": "Restart when the best reaches"
  },
  "autoRestartGoalColumnCombo": {
   "same": "autoRestartGoalCheckBox"
@@ -113,10 +117,26 @@
  "autoRestartGoalField": {
   "same": "autoRestartGoalCheckBox"
  },
- "autoRestartModeCombo": {
+ "autoRestartLimits": {
   "manual": "searching#restarts",
-  "text": "Off: one search runs until you stop it.\n\n**Duration** or **Attempts**: after that long, or that many attempts, the search saves what it found and starts again from your base inputs. With **Randomize pass seeds on Start** on, each restart gets new seeds; off, a restart from the same base repeats the one before.",
+  "text": "Tick when a search should end and start again from your base inputs: after a time, after a number of attempts, after a time without a better run, or when its best reaches a value. Each restart's result is saved in History. With several ticked, the first one reached starts the next restart; with none, one search runs until you stop it.\n\nWith **Randomize pass seeds on Start** on, each restart gets new seeds; off, a restart from the same base repeats the one before.",
   "title": "Autorestart"
+ },
+ "autoRestartStallCheckBox": {
+  "manual": "searching#restarts",
+  "text": "Ends a restart once it has gone this long without finding a better run, counted from its start, then from each improvement: a search that has settled starts again instead of waiting out its time.",
+  "title": "Restart without a better run"
+ },
+ "autoRestartStallField": {
+  "same": "autoRestartStallCheckBox"
+ },
+ "autoRestartSummary": {
+  "same": "autoRestartLimits"
+ },
+ "autoRestartTimeCheckBox": {
+  "manual": "searching#restarts",
+  "text": "How long each restart searches, as hours:minutes:seconds.",
+  "title": "Restart after a time"
  },
  "baseEvaluationFailure": {
   "manual": "targets",
@@ -147,6 +167,11 @@
   "manual": "inputs",
   "text": "The TAS's run: the inputs every search starts from and changes. Edit them as text, take them from the race you're watching, or keep a result.",
   "title": "Base"
+ },
+ "baseRestartingElsewhereLabel": {
+  "manual": "tabs",
+  "text": "A search in another tab on this TAS restarts from the TAS's base: what you keep or type here is the base of its next restart.",
+  "title": "Another tab is searching this TAS"
  },
  "basic-brute-force": {
   "manual": "searching#basic",
@@ -179,10 +204,19 @@
   "text": "A new TAS with the chosen TAS's inputs up to the race view's time (or all of them), named, in a new tab or this one. The original stays as it is.",
   "title": "Branch"
  },
+ "builtInSetupDescription": {
+  "same": "setups.builtInRow"
+ },
+ "builtInSetupName": {
+  "same": "setups.builtInRow"
+ },
+ "builtInSetupStrip": {
+  "same": "setups.builtInRow"
+ },
  "builtInSetupsButton": {
   "manual": "searching#setups",
-  "text": "Ready-made searches that come with ForeverTAS, on any map:\n\n- **Start trick**: the most speed at 2.10 s, from steering in the first 2 seconds.\n- **Finish time**: the earliest finish; keeps your passes.\n- **Speed into a box**: the fastest entry into your box.\n- **Closer to a checkpoint**: the car closest to your checkpoint, around walls.\n- **Uberbug**: aims the car at your point, every attempt from your setup.\n- **Nose down (nosebug)**: the car's nose pointing down.\n\nSome leave one thing for you to set before you start (a point, a box, a window): the list says which.",
-  "title": "Built-in setups"
+  "text": "Your setups first, then the built-in ones: choose one to use it in this tab. A setup changes only the parts it sets; the tab keeps the rest. **Manage setups** opens the Setups window, where you make, edit, copy and hide setups.",
+  "title": "Setups"
  },
  "cameraFocusToolbar": {
   "same": "cameraPanel"
@@ -381,12 +415,17 @@
  },
  "copySettingsCodeButton": {
   "manual": "sharing#codes",
-  "text": "Copies this tab's search setup as one line of text: passes and their windows, target and its shape, conditions, search and its settings, search end. Paste it in Discord or anywhere; pasting it in ForeverTAS shows what it sets before applying it.\n\nIt leaves out what belongs to your computer: physics backend, threads, GPU settings, approximate physics, autorestart.",
+  "text": "Copies this tab's search setup as one line of text: passes and their windows, target and its shape, conditions, search and its settings, search end. Paste it in Discord or anywhere; pasting it in ForeverTAS shows what it sets before applying it.\n\nIt leaves out what belongs to your computer: devices, threads, GPU settings, approximate physics, autorestart.",
   "title": "Copy settings code"
  },
  "copySettingsCodeMenuItem": {
   "manual": "sharing#codes",
   "text": "Copies this tab's passes, target, conditions and search as one line of text to paste anywhere.",
+  "title": "Copy settings code"
+ },
+ "copySetupCodeMenuItem": {
+  "manual": "searching#setups",
+  "text": "The parts this setup sets, as a settings code to paste in Discord or into another ForeverTAS. Codes leave out autorestart and physics.",
   "title": "Copy settings code"
  },
  "copyTabRunCodeMenuItem": {
@@ -398,6 +437,11 @@
   "manual": "sharing#codes",
   "text": "Copies this tab's passes, target, conditions and search as one line of text to paste anywhere.",
   "title": "Copy settings code"
+ },
+ "copyToEditButton": {
+  "manual": "searching#setups",
+  "text": "A setup of yours with the same parts and settings, which you can change.",
+  "title": "Make a copy to edit"
  },
  "cpuWorkerSettings": {
   "same": "search.cpuThreads"
@@ -417,18 +461,8 @@
  },
  "cudaCalibrationCheckBox": {
   "manual": "searching#gpu",
-  "text": "At the start of a search, and of each restart, ForeverTAS tries larger and larger batches on this card (for about ten seconds) and keeps the size that makes the most attempts per second. Off: it uses the number above. With short restarts, turn it off and set the size by hand.",
-  "title": "Calibrate for maximum throughput"
- },
- "cudaCardCheckBox": {
-  "manual": "searching#backends",
-  "text": "With the **GPU** backend: this NVIDIA card searches too, beside the other ticked cards. Ticked cards share the search.",
-  "title": "Use this NVIDIA card"
- },
- "cudaCompatibilityStatus": {
-  "manual": "searching#gpu",
-  "text": "Whether searching on this NVIDIA card works, and why not.",
-  "title": "NVIDIA card"
+  "text": "At the start of a search, and of each restart, ForeverTAS tries larger and larger batches on this card (for about ten seconds) and keeps the size that makes the most attempts per second. Off: it uses the number below. With short restarts, turn it off and set the size by hand.",
+  "title": "Calibrate"
  },
  "cudaParallelSampleSettings": {
   "same": "search.cudaBatch"
@@ -604,7 +638,7 @@
  },
  "duplicateTabMenuItem": {
   "manual": "tabs",
-  "text": "Opens another tab on the same TAS with the same setup, to try other settings side by side.",
+  "text": "Opens a new tab on a TAS of its own, branched from this tab's base, with the same setup: change either one without touching the other. To show the same TAS in two tabs, open it from the TASes panel.",
   "title": "Duplicate"
  },
  "editTelemetryButton": {
@@ -900,18 +934,8 @@
  },
  "hipCalibrationCheckBox": {
   "manual": "searching#gpu",
-  "text": "At the start of a search, and of each restart, ForeverTAS tries larger and larger batches on this card (for about ten seconds) and keeps the size that makes the most attempts per second. Off: it uses the number above. With short restarts, turn it off and set the size by hand.",
-  "title": "Calibrate for maximum throughput"
- },
- "hipCardCheckBox": {
-  "manual": "searching#backends",
-  "text": "With the **GPU** backend: searches on this card too. Cards that are ticked share the search.",
-  "title": "Use this AMD card"
- },
- "hipCompatibilityStatus": {
-  "manual": "searching#gpu",
-  "text": "Whether searching on this AMD card works, and why not.",
-  "title": "AMD card"
+  "text": "At the start of a search, and of each restart, ForeverTAS tries larger and larger batches on this card (for about ten seconds) and keeps the size that makes the most attempts per second. Off: it uses the number below. With short restarts, turn it off and set the size by hand.",
+  "title": "Calibrate"
  },
  "hipParallelSampleSettings": {
   "same": "search.hipBatch"
@@ -1297,9 +1321,17 @@
   "text": "File: maps, replays, tabs, video. Edit: undo, codes, built-in setups, preferences. View: panels, zoom. Help: the manual, the guided first run, the log.",
   "title": "Menu"
  },
+ "manageSetupsEditMenuItem": {
+  "same": "manageSetupsMenuItem"
+ },
+ "manageSetupsMenuItem": {
+  "manual": "searching#setups",
+  "text": "Opens the Setups window, where you make, edit, copy and hide setups.",
+  "title": "Manage setups"
+ },
  "manualDrivePanel": {
   "manual": "viewer#live",
-  "text": "The driving keys held right now: left, accelerate, brake, right. Lit while pressed.",
+  "text": "The driving keys held right now: left, accelerate, brake, right. Lit while pressed. Stop driving ends the drive; it stays in Driven runs.",
   "title": "Manual driving"
  },
  "manualDriveStatus": {
@@ -1412,6 +1444,11 @@
   "text": "Name a group and **Create** it: you get an invite to give to the people who join.",
   "title": "New group"
  },
+ "newSetupButton": {
+  "manual": "searching#setups",
+  "text": "A new setup of yours, made from this tab's settings. It sets every part (passes, target and its place, conditions, search, search end, autorestart, physics): untick the parts it shouldn't set.",
+  "title": "New setup"
+ },
  "newTabButton": {
   "manual": "tabs",
   "text": "Opens a new, empty tab with this tab's setup: open a map or replay in it, or paste a run code.",
@@ -1431,6 +1468,9 @@
   "manual": "tabs",
   "text": "A new TAS on this map with no inputs.",
   "title": "New TAS from the start"
+ },
+ "noOwnSetupsLabel": {
+  "same": "newSetupButton"
  },
  "openAsNewTas": {
   "manual": "tabs",
@@ -1461,7 +1501,7 @@
  },
  "openResultsFolderButton": {
   "manual": "results#files",
-  "text": "Opens the folder of the search chosen in History (one folder per search, inside its map's folder).",
+  "text": "Opens the results folder. A search's own folder opens from its History row (right-click, Open its folder).",
   "title": "Open"
  },
  "openRunConfirm": {
@@ -1484,6 +1524,11 @@
   "manual": "viewer#camera",
   "text": "Circles around the selected car: drag to turn around it, the wheel moves closer or further. It follows the car as the race plays.",
   "title": "Orbital camera"
+ },
+ "ownSetupStrip": {
+  "manual": "searching#setups",
+  "text": "Yours to change: each change is saved a moment later. **Undo changes** puts it back as it was when you chose it here.",
+  "title": "Your setup"
  },
  "packsDirectorySection": {
   "manual": "setup#packs",
@@ -1549,6 +1594,11 @@
  "pasteInThisTab": {
   "same": "openInNewTab"
  },
+ "pasteSetupButton": {
+  "manual": "searching#setups",
+  "text": "A new setup of yours from a settings code you copied. It sets the parts the code holds.",
+  "title": "Paste code"
+ },
  "personFollow": {
   "manual": "together",
   "text": "Keeps your timeline and camera where this person is, until you stop.",
@@ -1576,7 +1626,7 @@
  },
  "playPauseButton": {
   "manual": "viewer#live",
-  "text": "Plays the selected run from the time shown. While it plays, pressing a driving key takes over: from then on you drive.",
+  "text": "Plays the selected run from the time shown. While it plays, pressing a driving key takes over: from then on you drive. While you drive, it pauses the drive and goes on with it.",
   "title": "Play or pause (Space)"
  },
  "playbackDock": {
@@ -1700,10 +1750,18 @@
   "text": "Settings for the whole app, every tab: driving keys and gamepad, the game's Packs folder, where results are saved, remote searching, MCP, and looks (glass, solid panels, sound on improvement).",
   "title": "Preferences"
  },
+ "previewAttemptsCheckBox": {
+  "manual": "searching#preview",
+  "text": "A moment after each change to the setup, the base run is scored and 16 attempts the passes make from it are tried and scored as the search scores them, on this computer's CPU. The line beside says the base's score and the best attempt's; the race view draws the attempts faintly, greener the better (Graphics > Trajectories > Sample attempts hides the lines). Not while the tab searches.",
+  "title": "Preview"
+ },
  "previewBaseInputsButton": {
   "manual": "results",
   "text": "Shows the base inputs' run in the race view again.",
   "title": "Show base"
+ },
+ "previewEndLabel": {
+  "same": "search.previewExtent"
  },
  "previewExtentSettings": {
   "same": "search.previewExtent"
@@ -1786,10 +1844,8 @@
   "text": "The room's code: give it to your machines.",
   "title": "Code"
  },
- "remoteMachinesLabel": {
-  "manual": "sharing#remote",
-  "text": "The machines searching with this computer (your own, or a group's). Set up in Edit > Preferences > Remote.",
-  "title": "Other machines"
+ "remoteDevicesNote": {
+  "same": "search.devices"
  },
  "remoteOpenSwitch": {
   "manual": "sharing#remote",
@@ -1894,12 +1950,17 @@
  },
  "resultsFolderLabel": {
   "manual": "results#files",
-  "text": "Where searches are saved: one folder per map, and in it one folder per search (each Start), with each restart's inputs as a text file. The map's folder also holds its TASes. **Open** opens the folder of the search chosen in History.",
+  "text": "Where searches are saved, for every tab: one folder per map, and in it one folder per search (each Start), with each restart's inputs as a text file. The map's folder also holds its TASes.",
   "title": "Save results to"
  },
  "resultsPanel": {
   "manual": "results",
   "text": "The shown tab's search: Start and Stop, how it goes, and its current best with its inputs.",
+  "title": "Results"
+ },
+ "resultsSection": {
+  "manual": "results#files",
+  "text": "Where every tab's searches are saved and what their files are called, and the sound a better run makes.",
   "title": "Results"
  },
  "rewindButton": {
@@ -1944,6 +2005,11 @@
  "scriptedTelemetryText": {
   "same": "telemetryPanel"
  },
+ "search.cpuEngine": {
+  "manual": "searching#devices",
+  "text": "**Optimized** (the usual): fast, on the worker threads below.\n\n**Reference**: the game's physics as first written, on one thread, several times slower. It gives the same results; use it to check a result, not to search.",
+  "title": "Physics engine (CPU)"
+ },
  "search.cpuThreads": {
   "manual": "searching#sharing",
   "text": "How many CPU threads searches use, for every tab: tabs searching on the CPU at the same time share these threads equally.\n\nMore threads make more attempts per second until your CPU's cores are all busy; leave some free if you use the computer while it searches.",
@@ -1953,6 +2019,11 @@
   "manual": "searching#gpu",
   "text": "How many attempts the graphics card runs together in one batch. Larger batches keep the card busier; with **Calibrate** on, ForeverTAS picks the size itself the first time a setup runs on this card, and keeps it for later searches.\n\nFor every tab: tabs searching on this card at the same time take turns on it, one batch each.",
   "title": "Attempts at once (NVIDIA)"
+ },
+ "search.devices": {
+  "manual": "searching#devices",
+  "text": "What this tab searches on, all at once: this computer's CPU, each graphics card ForeverTAS can search on, and the other computers in its room and groups. Tick the ones to use; they share their best runs, so together they make more attempts per second than each alone.\n\nThey all simulate the game the same way and give the same results. Every best a graphics card or another computer finds is simulated again on this computer's CPU before it is shown. The arrow at the end of a row opens its settings; its line says how it is set, and while a search runs, how many attempts a second it makes.",
+  "title": "Devices"
  },
  "search.hipBatch": {
   "manual": "searching#gpu",
@@ -1966,7 +2037,7 @@
  },
  "search.previewExtent": {
   "manual": "searching#end",
-  "text": "How far the race view simulates your inputs, best runs and History rows to show them. It never limits a search.\n\nA long preview shows more of a run, but takes longer to build on long maps.",
+  "text": "How far the race view simulates your inputs, best runs and History rows to show them. It never limits a search.\n\n**After the last input** (the default): that long after the base's last input, so the preview follows the base as it grows. **At this time**: to a time of the race.\n\nA long preview shows more of a run, but takes longer to build on long maps.",
   "title": "Preview extent"
  },
  "searchAlgorithmCombo": {
@@ -1981,6 +2052,9 @@
   "manual": "searching",
   "text": "What the search is doing. If the base changed (kept in another tab, say), this search goes on from the base it started with; the next restart or search uses the new one.",
   "title": "Search status"
+ },
+ "searchDevicesTitle": {
+  "same": "search.devices"
  },
  "searchFailure": {
   "manual": "results",
@@ -1999,6 +2073,79 @@
  },
  "settingsPanel": {
   "same": "basePanel"
+ },
+ "setupDescriptionField": {
+  "manual": "searching#setups",
+  "text": "Shown under its name in the Setups menu: what it's for, what to set first.",
+  "title": "Description"
+ },
+ "setupInMenuCheckBox": {
+  "same": "setups.menuToggle"
+ },
+ "setupMoreButton": {
+  "manual": "searching#setups",
+  "text": "Copy its settings code, duplicate it, move it in your list, or delete it.",
+  "title": "More"
+ },
+ "setupNameField": {
+  "manual": "searching#setups",
+  "text": "The setup's name in the Setups menu.",
+  "title": "Name"
+ },
+ "setupPartAbsent": {
+  "same": "setups.part"
+ },
+ "setupPartMeaning": {
+  "same": "setups.part"
+ },
+ "setupPartSummary": {
+  "same": "setups.part"
+ },
+ "setupPlaceMeaning": {
+  "same": "setups.place"
+ },
+ "setupPreviewText": {
+  "same": "previewAttemptsCheckBox"
+ },
+ "setups.builtInRow": {
+  "manual": "searching#setups",
+  "text": "Comes with ForeverTAS and can't be changed. **Make a copy to edit** makes one of yours from it.",
+  "title": "Built-in setup"
+ },
+ "setups.menuToggle": {
+  "manual": "searching#setups",
+  "text": "Shows or hides this built-in setup in the Setups menu of the Search panel. Hidden ones stay listed here.",
+  "title": "In the Setups menu"
+ },
+ "setups.ownRow": {
+  "manual": "searching#setups",
+  "text": "Choose it to see and edit what it sets.",
+  "title": "Your setup"
+ },
+ "setups.page": {
+  "manual": "searching#setups",
+  "text": "One page per part a setup can set. ✓: the setup sets it. –: it doesn't, and a tab using the setup keeps its own.",
+  "title": "Parts"
+ },
+ "setups.part": {
+  "manual": "searching#setups",
+  "text": "Ticked, the setup sets this part: using it in a tab replaces the tab's own with this one. Unticked, the setup leaves this part alone, and a tab using it keeps its own.",
+  "title": "Sets this part"
+ },
+ "setups.place": {
+  "manual": "searching#setups",
+  "text": "The target's box, point, pose, checkpoint or direction, and the time it looks at. They belong to the map they were made on: on another map, a tab using this setup keeps its own.",
+  "title": "Place and time window"
+ },
+ "setupsDialog": {
+  "manual": "searching#setups",
+  "text": "Your setups and the built-in ones. A setup sets some parts of a tab: its passes, target, conditions, search, search end, autorestart or physics. Using it in a tab replaces those parts and leaves the others as the tab has them. Yours are edited here, with the same settings as the panels, and saved as you go; built-in ones can't be changed, but you can make a copy to edit.\n\nWhile this window is open, the race view shows the setup's target (move its box, point or pose there), and this tab's own settings and Start wait until it closes.",
+  "title": "Setups"
+ },
+ "setupsEditingCover": {
+  "manual": "searching#setups",
+  "text": "This tab's own settings and Start wait while the Setups window is open, so one setup is edited at a time.",
+  "title": "A setup is being edited"
  },
  "shapeTargetNameField": {
   "manual": "targets",
@@ -2065,11 +2212,6 @@
   "manual": "panels",
   "text": "Shows or hides the race view and its panels: without them, the window can be as narrow as the settings.",
   "title": "Show race view"
- },
- "simulationBackendCombo": {
-  "manual": "searching#backends",
-  "text": "What runs the physics of the attempts.\n\n- **Reference**: the slowest; runs every environment. The Code panel uses it.\n- **CPU Optimized**: one CPU thread, fast; made for Stadium.\n- **CPU Multi-threaded**: CPU Optimized on every worker thread; the usual choice without a graphics card.\n- **CUDA** (NVIDIA) and **HIP** (AMD): the graphics card, by far the most attempts per second.\n- **GPU**: the cards ticked below, together.\n\nThey all simulate the game the same way and give the same results; they differ in speed, so in how many attempts a search makes. Every best a graphics card finds is simulated again on the CPU before it is shown. Every strategy and target runs on all of them, except Gates (CPU backends only).",
-  "title": "Physics backend"
  },
  "simulationCodeViewer": {
   "same": "codePanel"
@@ -2154,6 +2296,11 @@
   "manual": "searching",
   "text": "Starts searching from the base inputs with this tab's passes, target and search. The tab keeps searching while you look at others.",
   "title": "Start"
+ },
+ "stopManualDriveButton": {
+  "manual": "viewer#live",
+  "text": "Ends the drive you are on: it stays in Driven runs, where Keep makes it the base inputs. The restart key (Delete) plays the inputs from the start instead.",
+  "title": "Stop driving"
  },
  "stopSearchButton": {
   "manual": "searching",
@@ -2397,7 +2544,7 @@
  },
  "timeNeedsConditionsHint": {
   "manual": "targets#time",
-  "text": "The Time target is made of your Conditions: add at least one in the Search panel, under Conditions (for example `car.cps >= 2`), or the search can't start.",
+  "text": "The Time target is made of your Conditions: add at least one in the Target panel, under Conditions (for example `car.cps >= 2`), or the search can't start.",
   "title": "No conditions yet"
  },
  "timeWindowFullRunButton": {
@@ -2608,6 +2755,16 @@
   "manual": "tabs",
   "text": "Takes back the last change in the tab shown, since it was last shown: settings, base inputs, targets, passes, the whiteboard. Switching tabs starts the list again; **Undo keep** brings back a base from before a Keep.",
   "title": "Undo (Ctrl+Z)"
+ },
+ "undoSetupChangesButton": {
+  "manual": "searching#setups",
+  "text": "Puts this setup back as it was when you chose it in this window.",
+  "title": "Undo changes"
+ },
+ "useSetupButton": {
+  "manual": "searching#setups",
+  "text": "Puts the parts this setup sets into the tab shown; its other parts stay as the tab has them. Edit > Undo takes it back.",
+  "title": "Use in this tab"
  },
  "velocity": {
   "manual": "targets#velocity",

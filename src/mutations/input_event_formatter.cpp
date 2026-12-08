@@ -126,7 +126,11 @@ std::optional<std::int64_t> ParseScriptTime(std::string_view token) {
     if (seconds > (std::numeric_limits<std::int64_t>::max() - milliseconds) / 1000) {
         return std::nullopt;
     }
-    const std::int64_t result = seconds * 1000 + milliseconds;
+    // a whole number alone is milliseconds, as TMInterface writes them
+    // ("78130 steer 65536")
+    const bool wholeMilliseconds = decimal == std::string_view::npos &&
+                                   wholeToken.find(':') == std::string_view::npos;
+    const std::int64_t result = wholeMilliseconds ? seconds : seconds * 1000 + milliseconds;
     if (result % kInputScriptTickMs != 0) return std::nullopt;
     return result;
 }

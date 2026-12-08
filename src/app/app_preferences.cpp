@@ -15,11 +15,13 @@
 
 #include <QApplication>
 #include <QColor>
+#include <QDesktopServices>
 #include <QDir>
 #include <QFileInfo>
 #include <QPalette>
 #include <QThread>
 #include <QTimer>
+#include <QUrl>
 
 #include <atomic>
 #include <thread>
@@ -172,7 +174,7 @@ void AppPreferences::readComputeBackends() {
     if (!modules.Has(PhysicsBackend::Cuda)) {
         cudaStatusText_ = QStringLiteral(
                 "CUDA is not installed. ForeverTAS installs it when it finds "
-                "an NVIDIA graphics card. Choose CPU Optimized.");
+                "an NVIDIA graphics card. Meanwhile, search on the CPU.");
     } else if (cuda.ready) {
         cudaStatusText_ = QStringLiteral("CUDA ready: %1 (compute capability %2.%3).")
                                   .arg(QString::fromStdString(cuda.deviceName))
@@ -181,7 +183,7 @@ void AppPreferences::readComputeBackends() {
     } else {
         cudaStatusText_ = QStringLiteral(
                 "CUDA cannot run on this computer. It needs an NVIDIA "
-                "graphics card with an up-to-date driver. Choose Optimized "
+                "graphics card with an up-to-date driver. Search on the "
                 "CPU, or update the driver and restart ForeverTAS. "
                 "(Driver message: %1)")
                                   .arg(QString::fromStdString(cuda.diagnostic));
@@ -192,15 +194,15 @@ void AppPreferences::readComputeBackends() {
     if (!modules.Has(PhysicsBackend::Hip)) {
         hipStatusText_ = QStringLiteral(
                 "HIP is not installed. ForeverTAS installs it when it finds "
-                "an AMD Radeon RX 7000 or 9000 graphics card. Choose "
-                "CPU Optimized.");
+                "an AMD Radeon RX 7000 or 9000 graphics card. Meanwhile, "
+                "search on the CPU.");
     } else if (hip.ready) {
         hipStatusText_ = QStringLiteral("HIP ready: %1").arg(QString::fromStdString(hip.deviceName));
     } else {
         hipStatusText_ = QStringLiteral(
                 "HIP cannot run on this computer. It needs a "
                 "compatible graphics card with an up-to-date driver. "
-                "Choose CPU Optimized, or update the driver and "
+                "Search on the CPU, or update the driver and "
                 "restart ForeverTAS. (Driver message: %1)")
                                  .arg(QString::fromStdString(hip.diagnostic));
     }
@@ -428,6 +430,12 @@ void AppPreferences::setResultFileName(const QString &value) {
     if (resultFileName() == value) return;
     AppSettings::Instance().setValue(QLatin1String(SearchSessionStore::kResultFileNameKey), value);
     emit resultsSavingChanged();
+}
+
+void AppPreferences::openResultsFolder() const {
+    const QString folder = SearchSessionStore::Root();
+    QDir().mkpath(folder);
+    QDesktopServices::openUrl(QUrl::fromLocalFile(folder));
 }
 
 bool AppPreferences::browseForResultsFolder() {

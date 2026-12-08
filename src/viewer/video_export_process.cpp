@@ -78,6 +78,9 @@ int RunVideoExport(const QString &folder) {
     if (request.isEmpty()) return fail(QStringLiteral("the export request could not be read"));
     const RenderModuleLibrary &module = LoadedRenderModule();
     if (module.exportVideo == nullptr) return fail(QStringLiteral("the In-game module cannot export video"));
+    // (this graphics driver draws races only without 64-bit floats: race_drawing_check.h)
+    if (!request.value(QStringLiteral("float64")).toBool(true) && module.allowFloat64 != nullptr)
+        module.allowFloat64(0);
 
     std::vector<FtrmControl> controls;
     for (const QJsonValue &value : request.value(QStringLiteral("controls")).toArray()) {

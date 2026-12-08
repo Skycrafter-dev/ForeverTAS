@@ -41,6 +41,10 @@ class TabManager final : public QAbstractListModel {
     // Run codes and settings codes (app::ShareCodes): copy, paste, built-in
     // setups.
     Q_PROPERTY(QObject *shareCodes READ shareCodes CONSTANT)
+    // Yours and the built-in setups (app::SetupLibrary), the Setups window's.
+    Q_PROPERTY(QObject *setups READ setups CONSTANT)
+    // What the shown settings' search would try (app::AttemptPreview).
+    Q_PROPERTY(QObject *attemptPreview READ attemptPreview CONSTANT)
     // The maps the open tabs show (their keys, each once): the views keep
     // them loaded, so switching tabs loads nothing.
     Q_PROPERTY(QStringList mapKeys READ mapKeys NOTIFY mapKeysChanged)
@@ -57,6 +61,8 @@ public:
     TasLibrary &library() { return library_; }
     HistoryModel *history() const { return history_; }
     QObject *shareCodes() const { return shareCodes_; }
+    QObject *setups() const { return setups_; }
+    QObject *attemptPreview() const { return attemptPreview_; }
 
     int rowCount(const QModelIndex &parent = {}) const override;
     QVariant data(const QModelIndex &index, int role) const override;
@@ -209,6 +215,7 @@ private:
     void scheduleSave();
     void save();
     void updateRemote();
+    void updateSharedDevices();
     void updateCpuCapacity();
     // Same-map tabs as ghost cars in the active tab (Preferences.tabGhosts).
     void updateGhosts();
@@ -219,6 +226,8 @@ private:
 
     TasLibrary &library_;
     QObject *shareCodes_ = nullptr;
+    QObject *setups_ = nullptr;
+    QObject *attemptPreview_ = nullptr;
     std::vector<TabSession *> tabs_;
     QStringList mapKeys_;
     int current_ = -1;

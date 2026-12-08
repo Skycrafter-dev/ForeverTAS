@@ -19,7 +19,8 @@
 // FT_CAPTURE_LENDER_APP: the app lent machines run); for the History
 // and TASes panels: history-data (TASes, a second tab, searches with
 // restarts: History rows of three TASes), hover:OBJECT and click:OBJECT (the
-// pointer on an item, e.g. historyRow_2, tasRow_1), key:OBJECT:down|up|end;
+// pointer on an item, e.g. historyRow_2, tasRow_1, or a dock tab: dockTab=search),
+// key:OBJECT:down|up|end; geometry:OBJECT (where an item is, printed: no PNG);
 // paste:FILE (the file's text pasted: the code's dialog once read and checked).
 // input-check: keys and mouse through the window as the platform delivers
 // them (Ctrl+T, Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+W, middle click, double
@@ -608,6 +609,20 @@ int main(int argc, char **argv) {
             WaitUntil([&] { return !viewer.comparisonLoading(); }, 30000);
             std::cout << "compare: " << viewer.comparisonName().toStdString() << " ("
                       << viewer.statusText().toStdString() << ")\n";
+        } else if (state.startsWith("geometry:")) {
+            // geometry:OBJECT prints where that item is in the window (x y width height), to check nothing moves
+            std::function<QQuickItem *(QQuickItem *)> visual = [&](QQuickItem *item) -> QQuickItem * {
+                if (item->objectName() == state.mid(9)) return item;
+                for (QQuickItem *child : item->childItems())
+                    if (QQuickItem *found = visual(child)) return found;
+                return nullptr;
+            };
+            QQuickItem *const item = visual(window->contentItem());
+            if (item == nullptr) { std::cerr << "no " << state.mid(9).toStdString() << '\n'; ++failures; continue; }
+            const QRectF place = item->mapRectToScene(QRectF(0, 0, item->width(), item->height()));
+            std::cout << "geometry " << state.mid(9).toStdString() << ' ' << place.x() << ' ' << place.y() << ' '
+                      << place.width() << ' ' << place.height() << (item->isVisible() ? "" : " (hidden)") << '\n';
+            continue;
         } else if (state.startsWith("wait:")) {
             Wait(state.mid(5).toInt());
             continue;
@@ -857,8 +872,12 @@ int main(int argc, char **argv) {
         } else if (state.startsWith("hover:") || state.startsWith("click:") || state.startsWith("key:")) {
             const QStringList parts = state.split(':');
             QQuickItem *target = nullptr;
+            // OBJECT, or OBJECT=PANEL for a dock tab (dockTab=search)
+            const QString name = parts.value(1).section('=', 0, 0), panel = parts.value(1).section('=', 1);
             std::function<void(QQuickItem *)> look = [&](QQuickItem *item) {
-                if (target == nullptr && item->objectName() == parts.value(1) && item->isVisible()) target = item;
+                if (target == nullptr && item->objectName() == name && item->isVisible() &&
+                    (panel.isEmpty() || item->property("panelId").toString() == panel))
+                    target = item;
                 for (QQuickItem *child : item->childItems()) look(child);
             };
             look(window->contentItem());

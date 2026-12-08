@@ -1301,6 +1301,8 @@ SearchResult RunWorkerPool(
                     if (control != nullptr) {
                         workerControl = *control;
                     }
+                    // (the pool reports its devices' counts itself)
+                    workerControl.deviceIterationsChanged = nullptr;
                     if (!gpu) workerControl.cpuWorkerIndex = workerIndex;
                     const auto upstreamStop = workerControl.stopRequested;
                     workerControl.stopRequested =
@@ -1648,6 +1650,16 @@ SearchResult RunWorkerPool(
                 control->statisticsChanged({
                         statisticsIterations,
                         std::chrono::steady_clock::now() - started});
+            }
+            // (several devices: each one's count too)
+            if (gpu && haveStatistics && control != nullptr &&
+                control->deviceIterationsChanged) {
+                std::vector<std::uint64_t> counts;
+                counts.reserve(statisticsUpdates.size());
+                for (const auto &statistics : statisticsUpdates) {
+                    counts.push_back(statistics ? statistics->iterations : 0u);
+                }
+                control->deviceIterationsChanged(counts);
             }
 
             std::optional<SearchLiveUpdate> candidate;
@@ -2155,6 +2167,96 @@ std::optional<SearchResult> EvaluateBaseline(const SearchRequest &request, const
     } catch (const NoEligibleEvaluation &) {
         return std::nullopt;
     }
+}
+
+AttemptsPreview PreviewAttempts(const SearchRequest &request, std::size_t count, const SearchRunControl *control) {
+    using namespace forevervalidator;
+    using namespace forevervalidator::experimental;
+    const EvaluationTargetRegistration *const target = FindEvaluationTarget(request.evaluationTarget.id);
+    if (target == nullptr) throw std::invalid_argument("unknown target: " + request.evaluationTarget.id);
+    const ReplayIdentity identity{request.replayPath};
+    const PhysicsSandboxOptions options = CanonicalOptions(request, SimulationBackend::OptimizedCpu);
+    // a map the app has loaded already (a race view's), else loaded here
+    std::optional<PhysicsSandbox> sandbox =
+            CopyLoadedMap(request.packDirectory, request.replayPath, request.validationSeed);
+    if (!sandbox || !sandbox->SetSimulationHorizonMs(request.simulationHorizonMs)) {
+        AssetSource source = Require(OpenSearchPacks(request.packDirectory), "opening pack directory");
+        const AssetBytes replay = Require(ReadReplayFileUtf8(request.replayPath, identity), "reading replay");
+        sandbox.emplace(Require(CreatePhysicsSandbox(std::move(source), options), "creating sandbox"));
+        Require(sandbox->LoadScenario({replay.data(), replay.size()}, identity), "loading scenario");
+    }
+    CheckCancellation(control);
+    const PhysicsSandboxState start = Require(sandbox->CaptureState(), "capturing the start");
+    const std::vector<PhysicsSandboxInputEvent> baseline =
+            BuildBaselineOrThrow(request, Require(sandbox->ReadInputs(), "reading inputs"));
+    std::vector<std::unique_ptr<InputMutator>> passes;
+    for (const OptionConfiguration &modifier : request.modifiers) {
+        const ModifierRegistration *const registration = FindModifier(modifier.id);
+        if (registration == nullptr) throw std::invalid_argument("unknown pass: " + modifier.id);
+        passes.push_back(registration->create(
+                ClampInputWindowToSimulationHorizon(modifier.settings, kSearchTickDurationMs,
+                                                    request.simulationHorizonMs),
+                kSearchTickDurationMs));
+    }
+    const CompositeInputMutator mutator(std::move(passes));
+    std::unique_ptr<IterationEvaluator> evaluator =
+            target->create(request.evaluationTarget.settings, kSearchTickDurationMs);
+    evaluator->BindScene(*sandbox);
+    const std::int64_t earliest = request.modifiers.empty() ? 0 : mutator.EarliestMutationTimeMs();
+    const EvaluationPlan plan = evaluator->Plan(request.simulationHorizonMs, earliest, kSearchTickDurationMs);
+    const ConditionProgram *const condition = request.condition ? &*request.condition : nullptr;
+    const ConditionExecutionContext at{};
+    // a run from the state given to its end, scored from the plan's start
+    const auto run = [&](PreviewedRun &into, PhysicsSandboxStateView state) {
+        std::optional<PhysicsSandboxStateView> previous;
+        std::unique_ptr<IterationEvaluationSession> session = evaluator->CreateSession();
+        const std::int64_t observeFrom = plan.startTimeMs - static_cast<std::int64_t>(kSearchTickDurationMs);
+        while (static_cast<std::int64_t>(state.timeMs) < plan.endTimeMs &&
+               state.timeMs < request.simulationHorizonMs) {
+            CheckCancellation(control);
+            if (static_cast<std::int64_t>(state.timeMs) >= observeFrom) previous = state;
+            state = Require(sandbox->AdvanceTicks(1u), "advancing a previewed run");
+            into.positions.push_back({state.car.position.x, state.car.position.y, state.car.position.z});
+            if (!previous || session->IsComplete()) continue;
+            session->SetExecutionContext(at);
+            const bool eligible = condition == nullptr || condition->Evaluate(*previous, state, at);
+            const std::optional<EvaluationSample> sample = eligible ? session->Observe(previous, state) : std::nullopt;
+            if (sample && (!into.sample || evaluator->CompareAtEndOnly() || evaluator->IsBetter(*sample, *into.sample)))
+                into.sample = sample;
+            if (state.raceCompleted) break;
+        }
+    };
+    AttemptsPreview preview;
+    // the base run, and the state the attempts branch from (the tick before
+    // the earliest change)
+    Require(sandbox->ReplaceInputs(baseline), "applying the base inputs");
+    const std::int64_t branchMs = std::max<std::int64_t>(0, earliest - static_cast<std::int64_t>(kSearchTickDurationMs));
+    PhysicsSandboxStateView state = Require(sandbox->ReadState(), "reading the start");
+    std::vector<std::array<float, 3>> before;
+    while (static_cast<std::int64_t>(state.timeMs) < branchMs) {
+        CheckCancellation(control);
+        state = Require(sandbox->AdvanceTicks(1u), "advancing the base run");
+        before.push_back({state.car.position.x, state.car.position.y, state.car.position.z});
+    }
+    const PhysicsSandboxState branch = Require(sandbox->CaptureState(), "capturing the branch");
+    preview.base.positions = before;
+    run(preview.base, state);
+    for (std::size_t index = 0u; index < count; ++index) {
+        const MutationResult mutated = mutator.Mutate({baseline, index, 0u, kSearchTickDurationMs});
+        Require(sandbox->RestoreState(branch), "restoring the branch");
+        Require(sandbox->ReplaceInputs(mutated.inputs), "applying an attempt's inputs");
+        PreviewedRun attempt;
+        attempt.positions = before;
+        run(attempt, Require(sandbox->ReadState(), "reading the branch"));
+        preview.attempts.push_back(std::move(attempt));
+    }
+    std::stable_sort(preview.attempts.begin(), preview.attempts.end(),
+                     [&evaluator](const PreviewedRun &a, const PreviewedRun &b) {
+                         if (!a.sample || !b.sample) return a.sample.has_value() && !b.sample;
+                         return evaluator->IsBetter(*a.sample, *b.sample);
+                     });
+    Require(sandbox->RestoreState(start), "restoring the start");
+    return preview;
 }
 
 std::optional<std::int64_t> EvaluationStartMs(

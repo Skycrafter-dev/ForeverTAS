@@ -1,6 +1,7 @@
 #include "viewer/module_run_preview.h"
 
 #include "diagnostics/diagnostics_log.h"
+#include "viewer/race_drawing_check.h"
 #include "viewer/race_viewer_controller.h"
 #include "mutations/input_event_utils.h"
 #include "viewer/render_module_library.h"
@@ -76,6 +77,11 @@ private:
                 if (item) item->loading(serial);
             }, Qt::QueuedConnection);
             release();
+            // (the first race on this graphics driver: drawn in a process of its own first)
+            if (CheckRaceDrawing(request.packs, request.map) == RaceDrawing::Fails) {
+                fail(QObject::tr("This graphics driver can't draw the run. Update it."));
+                return;
+            }
             module_ = library.create(request.packs.toUtf8().constData(),
                                      RenderModuleCacheDirectory().toUtf8().constData(), error.data(),
                                      static_cast<int>(error.size()));
@@ -154,7 +160,7 @@ ModuleRunPreview::~ModuleRunPreview() = default;
 
 bool ModuleRunPreview::available() {
     const RenderModuleLibrary &library = LoadedRenderModule();
-    return library.loaded && library.drawPixels != nullptr;
+    return library.loaded && library.drawPixels != nullptr && KnownRaceDrawing() != RaceDrawing::Fails;
 }
 
 QObject *ModuleRunPreview::viewer() const { return viewer_; }
@@ -178,8 +184,8 @@ void ModuleRunPreview::setRunning(bool running) {
     if (running == running_) return;
     running_ = running;
     if (running_) {
-        // From the start each time it shows.
-        raceTimeMs_ = 0.0;
+        // From its start each time it shows.
+        raceTimeMs_ = startMs_;
         clock_.start();
         timer_.start();
         tick();
@@ -187,6 +193,15 @@ void ModuleRunPreview::setRunning(bool running) {
         timer_.stop();
     }
     emit runningChanged();
+}
+
+void ModuleRunPreview::setStartMs(double startMs) {
+    startMs = std::max(0.0, startMs);
+    if (startMs == startMs_) return;
+    startMs_ = startMs;
+    // the loop's length again, from the new start
+    controlsRevision_ = 0;
+    emit sourceChanged();
 }
 
 void ModuleRunPreview::tick() {
@@ -198,13 +213,14 @@ void ModuleRunPreview::tick() {
         controls_ = RenderModuleControls(events);
         double last = 0.0;
         for (const SandboxInputEvent &event : events) last = std::max(last, static_cast<double>(event.timeMs));
-        loopMs_ = std::clamp(last + kAfterLastInputMs, kShortestLoopMs, kLongestLoopMs);
+        loopMs_ = std::max(std::clamp(last + kAfterLastInputMs, kShortestLoopMs, kLongestLoopMs),
+                           startMs_ + kShortestLoopMs);
         controlsRevision_ = ++revisions;
-        raceTimeMs_ = 0.0;
+        raceTimeMs_ = startMs_;
     }
     const double elapsed = static_cast<double>(clock_.restart());
     raceTimeMs_ += elapsed;
-    if (raceTimeMs_ > loopMs_) raceTimeMs_ = 0.0;
+    if (raceTimeMs_ > loopMs_) raceTimeMs_ = startMs_;
     requestFrame();
 }
 

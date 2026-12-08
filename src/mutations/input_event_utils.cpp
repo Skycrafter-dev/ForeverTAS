@@ -51,7 +51,10 @@ bool SameInputEvent(const SandboxInputEvent &left,
 std::vector<SandboxInputEvent> MergeInputEvents(
         std::vector<SandboxInputEvent> fixed,
         std::vector<SandboxInputEvent> others) {
-    // Equal events share a time: only those of one time are compared.
+    // An event of `others` already among the fixed ones is kept once (each
+    // fixed event stands for one); the others' own repeats stay, as a press,
+    // release and press again in one tick. Equal events share a time: only
+    // those of one time are compared.
     const auto byTime = [](const SandboxInputEvent &left,
                            const SandboxInputEvent &right) {
         return left.timeMs < right.timeMs;
@@ -60,6 +63,7 @@ std::vector<SandboxInputEvent> MergeInputEvents(
     std::stable_sort(others.begin(), others.end(), byTime);
     std::vector<SandboxInputEvent> result;
     result.reserve(fixed.size() + others.size());
+    std::vector<bool> matched;
     auto nextFixed = fixed.cbegin();
     auto nextOther = others.cbegin();
     while (nextFixed != fixed.cend() || nextOther != others.cend()) {
@@ -74,16 +78,20 @@ std::vector<SandboxInputEvent> MergeInputEvents(
              ++nextFixed) {
             result.push_back(*nextFixed);
         }
+        const std::size_t fixedCount = result.size() - sameTime;
+        matched.assign(fixedCount, false);
         for (; nextOther != others.cend() && nextOther->timeMs == time;
              ++nextOther) {
             const SandboxInputEvent &event = *nextOther;
-            if (std::none_of(
-                        result.cbegin() +
-                                static_cast<std::ptrdiff_t>(sameTime),
-                        result.cend(),
-                        [&event](const SandboxInputEvent &existing) {
-                            return SameInputEvent(existing, event);
-                        })) {
+            std::size_t index = 0u;
+            while (index < fixedCount &&
+                   (matched[index] ||
+                    !SameInputEvent(result[sameTime + index], event))) {
+                ++index;
+            }
+            if (index < fixedCount) {
+                matched[index] = true;
+            } else {
                 result.push_back(event);
             }
         }

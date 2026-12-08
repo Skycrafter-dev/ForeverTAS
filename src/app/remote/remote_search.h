@@ -129,6 +129,8 @@ public:
     // The machines a search on a map (its key, as TASes have it) uses, as devices (each calibrates its own
     // batches): the room's, the groups searched with, and on the session's map the session room's.
     std::vector<SearchDevice> devices(const QString &mapKey = QString()) const;
+    // The machine a device (SearchDevice::remote) is: its name ("" unknown).
+    QString deviceMachineName(const QString &device) const;
     RemoteHub &hub() { return hub_; }
 
 signals:

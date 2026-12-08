@@ -4,6 +4,8 @@
 #include "app/file_writer.h"
 #include "app/gbx_file.h"
 
+#include "app/attempt_preview.h"
+#include "app/setup_library.h"
 #include "app/share_codes.h"
 
 #include "app/app_preferences.h"
@@ -79,6 +81,8 @@ OpenedFile ReadFile(const QString &packs, const QString &path) {
 
 TabManager::TabManager(TasLibrary &library, QObject *parent) : QAbstractListModel(parent), library_(library) {
     shareCodes_ = new ShareCodes(*this, this);
+    setups_ = new SetupLibrary(*this, this);
+    attemptPreview_ = new AttemptPreview(this);
     saveTimer_.setSingleShot(true);
     saveTimer_.setInterval(500);
     connect(&saveTimer_, &QTimer::timeout, this, &TabManager::save);
@@ -192,7 +196,10 @@ TabSession *TabManager::addTab(int position, const QString &id, const QVariantMa
     if (remote_ != nullptr) session->controller()->setRemoteSearch(nullptr);
     connect(session, &TabSession::changed, this, &TabManager::scheduleSave);
     connect(session, &TabSession::nameChanged, this, [this, session] { refreshRow(session); });
-    connect(session, &TabSession::tasChanged, this, [this, session] { refreshRow(session); });
+    connect(session, &TabSession::tasChanged, this, [this, session] {
+        refreshRow(session);
+        updateSharedDevices();
+    });
     SearchController *const controller = session->controller();
     connect(controller, &SearchController::runningChanged, this, [this] {
         emit searchingChanged();
@@ -331,12 +338,14 @@ int TabManager::duplicateTab(int index) {
     TabSession *const source = tabAt(index);
     if (source == nullptr) return -1;
     Tas *const tas = source->tas();
-    const bool stored = tas != nullptr && tas->stored();
-    addTab(index + 1, NewTabId(), source->setup()->values(), stored ? tas : nullptr, source->customName(),
+    // a saved TAS: a TAS of its own, branched from its base (a second tab on
+    // the same TAS opens from the TASes panel)
+    Tas *const branch = tas != nullptr && tas->stored() ? library_.branch(tas, -1, {}) : nullptr;
+    addTab(index + 1, NewTabId(), source->setup()->values(), branch, source->customName(),
            source->viewState(),
-           stored || tas == nullptr ? QVariantMap{}
-                                    : QVariantMap{{QStringLiteral("baseScript"), tas->baseScript()},
-                                                  {QStringLiteral("scenarioPath"), tas->scenarioPath()}});
+           branch != nullptr || tas == nullptr ? QVariantMap{}
+                                               : QVariantMap{{QStringLiteral("baseScript"), tas->baseScript()},
+                                                             {QStringLiteral("scenarioPath"), tas->scenarioPath()}});
     distinguish(tabAt(index + 1));
     setCurrentIndex(index + 1);
     return index + 1;
@@ -752,16 +761,36 @@ void TabManager::setRemoteSearch(remote::RemoteSearch *remote) {
     updateRemote();
 }
 
+// Each tab's device rows say which other tabs search on them (they share them).
+void TabManager::updateSharedDevices() {
+    for (TabSession *session : tabs_) {
+        QVariantMap tabsByDevice;
+        // and the other tabs searching on its TAS that restart: from its base
+        QStringList restartingOnTas;
+        for (TabSession *other : tabs_) {
+            if (other == session) continue;
+            for (const QString &id : other->controller()->runningDeviceIds()) {
+                QStringList names = tabsByDevice.value(id).toStringList();
+                names << other->name();
+                tabsByDevice.insert(id, names);
+            }
+            if (session->tas() != nullptr && other->tas() == session->tas() && other->controller()->running() &&
+                other->controller()->autoRestarts())
+                restartingOnTas << other->name();
+        }
+        session->controller()->setDevicesInOtherTabs(tabsByDevice);
+        session->controller()->setTasRestartingInOtherTabs(restartingOnTas);
+    }
+}
+
 void TabManager::updateRemote() {
+    updateSharedDevices();
     if (remote_ == nullptr) return;
     if (remoteOwner_ == nullptr || !remoteOwner_->controller()->running()) remoteOwner_ = current();
     bool gpuBusy = false;
     for (TabSession *session : tabs_) {
         session->controller()->setRemoteSearch(session == remoteOwner_ ? remote_.data() : nullptr);
-        const QString backend = session->controller()->simulationBackendId();
-        gpuBusy |= session->controller()->running() &&
-                (backend == QLatin1String("cuda") || backend == QLatin1String("hip") ||
-                 backend == QLatin1String("gpus"));
+        gpuBusy |= session->controller()->searchingOnLocalGpu();
     }
     // lent machines use this window's Packs, and wait while this computer
     // searches on its GPU

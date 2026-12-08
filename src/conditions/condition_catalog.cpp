@@ -55,6 +55,8 @@ const std::vector<ConditionSymbol> &ConditionSymbols() {
         add("car.turning_rate", {"car.tr"}, "scalar", "native engine value", "Turning-rate telemetry", Value::TurningRate);
         add("car.turbo_type", {"car.tt"}, "integer", "engine enum", "Turbo type", Value::TurboType);
         add("car.turbo_boost_factor", {"car.tbf"}, "scalar", "factor", "Turbo boost multiplier", Value::TurboBoostFactor);
+        add("car.burnout", {}, "boolean", "0 or 1", "Burnout flag: spinning, donut or fading out", Value::Burnout);
+        add("car.burnout_phase", {}, "integer", "0..3", "Burnout phase: 0 none, 1 spinning, 2 donut, 3 fading out", Value::BurnoutPhase);
         add("car.cps", {}, "integer", "checkpoints", "Cumulative accepted ordinary checkpoints across laps; excludes finish passages", Value::CheckpointCount);
         add("car.completed_laps", {"car.laps"}, "integer", "laps", "Completed laps, including the final finish passage; separate from car.cps", Value::CompletedLaps);
         add("input.steer", {}, "scalar", "-65536..65536", "The tick's steering as the car takes it, in script units (left negative)", Value::InputSteer);

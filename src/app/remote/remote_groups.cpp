@@ -175,15 +175,37 @@ bool GrantRead(const QString &folder, PSID container) {
     return ok;
 }
 
+// Whether a window station's or desktop's permissions already let apps' AppContainers in (ALL APPLICATION
+// PACKAGES), as Windows' own sign-in sessions do.
+bool OpenToAppContainers(PACL dacl) {
+    BYTE anyPackage[SECURITY_MAX_SID_SIZE];
+    DWORD size = sizeof anyPackage;
+    if (dacl == nullptr || !CreateWellKnownSid(WinBuiltinAnyPackageSid, nullptr, anyPackage, &size)) return false;
+    for (DWORD index = 0; index < dacl->AceCount; ++index) {
+        ACE_HEADER *header = nullptr;
+        if (!GetAce(dacl, index, reinterpret_cast<void **>(&header))) continue;
+        if (header->AceType != ACCESS_ALLOWED_ACE_TYPE || (header->AceFlags & INHERIT_ONLY_ACE) != 0) continue;
+        if (EqualSid(&reinterpret_cast<ACCESS_ALLOWED_ACE *>(header)->SidStart, anyPackage)) return true;
+    }
+    return false;
+}
+
 // The AppContainer may use this session's window station and desktop (Qt opens a hidden message window even
-// without a user interface; a desktop not shared with apps refuses it, and its libraries fail to start).
+// without a user interface; a desktop not shared with apps refuses it, and its libraries fail to start). The
+// window station of a sign-in session is left as it is: it lets AppContainers in already, and an entry for this
+// one there made Chromium-based apps (Chrome, Spotify, Steam) started afterwards close at once until the next
+// sign-in. Only one without it (a service's, SSH's) gets an entry.
 void GrantWindowStation(PSID container) {
-    const auto grant = [container](HANDLE object, DWORD rights) {
+    const auto grant = [container](HANDLE object, DWORD rights, bool unlessOpen) {
         PACL current = nullptr;
         PSECURITY_DESCRIPTOR descriptor = nullptr;
         if (GetSecurityInfo(object, SE_WINDOW_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &current, nullptr,
                             &descriptor) != ERROR_SUCCESS)
             return;
+        if (unlessOpen && OpenToAppContainers(current)) {
+            LocalFree(descriptor);
+            return;
+        }
         EXPLICIT_ACCESS_W access{};
         access.grfAccessPermissions = rights;
         access.grfAccessMode = GRANT_ACCESS;
@@ -201,13 +223,13 @@ void GrantWindowStation(PSID container) {
     DWORD needed = 0;
     if (GetUserObjectInformationW(GetProcessWindowStation(), UOI_NAME, name, sizeof name, &needed)) {
         if (HWINSTA station = OpenWindowStationW(name, FALSE, READ_CONTROL | WRITE_DAC)) {
-            grant(station, GENERIC_READ | GENERIC_EXECUTE);
+            grant(station, GENERIC_READ | GENERIC_EXECUTE, true);
             CloseWindowStation(station);
         }
     }
     if (GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()), UOI_NAME, name, sizeof name, &needed)) {
         if (HDESK desktop = OpenDesktopW(name, 0, FALSE, READ_CONTROL | WRITE_DAC)) {
-            grant(desktop, GENERIC_ALL);   // (its hidden window: where Qt's network events arrive)
+            grant(desktop, GENERIC_ALL, false);   // (its hidden window: where Qt's network events arrive)
             CloseDesktop(desktop);
         }
     }

@@ -103,7 +103,7 @@ ColumnLayout {
             objectName: "addModifierButton"
             icon.source: "qrc:/icons/plus.svg"
             enabled: root.composition.options.length > 0
-                     && !root.composition.controller.running
+                     && !(root.composition.controller?.running ?? false)
             Accessible.name: qsTr("Add input pass")
             ToolTip.visible: hovered
             ToolTip.text: Accessible.name
@@ -115,7 +115,7 @@ ColumnLayout {
                 objectName: "addModifierMenu"
                 y: addPassButton.height
                 width: Math.max(240, root.width)
-                enabled: !root.composition.controller.running
+                enabled: !(root.composition.controller?.running ?? false)
 
                 Repeater {
                     model: root.composition.options
@@ -124,7 +124,7 @@ ColumnLayout {
                         required property var modelData
 
                         text: modelData.label
-                        enabled: !root.composition.controller.running
+                        enabled: !(root.composition.controller?.running ?? false)
                         onTriggered: root.composition.addPass(modelData.id)
                     }
 
@@ -138,7 +138,7 @@ ColumnLayout {
             objectName: "modifierPassUp"
             icon.source: "qrc:/icons/arrow-up.svg"
             enabled: root.composition.activePassIndex > 0
-                     && !root.composition.controller.running
+                     && !(root.composition.controller?.running ?? false)
             Accessible.name: qsTr("Move pass earlier")
             ToolTip.visible: hovered
             ToolTip.text: Accessible.name
@@ -151,7 +151,7 @@ ColumnLayout {
             enabled: root.composition.activePassIndex >= 0
                      && root.composition.activePassIndex + 1
                         < root.composition.passCount
-                     && !root.composition.controller.running
+                     && !(root.composition.controller?.running ?? false)
             Accessible.name: qsTr("Move pass later")
             ToolTip.visible: hovered
             ToolTip.text: Accessible.name
@@ -162,7 +162,7 @@ ColumnLayout {
             objectName: "modifierPassRemove"
             icon.source: "qrc:/icons/trash-2.svg"
             enabled: root.composition.passCount > 0
-                     && !root.composition.controller.running
+                     && !(root.composition.controller?.running ?? false)
             Accessible.name: qsTr("Delete selected pass")
             ToolTip.visible: hovered
             ToolTip.text: Accessible.name
