@@ -16,6 +16,21 @@ CUDA/HIP search buffer allocations also check available memory before
 allocation, preserving the larger of 512 MiB or 15% of the heap, with a
 further 15% allowance on each requested allocation.
 
+A batch the card's memory does not hold (other programs took memory, a
+promoted baseline needs more per candidate) never ends the search: the maps
+kept for later searches are dropped once, and batches become the largest that
+fit. Sessions measured so far give each session's memory (the line through the
+smallest and the largest), so a session made again (promoted baseline, a best
+from another device) starts at the largest size that fits by that measure, up
+to the calibrated or chosen size (after waiting up to 250 ms for the closed
+session's memory, which AMD's driver counts as free a moment later). While
+batches are smaller than chosen, the free memory is looked at every 2 s and
+the session grows in place when larger batches fit again. A
+refused size steps down 3% at a time, not below the size that fits with 15%
+on the whole session; without measurements, 3% for ten refusals, then twice
+as much each time (up to half). FV reports a session the card cannot hold as
+an allocation failure.
+
 Exact physics runs each batch's timelines in GPU launches of about 30 ms
 (ForeverValidator's `launchMilliseconds`: each launch runs the candidates on
 for that long, the next resumes them, with the same results): a card that also

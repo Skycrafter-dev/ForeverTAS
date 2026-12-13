@@ -174,6 +174,13 @@ private:
     void refreshControls();
     void cleanup();
     void reloadLater();
+    // Eco mode: no map stays loaded but the one shown, none once another
+    // view is chosen.
+    void ecoModeChanged();
+    void letGoOfMaps();
+    // The graphics card was lost and the module's device replaced
+    // (render_module_library.h): the maps are loaded again on the new one.
+    void deviceReplaced();
     void setFrameValue(bool changed);
     void setStatus(const QString &status);
     void setReady(bool ready);
@@ -221,6 +228,8 @@ private:
     // The source loading or loaded (0: none).
     quint64 loadingSource_ = 0;
     QThread *loader_ = nullptr;
+    // RenderModuleDeviceGeneration when the loader started
+    int loadGeneration_ = 0;
     // Prepared on the loader, handed to the render thread in sync.
     FtrmModule *prepared_ = nullptr;
     quint64 preparedSource_ = 0;

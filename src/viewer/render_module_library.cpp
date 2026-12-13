@@ -3,6 +3,8 @@
 
 #include <QCoreApplication>
 #include <QDebug>
+#include <QPointer>
+#include <QThread>
 #include <QLibrary>
 #include <QQuickGraphicsDevice>
 #include <QQuickWindow>
@@ -11,8 +13,14 @@
 #include <QVersionNumber>
 #include <QVulkanFunctions>
 #include <QVulkanInstance>
+#if QT_VERSION >= QT_VERSION_CHECK(6, 6, 0) && __has_include(<rhi/qrhi.h>)
+#include <rhi/qrhi.h>
+#define FOREVERTAS_REPLACES_LOST_DEVICE 1
+#endif
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <memory>
 #include <set>
 #include <vector>
@@ -73,6 +81,7 @@ const RenderModuleLibrary &LoadedRenderModule() {
             result.vulkanInstanceExtensions = reinterpret_cast<FtrmVulkanInstanceExtensionsFunction>(
                     resolve("ftrm_vulkan_instance_extensions"));
             result.vulkanOpen = reinterpret_cast<FtrmVulkanOpenFunction>(resolve("ftrm_vulkan_open"));
+            result.vulkanReopen = reinterpret_cast<FtrmVulkanReopenFunction>(resolve("ftrm_vulkan_reopen"));
             result.lockQueue = reinterpret_cast<FtrmVulkanLockQueueFunction>(resolve("ftrm_vulkan_lock_queue"));
             result.unlockQueue =
                     reinterpret_cast<FtrmVulkanUnlockQueueFunction>(resolve("ftrm_vulkan_unlock_queue"));
@@ -122,6 +131,7 @@ struct ModuleVulkan {
     bool ready = false;
     QString problem;
     QString driver;
+    std::uint64_t memory = 0u;
     std::set<const QQuickWindow *> windows;
 };
 
@@ -153,6 +163,60 @@ void ReleaseQueueAfterFrame() {
     if (!tFrameHoldsQueue) return;
     tFrameHoldsQueue = false;
     LoadedRenderModule().unlockQueue();
+}
+
+std::atomic<int> &Generation() {
+    static std::atomic<int> generation{0};
+    return generation;
+}
+
+// Tries over a few seconds: the card can take a moment to come back.
+constexpr int kReopenAttempts = 20;
+constexpr int kReopenWaitMs = 250;
+
+// The render thread, the window's scene graph invalidated: when that was the
+// device lost, the window gets a new one before it makes its renderer again.
+// (Qt before 6.6: never replaced.)
+void ReplaceLostDevice(QQuickWindow *window) {
+#if defined(FOREVERTAS_REPLACES_LOST_DEVICE)
+    QRhi *const rhi = window->rhi();
+    if (rhi == nullptr || !rhi->isDeviceLost()) return;   // (hidden or closed, not lost)
+    const RenderModuleLibrary &library = LoadedRenderModule();
+    diagnostics::Log("in-game: the graphics card was lost (it stopped, and was reset)");
+    FtrmVulkanDevice device{};
+    std::array<char, 1024> error{};
+    bool made = false;
+    for (int attempt = 0; attempt < kReopenAttempts && library.vulkanReopen != nullptr && !made; ++attempt) {
+        if (attempt > 0) QThread::msleep(kReopenWaitMs);
+        made = library.vulkanReopen(&device, error.data(), static_cast<int>(error.size())) != 0;
+    }
+    if (made) {
+        window->setGraphicsDevice(QQuickGraphicsDevice::fromDeviceObjects(
+                static_cast<VkPhysicalDevice>(device.physicalDevice), static_cast<VkDevice>(device.device),
+                static_cast<int>(device.queueFamily), static_cast<int>(device.queueIndex)));
+        diagnostics::Log("in-game: the window and In-game draw on a new device");
+    } else {
+        // (Qt's own device then)
+        window->setGraphicsDevice(QQuickGraphicsDevice());
+        diagnostics::Log("in-game: no new device (%s): the window draws on its own, In-game is off",
+                         library.vulkanReopen != nullptr ? error.data() : "the module cannot make one");
+    }
+    QMetaObject::invokeMethod(qApp, [window = QPointer<QQuickWindow>(window), made, device] {
+        ModuleVulkan &vulkan = Vulkan();
+        if (made) {
+            vulkan.device = device;
+        } else {
+            vulkan.ready = false;
+            vulkan.problem = Tr("The graphics card stopped, and In-game could not start on it again. Restart "
+                                "ForeverTAS to use In-game.");
+            if (window) vulkan.windows.erase(window.data());
+        }
+        ++Generation();
+        emit RenderModuleDeviceEvents::Instance().replaced();
+    }, Qt::QueuedConnection);
+#else
+    static_cast<void>(window);
+#endif
 }
 
 }  // namespace
@@ -206,8 +270,17 @@ bool StartRenderModuleVulkan() {
                             .arg(properties.vendorID, 4, 16, QLatin1Char('0'))
                             .arg(properties.deviceID, 4, 16, QLatin1Char('0'))
                             .arg(properties.driverVersion, 8, 16, QLatin1Char('0'));
-    diagnostics::Log("in-game: Vulkan %u.%u on %s (queue family %u)", VK_API_VERSION_MAJOR(apiVersion),
-                     VK_API_VERSION_MINOR(apiVersion), qUtf8Printable(vulkan.driver), device.queueFamily);
+    VkPhysicalDeviceMemoryProperties memory{};
+    instance->functions()->vkGetPhysicalDeviceMemoryProperties(static_cast<VkPhysicalDevice>(device.physicalDevice),
+                                                               &memory);
+    for (std::uint32_t heap = 0u; heap < memory.memoryHeapCount; ++heap) {
+        if ((memory.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0u) {
+            vulkan.memory = std::max<std::uint64_t>(vulkan.memory, memory.memoryHeaps[heap].size);
+        }
+    }
+    diagnostics::Log("in-game: Vulkan %u.%u on %s (queue family %u), %llu MiB", VK_API_VERSION_MAJOR(apiVersion),
+                     VK_API_VERSION_MINOR(apiVersion), qUtf8Printable(vulkan.driver), device.queueFamily,
+                     static_cast<unsigned long long>(vulkan.memory >> 20u));
     vulkan.instance = instance;
     vulkan.device = device;
     vulkan.ready = true;
@@ -226,6 +299,10 @@ QString RenderModuleDriver() {
     return Vulkan().driver;
 }
 
+std::uint64_t RenderModuleDeviceMemory() {
+    return Vulkan().memory;
+}
+
 bool UseRenderModuleDevice(QQuickWindow *window) {
     ModuleVulkan &vulkan = Vulkan();
     if (window == nullptr || !vulkan.ready) return false;
@@ -242,6 +319,8 @@ bool UseRenderModuleDevice(QQuickWindow *window) {
     window->setGraphicsDevice(QQuickGraphicsDevice::fromDeviceObjects(
             physical, static_cast<VkDevice>(vulkan.device.device), static_cast<int>(vulkan.device.queueFamily),
             static_cast<int>(vulkan.device.queueIndex)));
+    QObject::connect(window, &QQuickWindow::sceneGraphInvalidated, window, [window] { ReplaceLostDevice(window); },
+                     Qt::DirectConnection);
     QObject::connect(window, &QQuickWindow::afterRendering, window, &HoldQueueForFrame, Qt::DirectConnection);
     QObject::connect(window, &QQuickWindow::afterFrameEnd, window, &ReleaseQueueAfterFrame, Qt::DirectConnection);
     vulkan.windows.insert(window);
@@ -251,6 +330,15 @@ bool UseRenderModuleDevice(QQuickWindow *window) {
 
 bool DrawsOnRenderModuleDevice(const QQuickWindow *window) {
     return Vulkan().windows.count(window) != 0;
+}
+
+int RenderModuleDeviceGeneration() {
+    return Generation().load();
+}
+
+RenderModuleDeviceEvents &RenderModuleDeviceEvents::Instance() {
+    static RenderModuleDeviceEvents *events = new RenderModuleDeviceEvents();
+    return *events;
 }
 
 QString RenderModuleCacheDirectory() {

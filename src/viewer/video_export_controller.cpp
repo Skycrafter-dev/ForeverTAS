@@ -20,9 +20,20 @@
 #include <QUrl>
 
 #include <algorithm>
+#include <cmath>
 
 namespace forevertas::viewer {
 namespace {
+
+// "1 h 05 min", "4 min 05 s", "35 s"
+QString TimeLeft(double seconds) {
+    const qint64 whole = std::max<qint64>(0, std::llround(seconds));
+    const auto twoDigits = [](qint64 value) { return QStringLiteral("%1").arg(value, 2, 10, QLatin1Char('0')); };
+    if (whole >= 3600)
+        return VideoExportController::tr("%1 h %2 min").arg(whole / 3600).arg(twoDigits(whole / 60 % 60));
+    if (whole >= 60) return VideoExportController::tr("%1 min %2 s").arg(whole / 60).arg(twoDigits(whole % 60));
+    return VideoExportController::tr("%1 s").arg(whole);
+}
 
 constexpr char kSettingsGroup[] = "videoExport/";
 
@@ -215,6 +226,7 @@ bool VideoExportController::launch(const QJsonObject &request) {
 
     framesDone_ = 0;
     frameCount_ = 0;
+    firstFrameDrawn_ = -1;
     progress_ = 0.0;
     stopping_ = false;
     exporterLog_.clear();
@@ -286,8 +298,14 @@ void VideoExportController::pollProgress() {
     if (count <= 0) {
         return;
     }
+    if (done > 0 && firstFrameDrawn_ < 0) {
+        firstFrameDrawn_ = done;
+        drawingClock_.start();
+    }
+    const double seconds = firstFrameDrawn_ >= 0 ? drawingClock_.elapsed() / 1000.0 : 0.0;
+    const double framesPerSecond = seconds >= 1.0 ? (done - firstFrameDrawn_) / seconds : 0.0;
     if (done * 10 / count != framesDone_ * 10 / std::max(1, frameCount_) || frameCount_ == 0) {
-        diagnostics::Log("video export: frame %d of %d", done, count);
+        diagnostics::Log("video export: frame %d of %d (%.1f frames/s)", done, count, framesPerSecond);
     }
     framesDone_ = done;
     frameCount_ = count;
@@ -297,7 +315,12 @@ void VideoExportController::pollProgress() {
         emit progressChanged();
     }
     if (!stopping_) {
-        const QString status = tr("Frame %1 of %2").arg(done).arg(count);
+        QString status = tr("Frame %1 of %2").arg(done).arg(count);
+        if (framesPerSecond > 0.0) {
+            status += tr(" · %1 frames/s · %2 left")
+                              .arg(framesPerSecond, 0, 'f', framesPerSecond < 10.0 ? 1 : 0)
+                              .arg(TimeLeft((count - done) / framesPerSecond));
+        }
         if (status != status_) {
             status_ = status;
             emit stateChanged();

@@ -4,7 +4,7 @@ namespace forevertas::app {
 
 struct UpdateHardware {
     int nvidiaComputeCapability = 0;
-    bool amdRadeonRx7000Or9000 = false;
+    bool amdHipCard = false;
 };
 
 UpdateHardware DetectUpdateHardware();

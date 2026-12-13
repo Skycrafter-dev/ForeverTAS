@@ -15,11 +15,12 @@
  },
  "hip": {
   "gfx": [
+   "gfx10-1-generic",
+   "gfx10-3-generic",
+   "gfx11-generic",
    "gfx1100",
    "gfx1101",
-   "gfx1102",
-   "gfx1200",
-   "gfx1201"
+   "gfx12-generic"
   ]
  },
  "windows": {

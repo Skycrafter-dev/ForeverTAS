@@ -8,6 +8,7 @@
 #include "replay_file_io.h"
 #include "searches/algorithm_registry.h"
 #include "searches/result_input_script.h"
+#include "share/share_code.h"
 #include "viewer/map_identity.h"
 
 #include <forevervalidator/experimental/physics_sandbox.h>
@@ -54,6 +55,12 @@ QString SafeMapName(QString name) {
     }
     name = name.left(64);
     return name.isEmpty() ? QStringLiteral("map") : name;
+}
+
+// A base the session searched from, by the TAS's base revision (named as the
+// TAS's own copies are).
+QString BasePath(const QString &directory, int revision) {
+    return directory + QStringLiteral("/bases/base-%1.txt").arg(revision, 6, 10, QLatin1Char('0'));
 }
 
 void AtomicWrite(const QString &path, const QByteArray &bytes) {
@@ -341,6 +348,7 @@ SearchSessionLocation SearchSessionStore::Create(
         metadata.insert("tabName", tags.tabName);
     }
     if (tags.searchId != 0u) metadata.insert("searchId", static_cast<qint64>(tags.searchId));
+    if (!tags.setup.isEmpty()) metadata.insert("setup", QJsonObject::fromVariantMap(tags.setup));
     // a map rebuilt from a run code: the seed its runs start from
     if (request.validationSeed) metadata.insert("validationSeed", static_cast<qint64>(*request.validationSeed));
     AtomicWrite(location.directory + QStringLiteral("/session.json"),
@@ -661,6 +669,42 @@ QString SearchSessionStore::Inputs(const QString &directory,
     QFile file(directory + '/' + fileName);
     return file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.readAll())
                                          : QString{};
+}
+
+void SearchSessionStore::SaveBase(const QString &directory, int revision, const QString &script) {
+    const QString path = BasePath(directory, revision);
+    if (revision < 0 || QFileInfo::exists(path)) return;
+    if (!QDir().mkpath(QFileInfo(path).path()))
+        throw std::runtime_error("Could not create the session's bases folder");
+    AtomicWrite(path, script.toUtf8());
+}
+
+QString SearchSessionStore::Base(const QString &directory, int revision) {
+    if (revision < 0) return {};
+    QFile file(BasePath(directory, revision));
+    return file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.readAll()) : QString{};
+}
+
+QVariantMap SearchSessionStore::Setup(const QString &directory, const QVariantList &seeds) {
+    QVariantMap setup = ReadObject(directory + QStringLiteral("/session.json"))
+                                .value("setup").toObject().toVariantMap();
+    const QString code = setup.value(QStringLiteral("code")).toString();
+    if (code.isEmpty()) return {};
+    if (seeds.isEmpty()) return setup;
+    share::DecodedShareCode decoded = share::DecodeShareCode(code.toStdString());
+    if (!decoded.settings || !decoded.settings->passes) return setup;
+    // the restart's seeds, one per pass it searched with (the turned-on ones, in order)
+    qsizetype next = 0;
+    for (share::SharePass &pass : *decoded.settings->passes) {
+        if (!pass.enabled) continue;
+        if (next >= seeds.size()) break;
+        const QVariant seed = seeds.at(next++);
+        if (!seed.isNull() && pass.pass.settings.count("seed") != 0u)
+            pass.pass.settings["seed"] = seed.toString().toStdString();
+    }
+    const share::ShareEncodeResult encoded = share::EncodeSettingsCode(*decoded.settings);
+    if (!encoded.problem) setup.insert(QStringLiteral("code"), QString::fromStdString(encoded.text));
+    return setup;
 }
 
 }  // namespace forevertas::app

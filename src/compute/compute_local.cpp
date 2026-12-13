@@ -58,6 +58,7 @@ void LocalStatus(PhysicsBackend backend, GpuStatus *out) {
 #endif
 #if FOREVERVALIDATOR_HAS_HIP
     if (backend == PhysicsBackend::Hip) {
+        forevervalidator::UseStrongestHipDevice();
         const forevervalidator::HipBackendDiagnostics hip =
                 forevervalidator::QueryHipBackendDiagnostics();
         out->ready = hip.IsReady();
@@ -82,6 +83,8 @@ void LocalRunSearch(const SearchRequest &request, const SearchRunControl *contro
         static std::optional<std::string> unusable;
         if (unusable) throw std::runtime_error(std::string(kGpuNeedsRestart) + " (" + *unusable + ")");
         InjectGpuFaultOnce(request.backend);
+        // HIP works on the calling thread's card: the strongest, not HIP's first
+        if (request.backend == PhysicsBackend::Hip) forevervalidator::UseStrongestHipDevice();
         try {
             out->result.emplace(RunSearch(request, control));
         } catch (const SearchCancelled &) {

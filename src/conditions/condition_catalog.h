@@ -32,6 +32,8 @@ struct ConditionFunction {
     std::string example;
     bool conditionsOnly = false;
     bool needsPointTarget = false;
+    // conditions and the telemetry, not custom targets (a yes or no, not a value)
+    bool notInCustomTargets = false;
 };
 
 const std::vector<ConditionSymbol> &ConditionSymbols();

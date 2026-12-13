@@ -968,25 +968,95 @@ SearchResult RunGpuBasicBruteForce(
     double shrunkFromMs = 0.0;
     bool shrinkingHelps = true;
     bool idleMapsDropped = false;
+    // The batches measured: what a batch takes of the card's memory (and how
+    // long its launches run, for calibration).
+    CudaCalibrationSafetyPlanner calibrationSafety;
+    // The largest batch, up to `upTo`, whose session fits in what the card
+    // has free now as FV allocates (it keeps max(512 MiB, 15% of the card)
+    // free: gpu_memory_budget.h); nothing before a batch was measured.
+    // `cautious`: with the 15% FV adds to the allocation where the memory
+    // runs out on all of the session (surely fits).
+    // `growth`: the session grows in place (what it keeps is held already).
+    const auto fittingBatch = [&](std::uint32_t upTo, bool cautious,
+                                  bool growth = false) -> std::optional<std::uint32_t> {
+        // (approximate physics on the processor: no card)
+        if (context.approximateCpuThreads != 0u) return std::nullopt;
+        const auto limits = queryLimits();
+        if (limits.totalMemoryBytes == 0u) return std::nullopt;
+        const std::uint64_t kept =
+                std::max<std::uint64_t>(512ull * 1024 * 1024, limits.totalMemoryBytes / 100 * 15);
+        if (limits.freeMemoryBytes <= kept) return 0u;
+        return calibrationSafety.LargestFittingBatch(upTo, limits.freeMemoryBytes - kept, cautious, growth);
+    };
+    // The largest batch the card's memory holds: lowered when one did not
+    // fit, measured again for every new session (it grows back when memory
+    // frees).
+    std::uint32_t memoryCap = std::numeric_limits<std::uint32_t>::max();
+    // batches that did not fit since the last one that did
+    std::uint32_t refusedInARow = 0u;
+    // when the memory was last looked at for larger batches
+    auto memoryCheckedAt = std::chrono::steady_clock::now();
+    // what the session holds on the card (its last batch's count), and the
+    // card's free memory to wait for once it is closed (its memory comes
+    // back to the card's count a moment later on AMD; 0: none)
+    std::uint64_t sessionBytes = 0u;
+    std::uint64_t freeAfterClosing = 0u;
+    // The card's free memory before a session was made or grown: one the
+    // memory did not hold gives back what it took a moment later on AMD,
+    // to be waited for before the next size is tried (up to 250 ms).
+    std::uint64_t freeBeforeAttempt = 0u;
+    // (CUDA counts freed memory at once)
+    const bool freedLate = context.approximateCpuThreads == 0u &&
+                           CandidateBackend(context) == forevervalidator::SimulationBackend::Hip;
+    const auto attempting = [&]() {
+        if (freedLate) freeBeforeAttempt = queryLimits().freeMemoryBytes;
+    };
+    const auto waitForMemory = [&](std::uint64_t freeBytes) {
+        if (!freedLate) return;
+        const auto started = std::chrono::steady_clock::now();
+        while (freeBytes != 0u && queryLimits().freeMemoryBytes + (64ull << 20) < freeBytes &&
+               std::chrono::steady_clock::now() - started < std::chrono::milliseconds(250))
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    };
     // A batch the card's memory did not hold (other programs took some, a
-    // map kept loaded for a later search holds some): the maps kept for
-    // later go, and batches of half its size from now on, instead of the
-    // search failing.
-    const auto memoryRanOut = [&](std::uint32_t size, const std::string &diagnostic) {
+    // map kept loaded for a later search holds some, a promoted best with
+    // more inputs needs more per attempt): the maps kept for later go, and
+    // batches as large as fit from now on, instead of the search failing.
+    // `sized`: a session of `size` was being made, and the batches measured
+    // tell what surely fits: 3% fewer at a time down to that (a refusal costs
+    // little: FV refuses before the large allocations); else (or when they
+    // say it fits) 3% fewer, after 10 refusals in a row twice as many each
+    // time (up to half).
+    const auto memoryRanOut = [&](std::uint32_t size, const std::string &diagnostic, bool sized) {
         if (size <= 1u) return false;
         // (the failed allocation's error, still pending: else the next
         // launch reports it as its own)
         ClearPassingGpuError(PhysicsBackend::Cuda);
         ClearPassingGpuError(PhysicsBackend::Hip);
+        if (sized) waitForMemory(freeBeforeAttempt);
+        freeBeforeAttempt = 0u;
+        bool dropped = false;
         if (!idleMapsDropped) {
             // (the maps a later search would have taken; this one keeps its own)
             DropCachedGpuSandboxes(PhysicsBackend::Cuda);
             DropCachedGpuSandboxes(PhysicsBackend::Hip);
             idleMapsDropped = true;
+            dropped = true;
         }
-        sizeCap = std::max(1u, size / 2u);
-        diagnostics::Log("gpu: a batch of %u did not fit in the card's memory (%s): batches of %u from now on",
-                         size, diagnostic.c_str(), sizeCap);
+        const std::optional<std::uint32_t> surely = sized ? fittingBatch(size, true) : std::nullopt;
+        const bool floor = surely && *surely < size;
+        const std::uint32_t percent =
+                floor || refusedInARow < 10u ? 3u : std::min(50u, 3u << std::min(refusedInARow - 9u, 5u));
+        std::uint32_t fits = size - std::max(1u, static_cast<std::uint32_t>(std::uint64_t{size} * percent / 100u));
+        if (floor)
+            fits = std::max({fits, *surely, 1u});
+        else if (dropped)
+            fits = size;  // (the maps dropped may have made the room)
+        ++refusedInARow;
+        memoryCap = fits;
+        memoryCheckedAt = std::chrono::steady_clock::now();
+        diagnostics::Log("gpu: a batch of %u did not fit in the card's memory (%s)%s: batches of %u from now on",
+                         size, diagnostic.c_str(), dropped ? ", maps kept for later searches dropped" : "", fits);
         return true;
     };
     PhysicsSandboxCudaSearchConfiguration configuration;
@@ -1092,16 +1162,18 @@ SearchResult RunGpuBasicBruteForce(
                      context.approximatePhysics ? ", approximate physics" : "");
     const auto sessionStarted = std::chrono::steady_clock::now();
     for (;;) {
+        attempting();
         auto created = CreatePhysicsSandboxCudaSearchSession(context.sandbox, configuration);
         // too big for the card's memory (a long run's per-attempt memory,
         // approximate physics at its 32768): fewer attempts at once
-        if (!created && IsOutOfMemory(created.Error()) && configuration.maximumBatchSize > 16u &&
-            memoryRanOut(configuration.maximumBatchSize, created.Error().diagnostic)) {
-            configuration.maximumBatchSize = std::max(16u, std::min(sizeCap, configuration.maximumBatchSize / 2u));
-            fixedBatchSize = std::min(fixedBatchSize, configuration.maximumBatchSize);
+        if (!created && IsOutOfMemory(created.Error()) &&
+            memoryRanOut(configuration.maximumBatchSize, created.Error().diagnostic, true)) {
+            configuration.maximumBatchSize = std::min(sizeCap, memoryCap);
             continue;
         }
         session.emplace(Require(std::move(created), "creating resident GPU search session"));
+        refusedInARow = 0u;
+        freeBeforeAttempt = 0u;
         break;
     }
     const std::string setupTimes = session->SetupTimes();
@@ -1111,7 +1183,6 @@ SearchResult RunGpuBasicBruteForce(
                      setupTimes.empty() ? "" : ": ", setupTimes.c_str());
     loggedGpuBatches = 0u;
     std::optional<CudaBatchCalibrator> calibrator;
-    CudaCalibrationSafetyPlanner calibrationSafety;
     if (context.calibrateCudaBatchSize && !context.approximatePhysics && !remembered) {
         calibrator.emplace(CudaBatchCalibrator::Settings{});
     }
@@ -1127,6 +1198,58 @@ SearchResult RunGpuBasicBruteForce(
                                       *context.control->iterationLimit / 10u))
                     : maximumCalibrationCandidates;
     std::uint32_t sessionCapacity = configuration.maximumBatchSize;
+    // The session closed to be made again (its memory to wait for).
+    const auto closeSession = [&]() {
+        if (!context.approximatePhysics && session && sessionBytes != 0u)
+            freeAfterClosing = queryLimits().freeMemoryBytes + sessionBytes;
+        session.reset();
+    };
+    // A session made again for a new baseline (a promoted best, another
+    // device's best), as large as the batches chosen if that fits now (this
+    // search's own session is gone, its memory free: batches grow back after
+    // a shortage), smaller while one does not fit. Approximate physics' keeps
+    // its size (the previous session's memory is taken over).
+    const auto remakeSession = [&](std::optional<PhysicsSandboxCudaSearchSession> previous, const char *what) {
+        std::uint32_t capacity = context.approximatePhysics
+                ? std::min(sessionCapacity, memoryCap)
+                : std::min(calibrator ? (calibrator->Complete() ? calibrator->BestBatchSize()
+                                                                : calibrator->CurrentBatchSize())
+                                      : fixedBatchSize,
+                           sizeCap);
+        if (!context.approximatePhysics) {
+            // (the closed session's memory comes back to the card's count a
+            // moment later on AMD)
+            waitForMemory(freeAfterClosing);
+            freeAfterClosing = 0u;
+            const std::uint32_t before = memoryCap;
+            memoryCap = std::numeric_limits<std::uint32_t>::max();
+            if (const std::optional<std::uint32_t> fits = fittingBatch(capacity, false); fits && *fits < capacity) {
+                capacity = std::max(1u, *fits);
+                memoryCap = capacity;
+            }
+            if (memoryCap != before && (memoryCap < before || before != std::numeric_limits<std::uint32_t>::max()))
+                diagnostics::Log("gpu: batches of %u fit in the card's memory now (%llu MiB free)", capacity,
+                                 static_cast<unsigned long long>(queryLimits().freeMemoryBytes >> 20));
+        }
+        configuration.maximumBatchSize = capacity;
+        for (;;) {
+            attempting();
+            auto made = previous ? PromotePhysicsSandboxCudaSearchSession(
+                                           context.sandbox, std::move(*previous), configuration)
+                                 : CreatePhysicsSandboxCudaSearchSession(context.sandbox, configuration);
+            previous.reset();  // (taken, whatever came of it)
+            if (!made && IsOutOfMemory(made.Error()) &&
+                memoryRanOut(configuration.maximumBatchSize, made.Error().diagnostic, true)) {
+                configuration.maximumBatchSize = std::min(sizeCap, memoryCap);
+                continue;
+            }
+            session.emplace(Require(std::move(made), what));
+            refusedInARow = 0u;
+            freeBeforeAttempt = 0u;
+            break;
+        }
+        sessionCapacity = configuration.maximumBatchSize;
+    };
     const std::uint64_t timelineTickCount =
             static_cast<std::uint64_t>(
                     (evaluationPlan.endTimeMs -
@@ -1416,6 +1539,7 @@ SearchResult RunGpuBasicBruteForce(
                      context.approximatePhysics ? " (approximate)" : "",
                      baseline.bestChanged ? "scored" : "no score", baseline.bestScore, baseline.bestTimeMs);
     calibrationSafety.Observe(CudaCalibrationProfile(baseline, sessionCapacity));
+    sessionBytes = baseline.metrics.residentDeviceBytes;
     if (calibrator) {
         // From the device's resident threads (one wave), the baseline's single candidate as the latency.
         const CudaCalibrationBatchProfile profile = CudaCalibrationProfile(baseline, sessionCapacity);
@@ -1544,19 +1668,13 @@ SearchResult RunGpuBasicBruteForce(
                                       mutationBaseline.end(), SameInputEvent)) {
                 std::optional<PhysicsSandboxCudaSearchSession> previous;
                 if (context.approximatePhysics) previous = std::move(session);
-                session.reset();
+                closeSession();
                 Require(context.sandbox.RestoreState(branch),
                         "restoring GPU branch for a shared best");
                 Require(context.sandbox.ReplaceInputs(*shared),
                         "taking another GPU's best as baseline");
-                configuration.maximumBatchSize = sessionCapacity;
                 configuration.incumbent.reset();
-                session.emplace(Require(
-                        previous ? PromotePhysicsSandboxCudaSearchSession(
-                                           context.sandbox, std::move(*previous), configuration)
-                                 : CreatePhysicsSandboxCudaSearchSession(
-                                           context.sandbox, configuration),
-                        "creating GPU search session from a shared best"));
+                remakeSession(std::move(previous), "creating GPU search session from a shared best");
                 DeviceTurn adoptedTurn(context.control, CandidateBackend(context), true);
                 const PhysicsSandboxCudaSearchBatch adopted = Require(
                         session->EvaluateBaseline(cancelSubmission),
@@ -1578,13 +1696,27 @@ SearchResult RunGpuBasicBruteForce(
             ReportProgress(context.control,
                            SearchProgressStage::Mutations, iterations);
         }
+        // Memory free again since a batch did not fit: larger batches (the
+        // session grows in place; looked at every 2 s at most).
+        if (memoryCap != std::numeric_limits<std::uint32_t>::max() && !context.approximatePhysics &&
+            (!calibrator || calibrator->Complete()) &&
+            std::chrono::steady_clock::now() - memoryCheckedAt >= std::chrono::seconds(2)) {
+            memoryCheckedAt = std::chrono::steady_clock::now();
+            const std::uint32_t chosen = std::min(calibrator ? calibrator->BestBatchSize() : fixedBatchSize, sizeCap);
+            const std::optional<std::uint32_t> grown = fittingBatch(chosen, false, true);
+            if (grown && *grown > memoryCap + memoryCap / 32u) {
+                memoryCap = *grown >= chosen ? std::numeric_limits<std::uint32_t>::max() : *grown;
+                diagnostics::Log("gpu: batches of %u fit in the card's memory again (%llu MiB free)", *grown,
+                                 static_cast<unsigned long long>(queryLimits().freeMemoryBytes >> 20));
+            }
+        }
         std::uint32_t batchSize = calibrator
                 ? calibrator->CurrentBatchSize()
                 : fixedBatchSize;
         if (context.control != nullptr && context.control->iterationLimit)
             batchSize = static_cast<std::uint32_t>(std::min<std::uint64_t>(
                     batchSize, *context.control->iterationLimit - iterations));
-        if (!calibrator || calibrator->Complete()) batchSize = std::min(batchSize, sizeCap);
+        if (!calibrator || calibrator->Complete()) batchSize = std::min({batchSize, sizeCap, memoryCap});
         if (!context.approximatePhysics) {
             const CudaCalibrationSafetyDecision decision =
                     calibrationSafety.Evaluate(
@@ -1600,7 +1732,7 @@ SearchResult RunGpuBasicBruteForce(
                 ReportProgress(context.control, SearchProgressStage::Calibration, iterations);
                 continue;
             }
-            if (!decision.safe && !calibrator && memoryRanOut(batchSize, decision.reason)) {
+            if (!decision.safe && !calibrator && memoryRanOut(batchSize, decision.reason, true)) {
                 continue;
             }
             if (!decision.safe) {
@@ -1639,6 +1771,7 @@ SearchResult RunGpuBasicBruteForce(
             }
         }
         if (batchSize > sessionCapacity) {
+            attempting();
             PhysicsSandboxResult<std::uint32_t> reserved =
                     session->ReserveBatchCapacity(batchSize);
             if (!reserved && remembered && !calibrator &&
@@ -1651,7 +1784,7 @@ SearchResult RunGpuBasicBruteForce(
             }
             if (!reserved && reserved.Error().code == PhysicsSandboxErrorCode::AllocationFailed &&
                 (!calibrator || calibrator->Complete()) &&
-                memoryRanOut(batchSize, reserved.Error().diagnostic)) {
+                memoryRanOut(batchSize, reserved.Error().diagnostic, true)) {
                 if (calibrator) {
                     fixedBatchSize = calibrator->CurrentBatchSize();
                     calibrator.reset();
@@ -1686,6 +1819,8 @@ SearchResult RunGpuBasicBruteForce(
                 continue;
             }
             sessionCapacity = reserved.Value();
+            refusedInARow = 0u;
+            freeBeforeAttempt = 0u;
             sessionChanged = true;
         }
         if (context.control != nullptr &&
@@ -1728,9 +1863,8 @@ SearchResult RunGpuBasicBruteForce(
         BeginIteration(context.control);
         PhysicsSandboxResult<PhysicsSandboxCudaSearchBatch> ran =
                 session->RunBatch(iterationIndex, batchSize, cancelSubmission);
-        if (!ran && IsOutOfMemory(ran.Error()) && memoryRanOut(batchSize, ran.Error().diagnostic)) {
+        if (!ran && IsOutOfMemory(ran.Error()) && memoryRanOut(batchSize, ran.Error().diagnostic, false)) {
             turn.release();
-            fixedBatchSize = std::min(fixedBatchSize, sizeCap);
             if (calibrator) {
                 fixedBatchSize = calibrator->CurrentBatchSize();
                 calibrator.reset();
@@ -1738,6 +1872,8 @@ SearchResult RunGpuBasicBruteForce(
             continue;
         }
         PhysicsSandboxCudaSearchBatch batch = Require(std::move(ran), "executing GPU search batch");
+        refusedInARow = 0u;
+        freeBeforeAttempt = 0u;
         const auto batchElapsed =
                 std::chrono::steady_clock::now() - batchStarted;
         turn.release();
@@ -1776,6 +1912,7 @@ SearchResult RunGpuBasicBruteForce(
             calibrationSafety.Observe(
                     CudaCalibrationProfile(
                             batch, sessionCapacity));
+            sessionBytes = batch.metrics.residentDeviceBytes;
             if (calibrator && !calibrator->Complete()) {
                 executedCalibrationSafety =
                         calibrationSafety.Evaluate(
@@ -1892,7 +2029,7 @@ SearchResult RunGpuBasicBruteForce(
             // buffers stay); an exact one is closed before it is made again
             std::optional<PhysicsSandboxCudaSearchSession> previous;
             if (context.approximatePhysics) previous.emplace(std::move(*session));
-            session.reset();
+            closeSession();
             const auto sessionClosed = std::chrono::steady_clock::now();
             Require(context.sandbox.RestoreState(branch),
                     "restoring GPU branch for promoted baseline");
@@ -1900,37 +2037,6 @@ SearchResult RunGpuBasicBruteForce(
                     "promoting GPU best inputs to baseline");
             const auto baselineReplaced = std::chrono::steady_clock::now();
             mutationBaseline = best.inputs;
-            std::uint32_t recreatedCapacity = std::min(
-                    calibrator
-                    ? (calibrator->Complete()
-                               ? calibrator->BestBatchSize()
-                               : calibrator->CurrentBatchSize())
-                    : sessionCapacity,
-                    sizeCap);
-            if (!context.approximatePhysics) {
-                // (less memory free than when the session was made: a
-                // smaller session, as a batch that did not fit)
-                for (;;) {
-                    const CudaCalibrationSafetyDecision decision =
-                            calibrationSafety.Evaluate(
-                                    recreatedCapacity,
-                                    0u,
-                                    queryLimits());
-                    if (decision.safe) break;
-                    if (!memoryRanOut(recreatedCapacity, decision.reason)) {
-                        throw std::runtime_error(
-                                "recreating the promoted GPU baseline would "
-                                "leave verified safe limits: " +
-                                decision.reason);
-                    }
-                    recreatedCapacity = sizeCap;
-                    if (calibrator) {
-                        fixedBatchSize = recreatedCapacity;
-                        calibrator.reset();
-                    }
-                }
-            }
-            configuration.maximumBatchSize = recreatedCapacity;
             if (!best.evaluation) {
                 throw std::runtime_error(
                         "promoted GPU incumbent is unavailable");
@@ -1953,25 +2059,8 @@ SearchResult RunGpuBasicBruteForce(
             incumbent.metricValues =
                     best.evaluation->metricValues;
             configuration.incumbent = incumbent;
-            for (;;) {
-                auto recreated = previous ? PromotePhysicsSandboxCudaSearchSession(
-                                                    context.sandbox, std::move(*previous), configuration)
-                                          : CreatePhysicsSandboxCudaSearchSession(context.sandbox, configuration);
-                previous.reset();   // (taken, whatever came of it)
-                // (less memory free than when the search began: a smaller one)
-                if (!recreated && IsOutOfMemory(recreated.Error()) && configuration.maximumBatchSize > 16u &&
-                    memoryRanOut(configuration.maximumBatchSize, recreated.Error().diagnostic)) {
-                    configuration.maximumBatchSize =
-                            std::max(16u, std::min(sizeCap, configuration.maximumBatchSize / 2u));
-                    recreatedCapacity = configuration.maximumBatchSize;
-                    fixedBatchSize = std::min(fixedBatchSize, recreatedCapacity);
-                    continue;
-                }
-                session.emplace(Require(std::move(recreated), "recreating promoted GPU search session"));
-                break;
-            }
+            remakeSession(std::move(previous), "recreating promoted GPU search session");
             sessionChanged = true;
-            sessionCapacity = recreatedCapacity;
             if (CudaBatchProfilingEnabled()) {
                 const auto ms = [](auto from, auto to) {
                     return std::chrono::duration<double, std::milli>(to - from).count();

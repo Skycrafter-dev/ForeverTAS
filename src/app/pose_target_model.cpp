@@ -47,6 +47,9 @@ bool FiniteRotation(const QQuaternion &rotation) {
 PoseTargetModel::PoseTargetModel(SetupStore &store, const QVariantMap &legacySettings,
                                  QObject *parent)
     : QObject(parent), store_(store) {
+    legacySettings_ = legacySettings;
+    // another tab on the map changed the list
+    connect(&store_, &TriggerListStore::changedElsewhere, this, [this] { reload(legacySettings_); });
     load(legacySettings);
 }
 
@@ -77,6 +80,22 @@ QVariantMap PoseTargetModel::selectedTarget() const {
     if (selectedIndex_ < 0 || selectedIndex_ >= count()) return {};
     return ToVariantMap(
             targets_[static_cast<std::size_t>(selectedIndex_)], true);
+}
+
+int PoseTargetModel::editedIndex() const {
+    return editedIndex_;
+}
+
+QVariantMap PoseTargetModel::editedTarget() const {
+    if (editedIndex_ < 0 || editedIndex_ >= count()) return {};
+    return ToVariantMap(targets_[static_cast<std::size_t>(editedIndex_)], editedIndex_ == selectedIndex_);
+}
+
+bool PoseTargetModel::editTarget(int index) {
+    if (index < 0 || index >= count() || editedIndex_ == index) return false;
+    editedIndex_ = index;
+    emit editedTargetChanged();
+    return true;
 }
 
 bool PoseTargetModel::restoreTargets(const QVariantList &snapshot) {
@@ -112,6 +131,8 @@ bool PoseTargetModel::restoreTargets(const QVariantList &snapshot) {
     persist();
     emit targetsChanged();
     emit selectedTargetChanged();
+    editedIndex_ = selectedIndex_;
+    emit editedTargetChanged();
     return true;
 }
 
@@ -140,21 +161,21 @@ int PoseTargetModel::addTarget(double x,
             NormalizeDegrees(euler.y()),
             NormalizeDegrees(euler.x()),
             NormalizeDegrees(euler.z())});
-    selectedIndex_ = count() - 1;
+    editedIndex_ = count() - 1;
     persist();
     emit targetsChanged();
-    emit selectedTargetChanged();
-    return selectedIndex_;
+    emit editedTargetChanged();
+    return editedIndex_;
 }
 
 int PoseTargetModel::duplicateSelected() {
-    if (!editingEnabled_ || selectedIndex_ < 0 ||
-        selectedIndex_ >= count() ||
+    if (!editingEnabled_ || editedIndex_ < 0 ||
+        editedIndex_ >= count() ||
         targets_.size() >= static_cast<std::size_t>(kMaximumTargets)) {
         return -1;
     }
     Target target =
-            targets_[static_cast<std::size_t>(selectedIndex_)];
+            targets_[static_cast<std::size_t>(editedIndex_)];
     target.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
     target.name = nextDefaultName();
     target.position.setX(
@@ -166,11 +187,11 @@ int PoseTargetModel::duplicateSelected() {
                     ? target.position.z() + 1.0F
                     : target.position.z() - 1.0F);
     targets_.push_back(std::move(target));
-    selectedIndex_ = count() - 1;
+    editedIndex_ = count() - 1;
     persist();
     emit targetsChanged();
-    emit selectedTargetChanged();
-    return selectedIndex_;
+    emit editedTargetChanged();
+    return editedIndex_;
 }
 
 bool PoseTargetModel::removeTarget(int index) {
@@ -189,6 +210,12 @@ bool PoseTargetModel::removeTarget(int index) {
     if (previous != selectedIndex_ || previous == index) {
         emit selectedTargetChanged();
     }
+    if (editedIndex_ > index) {
+        --editedIndex_;
+    } else if (editedIndex_ == index) {
+        editedIndex_ = std::min(index, count() - 1);
+    }
+    emit editedTargetChanged();
     return true;
 }
 
@@ -269,8 +296,8 @@ bool PoseTargetModel::setRotationComponent(
 }
 
 bool PoseTargetModel::translateSelected(double x, double y, double z) {
-    if (!editingEnabled_ || selectedIndex_ < 0 ||
-        selectedIndex_ >= count()) {
+    if (!editingEnabled_ || editedIndex_ < 0 ||
+        editedIndex_ >= count()) {
         return false;
     }
     const QVector3D delta(
@@ -278,7 +305,7 @@ bool PoseTargetModel::translateSelected(double x, double y, double z) {
             static_cast<float>(y),
             static_cast<float>(z));
     Target &target =
-            targets_[static_cast<std::size_t>(selectedIndex_)];
+            targets_[static_cast<std::size_t>(editedIndex_)];
     const QVector3D proposed = target.position + delta;
     if (!FinitePosition(delta) || delta.isNull() ||
         !FinitePosition(proposed)) {
@@ -286,7 +313,7 @@ bool PoseTargetModel::translateSelected(double x, double y, double z) {
     }
     target.position = proposed;
     persist();
-    notifyTargetChanged(selectedIndex_);
+    notifyTargetChanged(editedIndex_);
     return true;
 }
 
@@ -299,13 +326,13 @@ bool PoseTargetModel::moveSelectedTo(
             static_cast<float>(x),
             static_cast<float>(y),
             static_cast<float>(z));
-    if (!editingEnabled_ || selectedIndex_ < 0 ||
-        selectedIndex_ >= count() || !FinitePosition(position) ||
+    if (!editingEnabled_ || editedIndex_ < 0 ||
+        editedIndex_ >= count() || !FinitePosition(position) ||
         !FiniteRotation(rotation)) {
         return false;
     }
     const QVector3D euler = rotation.normalized().toEulerAngles();
-    Target &target = targets_[static_cast<std::size_t>(selectedIndex_)];
+    Target &target = targets_[static_cast<std::size_t>(editedIndex_)];
     const float yaw = NormalizeDegrees(euler.y());
     const float pitch = NormalizeDegrees(euler.x());
     const float roll = NormalizeDegrees(euler.z());
@@ -320,33 +347,33 @@ bool PoseTargetModel::moveSelectedTo(
     target.pitchDegrees = pitch;
     target.rollDegrees = roll;
     persist();
-    notifyTargetChanged(selectedIndex_);
+    notifyTargetChanged(editedIndex_);
     return true;
 }
 
 bool PoseTargetModel::moveSelectedPositionTo(double x, double y, double z) {
-    if (selectedIndex_ < 0 || selectedIndex_ >= count()) {
+    if (editedIndex_ < 0 || editedIndex_ >= count()) {
         return false;
     }
-    return moveSelectedTo(x, y, z, Rotation(targets_[static_cast<std::size_t>(selectedIndex_)]));
+    return moveSelectedTo(x, y, z, Rotation(targets_[static_cast<std::size_t>(editedIndex_)]));
 }
 
 bool PoseTargetModel::turnSelectedTo(const QQuaternion &rotation) {
-    if (selectedIndex_ < 0 || selectedIndex_ >= count()) {
+    if (editedIndex_ < 0 || editedIndex_ >= count()) {
         return false;
     }
-    const QVector3D position = targets_[static_cast<std::size_t>(selectedIndex_)].position;
+    const QVector3D position = targets_[static_cast<std::size_t>(editedIndex_)].position;
     return moveSelectedTo(position.x(), position.y(), position.z(), rotation);
 }
 
 bool PoseTargetModel::rotateSelected(const QString &axis,
                                      double degrees) {
-    if (!editingEnabled_ || selectedIndex_ < 0 ||
-        selectedIndex_ >= count() || !std::isfinite(degrees)) {
+    if (!editingEnabled_ || editedIndex_ < 0 ||
+        editedIndex_ >= count() || !std::isfinite(degrees)) {
         return false;
     }
     Target &target =
-            targets_[static_cast<std::size_t>(selectedIndex_)];
+            targets_[static_cast<std::size_t>(editedIndex_)];
     float *component = nullptr;
     if (axis == QStringLiteral("yaw")) component = &target.yawDegrees;
     else if (axis == QStringLiteral("pitch")) {
@@ -365,7 +392,7 @@ bool PoseTargetModel::rotateSelected(const QString &axis,
     }
     *component = proposed;
     persist();
-    notifyTargetChanged(selectedIndex_);
+    notifyTargetChanged(editedIndex_);
     return true;
 }
 
@@ -431,7 +458,7 @@ QString PoseTargetModel::nextDefaultName() const {
     int suffix = 1;
     for (;;) {
         const QString candidate =
-                QStringLiteral("Car pose %1").arg(suffix++);
+                QStringLiteral("Pose %1").arg(suffix++);
         const bool exists = std::any_of(
                 targets_.cbegin(),
                 targets_.cend(),
@@ -517,7 +544,7 @@ void PoseTargetModel::load(const QVariantMap &legacySettings) {
         };
         targets_.push_back(Target{
                 QUuid::createUuid().toString(QUuid::WithoutBraces),
-                QStringLiteral("Car pose 1"),
+                QStringLiteral("Pose 1"),
                 QVector3D(
                         static_cast<float>(number(
                                 QStringLiteral("x"), 0.0)),
@@ -541,6 +568,7 @@ void PoseTargetModel::load(const QVariantMap &legacySettings) {
     selectedIndex_ = selected == targets_.cend()
             ? 0
             : static_cast<int>(selected - targets_.cbegin());
+    editedIndex_ = selectedIndex_;
     persist();
 }
 
@@ -574,13 +602,27 @@ void PoseTargetModel::persist() const {
 void PoseTargetModel::notifyTargetChanged(int index) {
     emit targetsChanged();
     if (index == selectedIndex_) emit selectedTargetChanged();
+    if (index == editedIndex_) emit editedTargetChanged();
+}
+
+void PoseTargetModel::useMap(SetupStore &map, const QVariantMap &legacySettings) {
+    store_.useMap(map);
+    reload(legacySettings);
 }
 
 void PoseTargetModel::reload(const QVariantMap &legacySettings) {
+    legacySettings_ = legacySettings;
+    const QString editedId = editedIndex_ >= 0 && editedIndex_ < count()
+            ? targets_[static_cast<std::size_t>(editedIndex_)].id : QString();
     targets_.clear();
     load(legacySettings);
     emit targetsChanged();
     emit selectedTargetChanged();
+    editedIndex_ = selectedIndex_;
+    for (int index = 0; index < count(); ++index) {
+        if (targets_[static_cast<std::size_t>(index)].id == editedId) editedIndex_ = index;
+    }
+    emit editedTargetChanged();
 }
 
 }  // namespace forevertas::app

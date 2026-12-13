@@ -25,6 +25,9 @@
 // input-check: keys and mouse through the window as the platform delivers
 // them (Ctrl+T, Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+W, middle click, double
 // click rename, dragging a tab, Ctrl+V of a code), each "ok" or "FAILED".
+// With a render module (FOREVERTAS_RENDER_MODULE), the window draws on its
+// Vulkan device as the app's does. FT_CAPTURE_SETTINGS="key=value;...":
+// settings in place before the window loads (e.g. ui/renderMode=module).
 #include "app/app_settings.h"
 #include "app/diagnostics_startup.h"
 #include "app/app_preferences.h"
@@ -39,8 +42,10 @@
 #include "app/search_session_store.h"
 #include "app/tas.h"
 #include "history_fixture.h"
+#include "viewer/race_drawing_check.h"
 #include "viewer/race_timeline_item.h"
 #include "viewer/race_viewer_controller.h"
+#include "viewer/render_module_library.h"
 
 #include <QApplication>
 #include <QDateTime>
@@ -94,6 +99,14 @@ bool WaitUntil(const std::function<bool()> &condition, int milliseconds) {
 }  // namespace
 
 int main(int argc, char **argv) {
+    // (In-game's first race on this driver, in a process of its own: this program, as the app)
+    if (argc >= 4 && QByteArray(argv[1]) == forevertas::viewer::kRaceDrawingCheckArgument) {
+        QGuiApplication checker(argc, argv);
+        QCoreApplication::setOrganizationName(QStringLiteral("ForeverTASTests"));
+        QCoreApplication::setApplicationName(QStringLiteral("UiCapture"));
+        QStandardPaths::setTestModeEnabled(true);
+        std::_Exit(forevertas::viewer::RunRaceDrawingCheck(argc, argv));
+    }
     if (argc < 4) {
         std::cerr << "usage: forevertas-ui-capture PACKS REPLAY OUT_DIR [STATE...]\n";
         return 2;
@@ -106,6 +119,10 @@ int main(int argc, char **argv) {
     QCoreApplication::setApplicationVersion(QStringLiteral(FOREVERTAS_VERSION));
     QStandardPaths::setTestModeEnabled(true);
     forevertas::app::AppSettings::Instance().clear();
+    for (const QString &setting : qEnvironmentVariable("FT_CAPTURE_SETTINGS").split(QLatin1Char(';'), Qt::SkipEmptyParts)) {
+        const qsizetype equals = setting.indexOf(QLatin1Char('='));
+        if (equals > 0) forevertas::app::AppSettings::Instance().setValue(setting.left(equals), setting.mid(equals + 1));
+    }
     // the tabs and TASes of this capture only
     const QString results = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) +
             QStringLiteral("/capture-results");
@@ -120,6 +137,8 @@ int main(int argc, char **argv) {
     forevertas::viewer::RegisterRaceViewerQmlTypes();
     // The log: next to the screenshots.
     forevertas::app::StartDiagnostics();
+    const bool inGame = forevertas::viewer::LoadedRenderModule().loaded && forevertas::viewer::StartRenderModuleVulkan();
+    if (inGame) QQuickWindow::setGraphicsApi(QSGRendererInterface::Vulkan);
     forevertas::app::DiagnosticsLogs logs;
     forevertas::app::remote::RemoteSearch remote;
     // (lending in TAS together: the lent machine is the app, not this program)
@@ -131,7 +150,8 @@ int main(int argc, char **argv) {
     QObject::connect(&engine, &QQmlApplicationEngine::warnings, [](const QList<QQmlError> &warnings) {
         for (const QQmlError &warning : warnings) std::cerr << warning.toString().toStdString() << '\n';
     });
-    engine.setInitialProperties({{QStringLiteral("tabs"), QVariant::fromValue(static_cast<QObject *>(&tabs))},
+    engine.setInitialProperties({{QStringLiteral("shown"), !inGame},
+                                 {QStringLiteral("tabs"), QVariant::fromValue(static_cast<QObject *>(&tabs))},
                                  {QStringLiteral("logs"), QVariant::fromValue(static_cast<QObject *>(&logs))},
                                  {QStringLiteral("remote"), QVariant::fromValue(static_cast<QObject *>(&remote))},
                                  {QStringLiteral("together"), QVariant::fromValue(static_cast<QObject *>(&together))}});
@@ -142,6 +162,10 @@ int main(int argc, char **argv) {
     }
     auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().front());
     if (window == nullptr) return 1;
+    if (inGame) {
+        if (!forevertas::viewer::UseRenderModuleDevice(window)) std::cerr << "In-game: the window has a device of its own\n";
+        window->setProperty("shown", true);
+    }
     window->resize(1600, 900);
     // a capture killed before leaves the "did not close normally" notice
     if (QObject *notice = window->findChild<QObject *>(QStringLiteral("previousSessionDialog")))

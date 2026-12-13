@@ -77,6 +77,12 @@ FocusScope {
             return path.length > 0 ? qsTr("From the replay %1").arg(path.split(/[\\/]/).pop()) : qsTr("From a replay")
         }
         case "keep": {
+            if ((source.session ?? "").length > 0 && source.base === true) {
+                const searched = history.searchOf(source.session)
+                return searched.searchNumber !== undefined
+                       ? qsTr("Took the base of search %1, restart %2").arg(searched.searchNumber).arg(source.restart)
+                       : qsTr("Took the base of restart %1 of a search").arg(source.restart)
+            }
             if ((source.session ?? "").length > 0) {
                 const search = history.searchOf(source.session)
                 return search.searchNumber !== undefined

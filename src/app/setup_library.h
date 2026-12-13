@@ -10,6 +10,7 @@
 #include <QVariantMap>
 
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace forevertas::app {
@@ -93,6 +94,16 @@ public:
     // The setup's ticked parts into a tab (its other parts stay).
     Q_INVOKABLE bool use(const QString &id, int tabIndex);
 
+    // A tab's setup as a search saves it (SearchTags::setup): {code,
+    // autorestart, physics}; empty when it can't be put in a settings code.
+    static QVariantMap SearchSetup(const SearchController &controller);
+    // The setup a History row searched with (HistoryModel::setupOf: SearchSetup's
+    // keys and a name): every part of it into a tab, saved as a setup of yours
+    // (its id), or its settings code to the clipboard.
+    Q_INVOKABLE bool useSearchSetup(const QVariantMap &setup, int tabIndex);
+    Q_INVOKABLE QString saveSearchSetup(const QVariantMap &setup);
+    Q_INVOKABLE bool copySearchSetupCode(const QVariantMap &setup);
+
     // The window shows a setup: its editor, on the tab's setup and map.
     Q_INVOKABLE bool edit(const QString &id, int tabIndex);
     Q_INVOKABLE void stopEditing();
@@ -118,6 +129,9 @@ private:
         QVariantMap physics;
     };
 
+    static std::optional<Entry> FromSearch(const QVariantMap &setup);
+    bool useEntry(const Entry &entry, int tabIndex);
+    bool copyEntryCode(const Entry &entry);
     Entry *find(const QString &id);
     const Entry *find(const QString &id) const;
     QString freeName(const QString &name) const;

@@ -61,10 +61,12 @@ public:
     // Whose search it is (saved with its session).
     void setTags(SearchTags tags) { tags_ = std::move(tags); }
     // The TAS's base: each restart after the first searches from its
-    // latest revision (docs/TABS.md); baseRevision: the request's.
-    void followBase(std::shared_ptr<TasBaseFeed> feed, int baseRevision) {
+    // latest revision (docs/TABS.md); baseRevision and baseScript: the
+    // request's. The session keeps each base it searches from.
+    void followBase(std::shared_ptr<TasBaseFeed> feed, int baseRevision, QString baseScript) {
         baseFeed_ = std::move(feed);
         baseRevision_ = baseRevision;
+        baseScript_ = std::move(baseScript);
     }
     // Several searches at once (docs/TABS.md): the turns this one takes on
     // the processor's threads and the graphics cards.
@@ -114,6 +116,7 @@ private:
     SearchTags tags_;
     std::shared_ptr<TasBaseFeed> baseFeed_;
     int baseRevision_ = -1;
+    QString baseScript_;
     std::function<void(SearchRunControl &)> hooks_;
     // The latest base when it changed since the restart before; false when
     // it did not (or its inputs do not parse: the restart keeps the last).

@@ -198,6 +198,52 @@ CudaCalibrationSafetyDecision CudaCalibrationSafetyPlanner::Evaluate(
     return result;
 }
 
+std::optional<std::uint32_t> CudaCalibrationSafetyPlanner::LargestFittingBatch(
+        std::uint32_t upTo, std::uint64_t usableBytes, bool cautious, bool growth) const {
+    if (profiles_.empty()) return std::nullopt;
+    // A session's memory along the line through the smallest and the largest
+    // measured (the most each held): small sessions' steps (buffers rounded
+    // up) would make every attempt look dearer than it is in a large one.
+    const CudaCalibrationBatchProfile *smallest = &profiles_.front();
+    const CudaCalibrationBatchProfile *largest = &profiles_.front();
+    for (const CudaCalibrationBatchProfile &profile : profiles_) {
+        const auto pick = [&profile](const CudaCalibrationBatchProfile *&kept, bool smaller) {
+            if (profile.batchCapacity == kept->batchCapacity
+                        ? profile.residentDeviceBytes > kept->residentDeviceBytes
+                        : (profile.batchCapacity < kept->batchCapacity) == smaller)
+                kept = &profile;
+        };
+        pick(smallest, true);
+        pick(largest, false);
+    }
+    double perAttempt = static_cast<double>(largest->residentDeviceBytes) / largest->batchCapacity;
+    double kept = 0.0;
+    if (largest->batchCapacity > smallest->batchCapacity) {
+        perAttempt = std::max(0.0, (static_cast<double>(largest->residentDeviceBytes) -
+                                    static_cast<double>(smallest->residentDeviceBytes)) /
+                                           (largest->batchCapacity - smallest->batchCapacity));
+        kept = std::max(0.0, static_cast<double>(largest->residentDeviceBytes) - perAttempt * largest->batchCapacity);
+    }
+    const auto sessionBytes = [&](std::uint32_t batch) {
+        return SaturatingCeil(((growth ? 0.0 : kept) + perAttempt * batch) *
+                              (cautious ? kAllocationEstimateMargin : 1.0));
+    };
+    std::uint32_t fits = 0u;
+    std::uint32_t over = upTo + 1u;
+    if (upTo == std::numeric_limits<std::uint32_t>::max()) {
+        if (sessionBytes(upTo) <= usableBytes) return upTo;
+        over = upTo;
+    }
+    while (over - fits > 1u) {
+        const std::uint32_t middle = fits + (over - fits) / 2u;
+        if (sessionBytes(middle) <= usableBytes)
+            fits = middle;
+        else
+            over = middle;
+    }
+    return fits;
+}
+
 const CudaCalibrationBatchProfile &
 CudaCalibrationSafetyPlanner::ProfileForBatchSize(
         std::uint32_t candidateBatchSize) const {

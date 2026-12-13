@@ -1,6 +1,8 @@
 #ifndef FOREVERTAS_APP_POSE_TARGET_MODEL_H
 #define FOREVERTAS_APP_POSE_TARGET_MODEL_H
 
+#include "app/map_triggers.h"
+
 #include <QObject>
 #include <QQuaternion>
 #include <QString>
@@ -24,6 +26,10 @@ class PoseTargetModel final : public QObject {
                        selectedTargetChanged)
     Q_PROPERTY(QVariantMap selectedTarget READ selectedTarget NOTIFY
                        selectedTargetChanged)
+    // The one being edited (the Triggers panel, the race view's handles),
+    // not necessarily the one the target uses (selected).
+    Q_PROPERTY(int editedIndex READ editedIndex NOTIFY editedTargetChanged)
+    Q_PROPERTY(QVariantMap editedTarget READ editedTarget NOTIFY editedTargetChanged)
     Q_PROPERTY(bool editingEnabled READ editingEnabled NOTIFY
                        editingEnabledChanged)
 
@@ -35,12 +41,18 @@ public:
     // The shapes again from the setup (after it was replaced); legacySettings
     // as for the constructor.
     void reload(const QVariantMap &legacySettings);
+    // Its list from that map's triggers from now on (MapTriggers), the
+    // selection from the tab's setup; legacySettings as for reload.
+    void useMap(SetupStore &map, const QVariantMap &legacySettings);
 
     QVariantList targets() const;
     int count() const;
     int maximumCount() const;
     int selectedIndex() const;
     QVariantMap selectedTarget() const;
+    int editedIndex() const;
+    QVariantMap editedTarget() const;
+    Q_INVOKABLE bool editTarget(int index);
     bool editingEnabled() const;
 
     Q_INVOKABLE int addTarget(double x,
@@ -73,6 +85,7 @@ public:
 signals:
     void targetsChanged();
     void selectedTargetChanged();
+    void editedTargetChanged();
     void editingEnabledChanged();
 
 private:
@@ -92,12 +105,14 @@ private:
     static QQuaternion Rotation(const Target &target);
     QString nextDefaultName() const;
     void load(const QVariantMap &legacySettings);
-    SetupStore &store_;
+    mutable TriggerListStore store_;
+    QVariantMap legacySettings_;
     void persist() const;
     void notifyTargetChanged(int index);
 
     std::vector<Target> targets_;
     int selectedIndex_ = 0;
+    int editedIndex_ = 0;
     bool editingEnabled_ = true;
 };
 

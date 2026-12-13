@@ -98,9 +98,9 @@ Item {
         visible: root.model.active
         height: 32
         width: Math.max(buttonWidth, implicitWidth + 4)
-        checkable: true
         elideText: false
-        checked: root.model.tool === toolId
+        // (not checked: a click would turn that off on the tool in use)
+        highlighted: root.model.tool === toolId
         text: label
         onClicked: root.model.tool = toolId
     }

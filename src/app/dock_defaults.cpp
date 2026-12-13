@@ -86,7 +86,7 @@ QString DockDefaults::state(qreal w, qreal h, qreal m, qreal g, qreal hh) {
                   Split(QStringLiteral("g9"), QStringLiteral("column"), 0.68,
                         Split(QStringLiteral("g11"), QStringLiteral("column"), 0.8,
                               Tabs(QStringLiteral("g8"), {QStringLiteral("base"), QStringLiteral("target"),
-                                                          QStringLiteral("passes"), QStringLiteral("search"),
+                                                          QStringLiteral("triggers"), QStringLiteral("passes"), QStringLiteral("search"),
                                                           QStringLiteral("code"), QStringLiteral("liveTas")}),
                               Tabs(QStringLiteral("g12"), {QStringLiteral("help")})),
                         Tabs(QStringLiteral("g10"), {QStringLiteral("results"), QStringLiteral("history")})),

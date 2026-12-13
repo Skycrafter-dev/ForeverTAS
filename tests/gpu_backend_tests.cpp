@@ -68,5 +68,43 @@ int main() {
     check(planner.Evaluate(1, 1, limits).safe &&
           planner.Evaluate(8, 1, limits).safe,
           "slow GPU work was rejected by an application time limit");
+
+    // what fits in the card's memory: 10 MiB kept and 1 MiB per attempt,
+    // measured at 1 and 101 attempts
+    CudaCalibrationSafetyPlanner sizing;
+    check(!sizing.LargestFittingBatch(1000u, 1ull << 30), "a batch fit before any was measured");
+    CudaCalibrationBatchProfile small;
+    small.batchSize = small.batchCapacity = 1u;
+    small.residentDeviceBytes = 11ull << 20;
+    sizing.Observe(small);
+    CudaCalibrationBatchProfile large = small;
+    large.batchSize = large.batchCapacity = 101u;
+    large.residentDeviceBytes = 111ull << 20;
+    sizing.Observe(large);
+    // ((10 + n) MiB, 15% more) in 300 MiB: 250; without the 15%, 290
+    check(sizing.LargestFittingBatch(1000u, 300ull << 20) == 250u &&
+                  sizing.LargestFittingBatch(100u, 300ull << 20) == 100u &&
+                  sizing.LargestFittingBatch(1000u, 1ull << 20) == 0u &&
+                  sizing.LargestFittingBatch(UINT32_MAX, 300ull << 20) == 250u &&
+                  sizing.LargestFittingBatch(1000u, 300ull << 20, false) == 290u,
+          "the largest batch that fits was not the one the memory holds");
+    // a step between the smallest sessions (buffers rounded up) does not
+    // make every attempt of a large one look dearer: 2 MiB at 1, 3 at 2, 102
+    // at 1001 is 0.1 MiB per attempt
+    CudaCalibrationSafetyPlanner stepped;
+    CudaCalibrationBatchProfile one;
+    one.batchSize = one.batchCapacity = 1u;
+    one.residentDeviceBytes = 2ull << 20;
+    stepped.Observe(one);
+    CudaCalibrationBatchProfile two = one;
+    two.batchSize = two.batchCapacity = 2u;
+    two.residentDeviceBytes = 3ull << 20;
+    stepped.Observe(two);
+    CudaCalibrationBatchProfile many = one;
+    many.batchSize = many.batchCapacity = 1001u;
+    many.residentDeviceBytes = 102ull << 20;
+    stepped.Observe(many);
+    check(stepped.LargestFittingBatch(100000u, 200ull << 20) == 1720u,
+          "small sessions' steps made a large session's attempts look dearer");
     return okay ? 0 : 1;
 }

@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import ForeverTAS.Viewer 1.0
 import "settings"
 
 // Edit > Preferences > Remote (docs/REMOTE.md): this computer (what it can
@@ -20,6 +21,18 @@ ScrollView {
 
     clip: true
     contentWidth: availableWidth
+
+    // Shows or hides the code, its command and the groups' invites, all
+    // at once (hidden, for streaming: dots; Copy still copies them).
+    component CodesEye: ThemedIconButton {
+        objectName: "codesEyeButton"
+        icon.source: Preferences.codesShown ? "qrc:/icons/eye.svg" : "qrc:/icons/eye-off.svg"
+        Accessible.name: Preferences.codesShown ? qsTr("Hide the code and invites") : qsTr("Show the code and invites")
+        ToolTip.visible: hovered
+        ToolTip.delay: 600
+        ToolTip.text: Accessible.name
+        onClicked: Preferences.codesShown = !Preferences.codesShown
+    }
 
     // A small heading inside a section.
     component Heading: Label {
@@ -149,21 +162,18 @@ ScrollView {
                     font.pixelSize: 12
                 }
                 TextField {
-                    id: inviteField
                     objectName: "inviteField_" + card.group.id
                     Layout.fillWidth: true
                     readOnly: true
                     selectByMouse: true
                     font.family: "monospace"
-                    text: card.group.invite
+                    text: Preferences.codesShown ? card.group.invite : root.remote.hidden(card.group.invite)
                 }
+                CodesEye {}
                 ThemedButton {
+                    objectName: "copyInviteButton_" + card.group.id
                     text: qsTr("Copy")
-                    onClicked: {
-                        inviteField.selectAll()
-                        inviteField.copy()
-                        inviteField.deselect()
-                    }
+                    onClicked: root.remote.copyText(card.group.invite)
                 }
                 ThemedButton {
                     objectName: "newInviteButton_" + card.group.id
@@ -317,16 +327,27 @@ ScrollView {
                 visible: text.length > 0
                 text: root.remote === null ? "" : root.remote.status
             }
-            Label {
-                objectName: "remoteCode"
+            RowLayout {
                 Layout.alignment: Qt.AlignHCenter
-                visible: text.length > 0
-                text: root.remote === null ? "" : root.remote.code
-                font.family: "monospace"
-                font.pixelSize: 28
-                font.weight: Font.DemiBold
-                font.letterSpacing: 4
-                color: AppTheme.text
+                visible: root.remote !== null && root.remote.code.length > 0
+                spacing: 8
+                Label {
+                    objectName: "remoteCode"
+                    text: root.remote === null ? ""
+                          : Preferences.codesShown ? root.remote.code : root.remote.hidden(root.remote.code)
+                    font.family: "monospace"
+                    font.pixelSize: 28
+                    font.weight: Font.DemiBold
+                    font.letterSpacing: 4
+                    color: AppTheme.text
+                }
+                CodesEye {}
+                ThemedButton {
+                    objectName: "copyRemoteCodeButton"
+                    text: qsTr("Copy code")
+                    icon.source: "qrc:/icons/copy.svg"
+                    onClicked: root.remote.copyText(root.remote.code)
+                }
             }
             Note {
                 visible: remoteCommand.text.length > 0
@@ -343,16 +364,13 @@ ScrollView {
                     selectByMouse: true
                     font.family: "monospace"
                     font.pixelSize: 11
-                    text: root.remote === null ? "" : root.remote.workerCommand
+                    text: root.remote === null ? ""
+                          : Preferences.codesShown ? root.remote.workerCommand : root.remote.hiddenWorkerCommand
                 }
                 ThemedButton {
                     objectName: "copyRemoteCommandButton"
                     text: qsTr("Copy")
-                    onClicked: {
-                        remoteCommand.selectAll()
-                        remoteCommand.copy()
-                        remoteCommand.deselect()
-                    }
+                    onClicked: root.remote.copyText(root.remote.workerCommand)
                 }
             }
             Heading {

@@ -5,7 +5,7 @@ if(CMAKE_HOST_APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Darwin")
 endif()
 
 project(ForeverTAS
-    VERSION 0.4.5
+    VERSION 0.4.6
     DESCRIPTION "Native TrackMania Nations Forever tool-assisted search tool"
     HOMEPAGE_URL "https://github.com/Skycrafter-dev/ForeverTAS"
     LANGUAGES CXX)
@@ -247,7 +247,7 @@ else()
     FetchContent_Declare(
         ForeverValidator
         GIT_REPOSITORY https://github.com/Skycrafter-dev/ForeverValidator.git
-        GIT_TAG 0f92aa076093fb0a256d78b4b3ee3d2baa226e47
+        GIT_TAG 523aac23473e1ad2421e7179631740ce79dd7033
         GIT_SHALLOW FALSE)
     FetchContent_MakeAvailable(ForeverValidator)
 endif()
@@ -397,6 +397,8 @@ add_library(forevertas_gui STATIC
     src/viewer/render_module_api.h
     src/viewer/render_module_library.cpp
     src/viewer/render_module_library.h
+    src/viewer/eco_mode.cpp
+    src/viewer/eco_mode.h
     src/viewer/race_drawing_check.cpp
     src/viewer/race_drawing_check.h
     src/viewer/render_module_view.cpp
@@ -480,6 +482,8 @@ add_library(forevertas_gui STATIC
     src/app/attempt_preview.h
     src/app/setup_store.cpp
     src/app/setup_store.h
+    src/app/map_triggers.cpp
+    src/app/map_triggers.h
     src/app/app_preferences.cpp
     src/app/app_preferences.h
     src/app/tas.cpp
@@ -793,6 +797,7 @@ qt_add_qml_module(forevertas_qml
     OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin/qml/ForeverTAS"
     QML_FILES
         qml/AutoRestartSettings.qml
+        qml/BoxEdge.qml
         qml/ConditionReference.qml
         qml/AppTheme.qml
         qml/ConditionsEditor.qml
@@ -823,6 +828,9 @@ qt_add_qml_module(forevertas_qml
         qml/PhysicsModeSettings.qml
         qml/PreferencesDialog.qml
         qml/RemoteSettings.qml
+        qml/TriggersPanel.qml
+        qml/TriggerShapeEditor.qml
+        qml/TriggerPoseEditor.qml
         qml/HistoryPanel.qml
         qml/HistoryPreviewCard.qml
         qml/RunOutlineView.qml
@@ -1197,6 +1205,12 @@ if(BUILD_TESTING)
         target_compile_options(forevertas-go-to-tests PRIVATE ${FOREVERTAS_WARNING_OPTIONS})
     endif()
     add_test(NAME forevertas-go-to COMMAND forevertas-go-to-tests)
+
+    # Eco mode: automatic until chosen, then as chosen
+    add_executable(forevertas-eco-mode-tests tests/eco_mode_tests.cpp)
+    target_link_libraries(forevertas-eco-mode-tests PRIVATE forevertas_gui)
+    add_test(NAME forevertas-eco-mode COMMAND forevertas-eco-mode-tests)
+    set_tests_properties(forevertas-eco-mode PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 30)
 
     # The improvement sound: when it plays, and what it plays (SDL's disk
     # audio driver writes it to a file)
@@ -1996,6 +2010,18 @@ if(BUILD_TESTING)
         # Autorestart soak, by hand: forevertas-restart-soak PACKS REPLAY BACKEND SECONDS [ATTEMPTS [approximate]]
         add_executable(forevertas-restart-soak tests/restart_soak.cpp)
         target_link_libraries(forevertas-restart-soak PRIVATE forevertas_gui Qt6::Gui)
+        # A Vulkan layer that loses devices on demand (tests/device_loss_layer.cpp): the window and
+        # In-game on a new device after the graphics card was lost, by hand with forevertas-ui-capture
+        if(UNIX AND NOT APPLE)
+            add_library(forevertas-device-loss-layer MODULE tests/device_loss_layer.cpp)
+            target_link_libraries(forevertas-device-loss-layer PRIVATE forevertas_vulkan_headers)
+            set(LAYER_LIBRARY "$<TARGET_FILE:forevertas-device-loss-layer>")
+            file(READ tests/device_loss_layer.json.in FOREVERTAS_DEVICE_LOSS_MANIFEST)
+            string(REPLACE "@LAYER_LIBRARY@" "${LAYER_LIBRARY}" FOREVERTAS_DEVICE_LOSS_MANIFEST
+                   "${FOREVERTAS_DEVICE_LOSS_MANIFEST}")
+            file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/device-loss-layer/device_loss_layer.json"
+                 CONTENT "${FOREVERTAS_DEVICE_LOSS_MANIFEST}")
+        endif()
         # The export in its own process, with a fake render module: a crash in it leaves the app running
         add_library(forevertas-fake-render-module MODULE tests/fake_render_module.cpp)
         target_include_directories(forevertas-fake-render-module PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

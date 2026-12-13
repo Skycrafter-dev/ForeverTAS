@@ -19,6 +19,7 @@
 #include <QStringList>
 #include <QVariantList>
 #include <QVariantMap>
+#include <QVector3D>
 
 #include <atomic>
 #include <deque>
@@ -142,6 +143,14 @@ class SearchController final : public QObject {
                        customVolumeDrawingChanged)
     Q_PROPERTY(forevertas::app::PoseTargetModel* poseTargets READ
                        poseTargets CONSTANT)
+    // The map's boxes, shapes and car poses (its triggers), for the Triggers
+    // panel: [{kind ("box", "shape", "pose"), index, name, condition (how
+    // conditions name it), summary (what it is, its name in conditions, and
+    // whether its kind's target uses it), chosen, edited (the one the panel
+    // edits), removable}].
+    Q_PROPERTY(QVariantList triggers READ triggers NOTIFY triggersChanged)
+    // The kind ("box", "shape", "pose") of the one edited in the Triggers panel.
+    Q_PROPERTY(QString editedTriggerKind READ editedTriggerKind NOTIFY editedTriggerKindChanged)
 
     Q_PROPERTY(bool canStart READ canStart NOTIFY canStartChanged)
     Q_PROPERTY(bool running READ running NOTIFY runningChanged)
@@ -313,6 +322,18 @@ public:
     CustomVolumeTargetModel *customVolumeTargets();
     bool customVolumeDrawing() const;
     PoseTargetModel *poseTargets();
+    QVariantList triggers() const;
+    // The same for the conditions and custom targets (inside(box1)).
+    ConditionTriggers conditionTriggers() const;
+    QString editedTriggerKind() const { return editedTriggerKind_; }
+    // A new one of that kind at `at` (the car), the one edited.
+    Q_INVOKABLE int addTrigger(const QString &kind, const QVector3D &at);
+    // The one the Triggers panel (and the race view's handles) edits.
+    Q_INVOKABLE void editTrigger(const QString &kind, int index);
+    Q_INVOKABLE bool renameTrigger(const QString &kind, int index, const QString &name);
+    Q_INVOKABLE bool removeTrigger(const QString &kind, int index);
+    // The one its kind's target uses from now on (and edited), the camera on it.
+    Q_INVOKABLE void chooseTrigger(const QString &kind, int index);
 
     bool canStart() const;
     void requestShutdown();
@@ -508,6 +529,8 @@ signals:
     void customVolumeFocusRequested(const QVector3D &center,
                                     const QVector3D &size);
     void customVolumeDrawingChanged();
+    void triggersChanged();
+    void editedTriggerKindChanged();
     void poseTargetFocusRequested(const QVector3D &center,
                                   const QVector3D &size);
 
@@ -563,6 +586,7 @@ private:
     void initialize();
     void loadSetup();
     void connectTas();
+    void useMapTriggers();
     void onTasBaseChanged(int revision, const QString &tabId);
     void parseBaseInputScript();
     void persist(const char *key, const QVariant &value);
@@ -672,6 +696,12 @@ private:
     // its key being applied (the settings stay as they are).
     QString identifyingMap_;
     bool applyingMapKey_ = false;
+    // the map whose triggers the boxes, shapes and poses are
+    QString triggersMapKey_;
+    QTimer triggersTimer_;
+    QString editedTriggerKind_ = QStringLiteral("box");
+    int editedIndexOf(const QString &kind) const;
+    void setEditedTriggerKind(const QString &kind);
     QString searchSessionDirectory_;
     QString selectedInputsText_;
     bool valid_ = false;

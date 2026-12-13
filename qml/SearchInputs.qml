@@ -106,7 +106,8 @@ ColumnLayout {
         objectName: "bestInputsScrollView"
         visible: root.script.length > 0
         Layout.fillWidth: true
-        Layout.preferredHeight: 260
+        Layout.preferredHeight: bestInputsEdge.boxHeight
+        Layout.bottomMargin: -parent.spacing
         clip: true
         ScrollBar.horizontal.policy: ScrollBar.AsNeeded
         ScrollBar.vertical.policy: ScrollBar.AsNeeded
@@ -130,5 +131,12 @@ ColumnLayout {
                 radius: 6
             }
         }
+    }
+    BoxEdge {
+        id: bestInputsEdge
+        objectName: "bestInputsEdge"
+        name: "bestInputs"
+        usualHeight: 260
+        box: bestInputsScroll
     }
 }

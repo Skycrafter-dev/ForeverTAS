@@ -134,6 +134,33 @@ Rectangle {
             }
         }
 
+        ThemedCheckBox {
+            objectName: "ecoModeCheckBox"
+            visible: root.moduleRenderLabel.length > 0
+            Layout.fillWidth: true
+            Layout.leftMargin: 12
+            Layout.rightMargin: 12
+            Layout.topMargin: -6
+            text: qsTr("Eco mode")
+            checked: Preferences.ecoMode
+            onToggled: Preferences.ecoMode = checked
+        }
+
+        Label {
+            objectName: "ecoModeNote"
+            visible: root.moduleRenderLabel.length > 0 && Preferences.ecoMode
+            Layout.fillWidth: true
+            Layout.leftMargin: 12
+            Layout.rightMargin: 12
+            Layout.bottomMargin: 10
+            text: qsTr("%1 loads only when you pick it above, and lets go of its maps when you pick another view. The cards of tabs, TASes and History rows show runs from above instead.")
+                  .arg(root.moduleRenderLabel)
+                  + (Preferences.ecoModeNote.length > 0 ? " " + Preferences.ecoModeNote : "")
+            wrapMode: Text.WordWrap
+            color: AppTheme.textMuted
+            font.pixelSize: 11
+        }
+
         Label {
             objectName: "moduleRenderProblem"
             Layout.fillWidth: true

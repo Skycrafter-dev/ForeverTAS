@@ -400,6 +400,56 @@ QString SetupLibrary::createFromTab(int tabIndex, const QString &name) {
     return add(std::move(entry));
 }
 
+QVariantMap SetupLibrary::SearchSetup(const SearchController &controller) {
+    const share::ShareEncodeResult encoded = share::EncodeSettingsCode(controller.shareSettings());
+    if (encoded.problem) return {};
+    return {{QStringLiteral("code"), Plain(encoded.text)},
+            {QStringLiteral("autorestart"), AutoRestartOf(controller)},
+            {QStringLiteral("physics"), PhysicsOf(controller)}};
+}
+
+std::optional<SetupLibrary::Entry> SetupLibrary::FromSearch(const QVariantMap &setup) {
+    const share::DecodedShareCode decoded =
+            share::DecodeShareCode(setup.value(QStringLiteral("code")).toString().toStdString());
+    if (!decoded.settings) return std::nullopt;
+    Entry entry;
+    entry.name = setup.value(QStringLiteral("name")).toString();
+    entry.settings = *decoded.settings;
+    entry.parts = Parts();
+    entry.autorestart = setup.value(QStringLiteral("autorestart")).toMap();
+    entry.physics = setup.value(QStringLiteral("physics")).toMap();
+    return entry;
+}
+
+bool SetupLibrary::useSearchSetup(const QVariantMap &setup, int tabIndex) {
+    const std::optional<Entry> entry = FromSearch(setup);
+    if (!entry) {
+        emit refused(tr("This search's setup wasn't saved: only searches started from this version on keep it."));
+        return false;
+    }
+    return useEntry(*entry, tabIndex);
+}
+
+QString SetupLibrary::saveSearchSetup(const QVariantMap &setup) {
+    std::optional<Entry> entry = FromSearch(setup);
+    if (!entry) {
+        emit refused(tr("This search's setup wasn't saved: only searches started from this version on keep it."));
+        return {};
+    }
+    const QString id = add(std::move(*entry));
+    emit used(tr("Saved as your setup “%1” (Edit > Setups).").arg(find(id)->name));
+    return id;
+}
+
+bool SetupLibrary::copySearchSetupCode(const QVariantMap &setup) {
+    const std::optional<Entry> entry = FromSearch(setup);
+    if (!entry) {
+        emit refused(tr("This search's setup wasn't saved: only searches started from this version on keep it."));
+        return false;
+    }
+    return copyEntryCode(*entry);
+}
+
 QString SetupLibrary::duplicate(const QString &id) {
     const Entry *const source = find(id);
     if (source == nullptr) return {};
@@ -428,9 +478,12 @@ QString SetupLibrary::pasteClipboard() {
 
 bool SetupLibrary::copyCode(const QString &id) {
     const Entry *const entry = find(id);
-    if (entry == nullptr) return false;
-    share::ShareSettings settings = entry->settings;
-    const auto ticked = [entry](const char *part) { return entry->parts.contains(QLatin1String(part)); };
+    return entry != nullptr && copyEntryCode(*entry);
+}
+
+bool SetupLibrary::copyEntryCode(const Entry &entry) {
+    share::ShareSettings settings = entry.settings;
+    const auto ticked = [&entry](const char *part) { return entry.parts.contains(QLatin1String(part)); };
     if (!ticked("passes")) settings.passes.reset();
     if (!ticked("conditions")) settings.conditionScript.reset();
     if (!ticked("search")) settings.search.reset();
@@ -450,7 +503,7 @@ bool SetupLibrary::copyCode(const QString &id) {
         return false;
     }
     clipboard->setText(Plain(encoded.text));
-    emit used(tr("Settings code of “%1” copied. Codes leave out autorestart and physics.").arg(entry->name));
+    emit used(tr("Settings code of “%1” copied. Codes leave out autorestart and physics.").arg(entry.name));
     return true;
 }
 
@@ -531,15 +584,19 @@ void SetupLibrary::setPart(const QString &id, const QString &part, bool ticked) 
 
 bool SetupLibrary::use(const QString &id, int tabIndex) {
     const Entry *const entry = find(id);
+    return entry != nullptr && useEntry(*entry, tabIndex);
+}
+
+bool SetupLibrary::useEntry(const Entry &entry, int tabIndex) {
     TabSession *const tab = tabs_.tabAt(tabIndex);
-    if (entry == nullptr || tab == nullptr) return false;
+    if (tab == nullptr) return false;
     SearchController *const controller = tab->controller();
     if (controller->running()) {
         emit refused(tr("This tab is searching: stop it first."));
         return false;
     }
-    const auto ticked = [entry](const char *part) { return entry->parts.contains(QLatin1String(part)); };
-    share::ShareSettings settings = entry->settings;
+    const auto ticked = [&entry](const char *part) { return entry.parts.contains(QLatin1String(part)); };
+    share::ShareSettings settings = entry.settings;
     if (!ticked("passes")) settings.passes.reset();
     if (!ticked("conditions")) settings.conditionScript.reset();
     if (!ticked("search")) settings.search.reset();
@@ -566,10 +623,10 @@ bool SetupLibrary::use(const QString &id, int tabIndex) {
         emit refused(tr("This tab's setup can't change now."));
         return false;
     }
-    if (ticked("autorestart") && !entry->autorestart.isEmpty()) ApplyAutoRestart(*controller, entry->autorestart);
-    if (ticked("physics") && !entry->physics.isEmpty()) ApplyPhysics(*controller, entry->physics);
-    diagnostics::Log("setups: %s used in tab %s", qUtf8Printable(entry->name), qUtf8Printable(tab->name()));
-    emit used(tr("Setup “%1” used in this tab.%2").arg(entry->name, note));
+    if (ticked("autorestart") && !entry.autorestart.isEmpty()) ApplyAutoRestart(*controller, entry.autorestart);
+    if (ticked("physics") && !entry.physics.isEmpty()) ApplyPhysics(*controller, entry.physics);
+    diagnostics::Log("setups: %s used in tab %s", qUtf8Printable(entry.name), qUtf8Printable(tab->name()));
+    emit used(tr("Setup “%1” used in this tab.%2").arg(entry.name, note));
     return true;
 }
 

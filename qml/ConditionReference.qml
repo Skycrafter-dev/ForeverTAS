@@ -1,9 +1,11 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Controls.impl
 import QtQuick.Layouts
 import ForeverTAS.Viewer 1.0
 
-// Always-visible property browser for condition and custom-target editors.
+// Property browser for condition and custom-target editors; its header folds
+// it to one row (remembered for every editor).
 // Names are browsed as a tree: the search text "car.prev.sp" opens the
 // "car" branch, then "prev", and lists its children that contain "sp".
 // While the editor has focus, the search follows the word at the caret.
@@ -53,6 +55,7 @@ ColumnLayout {
     // results so they can be picked with the keyboard.
     function complete() {
         if (!editor || !editor.enabled) return
+        Preferences.conditionReferenceShown = true
         filter.text = tokenBeforeCursor()
         list.currentIndex = 0
         filter.forceActiveFocus()
@@ -83,16 +86,45 @@ ColumnLayout {
         function onActiveFocusChanged() { root.followEditor() }
     }
 
-    Label {
+    ThemedItemDelegate {
+        objectName: "conditionReferenceHeader"
         Layout.fillWidth: true
-        text: qsTr("Properties and functions")
-        font.weight: Font.Medium
-        wrapMode: Text.WordWrap
+        leftPadding: 2
+        rightPadding: 6
+        topPadding: 4
+        bottomPadding: 4
+        Accessible.name: Preferences.conditionReferenceShown ? qsTr("Fold properties and functions")
+                                                             : qsTr("Show properties and functions")
+        ToolTip.visible: hovered
+        ToolTip.delay: 600
+        ToolTip.text: Preferences.conditionReferenceShown ? qsTr("Fold the list to this row")
+                                                          : qsTr("Show the list")
+        onClicked: Preferences.conditionReferenceShown = !Preferences.conditionReferenceShown
+        background: Rectangle {
+            radius: 6
+            color: parent.hovered ? AppTheme.selection : "transparent"
+        }
+        contentItem: RowLayout {
+            spacing: 6
+            IconImage {
+                source: Preferences.conditionReferenceShown ? "qrc:/icons/chevron-down.svg"
+                                                            : "qrc:/icons/chevron-right.svg"
+                sourceSize: Qt.size(14, 14)
+                color: AppTheme.textMuted
+            }
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("Properties and functions")
+                font.weight: Font.Medium
+                wrapMode: Text.WordWrap
+            }
+        }
     }
 
     TextField {
         id: filter
         objectName: "conditionReferenceFilter"
+        visible: Preferences.conditionReferenceShown
         Layout.fillWidth: true
         placeholderText: qsTr("Search, e.g. car.speed")
         selectByMouse: true
@@ -116,6 +148,7 @@ ColumnLayout {
 
     Flow {
         objectName: "conditionReferencePath"
+        visible: Preferences.conditionReferenceShown
         Layout.fillWidth: true
         // hidden, it keeps its place: what is around never moves as the
         // caret (or a selection being dragged) moves
@@ -159,6 +192,7 @@ ColumnLayout {
 
     // The results: always listHeight tall, whatever they hold.
     Item {
+        visible: Preferences.conditionReferenceShown
         Layout.fillWidth: true
         Layout.preferredHeight: root.listHeight
 

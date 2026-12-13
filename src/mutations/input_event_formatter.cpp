@@ -472,6 +472,25 @@ std::string FormatInputScript(
     std::ostringstream output;
     output.imbue(std::locale::classic());
     bool firstLine = true;
+    // Keys released with none left held steer 0 here (the newest input wins),
+    // but TMI goes back to the last "steer" value: those ticks get "steer 0".
+    struct {
+        bool left = false;
+        bool right = false;
+        std::int32_t steer = 0;
+        bool released = false;  // in this tick's lines
+        bool steered = false;   // in this tick's lines
+        std::int32_t timeMs = 0;
+    } steering;
+    const auto endTick = [&] {
+        if (steering.released && !steering.steered && !steering.left &&
+            !steering.right && steering.steer != 0) {
+            output << '\n' << FormatTime(steering.timeMs, startTimeMs) << " steer 0";
+            steering.steer = 0;
+        }
+        steering.released = false;
+        steering.steered = false;
+    };
     for (const SandboxInputEvent *const eventPointer : sortedEvents) {
         const SandboxInputEvent &event = *eventPointer;
         if (event.timeMs < startTimeMs) {
@@ -514,11 +533,24 @@ std::string FormatInputScript(
         }
 
         if (!firstLine) {
+            if (event.timeMs != steering.timeMs) endTick();
             output << '\n';
         }
         firstLine = false;
+        steering.timeMs = event.timeMs;
+        if (event.action == SandboxInputAction::Steer) {
+            steering.steer = event.value.analog;
+            steering.steered = true;
+        } else if (event.action == SandboxInputAction::SteerLeft ||
+                   event.action == SandboxInputAction::SteerRight) {
+            const bool pressed = event.value.switchState !=
+                    PhysicsSandboxSwitchState::Released;
+            (event.action == SandboxInputAction::SteerLeft ? steering.left : steering.right) = pressed;
+            steering.released = steering.released || !pressed;
+        }
         output << FormatTime(event.timeMs, startTimeMs) << ' ' << command;
     }
+    if (!firstLine) endTick();
     return output.str();
 }
 

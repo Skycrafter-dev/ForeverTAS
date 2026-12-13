@@ -32,8 +32,10 @@ class RemoteSearch final : public QObject {
     Q_PROPERTY(QString status READ status NOTIFY changed)
     // [{id, name, backend, used}]: the machines that joined.
     Q_PROPERTY(QVariantList workers READ workers NOTIFY changed)
-    // How a machine joins: the command for this room's code.
+    // How a machine joins: the command for this room's code (and the same
+    // with the code hidden).
     Q_PROPERTY(QString workerCommand READ workerCommand NOTIFY changed)
+    Q_PROPERTY(QString hiddenWorkerCommand READ hiddenWorkerCommand NOTIFY changed)
     // The name the groups see for this ForeverTAS (its machines' credit).
     Q_PROPERTY(QString memberName READ memberName WRITE setMemberName NOTIFY groupsChanged)
     // [{id, name, invite, owner, isPublic, lend, search, lending, connected, machines, searches, yours,
@@ -45,13 +47,13 @@ class RemoteSearch final : public QObject {
     Q_PROPERTY(bool lendGpu READ lendGpu WRITE setLendGpu NOTIFY groupsChanged)
     Q_PROPERTY(int lendCpuThreads READ lendCpuThreads WRITE setLendCpuThreads NOTIFY groupsChanged)
     Q_PROPERTY(int cpuThreads READ cpuThreads CONSTANT)
-    Q_PROPERTY(bool hasGpu READ hasGpu NOTIFY groupsChanged)
+    Q_PROPERTY(bool hasGpu READ hasGpu NOTIFY localGpusChanged)
     // It lends something.
     Q_PROPERTY(bool canLend READ canLend NOTIFY groupsChanged)
     // What lending could not lend, as the lending process said ("": nothing wrong).
     Q_PROPERTY(QString lenderProblem READ lenderProblem NOTIFY groupsChanged)
     // This computer: [{name, backend, ready, status}] its graphics cards ForeverTAS knows; its processor.
-    Q_PROPERTY(QVariantList localGpus READ localGpus NOTIFY groupsChanged)
+    Q_PROPERTY(QVariantList localGpus READ localGpus NOTIFY localGpusChanged)
     Q_PROPERTY(QString cpuName READ cpuName CONSTANT)
     // The machines in the room: [{id, name, parts: [{key, name, detail, used}]}] (each GPU, the CPU's threads).
     Q_PROPERTY(QVariantList roomMachines READ roomMachines NOTIFY changed)
@@ -66,6 +68,10 @@ public:
     QString status() const { return status_; }
     QVariantList workers() const;
     QString workerCommand() const;
+    QString hiddenWorkerCommand() const;
+    // A code as shown while codes are hidden: a dot per character.
+    Q_INVOKABLE QString hidden(const QString &text) const;
+    Q_INVOKABLE void copyText(const QString &text) const;
     Q_INVOKABLE void setUsed(const QString &id, bool used);
 
     QString memberName() const;
@@ -79,6 +85,8 @@ public:
     bool hasGpu() const;
     bool lendGpu() const;
     void setLendGpu(bool lend);
+    // A GPU module was installed or went: the cards shown, and lent from now on.
+    void refreshLocalGpus();
     int lendCpuThreads() const;
     void setLendCpuThreads(int threads);
     int cpuThreads() const;
@@ -140,6 +148,8 @@ signals:
     void sessionRoomChanged();
     // The machines a search would use changed.
     void devicesChanged();
+    // This computer's graphics cards changed (a GPU module installed).
+    void localGpusChanged();
 
 private:
     RemoteHub hub_;

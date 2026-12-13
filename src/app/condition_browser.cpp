@@ -83,6 +83,7 @@ void ConditionBrowser::buildTree() {
         const QVariantMap entry = value.toMap();
         // in this editor's context
         if ((customTarget_ || telemetry_) && entry.value(QStringLiteral("conditionsOnly")).toBool()) continue;
+        if (customTarget_ && entry.value(QStringLiteral("notInCustomTargets")).toBool()) continue;
         if (!telemetry_ && entry.value(QStringLiteral("telemetryOnly")).toBool()) continue;
         if (entry.value(QStringLiteral("needsPointTarget")).toBool() && !pointTarget_) continue;
         entries_.push_back(entry);

@@ -1455,6 +1455,39 @@ bool TestInputScriptFormatting() {
             "input script formatting was incorrect or locale-sensitive");
 }
 
+// TMI goes back to the last "steer" when the keys are released; the newest
+// input wins here, so the script says "steer 0" where that differs.
+bool TestKeyReleaseScriptForTmi() {
+    const std::vector<SandboxInputEvent> inputs{
+            Switch(0, SandboxInputAction::RaceRunning, true),
+            Steering(110, 40508),
+            Switch(210, SandboxInputAction::SteerLeft, true),
+            Switch(310, SandboxInputAction::SteerRight, true),
+            Switch(410, SandboxInputAction::SteerLeft, false),
+            Switch(410, SandboxInputAction::SteerRight, false),
+            Switch(510, SandboxInputAction::SteerLeft, true),
+            Switch(610, SandboxInputAction::SteerLeft, false),
+            Steering(710, -1000),
+            Switch(810, SandboxInputAction::SteerRight, true),
+            Switch(910, SandboxInputAction::SteerRight, false),
+            Steering(910, 2000)};
+    const std::string formatted = forevertas::FormatInputScript(inputs);
+    return Check(formatted ==
+                         "0.10 steer 40508\n"
+                         "0.20 press left\n"
+                         "0.30 press right\n"
+                         "0.40 rel left\n"
+                         "0.40 rel right\n"
+                         "0.40 steer 0\n"
+                         "0.50 press left\n"
+                         "0.60 rel left\n"
+                         "0.70 steer -1000\n"
+                         "0.80 press right\n"
+                         "0.90 rel right\n"
+                         "0.90 steer 2000",
+                 (std::string("key releases were not written so that TMI steers as here:\n") + formatted).c_str());
+}
+
 bool TestInputAdmissionLimit() {
     constexpr auto limit = forevervalidator::experimental::kMaximumSearchInputEvents;
     std::string script;
@@ -2585,6 +2618,151 @@ bool TestConditionLanguageParity() {
     return okay;
 }
 
+// inside(...) and distance(..., trigger) against the geometry itself: a box,
+// a convex shape, an L-shaped one (cut into triangles) and a pose.
+bool TestTriggerConditions() {
+    using forevertas::ConditionTrigger;
+    ConditionTrigger box;
+    box.kind = ConditionTrigger::Kind::Box;
+    box.name = "Box 1";
+    box.x = 10.0; box.y = 2.0; box.z = -4.0;
+    box.sizeX = 4.0; box.sizeY = 2.0; box.sizeZ = 6.0;
+    ConditionTrigger square;
+    square.kind = ConditionTrigger::Kind::Shape;
+    square.name = "Shape 1";
+    square.x = 0.0; square.y = 1.0; square.z = 0.0;
+    square.plane = 1;  // xz: corners (x, z), depth along y
+    square.depth = 3.0;
+    square.polygon = {{0.0, 4.0}, {4.0, 4.0}, {4.0, 0.0}, {0.0, 0.0}};  // clockwise
+    ConditionTrigger ell;
+    ell.kind = ConditionTrigger::Kind::Shape;
+    ell.name = "L shape";
+    ell.x = 5.0; ell.y = -1.0; ell.z = 2.0;
+    ell.plane = 2;  // yz: corners (y, z), depth along x
+    ell.depth = 2.0;
+    ell.polygon = {{0.0, 0.0}, {4.0, 0.0}, {4.0, 1.0}, {1.0, 1.0}, {1.0, 4.0}, {0.0, 4.0}};
+    ConditionTrigger pose;
+    pose.kind = ConditionTrigger::Kind::Pose;
+    pose.name = "Pose 1";
+    pose.x = 1.0; pose.y = 2.0; pose.z = 3.0;
+    const forevertas::ConditionTriggers triggers{box, square, ell, pose};
+
+    using Corner = std::pair<double, double>;
+    const auto inPolygon = [](const std::vector<Corner> &polygon, double u, double v) {
+        bool inside = false;
+        for (std::size_t i = 0, j = polygon.size() - 1u; i < polygon.size(); j = i++) {
+            const Corner &a = polygon[j];
+            const Corner &b = polygon[i];
+            if ((a.second > v) != (b.second > v) && u < (b.first - a.first) * (v - a.second) / (b.second - a.second) + a.first)
+                inside = !inside;
+        }
+        return inside;
+    };
+    const auto axes = [](const ConditionTrigger &shape) {
+        return shape.plane == 0 ? std::array<int, 3>{0, 1, 2} : shape.plane == 1 ? std::array<int, 3>{0, 2, 1}
+                                                                                 : std::array<int, 3>{1, 2, 0};
+    };
+    const auto shapeInside = [&](const ConditionTrigger &shape, const std::array<double, 3> &p) {
+        const std::array<double, 3> origin{shape.x, shape.y, shape.z};
+        const auto a = axes(shape);
+        const double n = p[a[2]] - origin[a[2]];
+        return n >= 0.0 && n <= shape.depth && inPolygon(shape.polygon, p[a[0]] - origin[a[0]], p[a[1]] - origin[a[1]]);
+    };
+    const auto shapeDistance = [&](const ConditionTrigger &shape, const std::array<double, 3> &p) {
+        const std::array<double, 3> origin{shape.x, shape.y, shape.z};
+        const auto a = axes(shape);
+        const double u = p[a[0]] - origin[a[0]], v = p[a[1]] - origin[a[1]], n = p[a[2]] - origin[a[2]];
+        double plane = 0.0;
+        if (!inPolygon(shape.polygon, u, v)) {
+            plane = std::numeric_limits<double>::infinity();
+            for (std::size_t i = 0; i < shape.polygon.size(); ++i) {
+                const Corner &s = shape.polygon[i];
+                const Corner &e = shape.polygon[(i + 1u) % shape.polygon.size()];
+                const double ex = e.first - s.first, ey = e.second - s.second;
+                const double t = std::clamp(((u - s.first) * ex + (v - s.second) * ey) / (ex * ex + ey * ey), 0.0, 1.0);
+                plane = std::min(plane, std::hypot(u - s.first - t * ex, v - s.second - t * ey));
+            }
+        }
+        const double normal = std::max({-n, 0.0, n - shape.depth});
+        return std::hypot(plane, normal);
+    };
+    const auto boxInside = [&](const std::array<double, 3> &p) {
+        return std::abs(p[0] - box.x) <= box.sizeX / 2.0 && std::abs(p[1] - box.y) <= box.sizeY / 2.0 &&
+               std::abs(p[2] - box.z) <= box.sizeZ / 2.0;
+    };
+    const auto boxDistance = [&](const std::array<double, 3> &p) {
+        const double dx = std::max(std::abs(p[0] - box.x) - box.sizeX / 2.0, 0.0);
+        const double dy = std::max(std::abs(p[1] - box.y) - box.sizeY / 2.0, 0.0);
+        const double dz = std::max(std::abs(p[2] - box.z) - box.sizeZ / 2.0, 0.0);
+        return std::sqrt(dx * dx + dy * dy + dz * dz);
+    };
+
+    bool okay = true;
+    const auto condition = [&](const std::string &script) {
+        const auto compiled = forevertas::CompileConditionScript(script, {}, triggers);
+        okay &= Check(compiled.program.has_value(), ("did not compile: " + script + " " + compiled.error.value_or("")).c_str());
+        return compiled.program;
+    };
+    const auto expression = [&](const std::string &script) {
+        const auto compiled = forevertas::CompileScalarExpression(script, {}, triggers);
+        okay &= Check(compiled.program.has_value(), ("did not compile: " + script + " " + compiled.error.value_or("")).c_str());
+        return compiled.program;
+    };
+    const auto inBox = condition("inside(box1)");
+    const auto inSquare = condition("inside(\"Shape 1\")");
+    const auto inEll = condition("inside(lshape)");
+    const auto toBox = expression("distance(car.position, BOX1)");
+    const auto toSquare = expression("distance(car.pos, shape1)");
+    const auto toEll = expression("distance(car.position, \"L shape\")");
+    const auto toPose = expression("distance(car.position, pose1)");
+    if (!okay) return false;
+
+    std::mt19937 random(7u);
+    std::uniform_real_distribution<float> coordinate(-3.0f, 14.0f);
+    int mismatches = 0;
+    for (int sample = 0; sample < 2000; ++sample) {
+        PhysicsSandboxStateView state;
+        state.car.position = {coordinate(random), coordinate(random) * 0.5f, coordinate(random) - 5.0f};
+        const std::array<double, 3> p{state.car.position.x, state.car.position.y, state.car.position.z};
+        const auto near = [](std::optional<double> value, double expected) {
+            return value && std::abs(*value - expected) < 1e-6;
+        };
+        if (inBox->Evaluate(state, state, {}) != boxInside(p) || inSquare->Evaluate(state, state, {}) != shapeInside(square, p) ||
+            inEll->Evaluate(state, state, {}) != shapeInside(ell, p) ||
+            !near(toBox->Evaluate(state, state, {}), boxDistance(p)) ||
+            !near(toSquare->Evaluate(state, state, {}), shapeDistance(square, p)) ||
+            !near(toEll->Evaluate(state, state, {}), shapeDistance(ell, p)) ||
+            !near(toPose->Evaluate(state, state, {}), std::sqrt((p[0] - 1.0) * (p[0] - 1.0) + (p[1] - 2.0) * (p[1] - 2.0) +
+                                                                (p[2] - 3.0) * (p[2] - 3.0))))
+            ++mismatches;
+    }
+    okay &= Check(mismatches == 0, ("trigger conditions disagree with the geometry at " + std::to_string(mismatches) +
+                                    " of 2000 positions").c_str());
+    const auto refused = [&](const std::string &script, const std::string &message) {
+        const auto compiled = forevertas::CompileConditionScript(script, {}, triggers);
+        okay &= Check(!compiled.program && compiled.error && compiled.error->find(message) != std::string::npos,
+                      ("not refused as expected: " + script + " -> " + compiled.error.value_or("(compiled)")).c_str());
+    };
+    // as text for a custom target's settings, and back
+    const forevertas::ConditionTriggers again =
+            forevertas::DecodeConditionTriggers(forevertas::EncodeConditionTriggers(triggers));
+    okay &= Check(again.size() == 4u && again[1].name == "Shape 1" && again[1].plane == 1 &&
+                          again[2].polygon == ell.polygon && again[0].sizeZ == 6.0 && again[3].z == 3.0,
+                  "triggers did not come back the same from their text");
+    OptionSettings scripted = forevertas::FindEvaluationTarget(forevertas::kScriptedTargetEvaluationId)->defaultSettings;
+    scripted["script"] = "min distance(car.position, shape1)";
+    okay &= Check(forevertas::ValidateScriptedTargetOptionSettings(scripted, 10u).has_value(),
+                  "a custom target named a trigger it was not given");
+    scripted["triggers"] = forevertas::EncodeConditionTriggers(triggers);
+    const auto givenError = forevertas::ValidateScriptedTargetOptionSettings(scripted, 10u);
+    okay &= Check(!givenError.has_value(),
+                  ("a custom target refused a trigger it was given: " + givenError.value_or("")).c_str());
+    refused("inside(box9)", "no trigger called 'box9'");
+    refused("inside(pose1)", "is a car pose");
+    refused("distance(car.velocity, box1) < 2", "takes car.position");
+    return okay;
+}
+
 bool TestBooleanConditions() {
     using namespace forevertas;
     const auto plain = CompileConditionScript("car.x == 1 OR car.y = 1 AND car.z != 0");
@@ -2637,9 +2815,9 @@ bool TestBooleanConditions() {
     okay &= Check(tooDeep.error && tooDeep.error->find("nesting") != std::string::npos,
                   "deep boolean input bypassed its nesting limit");
     std::string tooMany = "1";
-    for (int i = 0; i < 128; ++i) tooMany += "+1";
-    const auto instructions = CompileConditionScript(tooMany + "=129");
-    okay &= Check(instructions.error && instructions.error->find("256-instruction") != std::string::npos,
+    for (int i = 0; i < 1024; ++i) tooMany += "+1";
+    const auto instructions = CompileConditionScript(tooMany + "=1025");
+    okay &= Check(instructions.error && instructions.error->find("2048-instruction") != std::string::npos,
                   "boolean input bypassed its instruction limit");
     std::string stacked;
     for (int i = 0; i < 34; ++i) stacked += "1+(";
@@ -3364,6 +3542,7 @@ int main(int argc, char **argv) {
             TestNonCanonicalModifierWindowFallback() &&
             TestModifierWindowBaselineGeneration() &&
             TestInputScriptFormatting() &&
+            TestKeyReleaseScriptForTmi() &&
             TestInputAdmissionLimit() &&
             TestFinishedResultInputExport() &&
             TestInputScriptParsingAndBaseline() &&
@@ -3383,6 +3562,7 @@ int main(int argc, char **argv) {
             TestCudaConfigurationCoverage() &&
             TestConditionLanguageParity() &&
             TestBooleanConditions() &&
+            TestTriggerConditions() &&
             TestScriptedTarget() &&
             TestReplayPathRobustness();
     return okay ? 0 : 1;

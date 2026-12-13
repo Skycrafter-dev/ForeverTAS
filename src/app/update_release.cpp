@@ -105,7 +105,7 @@ std::optional<UpdateCatalog> ParseUpdateCatalog(
 QVector<ComputeModuleRelease> ChooseComputeModules(const QVector<ComputeModuleRelease> &modules,
                                                    const QString &abi,
                                                    int nvidiaComputeCapability,
-                                                   bool amdRadeonRx7000Or9000) {
+                                                   bool amdHipCard) {
     QVector<ComputeModuleRelease> chosen;
     const ComputeModuleRelease *native = nullptr;
     const ComputeModuleRelease *newest = nullptr;
@@ -129,7 +129,7 @@ QVector<ComputeModuleRelease> ChooseComputeModules(const QVector<ComputeModuleRe
     } else if (newest != nullptr) {
         chosen.push_back(*newest);
     }
-    if (amdRadeonRx7000Or9000) {
+    if (amdHipCard) {
         for (const ComputeModuleRelease &module : modules) {
             if (module.abi == abi && module.backend == QStringLiteral("hip")) {
                 chosen.push_back(module);

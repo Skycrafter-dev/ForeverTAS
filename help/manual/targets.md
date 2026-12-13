@@ -25,15 +25,38 @@ Measured at one moment (a window of a single tick), more speed there often goes 
 
 How close the car gets to a point you place, inside the window. Every centimetre closer counts, so it works even when the base run is far from the point: the search walks the run towards it. Place the point where the line should go (over an edge, into a gap), then, once the run gets there, switch to a target that rewards time or speed.
 
+## Triggers {#triggers}
+
+Triggers are boxes, shapes and car poses you place on the map. The **Boxes and shapes** target times the car going into a box or shape, the **Car pose** target measures how close the car gets to a pose, and conditions can check whether the car is inside a trigger or how far it is from one.
+
+They live in the **Triggers** panel (View > Triggers, next to Target), which lists every trigger on the map. Each row shows a trigger's name, where it is, and the name conditions use for it.
+
+- **Add box**, **Add shape** and **Add car pose** put a new one where the car is at the time shown on the timeline (a new pose isn't turned yet: use **Rotation from** Car).
+- Click a row to edit that trigger under the list. While the panel is shown, you can also move it in the race view: drag a box's arrows to move it and its handles to resize it, or drag a pose.
+- A **box** has a centre and a size in metres. Its faces always line up with the map.
+- A **shape** is an outline drawn on a plane and given a depth. Pick the plane (the ground for most, an upright plane for walls and gates), click **Draw polygon**, click its corners in the race view, then **Finish polygon**. The corners are listed underneath, where you can change or remove any of them.
+- A **car pose** is a position and a rotation (yaw, pitch and roll). **Position from** and **Rotation from** copy them from the car at the time shown, or from the camera. With **Car also sets the time window** on, the Car buttons also move the Car pose target's window to that moment.
+- **Move to** puts a box or shape at the car or the camera. **Duplicate**, **Focus** and **Remove** work on the trigger you're editing; Undo brings a removed one back.
+- **Use** picks the trigger for its target and moves the camera to it: a box or shape for Boxes and shapes, a pose for Car pose. The target's settings have the same choice as a list. A frame marks the box, the shape and the pose picked so far, one of each.
+
+Triggers belong to the map, not to a tab: every tab and TAS on the same map has the same ones, and each tab only picks which one its target uses. A settings code that comes with its own triggers adds them to the map without changing yours; if the name is taken, the new one gets a number, like "Box 1 2".
+
+In conditions, custom targets and the telemetry, a trigger is named in lower case without spaces: "Box 1" is `box1`. Put the name in quotes to match it exactly: `inside("Uber box")`.
+
+- `inside(box1)` is true while the car is in that box or shape, on the tick being checked, whatever the target: `inside(box1) and kmh(car.speed) > 300`.
+- `distance(car.position, shape1)` is how far the car is from it in metres: from the nearest point of a box or shape (0 inside it), or from a pose's position. `distance(car.position, shape1) < 2` keeps the car within 2 m of the shape, and a custom target can use it too, for example `min distance(car.position, box1)`.
+
+A search uses the triggers as they were when it started: moving one while it runs doesn't change that search.
+
 ## Car pose {#pose}
 
-How close the car gets to a whole pose: a position and an orientation. The score is the distance in metres and the angle in radians, mixed by **Rotation weight**: at 50 %, 1 m off counts the same as 1 radian (57°) off. **Axis weights** (the chart) say how much each axis counts within the position and within the orientation.
+How close the car gets to a whole pose (one of the map's triggers): a position and an orientation. The score is the distance in metres and the angle in radians, mixed by **Rotation weight**: at 50 %, 1 m off counts the same as 1 radian (57°) off. **Axis weights** (the chart) say how much each axis counts within the position and within the orientation.
 
 To care only about orientation, set the position axes to zero (and roll too, if only the direction of the nose matters).
 
 ## Boxes and shapes {#volumes}
 
-When the car first enters a box (or a shape you draw), or how fast it enters. The entry time is worked out within the tick, like the finish, so two runs entering on the same tick are still told apart.
+When the car first enters a box (or a shape you draw), or how fast it enters. The box or shape is one of the map's triggers (see Triggers above). The entry time is worked out within the tick, like the finish, so two runs entering on the same tick are still told apart.
 
 A box gives the search nothing to climb until an attempt enters it: if the base doesn't enter it yet, aim with a Point first.
 
@@ -87,4 +110,6 @@ Rules every result must follow, one per line: `kmh(car.speed) > 300`, `car.cps >
 
 Conditions keep the search away from runs you don't want (losing too much speed, taking the wrong route). But a condition the base doesn't meet yet is all-or-nothing: until one attempt meets it, the search has nothing to climb. Use them to fence the search in, rarely to ask for something new.
 
-Combine rules on one line with `and` (`&&`) and `or` (`||`); `and` goes before `or`, and brackets group. `#` and `//` start a comment. The Properties and functions list shows every name; the telemetry (race view) uses the same language, so you can watch a value before you write a rule on it.
+Combine rules on one line with `and` (`&&`) and `or` (`||`); `and` goes before `or`, and brackets group. `#` and `//` start a comment. The Properties and functions list shows every name (click its header to fold it to one row); the telemetry (race view) uses the same language, so you can watch a value before you write a rule on it.
+
+The map's triggers can be named in rules too: `inside(box1)` is true while the car is in Box 1, and `distance(car.position, shape1) < 2` keeps it within 2 m of Shape 1 (see Triggers above).

@@ -6,17 +6,23 @@
 // The History panel itself (HistoryPanel.qml) on those rows: a restart chosen
 // by a search does not change the race view, a row chosen does; Keep, the
 // TAS choice, keys, the owner column, what it says with nothing to show. The
-// open dialog (OpenRunDialog.qml): one Open makes one TAS in one tab. No game
-// needed: the sessions are written as a search writes them.
+// open dialog (OpenRunDialog.qml): one Open makes one TAS in one tab. What a
+// row's search started with: its setup (with the restart's pass seeds) used in
+// a tab, saved as a setup, and the base it searched from (the session's copy,
+// else its TAS's revision) made the base. No game needed: the sessions are
+// written as a search writes them.
 //
 //   forevertas-history-tests
 #include "app/app_settings.h"
 #include "app/history_model.h"
 #include "app/search_controller.h"
+#include "app/setup_library.h"
 #include "app/tab_manager.h"
 #include "app/tas.h"
 #include "app/tas_library.h"
 #include "history_fixture.h"
+#include "searches/algorithm_registry.h"
+#include "share/share_code.h"
 
 #include "viewer/race_timeline_item.h"
 
@@ -409,6 +415,22 @@ void TestPanel() {
     Check(keep != nullptr && keep->property("enabled").toBool(), "Keep is offered for a row of this TAS");
     QMetaObject::invokeMethod(keep, "clicked");
     Check(c->property("kept").toString() == QStringLiteral("winner0\n@0"), "Keep: the row's inputs, from that row");
+    // what its search started with: the base its restart searched from (the TAS's revision 1)
+    QObject *const setupButton = Find(window.get(), QStringLiteral("historySetupButton"));
+    QObject *const baseButton = Find(window.get(), QStringLiteral("historyBaseButton"));
+    Check(setupButton != nullptr && setupButton->property("visible").toBool() && baseButton != nullptr &&
+                  baseButton->property("visible").toBool(),
+          "a row chosen: Setup it searched with and Base it searched from offered");
+    QMetaObject::invokeMethod(baseButton, "clicked");
+    Settle();
+    QObject *const showSearchBase = Find(baseButton, QStringLiteral("historyShowSearchBase"));
+    Check(showSearchBase != nullptr && showSearchBase->property("enabled").toBool(),
+          "Base it searched from: its TAS's revision is there");
+    if (showSearchBase != nullptr) QMetaObject::invokeMethod(showSearchBase, "triggered");
+    Settle();
+    Check(v->property("previewInputScript").toString() == QStringLiteral("base\n") &&
+                  v->property("previewingHistory").toBool(),
+          "Base it searched from: its run in the race view");
     // keys: the next row
     auto *const table = qobject_cast<QQuickItem *>(Find(window.get(), QStringLiteral("historyTable")));
     qobject_cast<QQuickWindow *>(window.get())->requestActivate();
@@ -650,6 +672,106 @@ void TestTasesActions() {
     delete list;
 }
 
+void TestSearchSetupAndBase() {
+    TasLibrary library;
+    TabManager tabs(library);
+    tabs.restore();
+    const QString first = QStringLiteral("0.00 press up\n");
+    const QString second = QStringLiteral("0.00 press up\n1.00 press left\n");
+    Tas *const tas = MakeTas(library, QStringLiteral("Main"), first);
+    tabs.openTas(tas->id(), false);
+    const int firstRevision = tas->baseRevision();
+    tas->setBase(second, {QStringLiteral("keep"), {}, {}, {}, {}});
+    const int secondRevision = tas->baseRevision();
+    SearchController *const controller = tabs.current()->controller();
+    auto *const setups = qobject_cast<SetupLibrary *>(tabs.setups());
+    while (!controller->modifierPasses().isEmpty()) controller->removeModifierPass(0);
+    controller->addModifierPass(QString::fromLatin1(forevertas::kInputDeletionModifierId));
+    controller->setModifierPassSetting(0, QStringLiteral("seed"), QStringLiteral("111"));
+    controller->setSimulationHorizonMs(QStringLiteral("7000"));
+    controller->setApproximatePhysics(true);
+    const QVariantMap started = SetupLibrary::SearchSetup(*controller);
+    Check(!started.value(QStringLiteral("code")).toString().isEmpty() &&
+                  started.value(QStringLiteral("physics")).toMap().value(QStringLiteral("approximate")).toBool(),
+          "a search's setup: its settings code, autorestart and physics");
+
+    // restart 0 searched from the first revision (only the TAS has it),
+    // restart 1 from the second (the session's copy) with other seeds
+    FixtureSession fixture;
+    fixture.mapKey = kMap;
+    fixture.tasId = tas->id();
+    fixture.tasName = tas->name();
+    fixture.restarts = {{0, 10.0, 5.0, firstRevision}, {1, 12.0, 5.0, secondRevision}};
+    const QString session = WriteSession(fixture);
+    QFile file(session + QStringLiteral("/session.json"));
+    file.open(QIODevice::ReadOnly);
+    QJsonObject metadata = QJsonDocument::fromJson(file.readAll()).object();
+    file.close();
+    metadata.insert(QStringLiteral("setup"), QJsonObject::fromVariantMap(started));
+    forevertas::tests::WriteJson(session + QStringLiteral("/session.json"), metadata);
+    const QString restartPath = session + QStringLiteral("/restart-000001.json");
+    file.setFileName(restartPath);
+    file.open(QIODevice::ReadOnly);
+    QJsonObject restart = QJsonDocument::fromJson(file.readAll()).object();
+    file.close();
+    restart.insert(QStringLiteral("modifierSeeds"), QJsonArray{QStringLiteral("222")});
+    forevertas::tests::WriteJson(restartPath, restart);
+    const QString copied = QStringLiteral("0.00 press up\n2.00 press right\n");
+    SearchSessionStore::SaveBase(session, secondRevision, copied);
+    SearchSessionStore::SaveBase(session, secondRevision, QStringLiteral("not written twice"));
+
+    HistoryModel &model = *tabs.history();
+    model.reload();
+    Settle();
+    const int row0 = RowOf(model, session, 0);
+    const int row1 = RowOf(model, session, 1);
+    Check(row0 >= 0 && row1 >= 0, "the session's two restarts are rows");
+    Check(model.baseOf(row1) == copied, "base it searched from: the session's copy, written once");
+    Check(model.baseOf(row0) == first, "base it searched from, without a copy: the TAS's revision");
+    const QVariantMap setup = model.setupOf(row1);
+    const forevertas::share::DecodedShareCode decoded =
+            forevertas::share::DecodeShareCode(setup.value(QStringLiteral("code")).toString().toStdString());
+    Check(decoded.settings && decoded.settings->passes && decoded.settings->passes->size() == 1u &&
+                  decoded.settings->passes->front().pass.settings.at("seed") == "222",
+          "setup it searched with: the restart's pass seed");
+    Check(setup.value(QStringLiteral("name")).toString().startsWith(QStringLiteral("Main, ")) &&
+                  setup.value(QStringLiteral("name")).toString().endsWith(QStringLiteral("restart 1")),
+          "setup it searched with: named after its TAS, search and restart");
+
+    controller->setSimulationHorizonMs(QStringLiteral("9000"));
+    controller->setApproximatePhysics(false);
+    controller->setModifierPassSetting(0, QStringLiteral("seed"), QStringLiteral("333"));
+    Check(setups->useSearchSetup(setup, tabs.currentIndex()) && controller->simulationHorizonMs() == QStringLiteral("7000") &&
+                  controller->approximatePhysics() &&
+                  controller->modifierPasses().first().toMap().value(QStringLiteral("settings")).toMap()
+                                  .value(QStringLiteral("seed")).toString() == QStringLiteral("222"),
+          "use in this tab: its end, physics and the restart's seed");
+    const QString id = setups->saveSearchSetup(setup);
+    bool listed = false;
+    for (const QVariant &own : setups->own())
+        listed = listed || (own.toMap().value(QStringLiteral("id")).toString() == id &&
+                            own.toMap().value(QStringLiteral("name")).toString() == setup.value(QStringLiteral("name")).toString());
+    Check(!id.isEmpty() && listed, "save as a setup: one of yours, named after the row");
+
+    controller->keepInputs(model.baseOf(row0), {{QStringLiteral("session"), session},
+                                                {QStringLiteral("restart"), 0},
+                                                {QStringLiteral("base"), true}});
+    const QVariantMap last = tas->lineage().last().toMap();
+    Check(tas->baseScript() == first && last.value(QStringLiteral("kind")).toString() == QStringLiteral("keep") &&
+                  last.value(QStringLiteral("source")).toMap().value(QStringLiteral("base")).toBool(),
+          "make it the base: a keep in the lineage that says it was a search's base");
+
+    // a session from before: no setup saved
+    FixtureSession older = fixture;
+    older.restarts = {{0, 10.0, 5.0, -1}};
+    const QString olderSession = WriteSession(older);
+    model.reload();
+    Settle();
+    const int olderRow = RowOf(model, olderSession, 0);
+    Check(olderRow >= 0 && model.setupOf(olderRow).isEmpty() && model.baseOf(olderRow).isEmpty(),
+          "an older search: no setup, no base");
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -674,6 +796,11 @@ int main(int argc, char **argv) {
         QTemporaryDir root;
         qputenv("FOREVERTAS_AUTORESTARTS_ROOT", root.path().toUtf8());
         TestRowsReadBeforeRefresh();
+    }
+    {
+        QTemporaryDir root;
+        qputenv("FOREVERTAS_AUTORESTARTS_ROOT", root.path().toUtf8());
+        TestSearchSetupAndBase();
     }
     {
         QTemporaryDir root;

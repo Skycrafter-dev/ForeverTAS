@@ -1,6 +1,7 @@
 #ifndef FOREVERTAS_APP_SEARCH_CONFIGURATION_MODEL_H
 #define FOREVERTAS_APP_SEARCH_CONFIGURATION_MODEL_H
 
+#include "conditions/condition_program.h"
 #include "searches/search_runner.h"
 
 #include <QString>
@@ -67,6 +68,9 @@ public:
     SearchConfigurationValidation validate(
             std::uint32_t tickDurationMs,
             std::uint32_t simulationHorizonMs, bool baselineOnly = false) const;
+    // The map's triggers a custom target's lines may name (inside(box1)).
+    // (read fresh by each check: not part of the setup)
+    void setConditionTriggers(ConditionTriggers triggers) const { conditionTriggers_ = std::move(triggers); }
 
 private:
     void loadSearchAlgorithmSettings();
@@ -84,6 +88,7 @@ private:
     QVariantMap searchAlgorithmSettings_;
     QVariantList modifierPasses_;
     QVariantMap evaluationTargetSettings_;
+    mutable ConditionTriggers conditionTriggers_;
 };
 
 }  // namespace forevertas::app

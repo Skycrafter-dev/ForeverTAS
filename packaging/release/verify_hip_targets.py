@@ -1,6 +1,6 @@
 """Check that every HIP device image in a binary was compiled for the target its bundle entry names.
 
-    python verify_hip_targets.py BINARY [--expect gfx1100,gfx1101,...]
+    python verify_hip_targets.py BINARY [--expect gfx1100,gfx11-generic,...]
 
 Scans an executable, object or archive for clang offload bundles. Each AMD entry carries a target label
 (hipv4-amdgcn-amd-amdhsa--gfx1102) and an ELF code object whose e_flags record the processor it was
@@ -17,9 +17,10 @@ EF_AMDGPU_MACH = 0x0FF
 MACH_BY_TARGET = {
     "gfx1100": 0x041,
     "gfx1101": 0x046,
-    "gfx1102": 0x047,
-    "gfx1200": 0x048,
-    "gfx1201": 0x04E,
+    "gfx10-1-generic": 0x052,
+    "gfx10-3-generic": 0x053,
+    "gfx11-generic": 0x054,
+    "gfx12-generic": 0x059,
 }
 TARGET_BY_MACH = {mach: target for target, mach in MACH_BY_TARGET.items()}
 

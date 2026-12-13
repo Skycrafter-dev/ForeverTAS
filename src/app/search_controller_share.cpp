@@ -5,6 +5,11 @@
 #include "searches/algorithm_registry.h"
 
 #include <QQuaternion>
+#include <QRegularExpression>
+
+#include <algorithm>
+#include <cmath>
+#include <initializer_list>
 
 namespace forevertas::app {
 namespace {
@@ -16,22 +21,52 @@ OptionSettings ToOptionSettings(const QVariantMap &values) {
     return settings;
 }
 
-// The shape a target judges against, by its name in the target's list: the
-// one of that name, else a new one (else the one selected when the list is
-// full). Its place comes with the target's settings.
+// The same numbers, as text ("1.5" is "1.50"; "1,2;3,4" a polygon's).
+bool SameGeometry(const QString &left, const QString &right) {
+    static const QRegularExpression separators(QStringLiteral("[,;\\s]+"));
+    const QStringList a = left.split(separators, Qt::SkipEmptyParts);
+    const QStringList b = right.split(separators, Qt::SkipEmptyParts);
+    if (a.size() != b.size()) return false;
+    for (qsizetype index = 0; index < a.size(); ++index) {
+        bool numberA = false, numberB = false;
+        const double x = a[index].toDouble(&numberA), y = b[index].toDouble(&numberB);
+        if (numberA != numberB || (numberA ? std::abs(x - y) > 1e-6 : a[index] != b[index])) return false;
+    }
+    return true;
+}
+
 template <typename Model, typename Add>
-void ChooseShape(Model &model, const QString &name, Add add) {
+void ChooseShape(Model &model, const QString &name, const OptionSettings &settings,
+                 std::initializer_list<const char *> geometry, Add add) {
+    // the map's one of that name when it is the same; else the code's own,
+    // under the next free name (a map's trigger is never changed by a paste)
     const QVariantList shapes = model.targets();
-    int index = -1;
-    for (int row = 0; row < shapes.size(); ++row) {
-        if (shapes[row].toMap().value(QStringLiteral("name")).toString().compare(name, Qt::CaseInsensitive) == 0) {
-            index = row;
-            break;
+    const auto named = [&shapes](const QString &wanted) {
+        for (int row = 0; row < shapes.size(); ++row) {
+            if (shapes[row].toMap().value(QStringLiteral("name")).toString().compare(wanted, Qt::CaseInsensitive) == 0)
+                return row;
         }
+        return -1;
+    };
+    // ("Box 1", or "Box 1 2" when it came in beside the map's own before)
+    const QRegularExpression copy(QStringLiteral("^%1( \\d+)?$").arg(QRegularExpression::escape(name)),
+                                  QRegularExpression::CaseInsensitiveOption);
+    int index = -1;
+    for (int row = 0; row < shapes.size() && index < 0; ++row) {
+        const QVariantMap shape = shapes[row].toMap();
+        if (!copy.match(shape.value(QStringLiteral("name")).toString()).hasMatch()) continue;
+        const bool same = std::all_of(geometry.begin(), geometry.end(), [&](const char *key) {
+            const auto value = settings.find(key);
+            return value == settings.end() ||
+                   SameGeometry(shape.value(QLatin1String(key)).toString(), QString::fromStdString(value->second));
+        });
+        if (same) index = row;
     }
     if (index < 0) {
+        QString free = name;
+        for (int number = 2; named(free) >= 0; ++number) free = name + QStringLiteral(" %1").arg(number);
         index = add();
-        if (index >= 0) model.setName(index, name);
+        if (index >= 0) model.setName(index, free);
     }
     if (index < 0) index = model.selectedIndex();
     if (index >= 0) model.selectTarget(index);
@@ -116,16 +151,21 @@ bool SearchController::applyShareSettings(const share::ShareSettings &settings) 
         const QString shape = QString::fromStdString(settings.targetShapeName);
         if (!shape.isEmpty()) {
             if (target == QLatin1String(kVolumeEntryEvaluationId)) {
-                ChooseShape(cuboidTargets_, shape, [this] { return cuboidTargets_.addTarget(0.0, 0.0, 0.0); });
+                ChooseShape(cuboidTargets_, shape, settings.target->settings,
+                            {"centerX", "centerY", "centerZ", "sizeX", "sizeY", "sizeZ"},
+                            [this] { return cuboidTargets_.addTarget(0.0, 0.0, 0.0); });
             } else if (target == QLatin1String(kCustomVolumeEntryEvaluationId)) {
                 const auto plane = settings.target->settings.find("plane");
                 const QString planeName = plane != settings.target->settings.end()
                         ? QString::fromStdString(plane->second) : QStringLiteral("xz");
-                ChooseShape(customVolumeTargets_, shape, [this, planeName] {
+                ChooseShape(customVolumeTargets_, shape, settings.target->settings,
+                            {"plane", "originX", "originY", "originZ", "depth", "polygon"}, [this, planeName] {
                     return customVolumeTargets_.addTarget(planeName, 0.0, 0.0, 0.0);
                 });
             } else if (target == QLatin1String(kPoseTargetEvaluationId)) {
-                ChooseShape(poseTargets_, shape, [this] { return poseTargets_.addTarget(0.0, 0.0, 0.0, QQuaternion()); });
+                ChooseShape(poseTargets_, shape, settings.target->settings,
+                            {"x", "y", "z", "yawDegrees", "pitchDegrees", "rollDegrees"},
+                            [this] { return poseTargets_.addTarget(0.0, 0.0, 0.0, QQuaternion()); });
             }
         }
         for (const auto &[key, value] : settings.target->settings)

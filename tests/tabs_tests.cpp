@@ -415,8 +415,9 @@ void TestWithMap(const QString &packs, const QString &replay) {
     const int other = tabs.openTas(tasId, true);
     Check(tabs.tabAt(other)->controller()->tasRestartingInOtherTabs() == QStringList{tab->name()},
           "the other tab on the TAS does not say the search restarts from its base");
-    tabs.tabAt(other)->controller()->keepInputs(tab->tas()->baseScript() + QStringLiteral("# kept\n"),
-                                                {{QStringLiteral("search"), QStringLiteral("best")}});
+    const QString firstBase = tab->tas()->baseScript();
+    const QString keptBase = firstBase + QStringLiteral("# kept\n");
+    tabs.tabAt(other)->controller()->keepInputs(keptBase, {{QStringLiteral("search"), QStringLiteral("best")}});
     Check(tab->tas()->baseRevision() == 2 && (search->searchBaseBehind() || search->searchBaseRevision() == 2),
           "the other tab's kept result is the TAS's base (the search is told)");
     Check(WaitFor([&] { return search->searchBaseRevision() == 2; }, 40000),
@@ -433,6 +434,15 @@ void TestWithMap(const QString &packs, const QString &replay) {
     WaitFor(savedFromRevision2, 20000);
     search->stopSearch();
     WaitFor([&] { return !search->running(); }, 20000);
+    // its session kept its setup and each base it searched from
+    bool keptBoth = false;
+    for (const QVariant &session : tabs.historySessions(tab->tas()->mapKey(), tasId)) {
+        const QString directory = session.toMap().value(QStringLiteral("directory")).toString();
+        keptBoth = keptBoth || (SearchSessionStore::Base(directory, 1) == firstBase &&
+                                SearchSessionStore::Base(directory, 2) == keptBase &&
+                                !SearchSessionStore::Setup(directory).isEmpty());
+    }
+    Check(keptBoth, "the search's session keeps its setup and both bases it searched from");
     // the other tab on the map as a ghost in the tab shown, gone when it closes
     AppPreferences::Instance().setTabGhosts(true);
     tabs.setCurrentIndex(0);

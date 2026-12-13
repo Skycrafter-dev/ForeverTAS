@@ -149,15 +149,17 @@ ApplicationWindow {
 
     // The render mode chosen last time (Graphics > Render), while this
     // computer still offers it; else the best it has: In-game, Simplified
-    // (the render module's flat map), Neutral.
+    // (the render module's flat map), Neutral. In eco mode In-game is only
+    // ever picked by hand, never at the start.
     readonly property string savedRenderMode: String(Preferences.uiSetting("renderMode", ""))
+    readonly property bool inGameAtStart: moduleRenderView.available && !Preferences.ecoMode
     readonly property bool savedRenderModeOffered:
-        (savedRenderMode === "module" && moduleRenderView.available)
+        (savedRenderMode === "module" && inGameAtStart)
         || (savedRenderMode === "simplified" && flatMap.available)
         || savedRenderMode === "neutral" || savedRenderMode === "collision"
         || savedRenderMode === "wireframe" || savedRenderMode === "material-debug"
     property string renderMode: savedRenderModeOffered ? savedRenderMode
-                                : moduleRenderView.available ? "module"
+                                : inGameAtStart ? "module"
                                 : flatMap.available ? "simplified" : "neutral"
     ManualWindow {}
     GuideOverlay {}
@@ -650,8 +652,10 @@ ApplicationWindow {
             }
 
             ScrollView {
+                id: telemetryScriptScroll
                 Layout.fillWidth: true
-                Layout.preferredHeight: 110
+                Layout.preferredHeight: telemetryScriptEdge.boxHeight
+                Layout.bottomMargin: -parent.spacing
                 clip: true
 
                 TextArea {
@@ -671,6 +675,13 @@ ApplicationWindow {
                         radius: 5
                     }
                 }
+            }
+            BoxEdge {
+                id: telemetryScriptEdge
+                objectName: "telemetryScriptEdge"
+                name: "telemetryScript"
+                usualHeight: 110
+                box: telemetryScriptScroll
             }
 
             Label {
@@ -1618,27 +1629,45 @@ ApplicationWindow {
 
         // The panels, blurred, for the glass of popups (lists, menus,
         // dialogs) so the text under them does not show through. Drawn
-        // under the race view; captured only while such a popup is open.
-        ShaderEffectSource {
-            id: panelCapture
+        // under the race view, and there only while such a popup is open: a
+        // capture kept between popups holds on to every piece of the panels
+        // replaced since the last one (gigabytes over a long search), then
+        // lets them all go at once when the next popup opens (minutes).
+        // Taken again once a second, not every frame: blurred, the panels
+        // need no more, and capturing and blurring the whole window each
+        // frame made menus answer the mouse late on slower graphics cards.
+        Loader {
             anchors.fill: parent
-            visible: AppTheme.glassAvailable
-            sourceItem: ui
-            live: AppTheme.panelViewers > 0
-            hideSource: false
-            textureSize: Qt.size(Math.max(1, width / 2), Math.max(1, height / 2))
-        }
-        MultiEffect {
-            id: panelsBlurred
-            anchors.fill: parent
-            visible: AppTheme.glassAvailable
-            source: panelCapture
-            autoPaddingEnabled: false
-            blurEnabled: true
-            blur: 0.8
-            blurMax: 48
-            layer.enabled: AppTheme.glassAvailable && AppTheme.panelViewers > 0
-            layer.textureSize: Qt.size(Math.max(1, width / 2), Math.max(1, height / 2))
+            active: AppTheme.glassAvailable && AppTheme.panelViewers > 0
+            sourceComponent: Item {
+                ShaderEffectSource {
+                    id: panelCapture
+                    anchors.fill: parent
+                    sourceItem: ui
+                    hideSource: false
+                    live: false
+                    textureSize: Qt.size(Math.max(1, width / 2), Math.max(1, height / 2))
+                }
+                Timer {
+                    interval: 1000
+                    running: true
+                    repeat: true
+                    onTriggered: panelCapture.scheduleUpdate()
+                }
+                MultiEffect {
+                    id: panelsBlurred
+                    anchors.fill: parent
+                    source: panelCapture
+                    autoPaddingEnabled: false
+                    blurEnabled: true
+                    blur: 0.8
+                    blurMax: 48
+                    layer.enabled: true
+                    layer.textureSize: Qt.size(Math.max(1, width / 2), Math.max(1, height / 2))
+                }
+                Component.onCompleted: AppTheme.panelsBlurred = panelsBlurred
+                Component.onDestruction: AppTheme.panelsBlurred = null
+            }
         }
 
         ShaderEffect {
@@ -2402,15 +2431,10 @@ ApplicationWindow {
                 // see-through body of a box, volume or pose around it (seen
                 // from inside or behind it, the handles lie within its
                 // outline), but not over the map in front of both.
-                // Whether a hit shape belongs to the target chosen: another
-                // target's shape is not edited, and a click on it does not
-                // change the target (choose it in the Target panel).
-                function editorHitInTarget(hit) {
-                    const id = window.targetController.evaluationTargetId
-                    if (hit.editorKind && hit.editorKind.indexOf("pose-") === 0)
-                        return id === "pose-target"
-                    return id === "volume-entry-time" || id === "custom-volume-entry-time"
-                }
+                // Boxes, shapes and car poses are edited while the Triggers
+                // panel shows (a click picks one for editing, never the target's).
+                readonly property bool triggersEditing:
+                    dockSpace.layout.revision >= 0 && dockSpace.layout.isShown("triggers")
 
                 function editorPick(view, x, y) {
                     const bodies = ["select", "custom-select", "pose-select"]
@@ -2419,7 +2443,7 @@ ApplicationWindow {
                         const hit = result.objectHit
                         if (!hit)
                             continue
-                        if (hit.targetIndex !== undefined && !editorHitInTarget(hit))
+                        if (hit.targetIndex !== undefined && !triggersEditing)
                             continue
                         if (hit.targetIndex === undefined)
                             return first !== null ? first : hit   // in front of the rest
@@ -2489,7 +2513,7 @@ ApplicationWindow {
                         return
                     const dx = x - cuboidDragX
                     const dy = y - cuboidDragY
-                    const target = window.targetController.cuboidTargets.selectedTarget
+                    const target = window.targetController.cuboidTargets.editedTarget
                     const amount = axisDragAmount(target.center, cuboidDragAxis, dx, dy)
                     if (cuboidDragKind === "resize") {
                         window.targetController.cuboidTargets.resizeSelected(
@@ -2516,7 +2540,7 @@ ApplicationWindow {
 
                 function customPlanePoint(x, y) {
                     const target =
-                        window.targetController.customVolumeTargets.selectedTarget
+                        window.targetController.customVolumeTargets.editedTarget
                     const view = rasterMapView
                     const ray = window.framedRay(view, x, y)
                     const nearPoint = ray.origin
@@ -2563,7 +2587,7 @@ ApplicationWindow {
                             point.z)
                     } else if (customDepthDragActive) {
                         const target =
-                            window.targetController.customVolumeTargets.selectedTarget
+                            window.targetController.customVolumeTargets.editedTarget
                         const dx = x - cuboidDragX
                         const dy = y - cuboidDragY
                         // the depth runs along the axis across the volume's plane
@@ -2611,7 +2635,7 @@ ApplicationWindow {
                         window.targetController.poseTargets.rotateSelected(
                             poseDragAxis, degrees)
                     } else {
-                        const target = window.targetController.poseTargets.selectedTarget
+                        const target = window.targetController.poseTargets.editedTarget
                         const amount = axisDragAmount(target.position, poseDragAxis, dx, dy)
                         window.targetController.poseTargets.translateSelected(
                             poseDragAxis === "x" ? amount : 0,
@@ -2653,9 +2677,8 @@ ApplicationWindow {
                                                      throughBlocks:
                                                          Preferences.drawTargetsThroughBlocks })
                             readonly property bool targetActive:
-                                targetSelected
-                                && window.targetController.evaluationTargetId
-                                   === "volume-entry-time"
+                                viewport.triggersEditing
+                                && targetIndex === window.targetController.cuboidTargets.editedIndex
                             position: targetCenter
                             visible: layerStyle.visible
                                      && (cuboidScene.throughPass
@@ -2848,9 +2871,8 @@ ApplicationWindow {
                             readonly property bool targetSelected:
                                 modelData.selected
                             readonly property bool targetActive:
-                                targetSelected
-                                && window.targetController.evaluationTargetId
-                                   === "custom-volume-entry-time"
+                                viewport.triggersEditing
+                                && targetIndex === window.targetController.customVolumeTargets.editedIndex
                             visible: layerStyle.visible
                                      && (customVolumeScene.throughPass
                                          ? layerStyle.throughBlocks
@@ -2906,9 +2928,7 @@ ApplicationWindow {
                             Node {
                                 visible:
                                     window.viewer.loaded
-                                    && customVolumeRoot.targetSelected
-                                    && window.targetController.evaluationTargetId
-                                       === "custom-volume-entry-time"
+                                    && customVolumeRoot.targetActive
                                     && !window.targetController
                                               .customVolumeDrawing
 
@@ -3124,9 +3144,8 @@ ApplicationWindow {
                                                      throughBlocks:
                                                          Preferences.drawTargetsThroughBlocks })
                             readonly property bool targetActive:
-                                modelData.selected
-                                && window.targetController.evaluationTargetId
-                                   === "pose-target"
+                                viewport.triggersEditing
+                                && targetIndex === window.targetController.poseTargets.editedIndex
                             position: modelData.position
                             visible: window.viewer.loaded
                                      && layerStyle.visible
@@ -4341,10 +4360,8 @@ ApplicationWindow {
                             if (hit.editorKind
                                 && hit.editorKind.indexOf("pose-")
                                    === 0) {
-                                window.targetController.poseTargets
-                                      .selectTarget(hit.targetIndex)
-                                window.targetController.evaluationTargetId =
-                                    "pose-target"
+                                window.targetController.editTrigger(
+                                    "pose", hit.targetIndex)
                                 viewport.beginPoseInteraction(
                                     hit.editorKind,
                                     hit.editorAxis,
@@ -4353,10 +4370,8 @@ ApplicationWindow {
                             } else if (hit.editorKind
                                 && hit.editorKind.indexOf("custom-")
                                    === 0) {
-                                window.targetController.customVolumeTargets
-                                      .selectTarget(hit.targetIndex)
-                                window.targetController.evaluationTargetId =
-                                    "custom-volume-entry-time"
+                                window.targetController.editTrigger(
+                                    "shape", hit.targetIndex)
                                 if (hit.editorKind === "custom-plane") {
                                     window.targetController.customVolumeTargets
                                           .setPlane(
@@ -4369,10 +4384,8 @@ ApplicationWindow {
                                     mouse.x,
                                     mouse.y)
                             } else {
-                                window.targetController.cuboidTargets
-                                      .selectTarget(hit.targetIndex)
-                                window.targetController.evaluationTargetId =
-                                    "volume-entry-time"
+                                window.targetController.editTrigger(
+                                    "box", hit.targetIndex)
                             }
                             if (hit.editorKind === "move"
                                 || hit.editorKind === "resize") {
@@ -4557,7 +4570,6 @@ ApplicationWindow {
         Component.onCompleted: {
             AppTheme.backdrop = raceBackdrop
             AppTheme.blurred = blurredRace
-            AppTheme.panelsBlurred = panelsBlurred
             AppTheme.panelMap = Qt.binding(function() {
                 return Qt.vector4d(ui.x - raceBackdrop.x, ui.y - raceBackdrop.y,
                                    window.width, window.height)
@@ -5835,7 +5847,8 @@ ApplicationWindow {
 
                                     objectName: "baseInputScriptScrollView"
                                     Layout.fillWidth: true
-                                    Layout.preferredHeight: 220
+                                    Layout.preferredHeight: baseInputScriptEdge.boxHeight
+                                    Layout.bottomMargin: -parent.spacing
                                     clip: true
                                     ScrollBar.horizontal.policy:
                                         ScrollBar.AsNeeded
@@ -5896,6 +5909,13 @@ ApplicationWindow {
                                                 flickable.contentX = r.x + r.width + 20 - flickable.width
                                         }
                                     }
+                                }
+                                BoxEdge {
+                                    id: baseInputScriptEdge
+                                    objectName: "baseInputScriptEdge"
+                                    name: "baseInputScript"
+                                    usualHeight: 220
+                                    box: baseInputScriptScroll
                                 }
 
                                 Label {
@@ -6041,6 +6061,21 @@ ApplicationWindow {
                             }
                         }
                     }
+                }
+            }
+
+            DockPanel {
+                id: triggersPanel
+                objectName: "triggersPanel"
+                panelId: "triggers"
+                title: qsTr("Triggers")
+
+                TriggersPanel {
+                    anchors.fill: parent
+                    enabled: !window.setupsEditing
+                    controller: window.controller
+                    viewer: window.viewer
+                    viewport: viewport
                 }
             }
 
@@ -7118,6 +7153,7 @@ ApplicationWindow {
                 PanelMenu { panelId: "graphics"; title: qsTr("Graphics") }
                 PanelMenu { panelId: "base"; title: qsTr("Base") }
                 PanelMenu { panelId: "target"; title: qsTr("Target") }
+                PanelMenu { panelId: "triggers"; title: qsTr("Triggers") }
                 PanelMenu { panelId: "passes"; title: qsTr("Passes") }
                 PanelMenu { panelId: "search"; title: qsTr("Search") }
                 PanelMenu { panelId: "results"; title: qsTr("Results") }

@@ -23,8 +23,9 @@ class RaceViewerController;
 // on a thread of its own, copying each frame through memory.
 class ModuleRunPreview : public QQuickItem {
     Q_OBJECT
-    // Whether this app has a module that can draw these pictures.
-    Q_PROPERTY(bool available READ available CONSTANT)
+    // Whether this app has a module that can draw these pictures, and eco
+    // mode is off (eco_mode.h).
+    Q_PROPERTY(bool available READ available NOTIFY availableChanged)
     // The viewer whose map the run is on (its Packs directory and map).
     Q_PROPERTY(QObject *viewer READ viewer WRITE setViewer NOTIFY sourceChanged)
     // The run's inputs, as an input script.
@@ -43,6 +44,8 @@ public:
     ~ModuleRunPreview() override;
 
     static bool available();
+    // Lets go of the map the previews keep loaded (eco mode turned on).
+    static void ReleaseMap();
     QObject *viewer() const;
     void setViewer(QObject *viewer);
     QString inputs() const { return inputs_; }
@@ -60,6 +63,7 @@ public:
     void loading(quint64 request);
 
 signals:
+    void availableChanged();
     void sourceChanged();
     void runningChanged();
     void readyChanged();

@@ -3,8 +3,10 @@
 
 #include "viewer/render_module_api.h"
 
+#include <QObject>
 #include <QString>
 
+#include <cstdint>
 #include <vector>
 
 #include <forevervalidator/experimental/physics_sandbox.h>
@@ -49,6 +51,8 @@ struct RenderModuleLibrary {
     // The window's device, and the frames drawn into images on it.
     FtrmVulkanInstanceExtensionsFunction vulkanInstanceExtensions = nullptr;
     FtrmVulkanOpenFunction vulkanOpen = nullptr;
+    // Optional: a new device after the graphics card was lost.
+    FtrmVulkanReopenFunction vulkanReopen = nullptr;
     FtrmVulkanLockQueueFunction lockQueue = nullptr;
     FtrmVulkanUnlockQueueFunction unlockQueue = nullptr;
     FtrmImageCreateFunction imageCreate = nullptr;
@@ -78,12 +82,37 @@ QString RenderModuleVulkanProblem();
 // The graphics card and driver the module's device is on ("" before it is
 // made): its name, vendor and device ids, and the driver's version.
 QString RenderModuleDriver();
+// The memory of that graphics card in bytes (its largest heap of its own),
+// 0 before the device is made.
+std::uint64_t RenderModuleDeviceMemory();
 // The window that shows In-game: drawn on the module's device. Call before
 // its native window exists (before it is first shown). False when it cannot be (it then draws on a device of
 // its own and In-game is unavailable in it).
 bool UseRenderModuleDevice(QQuickWindow *window);
 // Whether this window draws on the module's device.
 bool DrawsOnRenderModuleDevice(const QQuickWindow *window);
+
+// When the graphics card is lost (it stopped and the system reset it), the
+// window that draws on the module's device would make its renderer again on
+// that same dead device, and never draw again. Instead the module makes a
+// new device and the window takes it before its next frame; what was made
+// on the old one is made again (RenderModuleDeviceEvents). When no new
+// device can be made, the window draws on one of its own and In-game is off.
+// How many times that happened this run.
+int RenderModuleDeviceGeneration();
+class RenderModuleDeviceEvents : public QObject {
+    Q_OBJECT
+
+public:
+    static RenderModuleDeviceEvents &Instance();
+
+signals:
+    // On the GUI thread, once the window has its new device (or its own).
+    void replaced();
+
+private:
+    RenderModuleDeviceEvents() = default;
+};
 
 // Where the module keeps work worth reusing between runs.
 QString RenderModuleCacheDirectory();

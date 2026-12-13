@@ -4,7 +4,7 @@
 
 A **run code** is a map and inputs as one line of text: paste it anywhere (a chat, a message), and anyone with ForeverTAS opens the run, even without the map file. They still need ForeverTAS set up with their game's Packs folder, since the map's blocks come from it. **Share run** (Results, History, the TASes panel, the Edit and tab menus) copies one.
 
-A **settings code** is a tab's passes, target, conditions and search: pasting one shows what it changes before applying it. A settings code made on another map carries that map's places and times (a box, a point, the windows): check them before searching.
+A **settings code** is a tab's passes, target, conditions and search: pasting one shows what it changes before applying it. A settings code made on another map carries that map's places and times (a box, a point, the windows): check them before searching. A code's box, shape or pose never changes the map's own: when the map has a different one of the same name, the code's comes in beside it as "Box 1 2".
 
 Copy them from the Edit menu, a tab's menu, Results or History; paste with Ctrl+V or drop them on the window.
 
@@ -20,6 +20,8 @@ A search can run on other computers as well as this one. Only the attempts run e
 ### Your own machines
 
 Turn on **Let machines join with a code**: this opens a room, with a code and a command. Run the command on another computer with ForeverTAS, or use **Open in Colab** for a Google Colab notebook (it asks for your Packs folder in your Drive, and the code). Machines in your room search for every search started here, beside this computer.
+
+The code, the command and your groups' invites show as dots until you click the eye beside them (handy when you stream); ForeverTAS keeps your choice, and **Copy** and **Copy code** copy them either way.
 
 ### Groups
 

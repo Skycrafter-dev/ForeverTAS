@@ -1,0 +1,15 @@
+{
+    "file_format_version": "1.1.2",
+    "layer": {
+        "name": "VK_LAYER_FOREVERTAS_device_loss",
+        "type": "GLOBAL",
+        "library_path": "@LAYER_LIBRARY@",
+        "api_version": "1.4.0",
+        "implementation_version": "1",
+        "description": "ForeverTAS tests: loses devices when FT_DEVICE_LOSS_FILE exists",
+        "functions": {
+            "vkGetInstanceProcAddr": "DeviceLoss_GetInstanceProcAddr",
+            "vkGetDeviceProcAddr": "DeviceLoss_GetDeviceProcAddr"
+        }
+    }
+}

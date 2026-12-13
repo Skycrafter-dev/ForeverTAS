@@ -21,7 +21,7 @@ MenuItem {
     hoverEnabled: true
     implicitHeight: 30
     leftPadding: 30
-    rightPadding: 12
+    rightPadding: subMenu ? 28 : 12
 
     contentItem: Item {
         implicitWidth: label.implicitWidth + (shortcut.text.length > 0 ? shortcut.implicitWidth + 28 : 0)
@@ -55,6 +55,16 @@ MenuItem {
         color: control.enabled ? AppTheme.accentHover : AppTheme.disabledText
         font.pixelSize: 13
         font.bold: true
+    }
+
+    // a submenu's
+    arrow: Label {
+        x: control.width - width - 12
+        anchors.verticalCenter: parent.verticalCenter
+        visible: control.subMenu !== null
+        text: "\u203a"
+        color: control.effectiveTextColor
+        font.pixelSize: control.font.pixelSize + 3
     }
 
     background: Rectangle {

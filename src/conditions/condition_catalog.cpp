@@ -53,8 +53,12 @@ const std::vector<ConditionSymbol> &ConditionSymbols() {
         add("car.gear", {}, "integer", "gear index", "Current gear", Value::Gear);
         add("car.rpm", {}, "scalar", "native engine value", "Engine RPM telemetry", Value::Rpm);
         add("car.turning_rate", {"car.tr"}, "scalar", "native engine value", "Turning-rate telemetry", Value::TurningRate);
-        add("car.turbo_type", {"car.tt"}, "integer", "engine enum", "Turbo type", Value::TurboType);
-        add("car.turbo_boost_factor", {"car.tbf"}, "scalar", "factor", "Turbo boost multiplier", Value::TurboBoostFactor);
+        add("car.turbo_type", {"car.tt"}, "integer", "engine enum",
+            "Boost: 0 none, 1 a booster, 2 a roulette booster (its strength drawn at contact); 0 again when the boost ends",
+            Value::TurboType);
+        add("car.turbo_boost_factor", {"car.tbf"}, "scalar", "factor",
+            "The boost's multiplier: the booster's strength, or the roulette's draw; it keeps its last value once the boost ends, so read it while car.turbo_type is not 0",
+            Value::TurboBoostFactor);
         add("car.burnout", {}, "boolean", "0 or 1", "Burnout flag: spinning, donut or fading out", Value::Burnout);
         add("car.burnout_phase", {}, "integer", "0..3", "Burnout phase: 0 none, 1 spinning, 2 donut, 3 fading out", Value::BurnoutPhase);
         add("car.cps", {}, "integer", "checkpoints", "Cumulative accepted ordinary checkpoints across laps; excludes finish passages", Value::CheckpointCount);
@@ -98,7 +102,8 @@ const std::vector<ConditionFunction> &ConditionFunctions() {
     static const std::vector<ConditionFunction> functions{
         {"kmh", {}, "scalar", "km/h", "Convert m/s to km/h", "kmh(car.speed)"},
         {"deg", {}, "scalar", "degrees", "Convert radians to degrees", "deg(car.yaw)"},
-        {"distance", {}, "scalar", "input vector units", "Euclidean distance between two vectors", "distance(car.position, (0,0,0))"},
+        {"distance", {}, "scalar", "input vector units", "Euclidean distance between two vectors, or from a point to one of the map's triggers in metres (see Triggers)", "distance(car.position, (0,0,0))"},
+        {"inside", {}, "boolean", "holds or not", "The car's position is in that box or shape of the map (see Triggers)", "inside(box1)", false, false, true},
         {"abs", {}, "scalar", "its argument's", "Absolute value", "abs(car.vel.x)"},
         {"sqrt", {}, "scalar", "", "Square root (a negative gives no value)", "sqrt(car.vel.x * car.vel.x + car.vel.z * car.vel.z)"},
         {"round", {}, "scalar", "its argument's", "Nearest whole number, halves away from zero", "round(kmh(car.speed))"},

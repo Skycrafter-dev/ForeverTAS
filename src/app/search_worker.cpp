@@ -261,6 +261,7 @@ bool SearchWorker::adoptLatestBase() {
     }
     request_.baseInputCommands = std::move(parsed.commands);
     baseRevision_ = base.revision;
+    baseScript_ = base.script;
     return true;
 }
 
@@ -522,6 +523,14 @@ void SearchWorker::run() {
                                  static_cast<unsigned long long>(restartNumber), baseRevision_);
             }
             emit baseRevisionChanged(baseRevision_);
+            if (baseFeed_) {
+                try {
+                    SearchSessionStore::SaveBase(session.directory, baseRevision_, baseScript_);
+                } catch (const std::exception &error) {
+                    diagnostics::Log("search %llu: the base it searches from could not be saved: %s",
+                                     static_cast<unsigned long long>(searchId_), error.what());
+                }
+            }
             if (hooks_) hooks_(control);
             currentRestart->store(restartNumber, std::memory_order_relaxed);
             if (diagnostics::LogOpen()) {

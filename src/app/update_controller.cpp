@@ -233,8 +233,8 @@ void UpdateController::installComputeModule() {
         watcher->deleteLater();
         m_detectingHardware = false;
         m_hardware = watcher->result();
-        if (m_hardware.nvidiaComputeCapability < 50 && !m_hardware.amdRadeonRx7000Or9000) {
-            diagnostics::Log("GPU module: no NVIDIA (compute capability 5.0 or later) or AMD RX 7000/9000 card");
+        if (m_hardware.nvidiaComputeCapability < 50 && !m_hardware.amdHipCard) {
+            diagnostics::Log("GPU module: no NVIDIA (compute capability 5.0 or later) or AMD RDNA card");
             return;
         }
         findComputeModules();
@@ -252,13 +252,13 @@ void UpdateController::findComputeModules() {
     // this version's catalog: its modules are made for this exact app
     const QUrl url(QStringLiteral("https://github.com/Skycrafter-dev/ForeverTAS/releases/download/v%1/updates.json")
                            .arg(QCoreApplication::applicationVersion()));
-    diagnostics::Log("GPU module: looking for one (NVIDIA compute capability %d, AMD RX 7000/9000 %s)",
-                     m_hardware.nvidiaComputeCapability, m_hardware.amdRadeonRx7000Or9000 ? "yes" : "no");
+    diagnostics::Log("GPU module: looking for one (NVIDIA compute capability %d, AMD RDNA %s)",
+                     m_hardware.nvidiaComputeCapability, m_hardware.amdHipCard ? "yes" : "no");
     fetchCatalog(url, [this](std::optional<UpdateCatalog> catalog) {
         const QVector<ComputeModuleRelease> modules = catalog
                 ? ChooseComputeModules(catalog->modules, QLatin1String(kComputeAbi),
                                        m_hardware.nvidiaComputeCapability,
-                                       m_hardware.amdRadeonRx7000Or9000)
+                                       m_hardware.amdHipCard)
                 : QVector<ComputeModuleRelease>{};
         if (modules.isEmpty()) {
             diagnostics::Log("GPU module: none for this computer in %s", catalog ? "the catalog" : "no catalog");

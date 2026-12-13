@@ -59,7 +59,8 @@ ColumnLayout {
     ScrollView {
         id: gatesScroll
         Layout.fillWidth: true
-        Layout.preferredHeight: 120
+        Layout.preferredHeight: gatesEdge.boxHeight
+        Layout.bottomMargin: -parent.spacing
         clip: true
         ScrollBar.horizontal.policy: ScrollBar.AsNeeded
         ScrollBar.vertical.policy: ScrollBar.AsNeeded
@@ -96,6 +97,13 @@ ColumnLayout {
                 radius: 6
             }
         }
+    }
+    ThemeControls.BoxEdge {
+        id: gatesEdge
+        objectName: "gateEntryEdge"
+        name: "gateEntry"
+        usualHeight: 120
+        box: gatesScroll
     }
 
     SettingSwitch {

@@ -370,6 +370,15 @@ typedef int (*FtrmVulkanOpenFunction)(void *instance, unsigned int apiVersion,
 typedef void (*FtrmVulkanLockQueueFunction)(void);
 typedef void (*FtrmVulkanUnlockQueueFunction)(void);
 
+/* After the device was lost (the GPU stopped and was reset): a new device on
+ * the same GPU, made as ftrm_vulkan_open made the first, for the host's
+ * window and every module made from now on. Modules and images made before
+ * keep the lost one and let go of their part of it when destroyed; it is
+ * never destroyed itself. Call it with no host frame in flight on the old
+ * device. Returns 1 with *device filled; 0 with *error (the GPU not back
+ * yet: try again a little later). Optional: hosts check for the symbol. */
+typedef int (*FtrmVulkanReopenFunction)(FtrmVulkanDevice *device, char *error, int errorSize);
+
 /* A frame image on the module's device: VK_FORMAT_R8G8B8A8_UNORM, sampled
  * by the host, in VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL after each
  * ftrm_draw_image into it. *image gets the VkImage. Any module may draw into

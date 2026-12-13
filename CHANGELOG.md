@@ -1,5 +1,86 @@
 # Changelog
 
+## 0.4.6
+
+### New and improved
+
+- **History:** a row's details and right-click menu have two new menus to
+  go back to a search. **Setup it searched with** puts the setup that
+  search started with into this tab (passes, target and its place,
+  conditions, search, search end, autorestart and physics, with that
+  restart's pass seeds), saves it as one of your setups, or copies its
+  settings code. **Base it searched from** shows the base inputs that
+  restart started from in the race view, copies them, or makes them the
+  base. Searches from before this version didn't keep their setup; their
+  base is there as long as their TAS is.
+- **Eco mode** (Graphics, under Render), for graphics cards with little
+  memory: In-game loads only when you pick it, never by itself. ForeverTAS
+  starts in another view, the cards of tabs, TASes and History rows show
+  runs from above, and In-game lets go of its maps when you pick another
+  view. On by itself on a graphics card with less than 4 GB of memory.
+- **Triggers panel** (View > Triggers, next to Target): the map's boxes,
+  shapes and car poses with the names conditions use. They are added,
+  placed, sized, drawn and turned there (and with their handles in the race
+  view while the panel shows); a target only picks the one it uses.
+- **Conditions name the map's boxes, shapes and car poses:** `inside(box1)`
+  holds while the car is in that box or shape, with any target, and
+  `distance(car.position, shape1)` is how far it is (custom targets too).
+- **Boxes, shapes and car poses belong to the map:** every tab and TAS on
+  it has the same ones (each tab picks the one its target uses). A tab's own
+  ones from before join the map's, and a settings code's never change the
+  map's: a different one of the same name comes in as "Box 1 2".
+- **A pass keeps each type's settings:** switch it to another type and
+  back, and the settings you had come back (settings codes carry only the
+  type it has).
+- **Passes in the race view:** a new pass is shown or hidden like the pass
+  before it (Graphics, Modifiers), so hiding pass 1 keeps the next ones hidden.
+- **In-game** is closer to the game: it draws every material with the
+  game's own shader programs, water, particles, falling leaves and car glass
+  included.
+- **MP4 export** shows how many frames it draws per second and the time
+  left.
+- **More AMD cards search on the GPU (HIP):** every Radeon from the RX 5000
+  on, the RX 6000 included, and the Radeon graphics built into recent Ryzen
+  processors. With two AMD cards, searches use the stronger one.
+- **Properties and functions** (under Conditions, custom targets and
+  scripted telemetry) folds to its header: click it to hide or show the
+  list. It stays as you leave it, and Ctrl+Space shows it again.
+- **Taller text boxes:** drag the bottom edge of a text box to make it
+  taller or shorter: the base input script, Conditions, a custom target's
+  script, Gates, scripted telemetry, the best inputs and History's inputs.
+  Each keeps its height; double-click the edge for the usual one.
+- **Codes hidden for streaming** (Preferences > Remote): your machines'
+  code, the command with it and the groups' invites show as dots until you
+  click the eye beside them, and stay as you leave them. Copy still copies
+  them, and a new **Copy code** button copies the code alone.
+
+### Fixed
+
+- Long searches made ForeverTAS take more and more memory (gigabytes over a
+  night), and the window could then freeze for minutes when a menu or
+  drop-down list opened. The blurred panels behind menus and lists are now
+  made only while one is open.
+- Menus and drop-down lists answered the mouse late on slower graphics
+  cards, above all during a search: the window drew every panel again and
+  blurred it for each frame while one was open. The blurred panels behind
+  them are now taken once a second.
+- Target: clicking the target in use turned its button off, and two
+  targets could look chosen at once. Only the target in use is lit now. The
+  whiteboard's tools had the same fault.
+- GPU searches could stop after running a while because the graphics card
+  had too little free memory: it happened when a new best was taken while
+  other programs used more of the card, or when the best needed more memory.
+  They now go on with the largest batch that fits, and go back to the full
+  batch once the memory is free again. A batch that did not fit used to
+  halve the batch size for the rest of the search; now it is only as much
+  smaller as it has to be.
+- GPU searches on a bug finish stopped at once ("The GPU and the CPU got
+  different results"): when the car touched a wall as it crossed the line,
+  the GPU put the finish a few microseconds earlier than the CPU.
+- When the graphics card stopped and the system restarted it, the window
+  stayed frozen until ForeverTAS was closed. It now draws again within
+  seconds, and In-game and the cards' pictures load again.
+
 ## 0.4.5
 
 ### New and improved

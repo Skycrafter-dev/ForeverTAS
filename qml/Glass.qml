@@ -28,13 +28,14 @@ Item {
     property real shadowRadius: 20
     property real shadowOffset: 8
     property real lift: 0
-    // Popups: the panels under the glass show through too, blurred.
+    // Popups: the panels under the glass show through too, blurred (made
+    // while a popup wants them: panelViewers counts those).
     property bool seesPanels: false
-    readonly property bool usingPanels: seesPanels && shaded && visible
-                                        && AppTheme.panelsBlurred !== null
-    onUsingPanelsChanged: AppTheme.panelViewers += usingPanels ? 1 : -1
+    readonly property bool wantsPanels: seesPanels && shaded && visible
+    readonly property bool usingPanels: wantsPanels && AppTheme.panelsBlurred !== null
+    onWantsPanelsChanged: AppTheme.panelViewers += wantsPanels ? 1 : -1
     Component.onDestruction: {
-        if (usingPanels)
+        if (wantsPanels)
             AppTheme.panelViewers -= 1
     }
 
@@ -46,13 +47,28 @@ Item {
     readonly property real effectiveShadowOffset: shadowOffset * AppTheme.shadowSize
     readonly property real pad: Math.ceil(effectiveShadowRadius * 2.2)
 
+    // A popup follows its place every frame only until it stays put (a
+    // frame each refresh would make the whole window draw again and again
+    // while a menu is open); it follows again when the popup moves.
+    property int stillFrames: 0
+    onVisibleChanged: stillFrames = 0
     FrameAnimation {
-        running: root.trackPosition && root.visible && root.backdrop !== null
+        running: root.trackPosition && root.visible && root.backdrop !== null && root.stillFrames < 3
         onTriggered: {
             const p = root.mapToItem(root.backdrop, 0, 0)
-            if (p.x !== root.origin.x || p.y !== root.origin.y)
+            if (p.x !== root.origin.x || p.y !== root.origin.y) {
                 root.origin = p
+                root.stillFrames = 0
+            } else {
+                root.stillFrames += 1
+            }
         }
+    }
+    Connections {
+        target: root.trackPosition ? root.parent : null
+        function onXChanged() { root.stillFrames = 0 }
+        function onYChanged() { root.stillFrames = 0 }
+        function onScaleChanged() { root.stillFrames = 0 }
     }
 
     ShaderEffect {

@@ -12,7 +12,7 @@ Start remains disabled while the validation message identifies invalid paths, sc
 
 Conditions use one boolean expression per line; all non-comment lines must hold. Comparisons are `> < >= <= = == !=` (`=` and `==` are equivalent). Combine comparisons with `AND`/`&&` and `OR`/`||`; AND binds more tightly than OR, and parentheses override precedence. Arithmetic is `+ - * /` with parentheses and binds more tightly than comparisons. Names are case-insensitive. Vectors are accepted by `distance`; vector literals contain three numbers, e.g. `(0, 0, 0)`. Boolean fields are numeric 0 or 1. Invalid expressions produce a line/column diagnostic.
 
-`#` and `//` start comments outside double-quoted external variable names, including inline comments. Quoted names may escape quotes and backslashes with a backslash. Comment-only conditions impose no constraint. Each condition script or individual custom-target expression is limited to 16,384 source bytes, 64 nesting levels, 256 instructions, and 32 stacked values. Arithmetic and comparisons require scalars; use `distance` for vectors.
+`#` and `//` start comments outside double-quoted external variable names, including inline comments. Quoted names may escape quotes and backslashes with a backslash. Comment-only conditions impose no constraint. Each condition script or individual custom-target expression is limited to 16,384 source bytes, 64 nesting levels, 2048 instructions, and 32 stacked values. Arithmetic and comparisons require scalars; use `distance` for vectors.
 
 Custom targets use `min EXPRESSION`, `max EXPRESSION`, or `target VALUE EXPRESSION`, one per line. Search-clock values are not car-state objectives and are rejected there. Previous values refer to the previous simulation observation, not another candidate. Conditions filter eligible observations; they do not stop the simulation.
 
@@ -21,6 +21,15 @@ To reach a state as early (or as late) as possible, use the Time target: it scor
 For multilap constraints use `car.completed_laps >= 1` (alias `car.laps`) to require the first finish passage, or the Time target with that condition to reach it as early as possible. `car.cps` counts accepted ordinary checkpoints cumulatively across laps and deliberately excludes finish passages.
 
 The Properties and functions panel is always shown below both editors. It browses names as a tree: `car` opens to `car.prev`, `car.wheels` and the other car properties, so each level stays short. While you type in the editor, its search follows the word at the caret: the text before the last dot opens that branch and the rest filters it. Ctrl+Space moves focus to the results for keyboard selection. Selecting an entry replaces the word at the caret with the canonical spelling. Aliases remain valid.
+
+## Triggers
+
+The map's boxes, shapes and car poses (the Triggers panel) are named in conditions, custom targets and the telemetry. A name matches whatever its case and spaces: `box1` is "Box 1", `lshape` is "L shape"; quote it for the exact name, `inside("Uber box")`. A name the map doesn't have is an error (`no trigger called 'box9' on this map`). A search uses the triggers as they are when it starts: moving one later changes nothing for it.
+
+- `inside(NAME)` holds while the car's position (`car.position`) is in that box or shape at the tick being judged. A box is aligned with the map's axes, its faces included. A shape is its polygon on its plane, from its origin up to its depth along the plane's normal, edges and faces included. A car pose has no inside: `inside(pose1)` is an error. It is a condition by itself, combined with `and`, `or` and brackets like a comparison, not a number (`inside(box1) = 1` is an error): `inside(box1) and kmh(car.speed) > 300`. In the telemetry, `{inside(box1)}` shows 1 or 0. Custom targets can't use it; use the distance there.
+- `distance(POINT, NAME)` is the distance in metres from POINT to the trigger: to the nearest point of a box or shape (0 inside it), to a car pose's position. POINT is `car.position`, `car.prev.position` or a point `(x, y, z)` (any vector for a car pose). Conditions (`distance(car.position, shape1) < 2`), custom targets (`min distance(car.position, box1)`) and the telemetry can use it.
+
+Both are made of the operations every engine already runs (CPU, CUDA, HIP, Approximate), so they work on all of them. They take instructions from the 2048 of a line or expression: about 25 for `inside` of a box and 60 for its distance; for a shape, about 10 per corner for `inside` (more when the polygon is concave) and about 100 per corner for its distance. A custom target searched on a graphics card (or on several devices) has 256 operations for all its lines together: a shape's distance there needs a search on this computer's CPU alone.
 
 ## Telemetry
 
@@ -76,8 +85,8 @@ The race view's Scripted telemetry is text with values in braces, each an expres
 | `car.gear` |  | integer | gear index | conditions, custom targets and telemetry | Current gear |
 | `car.rpm` |  | scalar | native engine value | conditions, custom targets and telemetry | Engine RPM telemetry |
 | `car.turning_rate` | `car.tr` | scalar | native engine value | conditions, custom targets and telemetry | Turning-rate telemetry |
-| `car.turbo_type` | `car.tt` | integer | engine enum | conditions, custom targets and telemetry | Turbo type |
-| `car.turbo_boost_factor` | `car.tbf` | scalar | factor | conditions, custom targets and telemetry | Turbo boost multiplier |
+| `car.turbo_type` | `car.tt` | integer | engine enum | conditions, custom targets and telemetry | Boost: 0 none, 1 a booster, 2 a roulette booster (its strength drawn at contact); 0 again when the boost ends |
+| `car.turbo_boost_factor` | `car.tbf` | scalar | factor | conditions, custom targets and telemetry | The boost's multiplier: the booster's strength, or the roulette's draw; it keeps its last value once the boost ends, so read it while car.turbo_type is not 0 |
 | `car.burnout` |  | boolean | 0 or 1 | conditions, custom targets and telemetry | Burnout flag: spinning, donut or fading out |
 | `car.burnout_phase` |  | integer | 0..3 | conditions, custom targets and telemetry | Burnout phase: 0 none, 1 spinning, 2 donut, 3 fading out |
 | `car.cps` |  | integer | checkpoints | conditions, custom targets and telemetry | Cumulative accepted ordinary checkpoints across laps; excludes finish passages |
@@ -123,7 +132,8 @@ The race view's Scripted telemetry is text with values in braces, each an expres
 | --- | --- | --- | --- | --- | --- | --- |
 | `kmh` |  | scalar | km/h | conditions, custom targets and telemetry | Convert m/s to km/h | `kmh(car.speed)` |
 | `deg` |  | scalar | degrees | conditions, custom targets and telemetry | Convert radians to degrees | `deg(car.yaw)` |
-| `distance` |  | scalar | input vector units | conditions, custom targets and telemetry | Euclidean distance between two vectors | `distance(car.position, (0,0,0))` |
+| `distance` |  | scalar | input vector units | conditions, custom targets and telemetry | Euclidean distance between two vectors, or from a point to one of the map's triggers in metres (see Triggers) | `distance(car.position, (0,0,0))` |
+| `inside` |  | boolean | holds or not | conditions and telemetry | The car's position is in that box or shape of the map (see Triggers) | `inside(box1)` |
 | `abs` |  | scalar | its argument's | conditions, custom targets and telemetry | Absolute value | `abs(car.vel.x)` |
 | `sqrt` |  | scalar |  | conditions, custom targets and telemetry | Square root (a negative gives no value) | `sqrt(car.vel.x * car.vel.x + car.vel.z * car.vel.z)` |
 | `round` |  | scalar | its argument's | conditions, custom targets and telemetry | Nearest whole number, halves away from zero | `round(kmh(car.speed))` |

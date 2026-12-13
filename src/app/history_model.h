@@ -171,6 +171,13 @@ public:
     Q_INVOKABLE QString inputsOf(int row) const;
     // The tab whose search runs a running restart's row (-1 for any other row).
     Q_INVOKABLE int runningTab(int row) const;
+    // The setup a row's search started with, with that restart's pass seeds
+    // (SearchSessionStore::Setup) and a name for it ("Main, search 3,
+    // restart 2"); {} when it was not saved (older searches, others' rows).
+    Q_INVOKABLE QVariantMap setupOf(int row) const;
+    // The base inputs a row's restart searched from: the session's copy, else
+    // (older searches) its TAS's revision. "" when neither is there.
+    Q_INVOKABLE QString baseOf(int row) const;
     // A TAS's best: of its rows for the target it searched last, {key,
     // result, resultKind, resultLabel, target, restart, searchNumber,
     // running}; {} when it has none.

@@ -43,7 +43,8 @@ ColumnLayout {
     ScrollView {
         id: scriptScroll
         Layout.fillWidth: true
-        Layout.preferredHeight: 160
+        Layout.preferredHeight: scriptEdge.boxHeight
+        Layout.bottomMargin: -parent.spacing
         clip: true
         ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
         ScrollBar.vertical.policy: ScrollBar.AsNeeded
@@ -83,6 +84,13 @@ ColumnLayout {
                 radius: 6
             }
         }
+    }
+    ThemeControls.BoxEdge {
+        id: scriptEdge
+        objectName: "scriptedTargetEdge"
+        name: "scriptedTarget"
+        usualHeight: 160
+        box: scriptScroll
     }
 
     ThemeControls.ConditionReference {

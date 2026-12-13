@@ -73,6 +73,22 @@ bool Export(const QTemporaryDir &folder, const char *ending, bool expectSaved, d
     return okay;
 }
 
+// While it draws, the status says how fast and how long it still takes.
+bool ShowsRateAndTimeLeft(const QTemporaryDir &folder) {
+    qputenv("FTRM_FAKE", "");
+    qputenv("FTRM_FAKE_FRAME_MS", "100");  // its 30 frames in 3 s
+    forevertas::viewer::VideoExportController exporter;
+    if (!Check(exporter.launch(Request(folder.filePath(QStringLiteral("rate.mp4")))), "no start: rate")) return false;
+    const bool shown = WaitUntil([&] {
+        return exporter.status().contains(QStringLiteral(" frames/s · ")) &&
+               exporter.status().endsWith(QStringLiteral(" s left"));
+    }, 15000);
+    const QString status = exporter.status();
+    exporter.abort();
+    WaitUntil([&] { return !exporter.running(); }, 20000);
+    return Check(shown, "no frames per second or time left: " + status.toStdString());
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -107,6 +123,7 @@ int main(int argc, char **argv) {
     okay &= Export(folder, "crash-after", true);
     okay &= Export(folder, "crash-during", false);
     okay &= Export(folder, "", false, 0.2);
+    okay &= ShowsRateAndTimeLeft(folder);
     std::cout << (okay ? "PASS" : "FAIL") << '\n';
     return okay ? 0 : 1;
 }

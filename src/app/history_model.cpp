@@ -807,6 +807,28 @@ int HistoryModel::runningTab(int row) const {
     return -1;
 }
 
+QVariantMap HistoryModel::setupOf(int row) const {
+    const HistoryRow *const entry = visibleRow(row);
+    if (entry == nullptr || !entry->local || entry->session.isEmpty()) return {};
+    QVariantMap setup = SearchSessionStore::Setup(
+            entry->session, entry->record.value(QStringLiteral("modifierSeeds")).toList());
+    if (setup.isEmpty()) return {};
+    setup.insert(QStringLiteral("name"),
+                 entry->searchNumber > 0
+                         ? tr("%1, search %2, restart %3").arg(entry->tasName).arg(entry->searchNumber).arg(entry->restart)
+                         : tr("%1, restart %2").arg(entry->tasName).arg(entry->restart));
+    return setup;
+}
+
+QString HistoryModel::baseOf(int row) const {
+    const HistoryRow *const entry = visibleRow(row);
+    if (entry == nullptr || !entry->local || entry->session.isEmpty() || entry->baseRevision < 0) return {};
+    const QString kept = SearchSessionStore::Base(entry->session, entry->baseRevision);
+    if (!kept.isEmpty() || library_ == nullptr) return kept;
+    // the TAS keeps each base revision a search started from (TasLibrary::baseAt)
+    return library_->baseAt(library_->find(entry->tasId), entry->baseRevision);
+}
+
 QVariantMap HistoryModel::bestOfTas(const QString &tasId) const {
     // the target it searched last
     const HistoryRow *latest = nullptr;

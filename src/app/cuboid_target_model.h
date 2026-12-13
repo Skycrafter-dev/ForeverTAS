@@ -1,6 +1,8 @@
 #ifndef FOREVERTAS_APP_CUBOID_TARGET_MODEL_H
 #define FOREVERTAS_APP_CUBOID_TARGET_MODEL_H
 
+#include "app/map_triggers.h"
+
 #include <QAbstractListModel>
 #include <QString>
 #include <QTimer>
@@ -26,6 +28,10 @@ class CuboidTargetModel final : public QAbstractListModel {
                        selectedTargetChanged)
     Q_PROPERTY(QVariantMap selectedTarget READ selectedTarget NOTIFY
                        selectedTargetChanged)
+    // The one being edited (the Triggers panel, the race view's handles),
+    // not necessarily the one the target uses (selected).
+    Q_PROPERTY(int editedIndex READ editedIndex NOTIFY editedTargetChanged)
+    Q_PROPERTY(QVariantMap editedTarget READ editedTarget NOTIFY editedTargetChanged)
 
 public:
     enum Role {
@@ -50,6 +56,9 @@ public:
     // The shapes again from the setup (after it was replaced); legacySettings
     // as for the constructor.
     void reload(const QVariantMap &legacySettings);
+    // Its list from that map's triggers from now on (MapTriggers), the
+    // selection from the tab's setup; legacySettings as for reload.
+    void useMap(SetupStore &map, const QVariantMap &legacySettings);
 
 
     QVariantList targets() const;
@@ -58,6 +67,9 @@ public:
     bool editingEnabled() const;
     int selectedIndex() const;
     QVariantMap selectedTarget() const;
+    int editedIndex() const;
+    QVariantMap editedTarget() const;
+    Q_INVOKABLE bool editTarget(int index);
     int rowCount(const QModelIndex &parent = QModelIndex()) const override;
     QVariant data(const QModelIndex &index, int role) const override;
     QHash<int, QByteArray> roleNames() const override;
@@ -84,6 +96,7 @@ public:
 signals:
     void targetsChanged();
     void selectedTargetChanged();
+    void editedTargetChanged();
     void editingEnabledChanged();
 
 private:
@@ -99,7 +112,8 @@ private:
     static int AxisIndex(const QString &axis);
     QString nextDefaultName() const;
     void load(const QVariantMap &legacySettings);
-    SetupStore &store_;
+    mutable TriggerListStore store_;
+    QVariantMap legacySettings_;
     void persist();
     void schedulePersist();
     void notifyTargetChanged(int index);
@@ -107,6 +121,7 @@ private:
     std::vector<Target> targets_;
     QTimer persistenceTimer_;
     int selectedIndex_ = 0;
+    int editedIndex_ = 0;
     bool editingEnabled_ = true;
 };
 

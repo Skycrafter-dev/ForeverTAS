@@ -58,6 +58,10 @@ std::optional<ScriptedSettings> ParseSettings(
         return std::nullopt;
     }
     ScriptedSettings parsed{*minimum, *maximum, {}};
+    // the map's boxes, shapes and poses its lines may name (given with the search)
+    const auto given = settings.find("triggers");
+    const ConditionTriggers triggers =
+            given != settings.end() ? DecodeConditionTriggers(given->second) : ConditionTriggers{};
     std::istringstream lines(settings.at("script"));
     std::string line;
     std::size_t lineNumber = 0;
@@ -101,7 +105,7 @@ std::optional<ScriptedSettings> ParseSettings(
             return std::nullopt;
         }
         objective.expression = std::string(source);
-        auto compiled = CompileScalarExpression(objective.expression);
+        auto compiled = CompileScalarExpression(objective.expression, {}, triggers);
         if (!compiled.program) {
             *error = "line " + std::to_string(lineNumber) +
                     ": " + compiled.error.value_or("invalid expression");
@@ -262,8 +266,11 @@ OptionSettings DefaultScriptedTargetOptionSettings() {
 std::optional<std::string> ValidateScriptedTargetOptionSettings(
         const OptionSettings &settings,
         std::uint32_t tickDurationMs) {
+    // ("triggers" comes with a search, the map's, never from a setup)
+    OptionSettings own = settings;
+    own.erase("triggers");
     if (const auto keyError = ValidateOptionSettingKeys(
-                settings, DefaultScriptedTargetOptionSettings())) {
+                own, DefaultScriptedTargetOptionSettings())) {
         return keyError;
     }
     std::string error;

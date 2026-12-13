@@ -17,6 +17,7 @@
 #include "app/update_controller.h"
 #include "app/numeric_locale.h"
 #include "app/shutdown_controller.h"
+#include "viewer/eco_mode.h"
 #include "viewer/race_timeline_item.h"
 #include "viewer/race_viewer_controller.h"
 #include "viewer/render_module_library.h"
@@ -206,10 +207,14 @@ int Run(int argc, char **argv) {
         QQuickWindow::setGraphicsApi(QSGRendererInterface::Vulkan);
         // (what this graphics driver is known to do with the module's races, applied to it)
         forevertas::viewer::KnownRaceDrawing();
+        const forevertas::viewer::EcoMode &eco = forevertas::viewer::EcoMode::Instance();
+        forevertas::diagnostics::Log("eco mode: %s", !eco.on() ? "off" : eco.automatic() ? "on by itself" : "on");
     }
     // Other machines searching for this one (docs/REMOTE.md): off until a room is opened
     forevertas::app::remote::RemoteSearch remote;
     tabs.setRemoteSearch(&remote);
+    QObject::connect(&preferences, &forevertas::app::AppPreferences::computeBackendsChanged, &remote,
+                     &forevertas::app::remote::RemoteSearch::refreshLocalGpus);
     // TAS together (docs/REMOTE.md): a session on the relay, tied to the tabs
     forevertas::app::TogetherLink together(tabs, &remote);
     // (declared after what the window reads, so the window goes first)

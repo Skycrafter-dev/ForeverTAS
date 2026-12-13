@@ -163,7 +163,8 @@ tab stays: panels, graphics, the glass look.
 | Graphics styles, scripted telemetry, gamepad, whiteboards | app (whiteboards by map) | the app's settings |
 | Results history | map | `<results folder>/<map>/<session>/` |
 | Base inputs and lineage, default setup, name, map file, origin | TAS | `<results folder>/<map>/tases/<id>/tas.json`, `base-NNNNNN.txt` |
-| Passes, target and its shapes, conditions, search and its settings, devices and the CPU's physics engine, Approximate, randomize seeds, search end, preview extent, window chains, autorestart | tab | `<results folder>/tabs.json` |
+| Passes (with each type's settings), target and the box, shape or pose it uses, conditions, search and its settings, devices and the CPU's physics engine, Approximate, randomize seeds, search end, preview extent, window chains, autorestart | tab | `<results folder>/tabs.json` |
+| The map's boxes, shapes and car poses (its triggers), shared by its tabs | map | app settings, `triggers/<map key>/` |
 | Tab name, order, the tab shown, camera | tab | `<results folder>/tabs.json` |
 | A running search, its results, the History row chosen, base evaluation | tab | not saved (History is) |
 
@@ -241,6 +242,17 @@ Each restart saves the base inputs' own result in it (`base` in
 `restart-N.json`: what the gain is from) and when it was saved
 (`savedUtc`); each session what searched in words (`searchName`,
 `targetName`, `passes`, `backend`).
+
+Each session also keeps what it started with, so a row can take a search
+up again: `setup` in `session.json` is the tab's setup as one of your
+setups is kept (`code`, a settings code; `autorestart`; `physics`), and
+`bases/base-NNNNNN.txt` each base revision its restarts searched from.
+A row's **Setup it searched with** lays that restart's pass seeds
+(`modifierSeeds`) on the code's turned-on passes: it can be used in a tab,
+saved as a setup or copied as a code. **Base it searched from** reads the
+session's copy, else (sessions from before) the TAS's own revision file;
+it can be shown in the race view, copied, or made the base (a `keep` in
+the lineage with `source.base`).
 
 ### TASes
 

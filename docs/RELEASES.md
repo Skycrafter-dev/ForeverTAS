@@ -43,7 +43,7 @@ the GPU modules, and looks for its licenses.
 | --- | --- | --- |
 | app | AppImage | Inno Setup installer |
 | CUDA | 12 modules (`cuda-sm50` ... `cuda-sm120`, PTX in 120) | the same |
-| HIP | 1 module (gfx1100-gfx1201) | the same |
+| HIP | 1 module (gfx10-1, gfx10-3, gfx11, gfx12 family code + gfx1100, gfx1101) | the same |
 
 The app has no GPU code. A module is the search core built with CUDA or HIP
 (`FOREVERTAS_COMPUTE_MODULE=cuda|hip`, src/compute); the app loads it at run

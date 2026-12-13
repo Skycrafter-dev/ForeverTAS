@@ -19,7 +19,8 @@ ColumnLayout {
         id: conditionScriptScroll
         objectName: "conditionScriptScrollView"
         Layout.fillWidth: true
-        Layout.preferredHeight: 110
+        Layout.preferredHeight: conditionScriptEdge.boxHeight
+        Layout.bottomMargin: -parent.spacing
         clip: true
         ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
         ScrollBar.vertical.policy: ScrollBar.AsNeeded
@@ -59,6 +60,13 @@ ColumnLayout {
                 radius: 6
             }
         }
+    }
+    BoxEdge {
+        id: conditionScriptEdge
+        objectName: "conditionScriptEdge"
+        name: "conditions"
+        usualHeight: 110
+        box: conditionScriptScroll
     }
     Label {
         objectName: "emptyConditionsStatus"

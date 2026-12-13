@@ -27,6 +27,11 @@
  "adaptiveEscalationSearchSettings": {
   "same": "adaptive-escalation"
  },
+ "addBoxTriggerButton": {
+  "manual": "targets#triggers",
+  "text": "Adds a box at the car, at the time shown on the timeline.",
+  "title": "Add box"
+ },
  "addDebuggerWatch": {
   "same": "debuggerWatchPath"
  },
@@ -40,9 +45,19 @@
   "text": "Adds a new pose, placed at the car at the time shown on the timeline.",
   "title": "Add car pose"
  },
+ "addPoseTriggerButton": {
+  "manual": "targets#triggers",
+  "text": "Adds a car pose where the car is at the time shown on the timeline. It isn't turned yet: **Rotation from** Car turns it like the car.",
+  "title": "Add car pose"
+ },
  "addShapeTargetButton": {
   "manual": "targets#volumes",
   "text": "Adds a box (cuboid) or a shape you draw (polygon volume).",
+  "title": "Add shape"
+ },
+ "addShapeTriggerButton": {
+  "manual": "targets#triggers",
+  "text": "Adds a shape at the car, at the time shown on the timeline. Draw its outline with **Draw polygon**.",
   "title": "Add shape"
  },
  "any.seed": {
@@ -191,6 +206,10 @@
   "text": "The current best's inputs, ready to copy. They become the base only if you **Keep** them.",
   "title": "Best inputs"
  },
+ "boxEdge": {
+  "text": "Drag this edge to make the box taller or shorter. ForeverTAS keeps the height; double-click the edge for the usual one.",
+  "title": "Box height"
+ },
  "branchAtTimeMenuItem": {
   "same": "branchTasButton"
  },
@@ -325,6 +344,11 @@
   "text": "Step through the physics engine's reference source on the selected run, tick by tick or line by line, watch variables and edit lines live. For digging into how the game computes something; searches never use it.",
   "title": "Code"
  },
+ "codesEyeButton": {
+  "manual": "sharing#remote",
+  "text": "Shows or hides your machines' code, the command with it and the groups' invites, all at once. Hidden, they show as dots (for streaming); Copy still copies them. ForeverTAS keeps your choice.",
+  "title": "Show or hide codes"
+ },
  "compareReplayMenuItem": {
   "manual": "viewer",
   "text": "Plays another replay of this map (a record, say) as a pink car with its trajectory, in time with your runs. Watch it like a run; it can't be driven.",
@@ -337,7 +361,7 @@
  },
  "conditionReference": {
   "manual": "targets#conditions",
-  "text": "Everything a condition (or a Scripted target) can read: the car, its wheels, the race, the previous tick, functions. Click a group to open it, a name to insert it.\n\nIt follows the word you're typing.",
+  "text": "Everything a condition (or a Scripted target) can read: the car, its wheels, the race, the previous tick, functions. Click a group to open it, a name to insert it.\n\nIt follows the word you're typing.\n\nClick its header to fold it to that one row; Ctrl+Space shows it again.",
   "title": "Properties and functions"
  },
  "conditionReferenceAllButton": {
@@ -361,7 +385,7 @@
  },
  "conditionScriptTextArea": {
   "manual": "targets#conditions",
-  "text": "Rules for the ticks that count, one per line, for example `kmh(car.speed) > 300` (speeds are in m/s; `kmh()` converts), `car.cps >= 3` (checkpoints taken) or `input.brake = 0` (not braking). They work tick by tick: a tick where a rule fails doesn't count for the target. A run with no tick where they all hold has no score.\n\nCombine with `and` (`&&`) and `or` (`||`) on one line; `and` goes before `or`, brackets group. `#` and `//` start comments. The list of properties beside it shows everything you can use; Ctrl+Space completes the word you're typing.",
+  "text": "Rules for the ticks that count, one per line, for example `kmh(car.speed) > 300` (speeds are in m/s; `kmh()` converts), `car.cps >= 3` (checkpoints taken) or `input.brake = 0` (not braking). They work tick by tick: a tick where a rule fails doesn't count for the target. A run with no tick where they all hold has no score.\n\nCombine with `and` (`&&`) and `or` (`||`) on one line; `and` goes before `or`, brackets group. `#` and `//` start comments. The list of properties beside it shows everything you can use; Ctrl+Space completes the word you're typing.\n\nThe map's boxes, shapes and car poses (Triggers panel) work too: `inside(box1)` holds while the car is in Box 1, `distance(car.position, pose1) < 5` keeps it within 5 m of Pose 1.",
   "title": "Conditions"
  },
  "conditionsSection": {
@@ -404,6 +428,11 @@
  },
  "copyMcpConfigButton": {
   "same": "mcpClientConfig"
+ },
+ "copyRemoteCodeButton": {
+  "manual": "sharing#remote",
+  "text": "Copies the room's code alone, for a notebook or another computer.",
+  "title": "Copy code"
  },
  "copyRemoteCommandButton": {
   "same": "remoteWorkerCommand"
@@ -645,6 +674,14 @@
   "manual": "tabs",
   "text": "Opens a new tab on a TAS of its own, branched from this tab's base, with the same setup: change either one without touching the other. To show the same TAS in two tabs, open it from the TASes panel.",
   "title": "Duplicate"
+ },
+ "ecoModeCheckBox": {
+  "manual": "graphics#eco-mode",
+  "text": "For graphics cards with little memory. In-game loads only when you pick it under Render, never by itself, and lets go of its maps when you pick another view. The cards of tabs, TASes and History rows show runs from above instead of In-game. On by itself on a graphics card with less than 4 GB of memory.",
+  "title": "Eco mode"
+ },
+ "ecoModeNote": {
+  "same": "ecoModeCheckBox"
  },
  "editTelemetryButton": {
   "manual": "viewer#telemetry",
@@ -955,6 +992,11 @@
   "text": "Shows the rows of every TAS on this map (in TAS together, the others' too).",
   "title": "All TASes"
  },
+ "historyBaseButton": {
+  "manual": "results#history",
+  "text": "The base inputs this row's restart searched from (an autorestart searches from the base as it is when it starts).\n\n- **Show in the race view** shows its run (**Show base** goes back to the tab's base).\n- **Copy inputs** copies them.\n- **Make it the base** makes them the base of this tab's TAS, as Keep does with a result.",
+  "title": "Base it searched from"
+ },
  "historyCardGain": {
   "same": "historyPreviewCard"
  },
@@ -974,6 +1016,12 @@
   "manual": "results#history",
   "text": "Copies this row's inputs as text.",
   "title": "Copy (Ctrl+C)"
+ },
+ "historyCopySearchBase": {
+  "same": "historyBaseButton"
+ },
+ "historyCopySetupCode": {
+  "same": "historySetupButton"
  },
  "historyCount": {
   "manual": "results#history",
@@ -1078,10 +1126,18 @@
   "text": "Copies a run code: the map and this row's inputs as one line of text. Paste it anywhere; anyone with ForeverTAS pastes it back to open the run.",
   "title": "Share run"
  },
+ "historySaveSetup": {
+  "same": "historySetupButton"
+ },
  "historySearchFilter": {
   "manual": "results#history",
   "text": "Only this search's restarts are shown. Click to show every search.",
   "title": "One search"
+ },
+ "historySetupButton": {
+  "manual": "results#history",
+  "text": "The setup this row's search started with: its passes, target and its place, conditions, search, search end, autorestart and physics, and this restart's pass seeds.\n\n- **Use in this tab** puts all of it into this tab, as using a setup does.\n- **Save as a setup** adds it to your setups (Edit > Setups).\n- **Copy settings code** copies it as a settings code (codes leave out autorestart and physics).\n\nSearches from before this version didn't keep their setup.",
+  "title": "Setup it searched with"
  },
  "historyShowAll": {
   "manual": "results#history",
@@ -1091,6 +1147,9 @@
  "historyShowMadeTas": {
   "same": "historyMadeTas"
  },
+ "historyShowSearchBase": {
+  "same": "historyBaseButton"
+ },
  "historyTable": {
   "same": "historyPanel"
  },
@@ -1098,6 +1157,12 @@
   "manual": "results#history",
   "text": "Shows only the rows of this tab's TAS.",
   "title": "This TAS"
+ },
+ "historyUseSearchBase": {
+  "same": "historyBaseButton"
+ },
+ "historyUseSetup": {
+  "same": "historySetupButton"
  },
  "input-deletion": {
   "manual": "passes#deletion",
@@ -1846,7 +1911,7 @@
  },
  "remoteCode": {
   "manual": "sharing#remote",
-  "text": "The room's code: give it to your machines.",
+  "text": "The room's code: give it to your machines. While codes are hidden it shows as dots; **Copy code** copies it.",
   "title": "Code"
  },
  "remoteDevicesNote": {
@@ -2751,6 +2816,16 @@
  "treeVaryBranchedSegmentCountSwitch": {
   "same": "tree.varyBranchedSegmentCount"
  },
+ "triggerNameField": {
+  "manual": "targets#triggers",
+  "text": "The trigger's name. Conditions use it in lower case without spaces: \"Box 1\" is `box1`.",
+  "title": "Name"
+ },
+ "triggersPanel": {
+  "manual": "targets#triggers",
+  "text": "The map's boxes, shapes and car poses. The Boxes and shapes and Car pose targets use them, and conditions can name them. Every tab on this map has the same ones.\n\nClick a row to edit that trigger. A frame marks the box, the shape and the pose picked for the targets, one of each.",
+  "title": "Triggers"
+ },
  "undoKeepButton": {
   "manual": "results",
   "text": "Brings back the base inputs from before the last Keep.",
@@ -2770,6 +2845,11 @@
   "manual": "searching#setups",
   "text": "Puts the parts this setup sets into the tab shown; its other parts stay as the tab has them. Edit > Undo takes it back.",
   "title": "Use in this tab"
+ },
+ "useTriggerButton": {
+  "manual": "targets#triggers",
+  "text": "Picks this trigger for its target (a box or shape for Boxes and shapes, a pose for Car pose) and moves the camera to it.",
+  "title": "Use"
  },
  "velocity": {
   "manual": "targets#velocity",

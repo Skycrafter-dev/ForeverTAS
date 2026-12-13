@@ -12,6 +12,8 @@
 #include "diagnostics/diagnostics_log.h"
 #include "searches/search_runner.h"
 #include "speed_format.h"
+#include "viewer/eco_mode.h"
+#include "viewer/module_run_preview.h"
 
 #include <QApplication>
 #include <QColor>
@@ -24,6 +26,7 @@
 #include <QUrl>
 
 #include <atomic>
+#include <cmath>
 #include <thread>
 
 namespace forevertas::app {
@@ -42,6 +45,9 @@ constexpr char kCheckpointNumbersKey[] = "viewer/checkpointNumbers";
 constexpr char kTogetherCarsKey[] = "viewer/togetherCars";
 constexpr char kTargetMouseEditingLockedKey[] = "viewer/targetMouseEditingLocked";
 constexpr char kViewerVisibleKey[] = "viewer/visible";
+constexpr char kConditionReferenceShownKey[] = "ui/conditionReferenceShown";
+constexpr char kCodesShownKey[] = "remote/codesShown";
+constexpr char kBoxHeightsPrefix[] = "ui/boxHeights/";
 // The machine's own search for the Packs folder runs once a session.
 std::atomic_bool gAutomaticPacksSearchScheduled{false};
 
@@ -112,6 +118,7 @@ AppPreferences::AppPreferences() {
     connect(this, &AppPreferences::hipCalibrationEnabledChanged, this,
             &AppPreferences::searchPreferencesChanged);
     connect(this, &AppPreferences::computeBackendsChanged, this, &AppPreferences::searchPreferencesChanged);
+    connect(&viewer::EcoMode::Instance(), &viewer::EcoMode::changed, this, &AppPreferences::ecoModeChanged);
 }
 
 void AppPreferences::reload() {
@@ -132,6 +139,8 @@ void AppPreferences::reload() {
     togetherCars_ = StoredBool(kTogetherCarsKey, true);
     targetMouseEditingLocked_ = StoredBool(kTargetMouseEditingLockedKey, false);
     viewerVisible_ = StoredBool(kViewerVisibleKey, true);
+    conditionReferenceShown_ = StoredBool(kConditionReferenceShownKey, true);
+    codesShown_ = StoredBool(kCodesShownKey, false);
     emit packsDirectoryChanged();
     emit cpuWorkerCountChanged();
     emit cudaParallelSampleCountChanged();
@@ -144,6 +153,8 @@ void AppPreferences::reload() {
     emit checkpointNumbersChanged();
     emit togetherCarsChanged();
     emit viewerVisibleChanged();
+    emit conditionReferenceShownChanged();
+    emit codesShownChanged();
     emit targetMouseEditingLockedChanged();
     emit resultsSavingChanged();
 }
@@ -194,7 +205,7 @@ void AppPreferences::readComputeBackends() {
     if (!modules.Has(PhysicsBackend::Hip)) {
         hipStatusText_ = QStringLiteral(
                 "HIP is not installed. ForeverTAS installs it when it finds "
-                "an AMD Radeon RX 7000 or 9000 graphics card. Meanwhile, "
+                "an AMD Radeon graphics card, RX 5000 or later. Meanwhile, "
                 "search on the CPU.");
     } else if (hip.ready) {
         hipStatusText_ = QStringLiteral("HIP ready: %1").arg(QString::fromStdString(hip.deviceName));
@@ -370,6 +381,24 @@ void AppPreferences::setDrawTargetsThroughBlocks(bool value) {
     emit drawTargetsThroughBlocksChanged();
 }
 
+bool AppPreferences::ecoMode() const {
+    return viewer::EcoMode::Instance().on();
+}
+
+QString AppPreferences::ecoModeNote() const {
+    const viewer::EcoMode &eco = viewer::EcoMode::Instance();
+    if (!eco.automatic() || !eco.on()) return {};
+    return tr("On by itself: this graphics card has %1 of memory.").arg(viewer::EcoMode::CardMemoryText());
+}
+
+void AppPreferences::setEcoMode(bool value) {
+    viewer::EcoMode::Instance().setOn(value);
+    // (the map the cards' previews keep loaded goes too)
+    if (value) viewer::ModuleRunPreview::ReleaseMap();
+    diagnostics::Log("settings: eco mode %s", value ? "on" : "off");
+    emit ecoModeChanged();
+}
+
 void AppPreferences::setTabGhosts(bool value) {
     if (tabGhosts_ == value) return;
     tabGhosts_ = value;
@@ -396,6 +425,33 @@ void AppPreferences::setViewerVisible(bool value) {
     viewerVisible_ = value;
     AppSettings::Instance().setValue(QLatin1String(kViewerVisibleKey), value);
     emit viewerVisibleChanged();
+}
+
+void AppPreferences::setConditionReferenceShown(bool value) {
+    if (conditionReferenceShown_ == value) return;
+    conditionReferenceShown_ = value;
+    AppSettings::Instance().setValue(QLatin1String(kConditionReferenceShownKey), value);
+    emit conditionReferenceShownChanged();
+}
+
+void AppPreferences::setCodesShown(bool value) {
+    if (codesShown_ == value) return;
+    codesShown_ = value;
+    AppSettings::Instance().setValue(QLatin1String(kCodesShownKey), value);
+    emit codesShownChanged();
+}
+
+double AppPreferences::boxHeight(const QString &box, double fallback) const {
+    bool number = false;
+    const double height =
+            AppSettings::Instance().value(QLatin1String(kBoxHeightsPrefix) + box).toDouble(&number);
+    return number && height > 0.0 ? height : fallback;
+}
+
+void AppPreferences::setBoxHeight(const QString &box, double height) {
+    if (box.isEmpty()) return;
+    if (height > 0.0) AppSettings::Instance().setValue(QLatin1String(kBoxHeightsPrefix) + box, std::round(height));
+    else AppSettings::Instance().remove(QLatin1String(kBoxHeightsPrefix) + box);
 }
 
 void AppPreferences::setTargetMouseEditingLocked(bool value) {

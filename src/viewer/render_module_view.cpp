@@ -1,6 +1,7 @@
 #include "viewer/render_module_view.h"
 #include "diagnostics/diagnostics_log.h"
 
+#include "viewer/eco_mode.h"
 #include "viewer/race_drawing_check.h"
 #include "viewer/race_viewer_controller.h"
 #include "viewer/render_module_library.h"
@@ -184,6 +185,21 @@ public:
             draw(library, &error);
         }
         dirty_ = false;
+    }
+
+    // Eco mode, another view chosen: every map let go. The images stay (the
+    // 3D view may still sample them; one frame's size each).
+    void letGoOfMaps() {
+        const RenderModuleLibrary &library = LoadedRenderModule();
+        if (incoming_ != nullptr) library.destroy(incoming_);
+        incoming_ = nullptr;
+        parkCurrent(library);
+        for (const Parked &parked : parked_) {
+            library.release(parked.module);
+            library.destroy(parked.module);
+        }
+        parked_.clear();
+        switchTo_.clear();
     }
 
 signals:
@@ -388,10 +404,27 @@ private:
     RenderModuleRenderer *renderer_;
 };
 
+// The renderer's maps let go on the render thread, the renderer kept (the 3D
+// view takes its texture: deleting it would leave the view a dangling one).
+class RendererLetGo : public QRunnable {
+public:
+    explicit RendererLetGo(RenderModuleRenderer *renderer)
+        : renderer_(renderer) {}
+    void run() override {
+        if (renderer_) renderer_->letGoOfMaps();
+    }
+
+private:
+    QPointer<RenderModuleRenderer> renderer_;
+};
+
 }  // namespace
 
 RenderModuleView::RenderModuleView(QQuickItem *parent) : QQuickItem(parent) {
     setFlag(ItemHasContents, true);
+    connect(&EcoMode::Instance(), &EcoMode::changed, this, &RenderModuleView::ecoModeChanged);
+    connect(&RenderModuleDeviceEvents::Instance(), &RenderModuleDeviceEvents::replaced, this,
+            &RenderModuleView::deviceReplaced);
     loadingTick_.setInterval(1000);
     connect(&loadingTick_, &QTimer::timeout, this, &RenderModuleView::loadingChanged);
 }
@@ -429,6 +462,7 @@ void RenderModuleView::setActive(bool active) {
     }
     active_ = active;
     emit activeChanged();
+    if (!active_ && EcoMode::Instance().on()) letGoOfMaps();
     startLoad();
     update();
 }
@@ -481,6 +515,7 @@ QString RenderModuleView::wantedIdentity() const {
 QStringList RenderModuleView::keptIdentities() const {
     QStringList identities;
     if (!identity_.isEmpty()) identities.push_back(identity_);
+    if (EcoMode::Instance().on()) return identities;
     for (const QString &key : keptMapKeys_) {
         if (!key.isEmpty() && !packsDirectory_.isEmpty()) identities.push_back(packsDirectory_ + QLatin1Char('\n') + key);
     }
@@ -780,6 +815,32 @@ void RenderModuleView::releaseResources() {
     reloadLater();
 }
 
+void RenderModuleView::ecoModeChanged() {
+    if (!EcoMode::Instance().on()) return;
+    if (active_) {
+        update();   // (the other tabs' maps go in the next frame)
+    } else {
+        letGoOfMaps();
+    }
+}
+
+void RenderModuleView::letGoOfMaps() {
+    if (renderer_ == nullptr || window() == nullptr || loaded_.isEmpty()) return;
+    window()->scheduleRenderJob(new RendererLetGo(renderer_), QQuickWindow::BeforeSynchronizingStage);
+    diagnostics::Log("in-game view: its maps were let go (eco mode)");
+    reloadLater();
+}
+
+void RenderModuleView::deviceReplaced() {
+    if (prepared_ != nullptr) {
+        LoadedRenderModule().destroy(prepared_);
+        prepared_ = nullptr;
+    }
+    diagnostics::Log("in-game view: loading its map again on the new device");
+    emit availableChanged();
+    reloadLater();
+}
+
 void RenderModuleView::cleanup() {
     // Render thread, scene graph invalidated: the context is still current.
     delete renderer_;
@@ -836,6 +897,7 @@ void RenderModuleView::startLoad() {
     const QByteArray packs = packsDirectory_.toUtf8();
     const QByteArray map = mapPath_.toUtf8();
     const QByteArray cache = RenderModuleCacheDirectory().toUtf8();
+    loadGeneration_ = RenderModuleDeviceGeneration();
     // The slow part of a load; the render thread uploads the result.
     loader_ = QThread::create([this, packs, map, cache, source] {
         const RenderModuleLibrary &library = LoadedRenderModule();
@@ -875,7 +937,8 @@ void RenderModuleView::loadPrepared(FtrmModule *module, const QString &error,
     loader_->wait();
     delete loader_;
     loader_ = nullptr;
-    if (source != source_) {
+    // (made on a device lost meanwhile, or failed with it: made again)
+    if (source != source_ || loadGeneration_ != RenderModuleDeviceGeneration()) {
         if (module != nullptr) {
             LoadedRenderModule().destroy(module);
         }

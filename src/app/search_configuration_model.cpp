@@ -290,9 +290,19 @@ bool SearchConfigurationModel::setModifierPassId(int index,
         QString::fromStdString(registration->id)) {
         return false;
     }
+    // each type's settings stay with the pass: back to a type, back to them
+    // (not in settings codes: those carry the pass as it is)
+    QVariantMap remembered = existing.value(QStringLiteral("remembered")).toMap();
+    remembered.insert(existing.value(QStringLiteral("id")).toString(), existing.value(QStringLiteral("settings")));
+    QVariantMap settings = ToVariantMap(registration->defaultSettings);
+    const QVariantMap before = remembered.value(QString::fromStdString(registration->id)).toMap();
+    for (auto value = before.cbegin(); value != before.cend(); ++value) {
+        if (settings.contains(value.key())) settings.insert(value.key(), value.value());
+    }
     QVariantMap replaced = ModifierPassValue(
-            *registration, ToVariantMap(registration->defaultSettings),
+            *registration, settings,
             existing.value(QStringLiteral("enabled"), true).toBool());
+    replaced.insert(QStringLiteral("remembered"), remembered);
     if (existing.contains(QStringLiteral("chain"))) {
         replaced.insert(QStringLiteral("chain"),
                         existing.value(QStringLiteral("chain")));
@@ -416,7 +426,10 @@ SearchConfigurationValidation SearchConfigurationModel::validate(
     const auto resolvedEvaluation = ResolveHorizonWindowSettings(
             ToOptionSettings(evaluationTargetSettings_), tickDurationMs, simulationHorizonMs, false);
     if (!resolvedEvaluation) return {{}, QStringLiteral("Target: choose when it ends.")};
-    const OptionSettings &evaluationSettings = *resolvedEvaluation;
+    OptionSettings evaluationSettings = *resolvedEvaluation;
+    // a custom target's lines may name the map's triggers: they go with it
+    if (evaluationTargetId_ == QLatin1String(kScriptedTargetEvaluationId) && !conditionTriggers_.empty())
+        evaluationSettings["triggers"] = EncodeConditionTriggers(conditionTriggers_);
     if (const auto error = searchRegistration->validateSettings(
                 searchSettings, tickDurationMs)) {
         return {{}, SettingsProblem(QStringLiteral("Search"), *searchRegistration, searchSettings, *error,
@@ -503,7 +516,7 @@ SearchConfigurationValidation SearchConfigurationModel::validate(
     return {SearchComponentConfiguration{
                     {searchRegistration->id, searchSettings},
                     std::move(modifiers),
-                    {evaluationRegistration->id, evaluationSettings}},
+                    {evaluationRegistration->id, std::move(evaluationSettings)}},
             {}};
 }
 
@@ -547,6 +560,8 @@ void SearchConfigurationModel::loadModifierPasses() {
             if (!chain.isEmpty()) {
                 pass.insert(QStringLiteral("chain"), chain.toVariantMap());
             }
+            const QJsonObject remembered = object.value(QStringLiteral("remembered")).toObject();
+            if (!remembered.isEmpty()) pass.insert(QStringLiteral("remembered"), remembered.toVariantMap());
             modifierPasses_.push_back(pass);
         }
     }
@@ -579,6 +594,8 @@ void SearchConfigurationModel::persistModifierPasses() const {
             stored.insert(QStringLiteral("chain"),
                           QJsonObject::fromVariantMap(chain));
         }
+        const QVariantMap remembered = pass.value(QStringLiteral("remembered")).toMap();
+        if (!remembered.isEmpty()) stored.insert(QStringLiteral("remembered"), QJsonObject::fromVariantMap(remembered));
         array.push_back(stored);
     }
     store_.setValue(

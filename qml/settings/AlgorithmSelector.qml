@@ -82,6 +82,9 @@ ColumnLayout {
                 readonly property bool themedControl: true
                 required property int index
                 readonly property var modelData: root.options[index]
+                // the target in use (not "checked": a click would turn that
+                // on or off itself, and two could look chosen)
+                readonly property bool selected: root.selectedId === modelData.id
                 readonly property string iconName: {
                     const icons = {
                         "velocity": "gauge",
@@ -126,39 +129,39 @@ ColumnLayout {
                      * targetGrid.columnSpacing) / targetGrid.columns
                 Layout.preferredHeight: 50
                 enabled: !root.controller.running
-                checkable: true
-                checked: root.selectedId === modelData.id
                 text: shortLabel
                 font.pixelSize: 11
-                font.weight: checked ? Font.DemiBold : Font.Normal
+                font.weight: selected ? Font.DemiBold : Font.Normal
                 icon.source: "qrc:/icons/" + iconName + ".svg"
                 icon.width: 18
                 icon.height: 18
-                icon.color: checked ? ThemeControls.AppTheme.textOnAccent
-                                    : ThemeControls.AppTheme.text
+                icon.color: selected ? ThemeControls.AppTheme.textOnAccent
+                                     : ThemeControls.AppTheme.text
                 display: AbstractButton.TextUnderIcon
                 spacing: 2
                 leftPadding: 2
                 rightPadding: 2
                 topPadding: 4
                 bottomPadding: 3
-                palette.buttonText: checked
+                palette.buttonText: selected
                     ? ThemeControls.AppTheme.textOnAccent
                     : ThemeControls.AppTheme.text
                 ToolTip.visible: hovered
                 ToolTip.text: modelData.label
                 Accessible.name: modelData.label
+                Accessible.checkable: true
+                Accessible.checked: selected
                 onClicked: root.selectionRequested(modelData.id)
 
                 background: Rectangle {
                     radius: 5
-                    color: parent.checked
+                    color: parent.selected
                            ? ThemeControls.AppTheme.accent
                            : parent.hovered
                              ? ThemeControls.AppTheme.controlHover
                              : ThemeControls.AppTheme.surface
                     border.width: 1
-                    border.color: parent.checked
+                    border.color: parent.selected
                                   ? ThemeControls.AppTheme.accentBorder
                                   : ThemeControls.AppTheme.border
                 }

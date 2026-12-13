@@ -1,4 +1,7 @@
 #include "app/search_controller.h"
+
+#include "app/map_triggers.h"
+#include "evaluators/scripted_target_evaluator.h"
 #include "app/remote/remote_search.h"
 #include "app/remote/remote_worker.h"
 #include "app/app_preferences.h"
@@ -13,6 +16,7 @@
 #include "app/search_worker.h"
 #include "app/search_diagnostic.h"
 #include "app/search_session_store.h"
+#include "app/setup_library.h"
 #include "app/system_file_dialog.h"
 #include "conditions/condition_catalog.h"
 #include "mutations/input_event_formatter.h"
@@ -87,6 +91,8 @@ constexpr char kApproximatePhysicsKey[] = "physics/approximate";
 constexpr char kApproximateToleranceKey[] = "physics/approximateTolerance";
 constexpr char kCudaCardEnabledKey[] = "physics/cudaCard";
 constexpr char kHipCardEnabledKey[] = "physics/hipCard";
+// a custom target on the GPU path: its lines' operations, all together (FV keeps them in a fixed array)
+constexpr std::size_t kGpuCustomTargetOperations = 256u;
 constexpr char kSimulationHorizonKey[] = "search/simulationHorizonMs";
 constexpr char kPreviewExtentKey[] = "viewer/previewExtentMs";
 constexpr char kPreviewExtentAfterInputsKey[] = "viewer/previewExtentAfterInputs";
@@ -180,7 +186,7 @@ QString BackendId(PhysicsBackend backend) {
 // the Conditions never holds where the target looks (each line tried alone),
 // or the lines never hold all at once.
 QString WhyBaseHasNoScore(SearchRequest request, const QString &script, const ConditionVariables &variables,
-                          SearchRunControl control) {
+                          const ConditionTriggers &triggers, SearchRunControl control) {
     // (the map stays loaded between the runs)
     control.reuseLoadedSandbox = true;
     // (the Time target is its conditions)
@@ -195,7 +201,7 @@ QString WhyBaseHasNoScore(SearchRequest request, const QString &script, const Co
         const std::string_view stripped = StripScriptComment(line);
         const QString rule = QString::fromUtf8(stripped.data(), static_cast<qsizetype>(stripped.size())).trimmed();
         if (rule.isEmpty()) continue;
-        auto compiled = CompileConditionScript(rule.toStdString(), variables);
+        auto compiled = CompileConditionScript(rule.toStdString(), variables, triggers);
         if (!compiled.program) continue;
         request.condition = std::move(compiled.program);
         if (!EvaluateBaseline(request, &control)) never.push_back(QStringLiteral("line %1: %2").arg(index + 1).arg(rule));
@@ -267,6 +273,22 @@ void SearchController::initialize() {
             &CustomVolumeTargetModel::drawingChanged,
             this,
             &SearchController::customVolumeDrawingChanged);
+    // (the Triggers panel's rows: once for a burst of edits, as a drag makes)
+    triggersTimer_.setSingleShot(true);
+    triggersTimer_.setInterval(150);
+    connect(&triggersTimer_, &QTimer::timeout, this, &SearchController::triggersChanged);
+    const auto later = [this] {
+        if (!triggersTimer_.isActive()) triggersTimer_.start();
+    };
+    connect(&cuboidTargets_, &CuboidTargetModel::targetsChanged, this, later);
+    connect(&cuboidTargets_, &CuboidTargetModel::selectedTargetChanged, this, later);
+    connect(&customVolumeTargets_, &CustomVolumeTargetModel::targetsChanged, this, later);
+    connect(&customVolumeTargets_, &CustomVolumeTargetModel::selectedTargetChanged, this, later);
+    connect(&poseTargets_, &PoseTargetModel::targetsChanged, this, later);
+    connect(&poseTargets_, &PoseTargetModel::selectedTargetChanged, this, later);
+    connect(&cuboidTargets_, &CuboidTargetModel::editedTargetChanged, this, later);
+    connect(&customVolumeTargets_, &CustomVolumeTargetModel::editedTargetChanged, this, later);
+    connect(&poseTargets_, &PoseTargetModel::editedTargetChanged, this, later);
     connect(&poseTargets_,
             &PoseTargetModel::selectedTargetChanged,
             this,
@@ -288,6 +310,7 @@ void SearchController::initialize() {
     });
     loadSetup();
     connectTas();
+    useMapTriggers();
     parseBaseInputScript();
     synchronizeSelectedCuboid();
     synchronizeSelectedCustomVolume();
@@ -396,6 +419,7 @@ void SearchController::reloadSetup() {
 void SearchController::connectTas() {
     connect(tas_, &Tas::baseChanged, this, &SearchController::onTasBaseChanged);
     connect(tas_, &Tas::mapChanged, this, [this] {
+        useMapTriggers();
         // only the key of the same file's map (identifyMap): its History
         // (a running search's shows already)
         if (applyingMapKey_) {
@@ -410,6 +434,21 @@ void SearchController::connectTas() {
     });
 }
 
+void SearchController::useMapTriggers() {
+    // the boxes, shapes and poses of the TAS's map, shared by its tabs
+    const QString key = tas_->mapKey();
+    if (key.isEmpty() || key == triggersMapKey_) return;
+    triggersMapKey_ = key;
+    SetupStore &map = MapTriggers::Store(key);
+    cuboidTargets_.useMap(map, configuration_.evaluationTargetSettingsFor(QString::fromLatin1(kVolumeEntryEvaluationId)));
+    customVolumeTargets_.useMap(
+            map, configuration_.evaluationTargetSettingsFor(QString::fromLatin1(kCustomVolumeEntryEvaluationId)));
+    poseTargets_.useMap(map, configuration_.evaluationTargetSettingsFor(QString::fromLatin1(kPoseTargetEvaluationId)));
+    synchronizeSelectedCuboid();
+    synchronizeSelectedCustomVolume();
+    synchronizeSelectedPoseTarget();
+}
+
 bool SearchController::setTas(Tas *tas) {
     if (tas == nullptr || tas == tas_) return tas == tas_;
     if (running_ || extractingReplayInputs_ || evaluatingBase()) return false;
@@ -417,6 +456,7 @@ bool SearchController::setTas(Tas *tas) {
     tas_ = tas;
     if (ownTas_ && ownTas_.get() != tas) ownTas_.reset();
     connectTas();
+    useMapTriggers();
     baseInputScriptUndoHistory_.clear();
     parseBaseInputScript();
     emit tasChanged();
@@ -845,6 +885,159 @@ PoseTargetModel *SearchController::poseTargets() {
     return &poseTargets_;
 }
 
+ConditionTriggers SearchController::conditionTriggers() const {
+    // the tab's own lists: an edit counts at once (the map's store gets it a
+    // moment later), another tab's comes in as that tab saves it
+    ConditionTriggers triggers;
+    const auto number = [](const QVariantMap &item, const char *key) {
+        return item.value(QLatin1String(key)).toDouble();
+    };
+    for (const QVariant &value : cuboidTargets_.targets()) {
+        const QVariantMap item = value.toMap();
+        ConditionTrigger box;
+        box.kind = ConditionTrigger::Kind::Box;
+        box.name = item.value(QStringLiteral("name")).toString().toStdString();
+        box.x = number(item, "centerX");
+        box.y = number(item, "centerY");
+        box.z = number(item, "centerZ");
+        box.sizeX = number(item, "sizeX");
+        box.sizeY = number(item, "sizeY");
+        box.sizeZ = number(item, "sizeZ");
+        triggers.push_back(std::move(box));
+    }
+    for (const QVariant &value : customVolumeTargets_.targets()) {
+        const QVariantMap item = value.toMap();
+        ConditionTrigger shape;
+        shape.kind = ConditionTrigger::Kind::Shape;
+        shape.name = item.value(QStringLiteral("name")).toString().toStdString();
+        shape.x = number(item, "originX");
+        shape.y = number(item, "originY");
+        shape.z = number(item, "originZ");
+        const QString plane = item.value(QStringLiteral("plane")).toString();
+        shape.plane = plane == QLatin1String("xy") ? 0 : plane == QLatin1String("xz") ? 1 : 2;
+        shape.depth = number(item, "depth");
+        for (const QString &corner : item.value(QStringLiteral("polygon")).toString().split(QLatin1Char(';'), Qt::SkipEmptyParts)) {
+            const QStringList uv = corner.split(QLatin1Char(','));
+            if (uv.size() == 2) shape.polygon.emplace_back(uv[0].toDouble(), uv[1].toDouble());
+        }
+        if (shape.polygon.size() >= 3u) triggers.push_back(std::move(shape));
+    }
+    for (const QVariant &value : poseTargets_.targets()) {
+        const QVariantMap item = value.toMap();
+        ConditionTrigger pose;
+        pose.kind = ConditionTrigger::Kind::Pose;
+        pose.name = item.value(QStringLiteral("name")).toString().toStdString();
+        pose.x = number(item, "x");
+        pose.y = number(item, "y");
+        pose.z = number(item, "z");
+        triggers.push_back(std::move(pose));
+    }
+    return triggers;
+}
+
+QVariantList SearchController::triggers() const {
+    const auto number = [](const QVariant &value) { return QString::number(value.toDouble(), 'g', 6); };
+    const auto condition = [](const QString &name) {
+        QString key = name.toLower();
+        key.remove(QLatin1Char(' '));
+        return key;
+    };
+    QVariantList rows;
+    const auto add = [&](const QString &kind, const QVariantList &items, int count, const auto &detail) {
+        for (qsizetype index = 0; index < items.size(); ++index) {
+            const QVariantMap item = items[index].toMap();
+            const QString name = item.value(QStringLiteral("name")).toString();
+            const bool chosen = item.value(QStringLiteral("selected")).toBool();
+            const bool edited = kind == editedTriggerKind_ && static_cast<int>(index) == editedIndexOf(kind);
+            const QString summary = tr("%1 · conditions: %2").arg(detail(item), condition(name));
+            rows.append(QVariantMap{{QStringLiteral("kind"), kind},
+                                    {QStringLiteral("index"), static_cast<int>(index)},
+                                    {QStringLiteral("name"), name},
+                                    {QStringLiteral("condition"), condition(name)},
+                                    {QStringLiteral("summary"), summary},
+                                    {QStringLiteral("chosen"), chosen},
+                                    {QStringLiteral("edited"), edited},
+                                    {QStringLiteral("removable"), count > 1}});
+        }
+    };
+    add(QStringLiteral("box"), cuboidTargets_.targets(), cuboidTargets_.count(), [&](const QVariantMap &box) {
+        return tr("Box %1 × %2 × %3 m at %4, %5, %6")
+                .arg(number(box.value(QStringLiteral("sizeX"))), number(box.value(QStringLiteral("sizeY"))),
+                     number(box.value(QStringLiteral("sizeZ"))), number(box.value(QStringLiteral("centerX"))),
+                     number(box.value(QStringLiteral("centerY"))), number(box.value(QStringLiteral("centerZ"))));
+    });
+    add(QStringLiteral("shape"), customVolumeTargets_.targets(), customVolumeTargets_.count(), [&](const QVariantMap &shape) {
+        return tr("Shape on the %1 plane at %2, %3, %4")
+                .arg(shape.value(QStringLiteral("plane")).toString(), number(shape.value(QStringLiteral("originX"))),
+                     number(shape.value(QStringLiteral("originY"))), number(shape.value(QStringLiteral("originZ"))));
+    });
+    add(QStringLiteral("pose"), poseTargets_.targets(), poseTargets_.count(), [&](const QVariantMap &pose) {
+        return tr("Car pose at %1, %2, %3")
+                .arg(number(pose.value(QStringLiteral("x"))), number(pose.value(QStringLiteral("y"))),
+                     number(pose.value(QStringLiteral("z"))));
+    });
+    return rows;
+}
+
+int SearchController::addTrigger(const QString &kind, const QVector3D &at) {
+    int added = -1;
+    if (kind == QLatin1String("box")) added = cuboidTargets_.addTarget(at.x(), at.y(), at.z());
+    if (kind == QLatin1String("shape")) added = customVolumeTargets_.addTarget(QStringLiteral("xz"), at.x(), at.y(), at.z());
+    if (kind == QLatin1String("pose")) added = poseTargets_.addTarget(at.x(), at.y(), at.z(), QQuaternion());
+    if (added >= 0) setEditedTriggerKind(kind);
+    return added;
+}
+
+int SearchController::editedIndexOf(const QString &kind) const {
+    if (kind == QLatin1String("box")) return cuboidTargets_.editedIndex();
+    if (kind == QLatin1String("shape")) return customVolumeTargets_.editedIndex();
+    if (kind == QLatin1String("pose")) return poseTargets_.editedIndex();
+    return -1;
+}
+
+void SearchController::setEditedTriggerKind(const QString &kind) {
+    if (editedTriggerKind_ == kind) return;
+    editedTriggerKind_ = kind;
+    emit editedTriggerKindChanged();
+    if (!triggersTimer_.isActive()) triggersTimer_.start();
+}
+
+void SearchController::editTrigger(const QString &kind, int index) {
+    if (kind == QLatin1String("box")) cuboidTargets_.editTarget(index);
+    else if (kind == QLatin1String("shape")) customVolumeTargets_.editTarget(index);
+    else if (kind == QLatin1String("pose")) poseTargets_.editTarget(index);
+    else return;
+    setEditedTriggerKind(kind);
+}
+
+bool SearchController::renameTrigger(const QString &kind, int index, const QString &name) {
+    if (kind == QLatin1String("box")) return cuboidTargets_.setName(index, name);
+    if (kind == QLatin1String("shape")) return customVolumeTargets_.setName(index, name);
+    if (kind == QLatin1String("pose")) return poseTargets_.setName(index, name);
+    return false;
+}
+
+bool SearchController::removeTrigger(const QString &kind, int index) {
+    if (kind == QLatin1String("box")) return cuboidTargets_.removeTarget(index);
+    if (kind == QLatin1String("shape")) return customVolumeTargets_.removeTarget(index);
+    if (kind == QLatin1String("pose")) return poseTargets_.removeTarget(index);
+    return false;
+}
+
+void SearchController::chooseTrigger(const QString &kind, int index) {
+    editTrigger(kind, index);
+    if (kind == QLatin1String("box")) {
+        cuboidTargets_.selectTarget(index);
+        focusSelectedCuboid();
+    } else if (kind == QLatin1String("shape")) {
+        customVolumeTargets_.selectTarget(index);
+        focusSelectedCustomVolume();
+    } else if (kind == QLatin1String("pose")) {
+        poseTargets_.selectTarget(index);
+        focusSelectedPoseTarget();
+    }
+}
+
 bool SearchController::canStart() const {
     return !shuttingDown_ && valid_ && !running_ && !extractingReplayInputs_ && !evaluatingBase();
 }
@@ -868,7 +1061,8 @@ void SearchController::evaluateBase() {
     baseEvaluationText_ = QStringLiteral("Evaluating base inputs...");
     QThread *const thread = QThread::create([this, request = *validation.request, cancelled, generation,
                                              script = conditionScript_,
-                                             variables = std::move(validation.conditionVariables)] {
+                                             variables = std::move(validation.conditionVariables),
+                                             triggers = conditionTriggers()] {
         QVariantMap data{{QStringLiteral("backend"), QStringLiteral("optimized-cpu")},
                          {QStringLiteral("targetId"), QString::fromStdString(request.evaluationTarget.id)},
                          {QStringLiteral("horizonMs"), request.simulationHorizonMs}};
@@ -892,7 +1086,7 @@ void SearchController::evaluateBase() {
                              QString::number(result->bestScore, 'g', 17),
                              QString::number(result->bestEvaluationTimeMs, 'g', 17));
             } else {
-                text = QStringLiteral("Base evaluation\n%1").arg(WhyBaseHasNoScore(request, script, variables, control));
+                text = QStringLiteral("Base evaluation\n%1").arg(WhyBaseHasNoScore(request, script, variables, triggers, control));
             }
         } catch (const SearchCancelled &) {
             text = QStringLiteral("Base evaluation cancelled.");
@@ -966,7 +1160,8 @@ QString SearchController::validationMessage() const {
 
 QVariantList SearchController::conditionReference() const {
     QVariantList result;
-    const auto append = [&](const auto &entry, const QString &insertion, bool needsPointTarget, bool telemetryOnly) {
+    const auto append = [&](const auto &entry, const QString &insertion, bool needsPointTarget, bool telemetryOnly,
+                            bool notInCustomTargets) {
         QStringList aliases;
         for (const auto &alias : entry.aliases) aliases.push_back(QString::fromStdString(alias));
         result.push_back(QVariantMap{
@@ -978,10 +1173,12 @@ QVariantList SearchController::conditionReference() const {
             {QStringLiteral("insertion"), insertion},
             {QStringLiteral("conditionsOnly"), entry.conditionsOnly},
             {QStringLiteral("needsPointTarget"), needsPointTarget},
-            {QStringLiteral("telemetryOnly"), telemetryOnly}});
+            {QStringLiteral("telemetryOnly"), telemetryOnly},
+            {QStringLiteral("notInCustomTargets"), notInCustomTargets}});
     };
-    for (const auto &entry : ConditionSymbols()) append(entry, QString::fromStdString(entry.name), false, entry.telemetryOnly);
-    for (const auto &entry : ConditionFunctions()) append(entry, QString::fromStdString(entry.example), entry.needsPointTarget, false);
+    for (const auto &entry : ConditionSymbols()) append(entry, QString::fromStdString(entry.name), false, entry.telemetryOnly, false);
+    for (const auto &entry : ConditionFunctions())
+        append(entry, QString::fromStdString(entry.example), entry.needsPointTarget, false, entry.notInCustomTargets);
     return result;
 }
 
@@ -1659,7 +1856,7 @@ void SearchController::synchronizeCuboidSetting(const QString &key,
 }
 
 void SearchController::focusSelectedCuboid() {
-    const QVariantMap target = cuboidTargets_.selectedTarget();
+    const QVariantMap target = cuboidTargets_.editedTarget();
     const QVariant center = target.value(QStringLiteral("center"));
     const QVariant size = target.value(QStringLiteral("size"));
     if (!center.canConvert<QVector3D>() || !size.canConvert<QVector3D>()) {
@@ -1712,7 +1909,7 @@ void SearchController::synchronizeCustomVolumeSetting(
 }
 
 void SearchController::focusSelectedCustomVolume() {
-    const QVariantMap target = customVolumeTargets_.selectedTarget();
+    const QVariantMap target = customVolumeTargets_.editedTarget();
     emit customVolumeFocusRequested(
             target.value(QStringLiteral("focusCenter")).value<QVector3D>(),
             target.value(QStringLiteral("focusSize")).value<QVector3D>());
@@ -1774,7 +1971,7 @@ void SearchController::synchronizePoseTargetSetting(
 }
 
 void SearchController::focusSelectedPoseTarget() {
-    const QVariantMap target = poseTargets_.selectedTarget();
+    const QVariantMap target = poseTargets_.editedTarget();
     emit poseTargetFocusRequested(
             target.value(QStringLiteral("position")).value<QVector3D>(),
             QVector3D(4.0F, 2.5F, 7.0F));
@@ -1941,7 +2138,7 @@ void SearchController::startSearch() {
     // the TAS's map, identified from this replay already (as Identify does)
     const bool mapKnown = !tas_->mapKey().isEmpty() && tas_->scenarioPath() == replayPath();
     worker->setTags({tas_->id(), tas_->name(), tabId_, tabName_, 0u, mapKnown ? tas_->mapKey() : QString(),
-                     mapKnown ? tas_->mapName() : QString()});
+                     mapKnown ? tas_->mapName() : QString(), SetupLibrary::SearchSetup(*this)});
     remoteDevices_.clear();
     for (const SearchDevice &device : validation.devices)
         if (!device.remote.empty()) remoteDevices_ << QString::fromStdString(device.remote);
@@ -1950,7 +2147,7 @@ void SearchController::startSearch() {
     deviceSpeeds_.clear();
     deviceClock_.start();
     emit deviceSpeedsChanged();
-    worker->followBase(tas_->feed(), tas_->baseRevision());
+    worker->followBase(tas_->feed(), tas_->baseRevision(), tas_->baseScript());
     if (controlHooks_) worker->setControlHooks(controlHooks_(searchSerial_, *validation.request, validation.devices));
     worker->moveToThread(thread);
     workerThread_ = thread;
@@ -2222,6 +2419,7 @@ SearchController::ValidationResult SearchController::validate(bool baselineOnly)
     }
     const std::uint32_t simulationHorizonMs =
             static_cast<std::uint32_t>(horizonValue);
+    configuration_.setConditionTriggers(conditionTriggers());
     const SearchConfigurationValidation configurationValidation =
             configuration_.validate(
                     kSearchTickDurationMs,
@@ -2304,6 +2502,20 @@ SearchController::ValidationResult SearchController::validate(bool baselineOnly)
             return {{}, tr("The Gates target runs on this computer's CPU with exact physics: untick the "
                            "graphics cards and the other computers, and choose Exact physics.")};
         }
+        // A custom target's lines on the GPU path: 256 operations at most, all lines together.
+        if ((pool || gpu) && configuration.evaluationTarget.id == kScriptedTargetEvaluationId) {
+            std::size_t operations = 0u;
+            for (const auto &objective :
+                 BuildCudaScriptedTargetEvaluator(configuration.evaluationTarget.settings, kSearchTickDurationMs).objectives)
+                operations += objective.instructions.size();
+            if (operations > kGpuCustomTargetOperations) {
+                return {{}, tr("This custom target is too long for a graphics card or several devices: %1 operations, "
+                               "%2 at most (a shape's distance takes about 100 per corner). Search on this "
+                               "computer's CPU alone, or use fewer lines or a box.")
+                                    .arg(operations)
+                                    .arg(kGpuCustomTargetOperations)};
+            }
+        }
     }
     // A box never placed sits at the map's origin, outside the map.
     if (configuration.evaluationTarget.id == kVolumeEntryEvaluationId && BoxUnplaced(configuration.evaluationTarget.settings)) {
@@ -2326,7 +2538,7 @@ SearchController::ValidationResult SearchController::validate(bool baselineOnly)
         conditionVariables.emplace("bf_target_point", ConditionVariable{*x, *y, *z, true});
     }
     ConditionCompileResult condition = CompileConditionScript(
-            conditionScript_.toStdString(), conditionVariables);
+            conditionScript_.toStdString(), conditionVariables, conditionTriggers());
     if (condition.error) {
         return {{}, QString::fromStdString(*condition.error)};
     }

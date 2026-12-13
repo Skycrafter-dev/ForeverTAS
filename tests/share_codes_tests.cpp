@@ -135,7 +135,7 @@ void TestSettingsCodes(const QString &root) {
 
     // a target with a shape: the shape comes by its name, with its place
     first->setEvaluationTargetId(QStringLiteral("volume-entry-time"));
-    first->cuboidTargets()->addTarget(12.5, 40.0, -7.25);
+    first->cuboidTargets()->selectTarget(first->cuboidTargets()->addTarget(12.5, 40.0, -7.25));  // (picked)
     first->cuboidTargets()->setName(first->cuboidTargets()->selectedIndex(), QStringLiteral("Big jump"));
     first->setEvaluationTargetSetting(QStringLiteral("sizeY"), QStringLiteral("33"));
     Read(codes, codes.readText(codes.settingsCodeOfTab(0), QStringLiteral("clipboard")));

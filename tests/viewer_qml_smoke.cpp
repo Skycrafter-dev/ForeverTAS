@@ -607,7 +607,8 @@ int main(int argc, char **argv) {
     // Base, Target, Passes and Search are dock panels (once Bruteforce's
     // tabs): a page is shown by making it its group's current panel.
     const QStringList pageIds{QStringLiteral("base"), QStringLiteral("target"),
-                              QStringLiteral("passes"), QStringLiteral("search")};
+                              QStringLiteral("passes"), QStringLiteral("search"),
+                              QStringLiteral("triggers")};
     const auto pagePanel = [&](int page) {
         return qobject_cast<QQuickItem *>(root->findChild<QObject *>(pageIds.value(page) + "Panel"));
     };
@@ -642,9 +643,9 @@ int main(int argc, char **argv) {
             qobject_cast<QQuickItem *>(
                     root->findChild<QObject *>(
                             QStringLiteral("simulationDebuggerPanel")));
-    bool stablePassTabs = pageCount() == 4 &&
-            pageCount() == 4;
-    if (pageCount() == 4) {
+    bool stablePassTabs = pageCount() == 5 &&
+            pageCount() == 5;
+    if (pageCount() == 5) {
         const int initialCount = pageCount();
         controller.addModifierPass(QStringLiteral("random-steering"));
         QCoreApplication::processEvents();
@@ -1128,11 +1129,11 @@ int main(int argc, char **argv) {
         passManagementValid &= PassCheck(1028, capture(QStringLiteral("03-empty-passes")));
         passManagementValid &= PassCheck(1029, add("random-steering") && selected() == 0 &&
                 currentPage() == 2 &&
-                pageCount() == 4);
+                pageCount() == 5);
         for (int index = 0; index < 12; ++index)
             passManagementValid &= PassCheck(1033, add("input-deletion"));
         passManagementValid &= PassCheck(1034, selected() == 12 &&
-                pageCount() == 4);
+                pageCount() == 5);
         passManagementValid &= PassCheck(1036, capture(QStringLiteral("04-many-passes")));
         const int passWindowWidth = root->property("width").toInt();
         const int passWindowHeight = root->property("height").toInt();
@@ -1458,7 +1459,7 @@ int main(int argc, char **argv) {
             extractInputsMenuItem != nullptr &&
             gamepadMenuItem != nullptr &&
             dockLayout != nullptr &&
-            pageCount() == 4 &&
+            pageCount() == 5 &&
             initialBruteforceContent != nullptr &&
             initialDebuggerContent != nullptr && stablePassTabs &&
             sessionSorting;
@@ -2850,6 +2851,18 @@ int main(int argc, char **argv) {
                                 runSelector, "forceActiveFocus");
                     const bool widthFieldShowsLeadingDigits =
                             compactWidthVisible && exactWidthOnFocus;
+                    // a pass never shown or hidden is like the pass before it
+                    const auto passVisible = [&](int pass) {
+                        return viewer.visualStyle(QStringLiteral("modifier:%1").arg(pass))
+                                .value(QStringLiteral("visible"), true).toBool();
+                    };
+                    viewer.setVisualStyle(QStringLiteral("modifier:0"), QStringLiteral("visible"), false);
+                    const bool laterPassesHidden = !passVisible(1) && !passVisible(5);
+                    viewer.setVisualStyle(QStringLiteral("modifier:3"), QStringLiteral("visible"), true);
+                    const bool passesFollowNearest = !passVisible(2) && passVisible(3) && passVisible(5);
+                    viewer.setVisualStyle(QStringLiteral("modifier:0"), QStringLiteral("visible"), true);
+                    const bool newPassesFollowPrevious =
+                            laterPassesHidden && passesFollowNearest && passVisible(1) && passVisible(5);
                     const int placementTab =
                             currentPage();
                     selectPage(0);
@@ -4580,7 +4593,7 @@ int main(int argc, char **argv) {
                             controller.evaluationTargetId() ==
                                     QStringLiteral("point-target") &&
                             pointTargetIcon != nullptr &&
-                            pointTargetIcon->property("checked").toBool() &&
+                            pointTargetIcon->property("selected").toBool() &&
                             evaluationTargetSelector
                                             ->property("settingsObjectName")
                                             .toString() ==
@@ -4625,23 +4638,26 @@ int main(int argc, char **argv) {
                             poseEditor == nullptr ? nullptr
                             : poseEditor->findChild<QObject *>(
                                       QStringLiteral("poseTargetSelector"));
+                    // (poses are edited in the Triggers panel)
+                    QObject *const triggerPoseEditor =
+                            root->findChild<QObject *>(QStringLiteral("triggerPoseEditor"));
                     QObject *const poseNameField =
-                            poseEditor == nullptr ? nullptr
-                            : poseEditor->findChild<QObject *>(
+                            triggerPoseEditor == nullptr ? nullptr
+                            : triggerPoseEditor->findChild<QObject *>(
                                       QStringLiteral("poseTargetNameField"));
                     QObject *const posePositionSettings =
-                            poseEditor == nullptr ? nullptr
-                            : poseEditor->findChild<QObject *>(
+                            triggerPoseEditor == nullptr ? nullptr
+                            : triggerPoseEditor->findChild<QObject *>(
                                       QStringLiteral(
                                               "poseTargetPositionSettings"));
                     QObject *const poseRotationSettings =
-                            poseEditor == nullptr ? nullptr
-                            : poseEditor->findChild<QObject *>(
+                            triggerPoseEditor == nullptr ? nullptr
+                            : triggerPoseEditor->findChild<QObject *>(
                                       QStringLiteral(
                                               "poseTargetRotationSettings"));
                     const auto poseButton = [&](const char *name) {
-                        return poseEditor == nullptr ? nullptr
-                                : poseEditor->findChild<QObject *>(QString::fromLatin1(name));
+                        return triggerPoseEditor == nullptr ? nullptr
+                                : triggerPoseEditor->findChild<QObject *>(QString::fromLatin1(name));
                     };
                     QObject *const positionFromCameraButton = poseButton("poseTargetPositionFromCameraButton");
                     QObject *const positionFromCarButton = poseButton("poseTargetPositionFromCarButton");
@@ -4654,6 +4670,8 @@ int main(int argc, char **argv) {
                                     -4.0,
                                     QQuaternion::fromEulerAngles(
                                             10.0F, 20.0F, 30.0F));
+                    controller.poseTargets()->selectTarget(placedPoseIndex);
+                    controller.editTrigger(QStringLiteral("pose"), placedPoseIndex);
                     QCoreApplication::processEvents();
                     const int poseModels =
                             root->findChildren<QObject *>(
@@ -4886,46 +4904,26 @@ int main(int argc, char **argv) {
                             cuboidEditor == nullptr ? nullptr
                             : cuboidEditor->findChild<QObject *>(
                                     QStringLiteral("shapeTargetSelector"));
+                    // (boxes and shapes are edited in the Triggers panel)
+                    QObject *const triggerShapeEditor =
+                            root->findChild<QObject *>(QStringLiteral("triggerShapeEditor"));
+                    const auto inEditor = [&](const char *name) {
+                        return triggerShapeEditor == nullptr ? nullptr
+                                : triggerShapeEditor->findChild<QObject *>(QLatin1String(name));
+                    };
                     QObject *const addCuboidButton =
-                            cuboidEditor == nullptr ? nullptr
-                            : cuboidEditor->findChild<QObject *>(
-                                    QStringLiteral("addShapeTargetButton"));
-                    QObject *const addShapeMenu =
-                            cuboidEditor == nullptr ? nullptr
-                            : cuboidEditor->findChild<QObject *>(
-                                    QStringLiteral("addShapeTargetMenu"));
-                    QObject *const duplicateCuboidButton =
-                            cuboidEditor == nullptr ? nullptr
-                            : cuboidEditor->findChild<QObject *>(
-                                    QStringLiteral(
-                                            "duplicateShapeTargetButton"));
-                    QObject *const focusCuboidButton =
-                            cuboidEditor == nullptr ? nullptr
-                            : cuboidEditor->findChild<QObject *>(
-                                    QStringLiteral(
-                                            "focusShapeTargetButton"));
-                    QObject *const removeCuboidButton =
-                            cuboidEditor == nullptr ? nullptr
-                            : cuboidEditor->findChild<QObject *>(
-                                    QStringLiteral(
-                                            "removeShapeTargetButton"));
-                    QObject *const cuboidNameField =
-                            cuboidEditor == nullptr ? nullptr
-                            : cuboidEditor->findChild<QObject *>(
-                                    QStringLiteral("shapeTargetNameField"));
-                    QObject *const moveCuboidToCameraButton =
-                            cuboidEditor == nullptr ? nullptr
-                            : cuboidEditor->findChild<QObject *>(
-                                      QStringLiteral(
-                                              "moveShapeTargetToCameraButton"));
-                    QObject *const moveCuboidToCarButton =
-                            cuboidEditor == nullptr ? nullptr
-                            : cuboidEditor->findChild<QObject *>(
-                                      QStringLiteral(
-                                              "moveShapeTargetToCarButton"));
+                            root->findChild<QObject *>(QStringLiteral("addBoxTriggerButton"));
+                    QObject *const duplicateCuboidButton = inEditor("duplicateShapeTargetButton");
+                    QObject *const focusCuboidButton = inEditor("focusShapeTargetButton");
+                    QObject *const removeCuboidButton = inEditor("removeShapeTargetButton");
+                    QObject *const cuboidNameField = inEditor("shapeTargetNameField");
+                    QObject *const moveCuboidToCameraButton = inEditor("moveShapeTargetToCameraButton");
+                    QObject *const moveCuboidToCarButton = inEditor("moveShapeTargetToCarButton");
                     const int placedIndex =
                             controller.cuboidTargets()->addTarget(
                                     14.0, 3.0, -2.0);
+                    // the target uses it once picked (a new one is only the one edited)
+                    controller.cuboidTargets()->selectTarget(placedIndex);
                     QCoreApplication::processEvents();
                     const int initialCuboidModels =
                             root->findChildren<QObject *>(
@@ -4939,38 +4937,11 @@ int main(int argc, char **argv) {
                                     ->selectedTarget()
                                     .value(QStringLiteral("sizeX"))
                                     .toDouble();
-                    const bool addMenuOpened =
-                            addCuboidButton != nullptr &&
-                            QMetaObject::invokeMethod(
-                                    addCuboidButton, "clicked");
-                    QCoreApplication::processEvents();
-                    auto *const addButtonItem =
-                            qobject_cast<QQuickItem *>(addCuboidButton);
-                    auto *const addMenuContent = addShapeMenu == nullptr
-                            ? nullptr
-                            : qobject_cast<QQuickItem *>(
-                                      addShapeMenu->property("contentItem")
-                                              .value<QObject *>());
-                    const bool addMenuBelowButton =
-                            addMenuOpened && addShapeMenu != nullptr &&
-                            addButtonItem != nullptr &&
-                            addMenuContent != nullptr &&
-                            addShapeMenu->property("visible").toBool() &&
-                            addMenuContent->mapToScene(QPointF()).y() + 0.5 >=
-                                    addButtonItem
-                                            ->mapToScene(QPointF(
-                                                    0,
-                                                    addButtonItem->height()))
-                                            .y();
-                    if (addShapeMenu != nullptr)
-                        QMetaObject::invokeMethod(addShapeMenu, "close");
                     QVariant beganResize;
                     bool cuboidEditorValid =
                             cuboidEditor != nullptr &&
                             cuboidSelector != nullptr &&
                             addCuboidButton != nullptr &&
-                            addShapeMenu != nullptr &&
-                            addMenuBelowButton &&
                             duplicateCuboidButton != nullptr &&
                             focusCuboidButton != nullptr &&
                             removeCuboidButton != nullptr &&
@@ -5083,7 +5054,6 @@ int main(int argc, char **argv) {
                                                       ->property("currentIndex")
                                                       .toInt())
                                 << ", models=" << initialCuboidModels
-                                << ", menu=" << addMenuBelowButton
                                 << ", stressMs=" << cuboidStressElapsedMs
                                 << ", modelStable="
                                 << (cuboidModelsAfterStress == initialCuboidModelObjects)
@@ -5106,10 +5076,9 @@ int main(int argc, char **argv) {
                     if (!dropdownStateUpdates) std::cerr << "dropdown step 11 failed\n";
                     QCoreApplication::processEvents();
                     QCoreApplication::processEvents();
+                    // (shapes are edited in the Triggers panel)
                     QObject *const customEditor =
-                            evaluationTargetSelector
-                                    ->property("settingsItem")
-                                    .value<QObject *>();
+                            root->findChild<QObject *>(QStringLiteral("triggerShapeEditor"));
                     QObject *const customPlaneSetting =
                             customEditor == nullptr ? nullptr
                             : customEditor->findChild<QObject *>(
@@ -5145,6 +5114,11 @@ int main(int argc, char **argv) {
                                         QStringLiteral(
                                                 "customVolumeTargetModel"))
                                     .size();
+                    // the shape picked in the Triggers panel, shown
+                    const int shapePage = currentPage();
+                    selectPage(4);
+                    controller.editTrigger(QStringLiteral("shape"), 0);
+                    QCoreApplication::processEvents();
                     controller.customVolumeTargets()->setDepth(
                             0, QStringLiteral("6.5"));
                     controller.beginCustomVolumeDrawing();
@@ -5248,6 +5222,9 @@ int main(int argc, char **argv) {
                                     ->selectedTarget()
                                     .value(QStringLiteral("origin"))
                                     .value<QVector3D>() == viewer.carPosition();
+                    selectPage(shapePage);
+                    if (!customVolumeEditorValid) std::cerr << "shape editor: editor=" << (customEditor != nullptr)
+                                                            << " drawing=" << controller.customVolumeDrawing() << '\n';
                     dropdownStateUpdates &= customVolumeEditorValid;
                     if (!dropdownStateUpdates) std::cerr << "dropdown step 12 failed\n";
 
@@ -5460,6 +5437,7 @@ int main(int argc, char **argv) {
                             std::abs(viewport->width() - root->property("width").toReal()) < 0.5 &&
                             runSelectorValid &&
                             widthFieldShowsLeadingDigits &&
+                            newPassesFollowPrevious &&
                             globalSettingsPlacement &&
                             baseInputScriptUiValid &&
                             bestInputsUiValid &&
@@ -5585,6 +5563,7 @@ int main(int argc, char **argv) {
                                 << "/" << expandedSelectorHeight
                                 << "/" << compactSelectorHeight
                                 << ", widthDigits=" << widthFieldShowsLeadingDigits
+                                << ", newPasses=" << newPassesFollowPrevious
                                 << ", metrics=" << searchMetricsUiValid
                                 << ", descriptions=" << removedSectionDescriptions
                                 << ", promote=" << autoPromoteBestValid

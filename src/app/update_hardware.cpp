@@ -43,12 +43,13 @@ int NvidiaComputeCapability() {
     return 0;
 }
 
-// An AMD card the HIP module is built for (RX 7000: gfx1100-1102, RX 9000:
-// gfx1200-1201). Asked without a graphics API: Vulkan loads every driver
-// installed, which can take minutes.
-bool AmdRadeonRx7000Or9000() {
+// An AMD card the HIP module may run on: its code covers each GPU family from
+// RDNA on (RX 5000 and later, integrated graphics too). Asked without a
+// graphics API: Vulkan loads every driver installed, which can take minutes.
+bool AmdHipCard() {
 #if defined(Q_OS_WIN)
-    // the adapters' names, from DXGI (no device is created)
+    // any AMD adapter, from DXGI (no device is created): its name doesn't say
+    // the family, and the module says when a card is too old for it
     HMODULE dxgi = LoadLibraryW(L"dxgi.dll");
     if (dxgi == nullptr) return false;
     using CreateFactory = HRESULT(WINAPI *)(REFIID, void **);
@@ -57,16 +58,10 @@ bool AmdRadeonRx7000Or9000() {
     IDXGIFactory1 *factory = nullptr;
     if (create != nullptr &&
         SUCCEEDED(create(__uuidof(IDXGIFactory1), reinterpret_cast<void **>(&factory)))) {
-        static const QRegularExpression supportedName(
-                QStringLiteral("\\bRadeon\\s+RX\\s+[79][0-9]{3}\\b"),
-                QRegularExpression::CaseInsensitiveOption);
         IDXGIAdapter1 *adapter = nullptr;
         for (UINT i = 0; !found && factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i) {
             DXGI_ADAPTER_DESC1 description{};
-            if (SUCCEEDED(adapter->GetDesc1(&description)) && description.VendorId == 0x1002 &&
-                supportedName.match(QString::fromWCharArray(description.Description)).hasMatch()) {
-                found = true;
-            }
+            if (SUCCEEDED(adapter->GetDesc1(&description)) && description.VendorId == 0x1002) found = true;
             adapter->Release();
         }
         factory->Release();
@@ -74,7 +69,8 @@ bool AmdRadeonRx7000Or9000() {
     FreeLibrary(dxgi);
     return found;
 #elif defined(Q_OS_LINUX)
-    // the amdgpu driver's compute nodes: "gfx_target_version 120001" is gfx1201
+    // the amdgpu driver's compute nodes: "gfx_target_version 100100" is gfx1010,
+    // the first RDNA chip
     const QDir nodes(QStringLiteral("/sys/class/kfd/kfd/topology/nodes"));
     static const QRegularExpression version(QStringLiteral("^gfx_target_version\\s+(\\d+)\\s*$"),
                                             QRegularExpression::MultilineOption);
@@ -82,13 +78,7 @@ bool AmdRadeonRx7000Or9000() {
         QFile properties(nodes.filePath(node + QStringLiteral("/properties")));
         if (!properties.open(QIODevice::ReadOnly)) continue;
         const auto match = version.match(QString::fromLatin1(properties.readAll()));
-        if (!match.hasMatch()) continue;
-        switch (match.captured(1).toInt()) {
-        case 110000: case 110001: case 110002: case 120000: case 120001:
-            return true;
-        default:
-            break;
-        }
+        if (match.hasMatch() && match.captured(1).toInt() >= 100100) return true;
     }
     return false;
 #else
@@ -101,7 +91,7 @@ bool AmdRadeonRx7000Or9000() {
 UpdateHardware DetectUpdateHardware() {
     UpdateHardware hardware;
     hardware.nvidiaComputeCapability = NvidiaComputeCapability();
-    hardware.amdRadeonRx7000Or9000 = AmdRadeonRx7000Or9000();
+    hardware.amdHipCard = AmdHipCard();
     return hardware;
 }
 

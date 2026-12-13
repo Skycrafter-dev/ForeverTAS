@@ -1,6 +1,7 @@
 #include "viewer/module_run_preview.h"
 
 #include "diagnostics/diagnostics_log.h"
+#include "viewer/eco_mode.h"
 #include "viewer/race_drawing_check.h"
 #include "viewer/race_viewer_controller.h"
 #include "mutations/input_event_utils.h"
@@ -62,6 +63,11 @@ public:
                                   Qt::QueuedConnection);
     }
 
+    // From the GUI thread: the loaded map let go, in turn.
+    void releaseLater() {
+        QMetaObject::invokeMethod(this, [this] { release(); }, Qt::QueuedConnection);
+    }
+
 private:
     void run(Request request) {
         if (request.item.isNull()) return;
@@ -72,6 +78,8 @@ private:
                 if (item) item->frameFailed(serial, message);
             }, Qt::QueuedConnection);
         };
+        // (made on a device lost since: made again on the new one)
+        if (module_ != nullptr && generation_ != RenderModuleDeviceGeneration()) release();
         if (module_ == nullptr || packs_ != request.packs || map_ != request.map) {
             QMetaObject::invokeMethod(request.item.data(), [item = request.item, serial = request.serial] {
                 if (item) item->loading(serial);
@@ -95,6 +103,7 @@ private:
             }
             packs_ = request.packs;
             map_ = request.map;
+            generation_ = RenderModuleDeviceGeneration();
             diagnostics::Log("run preview: map loaded for the cards (%s)", qUtf8Printable(map_));
             controlsRevision_ = ~quint64(0);
             controlsOwner_ = nullptr;
@@ -139,10 +148,13 @@ private:
         module_ = nullptr;
         packs_.clear();
         map_.clear();
+        diagnostics::Log("run preview: map let go");
     }
 
     FtrmModule *module_ = nullptr;
     QString packs_, map_;
+    // RenderModuleDeviceGeneration when module_ was made
+    int generation_ = 0;
     // The controls sent: whose and which.
     const void *controlsOwner_ = nullptr;
     quint64 controlsRevision_ = ~quint64(0);
@@ -154,13 +166,19 @@ ModuleRunPreview::ModuleRunPreview(QQuickItem *parent) : QQuickItem(parent) {
     setFlag(ItemHasContents, true);
     timer_.setInterval(kFrameIntervalMs);
     connect(&timer_, &QTimer::timeout, this, &ModuleRunPreview::tick);
+    connect(&EcoMode::Instance(), &EcoMode::changed, this, &ModuleRunPreview::availableChanged);
 }
 
 ModuleRunPreview::~ModuleRunPreview() = default;
 
 bool ModuleRunPreview::available() {
     const RenderModuleLibrary &library = LoadedRenderModule();
-    return library.loaded && library.drawPixels != nullptr && KnownRaceDrawing() != RaceDrawing::Fails;
+    return library.loaded && library.drawPixels != nullptr && KnownRaceDrawing() != RaceDrawing::Fails &&
+            !EcoMode::Instance().on();
+}
+
+void ModuleRunPreview::ReleaseMap() {
+    if (LoadedRenderModule().loaded) PreviewDrawer::Instance().releaseLater();
 }
 
 QObject *ModuleRunPreview::viewer() const { return viewer_; }

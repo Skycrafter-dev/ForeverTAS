@@ -47,10 +47,10 @@ std::optional<UpdateCatalog> ParseUpdateCatalog(
 
 // The modules for this computer's GPUs: for an NVIDIA card, native code for
 // its generation (CUDA runs code for x.y on x.z, z >= y), else the newest with
-// PTX; AMD's for an RX 7000/9000. Both with both cards; none when none fits.
+// PTX; AMD's for any AMD card. Both with both cards; none when none fits.
 QVector<ComputeModuleRelease> ChooseComputeModules(const QVector<ComputeModuleRelease> &modules,
                                                    const QString &abi,
                                                    int nvidiaComputeCapability,
-                                                   bool amdRadeonRx7000Or9000);
+                                                   bool amdHipCard);
 
 } // namespace forevertas::app

@@ -12,9 +12,9 @@ of its own: the CPU backends work everywhere, and the GPU backends come as a
 ## GPU modules
 
 At start, ForeverTAS looks at the graphics card (NVIDIA: its compute
-capability, through the driver; AMD: an RX 7000 or 9000) and, if it has no
-module for it yet, downloads the one for it in the background (a few MB to a
-few tens of MB), checks its SHA-256, unpacks it and loads it: the card
+capability, through the driver; AMD: any AMD card on Windows, an RDNA chip
+or later on Linux) and, if it has no module for it yet, downloads the one for it in the background (a few
+MB to a few tens of MB), checks its SHA-256, unpacks it and loads it: the card
 appears under Devices, no restart. The Search settings show the
 progress, and the log says what happened.
 
@@ -24,8 +24,12 @@ progress, and the log says what happened.
   12.0's): code compiled for x.y runs on every x.z with z >= y. A later GPU
   than all of them compiles the 12.0 module's PTX when it loads it (once; the
   driver keeps the result).
-- AMD: one HIP module for gfx1100, gfx1101, gfx1102, gfx1200 and gfx1201
-  (RX 7000 and 9000), with its HIP runtime.
+- AMD: one HIP module with code for each RDNA family (gfx10-1-generic,
+  gfx10-3-generic, gfx11-generic, gfx12-generic: RX 5000 to 9000 and the
+  Radeon graphics in Ryzen processors), plus gfx1100 and gfx1101 (RX 7900, 7800
+  and 7700: family code would spill registers there), with its HIP runtime.
+  The driver runs a chip's own code when there is some, else its family's.
+  With several AMD cards, HIP works on the one with the most compute units.
 
 Modules live in the app data folder (`compute/`, one folder per module). A
 module is only for the app it was built with: each carries a key (a hash of

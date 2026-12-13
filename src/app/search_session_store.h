@@ -21,6 +21,9 @@ struct SearchTags {
     // the map, when already known (Create then does not load it again to tell)
     QString mapKey;
     QString mapName;
+    // the tab's setup as the search started, as one of your setups is kept:
+    // {code (a settings code), autorestart, physics}
+    QVariantMap setup;
 };
 
 struct SearchSessionLocation {
@@ -59,6 +62,15 @@ public:
     static QVariantList Cycles(const QString &directory);
     static QString Inputs(const QString &directory,
                           const QString &fileName);
+    // The base inputs a restart searched from, by the TAS's base revision:
+    // the session keeps each one it searched from (SaveBase writes it once).
+    // Base is "" for a revision it does not have (older searches kept none).
+    static void SaveBase(const QString &directory, int revision, const QString &script);
+    static QString Base(const QString &directory, int revision);
+    // The setup the search started with (SearchTags::setup), empty when it
+    // was not saved (older searches). seeds: a restart's modifierSeeds, put
+    // on the passes it searched with (autorestarts can change them).
+    static QVariantMap Setup(const QString &directory, const QVariantList &seeds = {});
     // baseRevision: the TAS's base revision the restart searched from (-1:
     // not known); base: the base inputs' own result in that restart (saved
     // as "base": {score, metrics, objectiveScores}, what History's gain is

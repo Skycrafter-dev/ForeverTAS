@@ -2,6 +2,7 @@
 #include "conditions/condition_catalog.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <charconv>
 #include <cmath>
@@ -33,6 +34,8 @@ using namespace forevervalidator::experimental;
 
 constexpr std::size_t kMaximumSourceBytes = 16384u;
 constexpr std::size_t kMaximumNesting = 64u;
+// a shape's distance takes about 90 per corner
+constexpr std::size_t kMaximumInstructions = 2048u;
 
 struct ParseDepth {
     explicit ParseDepth(std::size_t &value) : depth(value) { ++depth; }
@@ -53,6 +56,66 @@ std::string Lower(std::string value) {
     return value;
 }
 
+// A trigger's name as the conditions match it: no case, no spaces.
+std::string TriggerKey(std::string_view name) {
+    std::string key;
+    for (const char c : name) {
+        if (!std::isspace(static_cast<unsigned char>(c))) key.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    return key;
+}
+
+using Corner = std::pair<double, double>;
+
+double Turn(const Corner &a, const Corner &b, const Corner &c) {
+    return (b.first - a.first) * (c.second - a.second) - (b.second - a.second) * (c.first - a.first);
+}
+
+// The corners counterclockwise (a shape may be drawn either way).
+std::vector<Corner> Counterclockwise(std::vector<Corner> polygon) {
+    double area = 0.0;
+    for (std::size_t i = 0, j = polygon.size() - 1u; i < polygon.size(); j = i++)
+        area += polygon[j].first * polygon[i].second - polygon[i].first * polygon[j].second;
+    if (area < 0.0) std::reverse(polygon.begin(), polygon.end());
+    return polygon;
+}
+
+bool Convex(const std::vector<Corner> &polygon) {
+    for (std::size_t i = 0; i < polygon.size(); ++i) {
+        if (Turn(polygon[i], polygon[(i + 1u) % polygon.size()], polygon[(i + 2u) % polygon.size()]) < 0.0) return false;
+    }
+    return true;
+}
+
+// A simple counterclockwise polygon cut into triangles (ear clipping), each
+// counterclockwise.
+std::vector<std::array<Corner, 3>> Triangles(const std::vector<Corner> &polygon) {
+    std::vector<std::size_t> left(polygon.size());
+    for (std::size_t i = 0; i < left.size(); ++i) left[i] = i;
+    std::vector<std::array<Corner, 3>> result;
+    while (left.size() > 3u) {
+        bool cut = false;
+        for (std::size_t i = 0; i < left.size() && !cut; ++i) {
+            const Corner &a = polygon[left[(i + left.size() - 1u) % left.size()]];
+            const Corner &b = polygon[left[i]];
+            const Corner &c = polygon[left[(i + 1u) % left.size()]];
+            if (Turn(a, b, c) <= 0.0) continue;
+            const bool empty = std::none_of(left.begin(), left.end(), [&](std::size_t k) {
+                const Corner &p = polygon[k];
+                if (&p == &a || &p == &b || &p == &c) return false;
+                return Turn(a, b, p) >= 0.0 && Turn(b, c, p) >= 0.0 && Turn(c, a, p) >= 0.0;
+            });
+            if (!empty) continue;
+            result.push_back({a, b, c});
+            left.erase(left.begin() + static_cast<std::ptrdiff_t>(i));
+            cut = true;
+        }
+        if (!cut) break;  // not simple: what is left stays one piece
+    }
+    if (left.size() >= 3u) result.push_back({polygon[left[0]], polygon[left[1]], polygon[left[2]]});
+    return result;
+}
+
 class Parser {
 public:
     // `telemetry`: the telemetry's values of its own names (camera.x...);
@@ -60,8 +123,9 @@ public:
     Parser(std::string_view source,
            const ConditionVariables &variables,
            std::vector<PhysicsSandboxCudaConditionInstruction> *output,
-           const ConditionVariables *telemetry = nullptr)
-        : source_(source), variables_(variables), output_(output), telemetry_(telemetry) {}
+           const ConditionVariables *telemetry = nullptr,
+           const ConditionTriggers *triggers = nullptr)
+        : source_(source), variables_(variables), output_(output), telemetry_(telemetry), triggers_(triggers) {}
 
     bool ParseComparison(std::string *error) {
         if (!ParseOr(error)) return false;
@@ -106,6 +170,19 @@ private:
         const std::size_t start = position_;
         const std::size_t instructionCount = output_->size();
         std::string comparisonError;
+        // inside(box1): the car's position in that trigger
+        std::string word;
+        if (ParseIdentifier(&word) && Lower(word) == "inside") {
+            SkipSpaces();
+            if (Consume("(")) {
+                const ConditionTrigger *trigger = nullptr;
+                if (!ParseTriggerName(&trigger, true, error)) return false;
+                SkipSpaces();
+                if (!Consume(")")) return Fail(error, "expected ')' after the trigger's name");
+                return EmitInside(*trigger, error);
+            }
+        }
+        position_ = start;
         // A leading parenthesis may group arithmetic or boolean expressions.
         // Try a scalar comparison first, rolling back both cursor and bytecode.
         if (ParseRelation(&comparisonError)) return true;
@@ -236,7 +313,20 @@ private:
             return true;
         }
         if (name == "distance") {
-            if (!ParseVector(error) || !ConsumeComma() || !ParseVector(error)) return false;
+            const std::size_t first = output_->size();
+            if (!ParseVector(error) || !ConsumeComma()) return false;
+            // distance(car.position, box1): to a trigger of the map
+            const ConditionTrigger *trigger = nullptr;
+            if (!ParseTriggerName(&trigger, false, error)) return false;
+            if (trigger != nullptr) {
+                SkipSpaces();
+                if (!Consume(")")) return Fail(error, "expected ')' after distance arguments");
+                const std::vector<PhysicsSandboxCudaConditionInstruction> point(
+                        output_->begin() + static_cast<std::ptrdiff_t>(first), output_->end());
+                output_->resize(first);
+                return EmitDistance(point, *trigger, error);
+            }
+            if (!ParseVector(error)) return false;
             SkipSpaces();
             if (!Consume(")")) return Fail(error, "expected ')' after distance arguments");
             Emit(PhysicsSandboxCudaConditionOpcode::Distance);
@@ -295,6 +385,236 @@ private:
         if (EmitVectorVariable(lower)) return true;
         if (!contextError_.empty()) return Fail(error, "'" + identifier + "' " + contextError_);
         return Fail(error, "unknown vector variable '" + identifier + "'");
+    }
+
+    // A trigger's name (box1, or "Exact name"): `required`, or else nothing
+    // read (and *trigger null) when the text is not one of the map's.
+    bool ParseTriggerName(const ConditionTrigger **trigger, bool required, std::string *error) {
+        SkipSpaces();
+        const std::size_t start = position_;
+        std::string name;
+        bool quoted = false;
+        if (Consume("\"")) {
+            quoted = true;
+            while (position_ < source_.size() && source_[position_] != '"') name.push_back(source_[position_++]);
+            if (!Consume("\"")) return Fail(error, "unterminated trigger name");
+        } else if (!ParseIdentifier(&name)) {
+            if (required) return Fail(error, "expected a trigger's name, like box1");
+            return true;
+        }
+        const std::string key = TriggerKey(name);
+        if (triggers_ != nullptr) {
+            for (const ConditionTrigger &candidate : *triggers_) {
+                if (TriggerKey(candidate.name) == key) {
+                    *trigger = &candidate;
+                    return true;
+                }
+            }
+        }
+        if (required || quoted) return FailAt(error, start, "no trigger called '" + name + "' on this map");
+        position_ = start;
+        return true;
+    }
+
+    // The car's position (or a point) component, as `point` (one Vector or
+    // ConstantVector instruction) gives it.
+    bool EmitComponent(const std::vector<PhysicsSandboxCudaConditionInstruction> &point, int axis) {
+        if (point.size() != 1u) return false;
+        const PhysicsSandboxCudaConditionInstruction &only = point.front();
+        if (only.opcode == PhysicsSandboxCudaConditionOpcode::ConstantVector) {
+            EmitConstant(axis == 0 ? only.x : axis == 1 ? only.y : only.z);
+            return true;
+        }
+        if (only.opcode != PhysicsSandboxCudaConditionOpcode::Vector ||
+            (only.value != PhysicsSandboxCudaConditionValue::Position &&
+             only.value != PhysicsSandboxCudaConditionValue::PreviousPosition)) return false;
+        EmitSource(PhysicsSandboxCudaConditionOpcode::Scalar, only.value, axis + 1);
+        return true;
+    }
+
+    // A shape's axes: along its plane (u, v) and its normal.
+    static std::array<int, 3> ShapeAxes(const ConditionTrigger &shape) {
+        return shape.plane == 0 ? std::array<int, 3>{0, 1, 2}
+             : shape.plane == 1 ? std::array<int, 3>{0, 2, 1}
+                                : std::array<int, 3>{1, 2, 0};
+    }
+
+    static double Origin(const ConditionTrigger &trigger, int axis) {
+        return axis == 0 ? trigger.x : axis == 1 ? trigger.y : trigger.z;
+    }
+
+    // 1 when the point is on the left of corner a to corner b (or on it), the
+    // corners from the shape's origin.
+    void EmitLeftOf(const std::vector<PhysicsSandboxCudaConditionInstruction> &point, const ConditionTrigger &shape,
+                    const Corner &a, const Corner &b) {
+        const std::array<int, 3> axes = ShapeAxes(shape);
+        const double ex = b.first - a.first;
+        const double ey = b.second - a.second;
+        EmitComponent(point, axes[1]);
+        EmitConstant(ex);
+        Emit(PhysicsSandboxCudaConditionOpcode::Multiply);
+        EmitComponent(point, axes[0]);
+        EmitConstant(ey);
+        Emit(PhysicsSandboxCudaConditionOpcode::Multiply);
+        Emit(PhysicsSandboxCudaConditionOpcode::Subtract);
+        EmitConstant(ex * (a.second + Origin(shape, axes[1])) - ey * (a.first + Origin(shape, axes[0])));
+        Emit(PhysicsSandboxCudaConditionOpcode::GreaterOrEqual);
+    }
+
+    // 1 when the point is in the shape's polygon (its plane only)
+    void EmitInPolygon(const std::vector<PhysicsSandboxCudaConditionInstruction> &point, const ConditionTrigger &shape) {
+        const std::vector<Corner> polygon = Counterclockwise(shape.polygon);
+        const auto all = [&](const std::vector<Corner> &corners) {
+            for (std::size_t i = 0; i < corners.size(); ++i) {
+                EmitLeftOf(point, shape, corners[i], corners[(i + 1u) % corners.size()]);
+                if (i != 0u) Emit(PhysicsSandboxCudaConditionOpcode::LogicalAnd);
+            }
+        };
+        if (Convex(polygon)) {
+            all(polygon);
+            return;
+        }
+        const std::vector<std::array<Corner, 3>> triangles = Triangles(polygon);
+        for (std::size_t i = 0; i < triangles.size(); ++i) {
+            all({triangles[i][0], triangles[i][1], triangles[i][2]});
+            if (i != 0u) Emit(PhysicsSandboxCudaConditionOpcode::LogicalOr);
+        }
+    }
+
+    // lower <= component <= upper, for one axis
+    void EmitBetween(const std::vector<PhysicsSandboxCudaConditionInstruction> &point, int axis, double lower,
+                     double upper) {
+        EmitComponent(point, axis);
+        EmitConstant(lower);
+        Emit(PhysicsSandboxCudaConditionOpcode::GreaterOrEqual);
+        EmitComponent(point, axis);
+        EmitConstant(upper);
+        Emit(PhysicsSandboxCudaConditionOpcode::LessOrEqual);
+        Emit(PhysicsSandboxCudaConditionOpcode::LogicalAnd);
+    }
+
+    bool EmitInside(const ConditionTrigger &trigger, std::string *error) {
+        const std::vector<PhysicsSandboxCudaConditionInstruction> car{
+                {PhysicsSandboxCudaConditionOpcode::Vector, PhysicsSandboxCudaConditionValue::Position}};
+        if (trigger.kind == ConditionTrigger::Kind::Pose)
+            return Fail(error, "inside() takes a box or a shape; '" + trigger.name + "' is a car pose");
+        if (trigger.kind == ConditionTrigger::Kind::Box) {
+            const double half[3] = {trigger.sizeX / 2.0, trigger.sizeY / 2.0, trigger.sizeZ / 2.0};
+            for (int axis = 0; axis < 3; ++axis) {
+                EmitBetween(car, axis, Origin(trigger, axis) - half[axis], Origin(trigger, axis) + half[axis]);
+                if (axis != 0) Emit(PhysicsSandboxCudaConditionOpcode::LogicalAnd);
+            }
+            return true;
+        }
+        const int normal = ShapeAxes(trigger)[2];
+        EmitBetween(car, normal, Origin(trigger, normal), Origin(trigger, normal) + trigger.depth);
+        EmitInPolygon(car, trigger);
+        Emit(PhysicsSandboxCudaConditionOpcode::LogicalAnd);
+        return true;
+    }
+
+    // max(lower - c, 0, c - upper): how far outside [lower, upper] along one axis
+    void EmitOutside(const std::vector<PhysicsSandboxCudaConditionInstruction> &point, int axis, double lower,
+                     double upper) {
+        EmitConstant(lower);
+        EmitComponent(point, axis);
+        Emit(PhysicsSandboxCudaConditionOpcode::Subtract);
+        EmitConstant(0.0);
+        Emit(PhysicsSandboxCudaConditionOpcode::Maximum);
+        EmitComponent(point, axis);
+        EmitConstant(upper);
+        Emit(PhysicsSandboxCudaConditionOpcode::Subtract);
+        Emit(PhysicsSandboxCudaConditionOpcode::Maximum);
+    }
+
+    // (u - a) along the edge a to b, from 0 to 1: where the edge is nearest
+    void EmitEdgeFraction(const std::vector<PhysicsSandboxCudaConditionInstruction> &point,
+                          const ConditionTrigger &shape, const Corner &a, const Corner &b) {
+        const std::array<int, 3> axes = ShapeAxes(shape);
+        const double ex = b.first - a.first;
+        const double ey = b.second - a.second;
+        EmitComponent(point, axes[0]);
+        EmitConstant(a.first + Origin(shape, axes[0]));
+        Emit(PhysicsSandboxCudaConditionOpcode::Subtract);
+        EmitConstant(ex);
+        Emit(PhysicsSandboxCudaConditionOpcode::Multiply);
+        EmitComponent(point, axes[1]);
+        EmitConstant(a.second + Origin(shape, axes[1]));
+        Emit(PhysicsSandboxCudaConditionOpcode::Subtract);
+        EmitConstant(ey);
+        Emit(PhysicsSandboxCudaConditionOpcode::Multiply);
+        Emit(PhysicsSandboxCudaConditionOpcode::Add);
+        EmitConstant(ex * ex + ey * ey);
+        Emit(PhysicsSandboxCudaConditionOpcode::Divide);
+        EmitConstant(0.0);
+        Emit(PhysicsSandboxCudaConditionOpcode::Maximum);
+        EmitConstant(1.0);
+        Emit(PhysicsSandboxCudaConditionOpcode::Minimum);
+    }
+
+    // the squared distance from the point to the edge a to b (in the plane)
+    void EmitEdgeDistanceSquared(const std::vector<PhysicsSandboxCudaConditionInstruction> &point,
+                                 const ConditionTrigger &shape, const Corner &a, const Corner &b) {
+        const std::array<int, 3> axes = ShapeAxes(shape);
+        for (int side = 0; side < 2; ++side) {
+            const double start = side == 0 ? a.first : a.second;
+            const double along = side == 0 ? b.first - a.first : b.second - a.second;
+            for (int twice = 0; twice < 2; ++twice) {
+                EmitComponent(point, axes[side]);
+                EmitConstant(start + Origin(shape, axes[side]));
+                Emit(PhysicsSandboxCudaConditionOpcode::Subtract);
+                EmitEdgeFraction(point, shape, a, b);
+                EmitConstant(along);
+                Emit(PhysicsSandboxCudaConditionOpcode::Multiply);
+                Emit(PhysicsSandboxCudaConditionOpcode::Subtract);
+            }
+            Emit(PhysicsSandboxCudaConditionOpcode::Multiply);
+            if (side == 1) Emit(PhysicsSandboxCudaConditionOpcode::Add);
+        }
+    }
+
+    bool EmitDistance(const std::vector<PhysicsSandboxCudaConditionInstruction> &point, const ConditionTrigger &trigger,
+                      std::string *error) {
+        if (trigger.kind == ConditionTrigger::Kind::Pose) {
+            output_->insert(output_->end(), point.begin(), point.end());
+            EmitConstantVector(trigger.x, trigger.y, trigger.z);
+            Emit(PhysicsSandboxCudaConditionOpcode::Distance);
+            return true;
+        }
+        const std::size_t start = output_->size();
+        if (!EmitComponent(point, 0)) {
+            return Fail(error, "distance to a box or shape takes car.position, car.prev.position or a point (x, y, z)");
+        }
+        output_->resize(start);
+        // squared distance along each axis outside the trigger, added up
+        const auto squared = [&](int axis, double lower, double upper) {
+            EmitOutside(point, axis, lower, upper);
+            EmitOutside(point, axis, lower, upper);
+            Emit(PhysicsSandboxCudaConditionOpcode::Multiply);
+        };
+        if (trigger.kind == ConditionTrigger::Kind::Box) {
+            const double half[3] = {trigger.sizeX / 2.0, trigger.sizeY / 2.0, trigger.sizeZ / 2.0};
+            for (int axis = 0; axis < 3; ++axis) {
+                squared(axis, Origin(trigger, axis) - half[axis], Origin(trigger, axis) + half[axis]);
+                if (axis != 0) Emit(PhysicsSandboxCudaConditionOpcode::Add);
+            }
+        } else {
+            // in the plane: the nearest edge, 0 in the polygon; along the normal: outside the depth
+            const std::vector<Corner> &corners = trigger.polygon;
+            for (std::size_t i = 0; i < corners.size(); ++i) {
+                EmitEdgeDistanceSquared(point, trigger, corners[i], corners[(i + 1u) % corners.size()]);
+                if (i != 0u) Emit(PhysicsSandboxCudaConditionOpcode::Minimum);
+            }
+            EmitConstant(1.0);
+            EmitInPolygon(point, trigger);
+            Emit(PhysicsSandboxCudaConditionOpcode::Subtract);
+            Emit(PhysicsSandboxCudaConditionOpcode::Multiply);
+            const int normal = ShapeAxes(trigger)[2];
+            squared(normal, Origin(trigger, normal), Origin(trigger, normal) + trigger.depth);
+            Emit(PhysicsSandboxCudaConditionOpcode::Add);
+        }
+        Emit(PhysicsSandboxCudaConditionOpcode::SquareRoot);
+        return true;
     }
 
     bool EmitKnownVariable(const std::string &name, bool vector) {
@@ -410,6 +730,7 @@ private:
     const ConditionVariables &variables_;
     std::vector<PhysicsSandboxCudaConditionInstruction> *output_;
     const ConditionVariables *telemetry_ = nullptr;
+    const ConditionTriggers *triggers_ = nullptr;
     std::string contextError_;
     std::size_t position_ = 0u;
     std::size_t depth_ = 0u;
@@ -587,14 +908,15 @@ std::optional<double> ScalarExpressionProgram::Evaluate(
 
 ScalarExpressionCompileResult CompileScalarExpression(
         const std::string &source,
-        const ConditionVariables &variables) {
+        const ConditionVariables &variables,
+        const ConditionTriggers &triggers) {
     if (source.size() > kMaximumSourceBytes) return {{}, "expression exceeds the 16384-byte source limit"};
     ScalarExpressionProgram program;
     std::string error;
-    Parser parser(StripScriptComment(source), variables, &program.instructions);
+    Parser parser(StripScriptComment(source), variables, &program.instructions, nullptr, &triggers);
     if (!parser.ParseExpression(&error)) return {{}, error};
-    if (program.instructions.size() > 256u) {
-        return {{}, "expression exceeds the 256-instruction limit"};
+    if (program.instructions.size() > kMaximumInstructions) {
+        return {{}, "expression exceeds the 2048-instruction limit"};
     }
     if (const auto typeError = ValidateInstructionTypes(program.instructions)) return {{}, typeError};
     const PhysicsSandboxStateView emptyState;
@@ -606,14 +928,15 @@ ScalarExpressionCompileResult CompileScalarExpression(
 
 ScalarExpressionCompileResult CompileTelemetryExpression(
         const std::string &source,
-        const ConditionVariables &telemetry) {
+        const ConditionVariables &telemetry,
+        const ConditionTriggers &triggers) {
     if (source.size() > kMaximumSourceBytes) return {{}, "expression exceeds the 16384-byte source limit"};
     const ConditionVariables noVariables;
     const auto compile = [&](bool comparison, ScalarExpressionProgram *program, std::string *error) {
-        Parser parser(StripScriptComment(source), noVariables, &program->instructions, &telemetry);
+        Parser parser(StripScriptComment(source), noVariables, &program->instructions, &telemetry, &triggers);
         if (!(comparison ? parser.ParseComparison(error) : parser.ParseExpression(error))) return false;
-        if (program->instructions.size() > 256u) {
-            *error = "expression exceeds the 256-instruction limit";
+        if (program->instructions.size() > kMaximumInstructions) {
+            *error = "expression exceeds the 2048-instruction limit";
             return false;
         }
         if (const auto typeError = ValidateInstructionTypes(program->instructions)) {
@@ -634,7 +957,8 @@ ScalarExpressionCompileResult CompileTelemetryExpression(
 
 ConditionCompileResult CompileConditionScript(
         const std::string &source,
-        const ConditionVariables &variables) {
+        const ConditionVariables &variables,
+        const ConditionTriggers &triggers) {
     if (source.size() > kMaximumSourceBytes) return {{}, "Condition script exceeds the 16384-byte source limit"};
     ConditionProgram result;
     std::istringstream lines(source);
@@ -646,15 +970,65 @@ ConditionCompileResult CompileConditionScript(
         const std::string_view expression = StripScriptComment(line);
         if (std::all_of(expression.begin(), expression.end(), [](unsigned char c) { return std::isspace(c); })) continue;
         std::string error;
-        Parser parser(expression, variables, &result.cuda.instructions);
+        Parser parser(expression, variables, &result.cuda.instructions, nullptr, &triggers);
         if (!parser.ParseComparison(&error)) return {{}, "Condition line " + std::to_string(lineNumber) + ": " + error};
         if (count++ != 0u) result.cuda.instructions.push_back({PhysicsSandboxCudaConditionOpcode::LogicalAnd});
-        if (result.cuda.instructions.size() > 256u) return {{}, "Condition script exceeds the 256-instruction limit"};
+        if (result.cuda.instructions.size() > kMaximumInstructions)
+            return {{}, "Condition script exceeds the 2048-instruction limit"};
         if (const auto typeError = ValidateInstructionTypes(result.cuda.instructions))
             return {{}, "Condition line " + std::to_string(lineNumber) + ": " + *typeError};
     }
     if (count == 0u) return {std::nullopt, std::nullopt};
     return {std::move(result), std::nullopt};
+}
+
+// One line per trigger: its kind, its name and its numbers, tab-separated.
+std::string EncodeConditionTriggers(const ConditionTriggers &triggers) {
+    std::ostringstream text;
+    text.imbue(std::locale::classic());
+    text.precision(17);
+    for (const ConditionTrigger &trigger : triggers) {
+        std::string name = trigger.name;
+        std::replace_if(name.begin(), name.end(), [](char c) { return c == '\t' || c == '\n' || c == '\r'; }, ' ');
+        text << (trigger.kind == ConditionTrigger::Kind::Box ? "box" : trigger.kind == ConditionTrigger::Kind::Shape ? "shape" : "pose")
+             << '\t' << name << '\t' << trigger.x << ' ' << trigger.y << ' ' << trigger.z;
+        if (trigger.kind == ConditionTrigger::Kind::Box) text << ' ' << trigger.sizeX << ' ' << trigger.sizeY << ' ' << trigger.sizeZ;
+        if (trigger.kind == ConditionTrigger::Kind::Shape) {
+            text << ' ' << trigger.plane << ' ' << trigger.depth;
+            for (const auto &[u, v] : trigger.polygon) text << ' ' << u << ' ' << v;
+        }
+        text << '\n';
+    }
+    return text.str();
+}
+
+ConditionTriggers DecodeConditionTriggers(std::string_view text) {
+    ConditionTriggers triggers;
+    std::istringstream lines{std::string(text)};
+    lines.imbue(std::locale::classic());
+    std::string line;
+    while (std::getline(lines, line)) {
+        const std::size_t first = line.find('\t');
+        const std::size_t second = first == std::string::npos ? first : line.find('\t', first + 1u);
+        if (second == std::string::npos) continue;
+        ConditionTrigger trigger;
+        const std::string kind = line.substr(0, first);
+        trigger.kind = kind == "box" ? ConditionTrigger::Kind::Box
+                     : kind == "shape" ? ConditionTrigger::Kind::Shape : ConditionTrigger::Kind::Pose;
+        trigger.name = line.substr(first + 1u, second - first - 1u);
+        std::istringstream numbers(line.substr(second + 1u));
+        numbers.imbue(std::locale::classic());
+        if (!(numbers >> trigger.x >> trigger.y >> trigger.z)) continue;
+        if (trigger.kind == ConditionTrigger::Kind::Box && !(numbers >> trigger.sizeX >> trigger.sizeY >> trigger.sizeZ)) continue;
+        if (trigger.kind == ConditionTrigger::Kind::Shape) {
+            if (!(numbers >> trigger.plane >> trigger.depth)) continue;
+            double u = 0.0, v = 0.0;
+            while (numbers >> u >> v) trigger.polygon.emplace_back(u, v);
+            if (trigger.polygon.size() < 3u) continue;
+        }
+        triggers.push_back(std::move(trigger));
+    }
+    return triggers;
 }
 
 ConditionCarAngles CarAnglesFromRotation(float x, float y, float z, float w) {

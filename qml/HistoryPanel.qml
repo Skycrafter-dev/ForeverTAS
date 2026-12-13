@@ -19,6 +19,7 @@ FocusScope {
     // TAS together (TogetherLink): someone else's row is branched through it
     property var together: null
     readonly property var history: tabs.history
+    readonly property var setups: tabs.setups
     readonly property var tas: tabs.current ? tabs.current.tas : null
     readonly property string tasId: tas && tas.stored ? tas.id : ""
     readonly property bool hasMap: root.history.mapKey.length > 0
@@ -30,6 +31,79 @@ FocusScope {
         rightPadding: 9
         font.pixelSize: 11
         elideText: false
+    }
+    // What a row's search started with: its setup and the base its restart
+    // searched from (the right button's menu and the buttons under the table).
+    component SetupMenu: GlassMenu {
+        id: setupMenu
+        property int rowIndex: -1
+        // HistoryModel.setupOf: {} when the search did not save it
+        property var setup: ({})
+        readonly property bool saved: setup.code !== undefined
+        title: qsTr("Setup it searched with")
+        onAboutToShow: setup = root.history.setupOf(rowIndex)
+        ThemedMenuItem {
+            text: qsTr("Not saved: searches before this version didn't keep it")
+            enabled: false
+            visible: !setupMenu.saved
+            height: visible ? implicitHeight : 0
+        }
+        ThemedMenuItem {
+            objectName: "historyUseSetup"
+            text: qsTr("Use in this tab")
+            enabled: setupMenu.saved && !root.controller.running
+            onTriggered: root.setups.useSearchSetup(setupMenu.setup, root.tabs.currentIndex)
+        }
+        ThemedMenuItem {
+            objectName: "historySaveSetup"
+            text: qsTr("Save as a setup")
+            enabled: setupMenu.saved
+            onTriggered: root.setups.saveSearchSetup(setupMenu.setup)
+        }
+        ThemedMenuItem {
+            objectName: "historyCopySetupCode"
+            text: qsTr("Copy settings code")
+            enabled: setupMenu.saved
+            onTriggered: root.setups.copySearchSetupCode(setupMenu.setup)
+        }
+    }
+    component BaseMenu: GlassMenu {
+        id: baseMenu
+        property int rowIndex: -1
+        // HistoryModel.baseOf: "" when neither the search nor its TAS has it
+        property string base: ""
+        property var row: ({})
+        title: qsTr("Base it searched from")
+        onAboutToShow: {
+            row = root.history.get(rowIndex)
+            base = root.history.baseOf(rowIndex)
+        }
+        ThemedMenuItem {
+            text: qsTr("Not saved for this search")
+            enabled: false
+            visible: baseMenu.base.length === 0
+            height: visible ? implicitHeight : 0
+        }
+        ThemedMenuItem {
+            objectName: "historyShowSearchBase"
+            text: qsTr("Show in the race view")
+            enabled: baseMenu.base.length > 0
+            onTriggered: root.previewRun(baseMenu.row, baseMenu.base)
+        }
+        ThemedMenuItem {
+            objectName: "historyCopySearchBase"
+            text: qsTr("Copy inputs")
+            enabled: baseMenu.base.length > 0
+            onTriggered: root.copyText(baseMenu.base)
+        }
+        ThemedMenuItem {
+            objectName: "historyUseSearchBase"
+            text: root.tas ? qsTr("Make it the base of %1").arg(root.tas.name) : qsTr("Make it the base")
+            enabled: baseMenu.base.length > 0 && root.tasId.length > 0
+                     && baseMenu.base !== root.controller.baseInputScript
+            onTriggered: root.controller.keepInputs(baseMenu.base, { session: baseMenu.row.session,
+                                                                     restart: baseMenu.row.restart, base: true })
+        }
     }
     // "this" (the shown tab's TAS), "all", or another TAS's id
     property string scope: "this"
@@ -97,8 +171,11 @@ FocusScope {
         root.selectedKey = row.key
         if (!preview)
             return
+        root.previewRun(row, root.controller.selectedInputsText)
+    }
+    // inputs on a row's map in the race view, as History shows its rows
+    function previewRun(row, inputScript) {
         viewer.previewingHistory = true
-        const inputScript = root.controller.selectedInputsText
         const alreadySelected = viewer.previewInputScript === inputScript
         viewer.previewInputScript = inputScript
         const packs = row.packsDirectory && row.packsDirectory.length > 0 ? row.packsDirectory : Preferences.packsDirectory
@@ -836,6 +913,30 @@ FocusScope {
                     onClicked: root.controller.previewBaseInputs()
                 }
                 ThemedButton {
+                    id: setupButton
+                    objectName: "historySetupButton"
+                    visible: root.selected !== null && root.selected.local
+                    implicitHeight: 26
+                    text: qsTr("Setup it searched with") + " \u25be"
+                    onClicked: detailsSetupMenu.popup(setupButton, 0, setupButton.height + 4)
+                    SetupMenu {
+                        id: detailsSetupMenu
+                        rowIndex: root.selectedIndex
+                    }
+                }
+                ThemedButton {
+                    id: baseButton
+                    objectName: "historyBaseButton"
+                    visible: root.selected !== null && root.selected.local
+                    implicitHeight: 26
+                    text: qsTr("Base it searched from") + " \u25be"
+                    onClicked: detailsBaseMenu.popup(baseButton, 0, baseButton.height + 4)
+                    BaseMenu {
+                        id: detailsBaseMenu
+                        rowIndex: root.selectedIndex
+                    }
+                }
+                ThemedButton {
                     objectName: "historyInputsToggle"
                     flat: !checked
                     checkable: true
@@ -848,9 +949,11 @@ FocusScope {
                 }
             }
             ScrollView {
+                id: historyInputsView
                 objectName: "historyInputsView"
                 Layout.fillWidth: true
-                Layout.preferredHeight: 150
+                Layout.preferredHeight: historyInputsEdge.boxHeight
+                Layout.bottomMargin: -parent.spacing
                 Layout.topMargin: 4
                 visible: root.inputsShown && root.selected !== null && root.selected.local
                          && (!root.selected.running || root.runningBest.length > 0)
@@ -876,6 +979,13 @@ FocusScope {
                     }
                 }
             }
+            BoxEdge {
+                id: historyInputsEdge
+                objectName: "historyInputsEdge"
+                name: "historyInputs"
+                usualHeight: 150
+                box: historyInputsView
+            }
         }
 
         Label {
@@ -894,6 +1004,7 @@ FocusScope {
     function tabsColor(index) { return AppTheme.runColor(index) }
     GlassMenu {
         id: rowMenu
+        objectName: "historyRowMenu"
         property int index: -1
         property var row: ({})
         function popupFor(at) {
@@ -948,6 +1059,13 @@ FocusScope {
             text: qsTr("Copy exact attempt count")
             enabled: (rowMenu.row.attemptsExactText ?? "").length > 0
             onTriggered: root.copyText(String(rowMenu.row.record ? (rowMenu.row.record.attemptsExact ?? rowMenu.row.attempts) : rowMenu.row.attempts))
+        }
+        MenuSeparator {}
+        SetupMenu {
+            rowIndex: rowMenu.index
+        }
+        BaseMenu {
+            rowIndex: rowMenu.index
         }
         MenuSeparator {}
         ThemedMenuItem {

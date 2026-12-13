@@ -6,9 +6,11 @@
 #include "app/remote/remote_worker.h"
 #include "diagnostics/diagnostics_log.h"
 
+#include <QClipboard>
 #include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
+#include <QGuiApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QNetworkAccessManager>
@@ -83,7 +85,7 @@ RemoteSearch::RemoteSearch(QObject *parent) : QObject(parent) {
             open_ = false;
             status_ = tr("The room closed.");
         } else {
-            status_ = tr("Machines join with the code %1.").arg(code);
+            status_ = tr("Machines join with the code below.");
         }
         emit changed();
         emit devicesChanged();
@@ -202,6 +204,20 @@ QString RemoteSearch::workerCommand() const {
     const QString code = hub_.roomCode();
     return code.isEmpty() ? QString()
                           : QStringLiteral("ForeverTAS --worker %1 --packs /path/to/TmForever/Packs").arg(code);
+}
+
+QString RemoteSearch::hiddenWorkerCommand() const {
+    const QString code = hub_.roomCode();
+    return code.isEmpty() ? QString()
+                          : QStringLiteral("ForeverTAS --worker %1 --packs /path/to/TmForever/Packs").arg(hidden(code));
+}
+
+QString RemoteSearch::hidden(const QString &text) const {
+    return QString(text.size(), QChar(0x2022));
+}
+
+void RemoteSearch::copyText(const QString &text) const {
+    if (QClipboard *const clipboard = QGuiApplication::clipboard()) clipboard->setText(text);
 }
 
 void RemoteSearch::setUsed(const QString &id, bool used) {
@@ -525,6 +541,11 @@ void RemoteSearch::setLendCpuThreads(int threads) {
     threads = std::clamp(threads, 0, cpuThreads());
     if (threads == lendCpuThreads()) return;
     AppSettings::Instance().setValue(QStringLiteral("remote/lendCpuThreads"), threads);
+    restartLenders();
+}
+
+void RemoteSearch::refreshLocalGpus() {
+    emit localGpusChanged();
     restartLenders();
 }
 

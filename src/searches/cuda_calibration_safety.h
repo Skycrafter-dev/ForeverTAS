@@ -2,6 +2,7 @@
 #define FOREVERTAS_SEARCHES_CUDA_CALIBRATION_SAFETY_H
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -52,6 +53,13 @@ class CudaCalibrationSafetyPlanner final {
             std::uint32_t candidateBatchSize,
             std::uint32_t currentBatchCapacity,
             const CudaCalibrationDeviceLimits &limits) const;
+    // The largest batch, up to `upTo`, whose session (made anew) fits in
+    // `usableBytes`, from the batches measured so far; 0 when none fits,
+    // nothing when none was measured. `cautious`: 15% more for each session
+    // (FV adds that to the allocation where the memory runs out). `growth`:
+    // a session grown in place (what it keeps is held already).
+    std::optional<std::uint32_t> LargestFittingBatch(
+            std::uint32_t upTo, std::uint64_t usableBytes, bool cautious = true, bool growth = false) const;
 
   private:
     const CudaCalibrationBatchProfile &

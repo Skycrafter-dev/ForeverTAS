@@ -10,8 +10,8 @@ QtObject {
     // blurred copy of it.
     property Item backdrop: null
     property Item blurred: null
-    // The panels, blurred, for popup glass; captured only while such a
-    // popup is open (panelViewers counts them). panelMap: where the panel
+    // The panels, blurred, for popup glass: made while such a popup is open
+    // (panelViewers counts them), null otherwise. panelMap: where the panel
     // layer sits in backdrop px (x, y, width, height).
     property Item panelsBlurred: null
     property int panelViewers: 0

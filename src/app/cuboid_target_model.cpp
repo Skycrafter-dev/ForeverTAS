@@ -50,6 +50,9 @@ QString Number(double value) {
 CuboidTargetModel::CuboidTargetModel(SetupStore &store, const QVariantMap &legacySettings,
                                      QObject *parent)
     : QAbstractListModel(parent), store_(store) {
+    legacySettings_ = legacySettings;
+    // another tab on the map changed the list
+    connect(&store_, &TriggerListStore::changedElsewhere, this, [this] { reload(legacySettings_); });
     persistenceTimer_.setSingleShot(true);
     persistenceTimer_.setInterval(150);
     connect(&persistenceTimer_, &QTimer::timeout,
@@ -133,6 +136,22 @@ QVariantMap CuboidTargetModel::selectedTarget() const {
             targets_[static_cast<std::size_t>(selectedIndex_)], true);
 }
 
+int CuboidTargetModel::editedIndex() const {
+    return editedIndex_;
+}
+
+QVariantMap CuboidTargetModel::editedTarget() const {
+    if (editedIndex_ < 0 || editedIndex_ >= count()) return {};
+    return ToVariantMap(targets_[static_cast<std::size_t>(editedIndex_)], editedIndex_ == selectedIndex_);
+}
+
+bool CuboidTargetModel::editTarget(int index) {
+    if (index < 0 || index >= count() || editedIndex_ == index) return false;
+    editedIndex_ = index;
+    emit editedTargetChanged();
+    return true;
+}
+
 bool CuboidTargetModel::restoreTargets(const QVariantList &snapshot) {
     if (!editingEnabled_ || snapshot.isEmpty() ||
         snapshot.size() > maximumCount()) return false;
@@ -164,6 +183,8 @@ bool CuboidTargetModel::restoreTargets(const QVariantList &snapshot) {
     persist();
     emit targetsChanged();
     emit selectedTargetChanged();
+    editedIndex_ = selectedIndex_;
+    emit editedTargetChanged();
     return true;
 }
 
@@ -186,28 +207,28 @@ int CuboidTargetModel::addTarget(double centerX,
             center,
             QVector3D(10.0F, 10.0F, 10.0F)});
     endInsertRows();
-    const int previousSelection = selectedIndex_;
-    selectedIndex_ = count() - 1;
+    const int previousSelection = editedIndex_;
+    editedIndex_ = count() - 1;
     if (previousSelection >= 0 && previousSelection < count()) {
         emit dataChanged(index(previousSelection), index(previousSelection),
                          {SelectedRole});
     }
-    emit dataChanged(index(selectedIndex_), index(selectedIndex_),
+    emit dataChanged(index(editedIndex_), index(editedIndex_),
                      {SelectedRole});
     persist();
     emit targetsChanged();
-    emit selectedTargetChanged();
-    return selectedIndex_;
+    emit editedTargetChanged();
+    return editedIndex_;
 }
 
 int CuboidTargetModel::duplicateSelected() {
-    if (!editingEnabled_ || selectedIndex_ < 0 ||
-        selectedIndex_ >= count() ||
+    if (!editingEnabled_ || editedIndex_ < 0 ||
+        editedIndex_ >= count() ||
         count() >= maximumCount()) {
         return -1;
     }
     const Target &source =
-            targets_[static_cast<std::size_t>(selectedIndex_)];
+            targets_[static_cast<std::size_t>(editedIndex_)];
     Target duplicate = source;
     duplicate.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
     duplicate.name = nextDefaultName();
@@ -216,16 +237,16 @@ int CuboidTargetModel::duplicateSelected() {
     beginInsertRows({}, insertionIndex, insertionIndex);
     targets_.push_back(std::move(duplicate));
     endInsertRows();
-    const int previousSelection = selectedIndex_;
-    selectedIndex_ = count() - 1;
+    const int previousSelection = editedIndex_;
+    editedIndex_ = count() - 1;
     emit dataChanged(index(previousSelection), index(previousSelection),
                      {SelectedRole});
-    emit dataChanged(index(selectedIndex_), index(selectedIndex_),
+    emit dataChanged(index(editedIndex_), index(editedIndex_),
                      {SelectedRole});
     persist();
     emit targetsChanged();
-    emit selectedTargetChanged();
-    return selectedIndex_;
+    emit editedTargetChanged();
+    return editedIndex_;
 }
 
 bool CuboidTargetModel::removeTarget(int index) {
@@ -251,6 +272,12 @@ bool CuboidTargetModel::removeTarget(int index) {
     if (previousSelection != selectedIndex_ || previousSelection == index) {
         emit selectedTargetChanged();
     }
+    if (editedIndex_ > index) {
+        --editedIndex_;
+    } else if (editedIndex_ == index) {
+        editedIndex_ = std::min(index, count() - 1);
+    }
+    emit editedTargetChanged();
     return true;
 }
 
@@ -325,8 +352,8 @@ bool CuboidTargetModel::setSizeComponent(int index,
 }
 
 bool CuboidTargetModel::translateSelected(double x, double y, double z) {
-    if (!editingEnabled_ || selectedIndex_ < 0 ||
-        selectedIndex_ >= count()) {
+    if (!editingEnabled_ || editedIndex_ < 0 ||
+        editedIndex_ >= count()) {
         return false;
     }
     const QVector3D delta(
@@ -335,42 +362,42 @@ bool CuboidTargetModel::translateSelected(double x, double y, double z) {
             static_cast<float>(z));
     if (!IsFinite(delta) || delta.isNull()) return false;
     Target &target =
-            targets_[static_cast<std::size_t>(selectedIndex_)];
+            targets_[static_cast<std::size_t>(editedIndex_)];
     const QVector3D proposed = target.center + delta;
     if (!IsFinite(proposed)) return false;
     target.center = proposed;
     schedulePersist();
-    notifyTargetChanged(selectedIndex_);
+    notifyTargetChanged(editedIndex_);
     return true;
 }
 
 bool CuboidTargetModel::moveSelectedTo(double x, double y, double z) {
-    if (!editingEnabled_ || selectedIndex_ < 0 ||
-        selectedIndex_ >= count()) {
+    if (!editingEnabled_ || editedIndex_ < 0 ||
+        editedIndex_ >= count()) {
         return false;
     }
     const QVector3D center(
             static_cast<float>(x),
             static_cast<float>(y),
             static_cast<float>(z));
-    Target &target = targets_[static_cast<std::size_t>(selectedIndex_)];
+    Target &target = targets_[static_cast<std::size_t>(editedIndex_)];
     if (!IsFinite(center) || target.center == center) return false;
     target.center = center;
     schedulePersist();
-    notifyTargetChanged(selectedIndex_);
+    notifyTargetChanged(editedIndex_);
     return true;
 }
 
 bool CuboidTargetModel::resizeSelected(const QString &axis, double delta) {
-    if (!editingEnabled_ || selectedIndex_ < 0 ||
-        selectedIndex_ >= count() ||
+    if (!editingEnabled_ || editedIndex_ < 0 ||
+        editedIndex_ >= count() ||
         !std::isfinite(delta)) {
         return false;
     }
     const int component = AxisIndex(axis);
     if (component < 0) return false;
     Target &target =
-            targets_[static_cast<std::size_t>(selectedIndex_)];
+            targets_[static_cast<std::size_t>(editedIndex_)];
     const double proposed = static_cast<double>(target.size[component]) +
             delta;
     if (proposed < kMinimumSize || !std::isfinite(proposed) ||
@@ -379,7 +406,7 @@ bool CuboidTargetModel::resizeSelected(const QString &axis, double delta) {
     }
     target.size[component] = static_cast<float>(proposed);
     schedulePersist();
-    notifyTargetChanged(selectedIndex_);
+    notifyTargetChanged(editedIndex_);
     return true;
 }
 
@@ -426,7 +453,7 @@ int CuboidTargetModel::AxisIndex(const QString &axis) {
 QString CuboidTargetModel::nextDefaultName() const {
     int suffix = 1;
     for (;;) {
-        const QString candidate = QStringLiteral("Cuboid %1").arg(suffix++);
+        const QString candidate = QStringLiteral("Box %1").arg(suffix++);
         const bool exists = std::any_of(
                 targets_.cbegin(),
                 targets_.cend(),
@@ -501,7 +528,7 @@ void CuboidTargetModel::load(const QVariantMap &legacySettings) {
     if (targets_.empty()) {
         targets_.push_back(Target{
                 QUuid::createUuid().toString(QUuid::WithoutBraces),
-                QStringLiteral("Cuboid 1"),
+                QStringLiteral("Box 1"),
                 QVector3D(
                         static_cast<float>(SettingNumber(
                                 legacySettings,
@@ -541,6 +568,7 @@ void CuboidTargetModel::load(const QVariantMap &legacySettings) {
     selectedIndex_ = selected == targets_.cend()
             ? 0
             : static_cast<int>(selected - targets_.cbegin());
+    editedIndex_ = selectedIndex_;
     persist();
 }
 
@@ -582,9 +610,18 @@ void CuboidTargetModel::schedulePersist() {
 void CuboidTargetModel::notifyTargetChanged(int index) {
     emit dataChanged(this->index(index), this->index(index));
     if (index == selectedIndex_) emit selectedTargetChanged();
+    if (index == editedIndex_) emit editedTargetChanged();
+}
+
+void CuboidTargetModel::useMap(SetupStore &map, const QVariantMap &legacySettings) {
+    store_.useMap(map);
+    reload(legacySettings);
 }
 
 void CuboidTargetModel::reload(const QVariantMap &legacySettings) {
+    legacySettings_ = legacySettings;
+    const QString editedId = editedIndex_ >= 0 && editedIndex_ < count()
+            ? targets_[static_cast<std::size_t>(editedIndex_)].id : QString();
     persistenceTimer_.stop();
     beginResetModel();
     targets_.clear();
@@ -592,6 +629,11 @@ void CuboidTargetModel::reload(const QVariantMap &legacySettings) {
     endResetModel();
     emit targetsChanged();
     emit selectedTargetChanged();
+    editedIndex_ = selectedIndex_;
+    for (int index = 0; index < count(); ++index) {
+        if (targets_[static_cast<std::size_t>(index)].id == editedId) editedIndex_ = index;
+    }
+    emit editedTargetChanged();
 }
 
 }  // namespace forevertas::app

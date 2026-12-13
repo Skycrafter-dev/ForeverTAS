@@ -85,6 +85,9 @@ CustomVolumeTargetModel::CustomVolumeTargetModel(
         const QVariantMap &legacySettings,
         QObject *parent)
     : QObject(parent), store_(store) {
+    legacySettings_ = legacySettings;
+    // another tab on the map changed the list
+    connect(&store_, &TriggerListStore::changedElsewhere, this, [this] { reload(legacySettings_); });
     load(legacySettings);
 }
 
@@ -117,6 +120,22 @@ QVariantMap CustomVolumeTargetModel::selectedTarget() const {
     if (selectedIndex_ < 0 || selectedIndex_ >= count()) return {};
     return toVariantMap(
             targets_[static_cast<std::size_t>(selectedIndex_)], true);
+}
+
+int CustomVolumeTargetModel::editedIndex() const {
+    return editedIndex_;
+}
+
+QVariantMap CustomVolumeTargetModel::editedTarget() const {
+    if (editedIndex_ < 0 || editedIndex_ >= count()) return {};
+    return toVariantMap(targets_[static_cast<std::size_t>(editedIndex_)], editedIndex_ == selectedIndex_);
+}
+
+bool CustomVolumeTargetModel::editTarget(int index) {
+    if (index < 0 || index >= count() || editedIndex_ == index) return false;
+    editedIndex_ = index;
+    emit editedTargetChanged();
+    return true;
 }
 
 bool CustomVolumeTargetModel::restoreTargets(const QVariantList &snapshot) {
@@ -154,6 +173,8 @@ bool CustomVolumeTargetModel::restoreTargets(const QVariantList &snapshot) {
     persist();
     emit targetsChanged();
     emit selectedTargetChanged();
+    editedIndex_ = selectedIndex_;
+    emit editedTargetChanged();
     return true;
 }
 
@@ -196,21 +217,21 @@ int CustomVolumeTargetModel::addTarget(const QString &plane,
             NewGeometry()};
     rebuildGeometry(&target);
     targets_.push_back(std::move(target));
-    selectedIndex_ = count() - 1;
+    editedIndex_ = count() - 1;
     persist();
     emit targetsChanged();
-    emit selectedTargetChanged();
-    return selectedIndex_;
+    emit editedTargetChanged();
+    return editedIndex_;
 }
 
 int CustomVolumeTargetModel::duplicateSelected() {
-    if (!editingEnabled_ || drawing_ || selectedIndex_ < 0 ||
-        selectedIndex_ >= count() ||
+    if (!editingEnabled_ || drawing_ || editedIndex_ < 0 ||
+        editedIndex_ >= count() ||
         targets_.size() >= static_cast<std::size_t>(kMaximumTargets)) {
         return -1;
     }
     const Target &source =
-            targets_[static_cast<std::size_t>(selectedIndex_)];
+            targets_[static_cast<std::size_t>(editedIndex_)];
     QVector3D duplicateOrigin = source.origin;
     duplicateOrigin.setX(
             source.origin.x() + 1.0F <= kMaximumCoordinate
@@ -231,11 +252,11 @@ int CustomVolumeTargetModel::duplicateSelected() {
             NewGeometry()};
     rebuildGeometry(&target);
     targets_.push_back(std::move(target));
-    selectedIndex_ = count() - 1;
+    editedIndex_ = count() - 1;
     persist();
     emit targetsChanged();
-    emit selectedTargetChanged();
-    return selectedIndex_;
+    emit editedTargetChanged();
+    return editedIndex_;
 }
 
 bool CustomVolumeTargetModel::removeTarget(int index) {
@@ -254,6 +275,12 @@ bool CustomVolumeTargetModel::removeTarget(int index) {
     if (previous != selectedIndex_ || previous == index) {
         emit selectedTargetChanged();
     }
+    if (editedIndex_ > index) {
+        --editedIndex_;
+    } else if (editedIndex_ == index) {
+        editedIndex_ = std::min(index, count() - 1);
+    }
+    emit editedTargetChanged();
     return true;
 }
 
@@ -390,8 +417,8 @@ bool CustomVolumeTargetModel::setVertexWorld(
         double x,
         double y,
         double z) {
-    if (!editingEnabled_ || drawing_ || selectedIndex_ < 0 ||
-        selectedIndex_ >= count() || vertexIndex < 0) {
+    if (!editingEnabled_ || drawing_ || editedIndex_ < 0 ||
+        editedIndex_ >= count() || vertexIndex < 0) {
         return false;
     }
     const QVector3D world(
@@ -406,7 +433,7 @@ bool CustomVolumeTargetModel::setVertexWorld(
         return false;
     }
     Target &target =
-            targets_[static_cast<std::size_t>(selectedIndex_)];
+            targets_[static_cast<std::size_t>(editedIndex_)];
     if (vertexIndex >= static_cast<int>(target.vertices.size())) return false;
     std::vector<QPointF> proposed = target.vertices;
     proposed[static_cast<std::size_t>(vertexIndex)] =
@@ -415,7 +442,7 @@ bool CustomVolumeTargetModel::setVertexWorld(
     target.vertices = std::move(proposed);
     rebuildGeometry(&target);
     persist();
-    notifyTargetChanged(selectedIndex_);
+    notifyTargetChanged(editedIndex_);
     return true;
 }
 
@@ -423,12 +450,12 @@ bool CustomVolumeTargetModel::addVertexWorld(
         double x,
         double y,
         double z) {
-    if (!editingEnabled_ || !drawing_ || selectedIndex_ < 0 ||
-        selectedIndex_ >= count()) {
+    if (!editingEnabled_ || !drawing_ || editedIndex_ < 0 ||
+        editedIndex_ >= count()) {
         return false;
     }
     Target &target =
-            targets_[static_cast<std::size_t>(selectedIndex_)];
+            targets_[static_cast<std::size_t>(editedIndex_)];
     if (target.vertices.size() >=
         static_cast<std::size_t>(kMaximumVertices)) {
         return false;
@@ -451,7 +478,7 @@ bool CustomVolumeTargetModel::addVertexWorld(
     }
     target.vertices.push_back(point);
     rebuildGeometry(&target);
-    notifyTargetChanged(selectedIndex_);
+    notifyTargetChanged(editedIndex_);
     return true;
 }
 
@@ -478,8 +505,8 @@ bool CustomVolumeTargetModel::translateSelected(
         double x,
         double y,
         double z) {
-    if (!editingEnabled_ || drawing_ || selectedIndex_ < 0 ||
-        selectedIndex_ >= count()) {
+    if (!editingEnabled_ || drawing_ || editedIndex_ < 0 ||
+        editedIndex_ >= count()) {
         return false;
     }
     const QVector3D delta(
@@ -487,7 +514,7 @@ bool CustomVolumeTargetModel::translateSelected(
             static_cast<float>(y),
             static_cast<float>(z));
     Target &target =
-            targets_[static_cast<std::size_t>(selectedIndex_)];
+            targets_[static_cast<std::size_t>(editedIndex_)];
     const QVector3D proposed = target.origin + delta;
     if (!std::isfinite(proposed.x()) || !std::isfinite(proposed.y()) ||
         !std::isfinite(proposed.z()) ||
@@ -500,7 +527,7 @@ bool CustomVolumeTargetModel::translateSelected(
     target.origin = proposed;
     rebuildGeometry(&target);
     persist();
-    notifyTargetChanged(selectedIndex_);
+    notifyTargetChanged(editedIndex_);
     return true;
 }
 
@@ -508,8 +535,8 @@ bool CustomVolumeTargetModel::moveSelectedTo(
         double x,
         double y,
         double z) {
-    if (!editingEnabled_ || drawing_ || selectedIndex_ < 0 ||
-        selectedIndex_ >= count()) {
+    if (!editingEnabled_ || drawing_ || editedIndex_ < 0 ||
+        editedIndex_ >= count()) {
         return false;
     }
     const QVector3D origin(
@@ -523,22 +550,22 @@ bool CustomVolumeTargetModel::moveSelectedTo(
         std::abs(origin.z()) > kMaximumCoordinate) {
         return false;
     }
-    Target &target = targets_[static_cast<std::size_t>(selectedIndex_)];
+    Target &target = targets_[static_cast<std::size_t>(editedIndex_)];
     if (target.origin == origin) return false;
     target.origin = origin;
     rebuildGeometry(&target);
     persist();
-    notifyTargetChanged(selectedIndex_);
+    notifyTargetChanged(editedIndex_);
     return true;
 }
 
 bool CustomVolumeTargetModel::resizeDepthSelected(double delta) {
     if (!editingEnabled_ || drawing_ || !std::isfinite(delta) ||
-        selectedIndex_ < 0 || selectedIndex_ >= count()) {
+        editedIndex_ < 0 || editedIndex_ >= count()) {
         return false;
     }
     Target &target =
-            targets_[static_cast<std::size_t>(selectedIndex_)];
+            targets_[static_cast<std::size_t>(editedIndex_)];
     const double proposed = static_cast<double>(target.depth) + delta;
     if (proposed < kMinimumDepth ||
         proposed > kMaximumCoordinate) {
@@ -547,52 +574,52 @@ bool CustomVolumeTargetModel::resizeDepthSelected(double delta) {
     target.depth = static_cast<float>(proposed);
     rebuildGeometry(&target);
     persist();
-    notifyTargetChanged(selectedIndex_);
+    notifyTargetChanged(editedIndex_);
     return true;
 }
 
 bool CustomVolumeTargetModel::beginDrawing() {
-    if (!editingEnabled_ || drawing_ || selectedIndex_ < 0 ||
-        selectedIndex_ >= count()) {
+    if (!editingEnabled_ || drawing_ || editedIndex_ < 0 ||
+        editedIndex_ >= count()) {
         return false;
     }
     Target &target =
-            targets_[static_cast<std::size_t>(selectedIndex_)];
+            targets_[static_cast<std::size_t>(editedIndex_)];
     drawingBackup_ = target.vertices;
     target.vertices.clear();
     drawing_ = true;
     rebuildGeometry(&target);
     emit drawingChanged();
-    notifyTargetChanged(selectedIndex_);
+    notifyTargetChanged(editedIndex_);
     return true;
 }
 
 bool CustomVolumeTargetModel::finishDrawing() {
-    if (!drawing_ || selectedIndex_ < 0 || selectedIndex_ >= count()) {
+    if (!drawing_ || editedIndex_ < 0 || editedIndex_ >= count()) {
         return false;
     }
     Target &target =
-            targets_[static_cast<std::size_t>(selectedIndex_)];
+            targets_[static_cast<std::size_t>(editedIndex_)];
     if (!validPolygon(target.vertices)) return false;
     drawingBackup_.clear();
     drawing_ = false;
     persist();
     emit drawingChanged();
-    notifyTargetChanged(selectedIndex_);
+    notifyTargetChanged(editedIndex_);
     return true;
 }
 
 void CustomVolumeTargetModel::cancelDrawing() {
-    if (!drawing_ || selectedIndex_ < 0 || selectedIndex_ >= count()) {
+    if (!drawing_ || editedIndex_ < 0 || editedIndex_ >= count()) {
         return;
     }
     Target &target =
-            targets_[static_cast<std::size_t>(selectedIndex_)];
+            targets_[static_cast<std::size_t>(editedIndex_)];
     target.vertices = std::move(drawingBackup_);
     drawing_ = false;
     rebuildGeometry(&target);
     emit drawingChanged();
-    notifyTargetChanged(selectedIndex_);
+    notifyTargetChanged(editedIndex_);
 }
 
 void CustomVolumeTargetModel::setEditingEnabled(bool enabled) {
@@ -798,7 +825,7 @@ QString CustomVolumeTargetModel::nextDefaultName() const {
     int suffix = 1;
     for (;;) {
         const QString candidate =
-                QStringLiteral("Custom volume %1").arg(suffix++);
+                QStringLiteral("Shape %1").arg(suffix++);
         const bool exists = std::any_of(
                 targets_.cbegin(),
                 targets_.cend(),
@@ -925,7 +952,7 @@ void CustomVolumeTargetModel::load(const QVariantMap &legacySettings) {
         };
         Target target{
                 QUuid::createUuid().toString(QUuid::WithoutBraces),
-                QStringLiteral("Custom volume 1"),
+                QStringLiteral("Shape 1"),
                 validPlane(plane) ? plane : QStringLiteral("xz"),
                 QVector3D(
                         static_cast<float>(number(
@@ -958,6 +985,7 @@ void CustomVolumeTargetModel::load(const QVariantMap &legacySettings) {
     selectedIndex_ = selected == targets_.cend()
             ? 0
             : static_cast<int>(selected - targets_.cbegin());
+    editedIndex_ = selectedIndex_;
     persist();
 }
 
@@ -993,14 +1021,28 @@ void CustomVolumeTargetModel::persist() const {
 void CustomVolumeTargetModel::notifyTargetChanged(int index) {
     emit targetsChanged();
     if (index == selectedIndex_) emit selectedTargetChanged();
+    if (index == editedIndex_) emit editedTargetChanged();
+}
+
+void CustomVolumeTargetModel::useMap(SetupStore &map, const QVariantMap &legacySettings) {
+    store_.useMap(map);
+    reload(legacySettings);
 }
 
 void CustomVolumeTargetModel::reload(const QVariantMap &legacySettings) {
+    legacySettings_ = legacySettings;
+    const QString editedId = editedIndex_ >= 0 && editedIndex_ < count()
+            ? targets_[static_cast<std::size_t>(editedIndex_)].id : QString();
     if (drawing_) cancelDrawing();
     targets_.clear();
     load(legacySettings);
     emit targetsChanged();
     emit selectedTargetChanged();
+    editedIndex_ = selectedIndex_;
+    for (int index = 0; index < count(); ++index) {
+        if (targets_[static_cast<std::size_t>(index)].id == editedId) editedIndex_ = index;
+    }
+    emit editedTargetChanged();
 }
 
 }  // namespace forevertas::app

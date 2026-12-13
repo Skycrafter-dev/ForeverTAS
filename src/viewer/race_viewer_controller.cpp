@@ -3,6 +3,7 @@
 #include "viewer/go_to.h"
 
 #include "app/app_settings.h"
+#include "app/map_triggers.h"
 #include "diagnostics/diagnostics_log.h"
 
 #include "evaluators/distance_target_evaluator.h"
@@ -173,7 +174,8 @@ TelemetryRenderResult RenderTelemetryTemplate(
         const RaceViewerFrame &frame,
         const QString &runName,
         const QVariantMap &context = {},
-        bool richText = false) {
+        bool richText = false,
+        const ConditionTriggers &triggers = {}) {
     TelemetryRenderResult result;
     const TelemetryNames names = TelemetryNamesOf(cameraPosition, frame, runName, context);
     const forevervalidator::experimental::PhysicsSandboxStateView previousState = ConditionStateOf(previous);
@@ -247,7 +249,7 @@ TelemetryRenderResult RenderTelemetryTemplate(
             }
             continue;
         }
-        const auto compiled = forevertas::CompileTelemetryExpression(source.toStdString(), names.numbers);
+        const auto compiled = forevertas::CompileTelemetryExpression(source.toStdString(), names.numbers, triggers);
         if (!compiled.program) {
             result.error = QStringLiteral("{%1}: %2").arg(source, QString::fromStdString(
                     compiled.error.value_or("cannot be read")));
@@ -2520,7 +2522,23 @@ quint64 RaceViewerController::visualStyleRevision() const {
 }
 
 QVariantMap RaceViewerController::visualStyle(const QString &id) const {
-    return ViewerShared::Instance().visualStyles().value(id).toMap();
+    const QVariantMap styles = ViewerShared::Instance().visualStyles();
+    QVariantMap style = styles.value(id).toMap();
+    // A pass never shown or hidden yet is like the pass before it: hiding
+    // pass 1 hides every pass added after it.
+    static const QString pass = QStringLiteral("modifier:");
+    if (id.startsWith(pass) && !style.contains(QStringLiteral("visible"))) {
+        bool number = false;
+        for (int index = id.mid(pass.size()).toInt(&number) - 1; number && index >= 0; --index) {
+            const QVariant visible =
+                    styles.value(pass + QString::number(index)).toMap().value(QStringLiteral("visible"));
+            if (visible.isValid()) {
+                style.insert(QStringLiteral("visible"), visible);
+                break;
+            }
+        }
+    }
+    return style;
 }
 
 QVariantMap RaceViewerController::visualStyleOr(const QString &id, const QVariantMap &defaults, quint64) const {
@@ -2573,8 +2591,9 @@ void RaceViewerController::setVisualStyle(
         if (value != QLatin1String("solid") &&
             value != QLatin1String("dash")) return;
     }
-    QVariantMap style = visualStyle(id);
-    if (style.value(property) == normalized) return;
+    // its own style (not what it takes from another layer)
+    QVariantMap style = ViewerShared::Instance().visualStyles().value(id).toMap();
+    if (visualStyle(id).value(property) == normalized && style.contains(property)) return;
     style.insert(property, normalized);
     ViewerShared::Instance().setVisualStyle(id, property, style);
 }
@@ -3005,7 +3024,7 @@ QQuick3DGeometry *RaceViewerController::visualLineGeometry(
 QVariantMap RaceViewerController::conditionPreview(
         const QString &script) const {
     if (script.trimmed().isEmpty()) return {};
-    const auto compiled = CompileConditionScript(script.toStdString());
+    const auto compiled = CompileConditionScript(script.toStdString(), {}, app::MapTriggers::ForConditions(loadedMapKey_));
     if (!compiled.program && !compiled.error) return {};
     if (!compiled.program) {
         return {{QStringLiteral("available"), false},
@@ -3139,13 +3158,14 @@ QVariantMap RaceViewerController::conditionPreview(
     // a failing line that reads none shows as its text.
     QVariantList segments;
     QHash<QString, qsizetype> shown;
+    const ConditionTriggers triggers = app::MapTriggers::ForConditions(loadedMapKey_);
     const QStringList scriptLines = script.split(QLatin1Char('\n'));
     for (const QString &line : scriptLines) {
         const std::string text = line.toStdString();
         const std::string_view stripped = StripScriptComment(text);
         const QString rule = QString::fromUtf8(stripped.data(), static_cast<qsizetype>(stripped.size())).trimmed();
         if (rule.isEmpty()) continue;
-        const auto one = CompileConditionScript(rule.toStdString());
+        const auto one = CompileConditionScript(rule.toStdString(), {}, triggers);
         if (!one.program) continue;
         const bool holds = one.program->Evaluate(
                 ConditionStateOf(previous), ConditionStateOf(current),
@@ -3251,7 +3271,8 @@ QString RaceViewerController::renderTelemetryWithContext(
             : SampleTelemetryFrame(run->frames, std::max<qint64>(0, timeMs_ - kViewerTickDurationMs));
     const TelemetryRenderResult result = RenderTelemetryTemplate(
             script, cameraPosition, previous, frame,
-            run == nullptr ? QString{} : run->name, context, richText);
+            run == nullptr ? QString{} : run->name, context, richText,
+            app::MapTriggers::ForConditions(loadedMapKey_));
     return result.error.isEmpty()
             ? result.text
             : QStringLiteral("Telemetry: %1").arg(result.error);
@@ -3259,7 +3280,7 @@ QString RaceViewerController::renderTelemetryWithContext(
 
 QString RaceViewerController::telemetryScriptError(
         const QString &script) const {
-    return RenderTelemetryTemplate(script, {}, {}, {}, {}).error;
+    return RenderTelemetryTemplate(script, {}, {}, {}, {}, {}, false, app::MapTriggers::ForConditions(loadedMapKey_)).error;
 }
 
 qint64 RaceViewerController::durationMs() const {

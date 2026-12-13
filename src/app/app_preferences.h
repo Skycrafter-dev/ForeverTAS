@@ -58,6 +58,10 @@ class AppPreferences final : public QObject {
                        improvementSoundChanged)
     Q_PROPERTY(bool drawTargetsThroughBlocks READ drawTargetsThroughBlocks WRITE
                        setDrawTargetsThroughBlocks NOTIFY drawTargetsThroughBlocksChanged)
+    // Graphics: eco mode (viewer/eco_mode.h), In-game only when the race
+    // view is set to it; ecoModeNote says why it is on by itself ("" else).
+    Q_PROPERTY(bool ecoMode READ ecoMode WRITE setEcoMode NOTIFY ecoModeChanged)
+    Q_PROPERTY(QString ecoModeNote READ ecoModeNote NOTIFY ecoModeChanged)
     // Graphics: the runs of the other tabs on the same map, as ghost cars.
     Q_PROPERTY(bool tabGhosts READ tabGhosts WRITE setTabGhosts NOTIFY tabGhostsChanged)
     // The checkpoints' numbers over the race view (while a target picks one).
@@ -65,6 +69,13 @@ class AppPreferences final : public QObject {
     // TAS together: the others' runs as cars in the race view.
     Q_PROPERTY(bool togetherCars READ togetherCars WRITE setTogetherCars NOTIFY togetherCarsChanged)
     Q_PROPERTY(bool viewerVisible READ viewerVisible WRITE setViewerVisible NOTIFY viewerVisibleChanged)
+    // The list of properties and functions beside conditions and scripts
+    // (folded: only its header).
+    Q_PROPERTY(bool conditionReferenceShown READ conditionReferenceShown WRITE setConditionReferenceShown NOTIFY
+                       conditionReferenceShownChanged)
+    // The machine code, the worker command and the groups' invites on screen
+    // (hidden: dots, until shown; Copy still copies them).
+    Q_PROPERTY(bool codesShown READ codesShown WRITE setCodesShown NOTIFY codesShownChanged)
     Q_PROPERTY(bool targetMouseEditingLocked READ targetMouseEditingLocked WRITE
                        setTargetMouseEditingLocked NOTIFY targetMouseEditingLockedChanged)
     // Where each restart's result is saved (the folder in use) and how its
@@ -102,10 +113,14 @@ public:
     bool approximatePhysicsCpuAvailable() const;
     QString improvementSound() const { return improvementSound_; }
     bool drawTargetsThroughBlocks() const { return drawTargetsThroughBlocks_; }
+    bool ecoMode() const;
+    QString ecoModeNote() const;
     bool tabGhosts() const { return tabGhosts_; }
     bool checkpointNumbers() const { return checkpointNumbers_; }
     bool togetherCars() const { return togetherCars_; }
     bool viewerVisible() const { return viewerVisible_; }
+    bool conditionReferenceShown() const { return conditionReferenceShown_; }
+    bool codesShown() const { return codesShown_; }
     bool targetMouseEditingLocked() const { return targetMouseEditingLocked_; }
     QString resultsFolder() const;
     bool resultsFolderChosen() const;
@@ -128,10 +143,13 @@ public slots:
     void setHipCalibrationEnabled(bool value);
     void setImprovementSound(const QString &value);
     void setDrawTargetsThroughBlocks(bool value);
+    void setEcoMode(bool value);
     void setTabGhosts(bool value);
     void setCheckpointNumbers(bool value);
     void setTogetherCars(bool value);
     void setViewerVisible(bool value);
+    void setConditionReferenceShown(bool value);
+    void setCodesShown(bool value);
     void setTargetMouseEditingLocked(bool value);
     // "" goes back to the default folder.
     void setResultsFolder(const QString &value);
@@ -141,6 +159,10 @@ public slots:
     Q_INVOKABLE bool browseForPacksDirectory();
     Q_INVOKABLE void applyAutoDetectedPacksDirectory();
     Q_INVOKABLE bool browseForResultsFolder();
+    // A text box's height as dragged (its name: what it is remembered as);
+    // fallback when never dragged. A height of 0 forgets it.
+    Q_INVOKABLE double boxHeight(const QString &box, double fallback) const;
+    Q_INVOKABLE void setBoxHeight(const QString &box, double height);
     // The results folder in the system's file manager (made if missing).
     Q_INVOKABLE void openResultsFolder() const;
     // GPU backends again (after a GPU module was installed)
@@ -167,10 +189,13 @@ signals:
     void computeBackendsChanged();
     void improvementSoundChanged();
     void drawTargetsThroughBlocksChanged();
+    void ecoModeChanged();
     void tabGhostsChanged();
     void checkpointNumbersChanged();
     void togetherCarsChanged();
     void viewerVisibleChanged();
+    void conditionReferenceShownChanged();
+    void codesShownChanged();
     void targetMouseEditingLockedChanged();
     void resultsSavingChanged();
     // Anything a search's validity depends on changed.
@@ -207,6 +232,8 @@ private:
     bool checkpointNumbers_ = true;
     bool togetherCars_ = true;
     bool viewerVisible_ = true;
+    bool conditionReferenceShown_ = true;
+    bool codesShown_ = false;
     bool targetMouseEditingLocked_ = false;
 };
 

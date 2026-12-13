@@ -1,6 +1,7 @@
 #ifndef FOREVERTAS_VIEWER_VIDEO_EXPORT_CONTROLLER_H
 #define FOREVERTAS_VIEWER_VIDEO_EXPORT_CONTROLLER_H
 
+#include <QElapsedTimer>
 #include <QJsonObject>
 #include <QObject>
 #include <QPointer>
@@ -110,6 +111,10 @@ private:
     QTimer progressTimer_;
     int framesDone_ = 0;
     int frameCount_ = 0;
+    // The frames per second, from the first frame drawn (the map's loading
+    // before it doesn't count).
+    QElapsedTimer drawingClock_;
+    int firstFrameDrawn_ = -1;
     bool stopping_ = false;
 };
 

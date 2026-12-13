@@ -1,3 +1,5 @@
+#include "app/map_triggers.h"
+#include "share/share_code.h"
 #include "app/app_settings.h"
 #include "app/cuboid_target_model.h"
 #include "app/compact_number_format.h"
@@ -58,6 +60,13 @@ forevertas::app::SetupStore &Setup() {
     return store;
 }
 
+// The triggers of the map those tabs are on (MapTriggers): the boxes', shapes'
+// and poses' lists.
+forevertas::app::SetupStore &MapStore() {
+    static forevertas::app::SetupStore store;
+    return store;
+}
+
 std::unique_ptr<forevertas::app::Tas> &TestTasHolder() {
     static std::unique_ptr<forevertas::app::Tas> tas =
             std::make_unique<forevertas::app::Tas>(forevertas::app::Tas::NewId());
@@ -73,6 +82,7 @@ void ClearSettings() {
     forevertas::app::AppSettings::Instance().clear();
     Prefs().reload();
     Setup().replace({});
+    MapStore().replace({});
     TestTasHolder() = std::make_unique<forevertas::app::Tas>(forevertas::app::Tas::NewId());
 }
 
@@ -512,6 +522,23 @@ bool TestDisabledModifierPasses() {
     controller.setModifierPassSetting(0, "maxTimeMs", "900000");
     okay &= Check(controller.requiredSimulationHorizonMs() < 900000,
                   "disabled pass extended the required horizon");
+
+    // a pass keeps each type's settings: back to a type, back to them
+    const auto setting = [&](const char *key) {
+        return restored.modifierPasses().at(0).toMap().value("settings").toMap().value(key).toString();
+    };
+    restored.setModifierPassId(0, "input-insertion");
+    restored.setModifierPassSetting(0, "steerMaxCount", "7");
+    restored.setModifierPassId(0, "smooth-steering");
+    okay &= Check(setting("steerMaxCount").isEmpty(), "another type kept the settings it doesn't have");
+    restored.setModifierPassId(0, "input-insertion");
+    okay &= Check(setting("steerMaxCount") == QStringLiteral("7"), "switching back lost the pass type's settings");
+    forevertas::app::SearchConfigurationModel reopened(Setup());
+    reopened.setModifierPassId(0, "smooth-steering");
+    reopened.setModifierPassId(0, "input-insertion");
+    okay &= Check(reopened.modifierPasses().at(0).toMap().value("settings").toMap().value("steerMaxCount").toString() ==
+                          QStringLiteral("7"),
+                  "the pass types' settings were not kept with the setup");
     return okay;
 }
 
@@ -625,9 +652,10 @@ bool TestCuboidTargetModel() {
             {QStringLiteral("sizeY"), QStringLiteral("5")},
             {QStringLiteral("sizeZ"), QStringLiteral("6")}};
     CuboidTargetModel model(Setup(), legacy);
-    bool okay = Check(model.count() == 1 && model.selectedIndex() == 0,
+    model.useMap(MapStore(), legacy);
+    bool okay = Check(model.count() == 1 && model.editedIndex() == 0,
                       "cuboid model did not create its legacy target");
-    QVariantMap selected = model.selectedTarget();
+    QVariantMap selected = model.editedTarget();
     okay &= Check(selected.value(QStringLiteral("centerX")).toString() ==
                                   QStringLiteral("1.5") &&
                           selected.value(QStringLiteral("sizeZ")).toString() ==
@@ -652,7 +680,7 @@ bool TestCuboidTargetModel() {
                   "cuboid model accepted non-finite or non-positive values");
 
     const int added = model.addTarget(10.0, 20.0, 30.0);
-    okay &= Check(added == 1 && model.selectedIndex() == 1 &&
+    okay &= Check(added == 1 && model.editedIndex() == 1 &&
                           model.count() == 2,
                   "cuboid placement did not add and select a target");
     okay &= Check(model.setName(added, QStringLiteral("  Finish box  ")) &&
@@ -668,7 +696,7 @@ bool TestCuboidTargetModel() {
                           model.resizeSelected(
                                   QStringLiteral("x"), -9.5),
                   "cuboid direct or 3D-style edits failed");
-    selected = model.selectedTarget();
+    selected = model.editedTarget();
     okay &= Check(selected.value(QStringLiteral("name")).toString() ==
                                   QStringLiteral("Finish box") &&
                           selected.value(QStringLiteral("centerX")).toString() ==
@@ -693,12 +721,12 @@ bool TestCuboidTargetModel() {
     okay &= Check(resizeElapsedMs < 250,
                   "continuous cuboid resize synchronously rewrote settings");
     const QString finalSizeX =
-            model.selectedTarget().value(QStringLiteral("sizeX")).toString();
+            model.editedTarget().value(QStringLiteral("sizeX")).toString();
     okay &= Check(WaitUntil(
                               [&]() {
                                   const QJsonDocument persisted =
                                           QJsonDocument::fromJson(
-                                                  Setup()
+                                                  MapStore()
                                                           .value(QStringLiteral(
                                                                   "targets/cuboids"))
                                                           .toByteArray());
@@ -721,18 +749,21 @@ bool TestCuboidTargetModel() {
                   "deferred cuboid resize did not persist its final value");
     const int duplicate = model.duplicateSelected();
     okay &= Check(duplicate == 2 && model.count() == 3 &&
-                          model.selectedTarget()
+                          model.editedTarget()
                                           .value(QStringLiteral("centerX"))
                                           .toString() ==
                                   QStringLiteral("12"),
                   "cuboid duplication did not offset and select the copy");
     okay &= Check(model.removeTarget(1) && model.count() == 2 &&
-                          model.selectedIndex() == 1,
+                          model.editedIndex() == 1,
                   "cuboid removal did not preserve the selected copy");
 
+    model.selectTarget(model.editedIndex());
+
     const QString selectedId =
-            model.selectedTarget().value(QStringLiteral("id")).toString();
+            model.editedTarget().value(QStringLiteral("id")).toString();
     CuboidTargetModel restored(Setup());
+    restored.useMap(MapStore(), {});
     okay &= Check(restored.count() == 2 &&
                           restored.selectedTarget()
                                           .value(QStringLiteral("id"))
@@ -749,18 +780,149 @@ bool TestCuboidTargetModel() {
                           !restored.translateSelected(1.0, 0.0, 0.0),
                   "cuboid edits were not frozen for a running search");
 
-    Setup().setValue(
+    MapStore().setValue(
             QStringLiteral("targets/cuboids"),
             QByteArrayLiteral("{\"version\":1,\"targets\":["
                               "{\"id\":\"bad\",\"name\":\"Bad\","
                               "\"center\":[0,0,0],\"size\":[1,0,1]}]}"));
     CuboidTargetModel recovered(Setup(), legacy);
+    recovered.useMap(MapStore(), legacy);
     okay &= Check(recovered.count() == 1 &&
                           recovered.selectedTarget()
                                           .value(QStringLiteral("sizeY"))
                                           .toString() ==
                                   QStringLiteral("5"),
                   "corrupt cuboid persistence did not recover safely");
+    return okay;
+}
+
+// Two tabs on one map: one list of boxes (an edit in one shows in the other),
+// each its own selection; a tab's own list from before joins the map's.
+bool TestTriggersSharedByMap() {
+    ClearSettings();
+    forevertas::app::SetupStore tabA;
+    forevertas::app::SetupStore tabB;
+    tabB.setValue(QStringLiteral("targets/cuboids"),
+                  QByteArrayLiteral("{\"version\":1,\"selectedId\":\"old\",\"targets\":[{\"id\":\"old\","
+                                    "\"name\":\"Box 1\",\"center\":[5,5,5],\"size\":[2,2,2]}]}"));
+    CuboidTargetModel a(tabA);
+    a.useMap(MapStore(), {});
+    a.addTarget(1.0, 2.0, 3.0);
+    const QString chosenInA = a.selectedTarget().value(QStringLiteral("id")).toString();
+    CuboidTargetModel b(tabB);
+    b.useMap(MapStore(), {});
+    const auto name = [](const CuboidTargetModel &model, int index) {
+        return model.targets().at(index).toMap().value(QStringLiteral("name")).toString();
+    };
+    bool okay = Check(b.count() == 3 && b.selectedTarget().value(QStringLiteral("id")).toString() == QStringLiteral("old") &&
+                              name(b, 2) == QStringLiteral("Box 1 2"),
+                      "a tab's own boxes did not join the map's, or kept a name the map had");
+    okay &= Check(a.count() == 3 && a.selectedTarget().value(QStringLiteral("id")).toString() == chosenInA,
+                  "the other tab did not see the joined boxes, or lost its own selection");
+    okay &= Check(!tabB.value(QStringLiteral("targets/cuboids")).toString().contains(QStringLiteral("center")),
+                  "the tab's setup still holds the boxes");
+    b.setName(0, QStringLiteral("Renamed"));
+    okay &= Check(name(a, 0) == QStringLiteral("Renamed") &&
+                          a.selectedTarget().value(QStringLiteral("id")).toString() == chosenInA,
+                  "an edit in one tab did not show in the other");
+    CuboidTargetModel reopened(tabA);
+    reopened.useMap(MapStore(), {});
+    okay &= Check(reopened.count() == 3 &&
+                          reopened.selectedTarget().value(QStringLiteral("id")).toString() == chosenInA,
+                  "a tab reopened on the map lost the boxes or its selection");
+    // a name given by default before is the one the conditions use now
+    forevertas::app::SetupStore older;
+    older.setValue(QStringLiteral("targets/cuboids"),
+                   QByteArrayLiteral("{\"version\":1,\"targets\":[{\"id\":\"c\",\"name\":\"Cuboid 3\","
+                                     "\"center\":[0,0,0],\"size\":[1,1,1]}]}"));
+    CuboidTargetModel renamed(tabA);
+    renamed.useMap(older, {});
+    okay &= Check(name(renamed, 0) == QStringLiteral("Box 3"), "an old default name was not renamed");
+    return okay;
+}
+
+// A map's boxes, shapes and poses as the conditions read them.
+bool TestMapTriggersForConditions() {
+    ClearSettings();
+    const QString key = QStringLiteral("map-for-conditions-test");
+    forevertas::app::SetupStore tab;
+    CuboidTargetModel boxes(tab);
+    boxes.useMap(forevertas::app::MapTriggers::Store(key), {});
+    boxes.setName(0, QStringLiteral("Box 1"));
+    boxes.setCenterComponent(0, QStringLiteral("x"), QStringLiteral("7"));
+    CustomVolumeTargetModel shapes(tab);
+    shapes.useMap(forevertas::app::MapTriggers::Store(key), {});
+    PoseTargetModel poses(tab);
+    poses.useMap(forevertas::app::MapTriggers::Store(key), {});
+    // (a box is saved a moment after an edit, for dragging)
+    WaitUntil([&] { return !forevertas::app::MapTriggers::ForConditions(key).empty() &&
+                           forevertas::app::MapTriggers::ForConditions(key).front().x == 7.0; }, 1000);
+    const forevertas::ConditionTriggers triggers = forevertas::app::MapTriggers::ForConditions(key);
+    const auto find = [&](forevertas::ConditionTrigger::Kind kind) {
+        return std::find_if(triggers.begin(), triggers.end(), [kind](const auto &t) { return t.kind == kind; });
+    };
+    const auto box = find(forevertas::ConditionTrigger::Kind::Box);
+    const auto shape = find(forevertas::ConditionTrigger::Kind::Shape);
+    return Check(box != triggers.end() && box->name == "Box 1" && box->x == 7.0 && box->sizeX > 0.0 &&
+                         shape != triggers.end() && shape->polygon.size() >= 3u &&
+                         find(forevertas::ConditionTrigger::Kind::Pose) != triggers.end() &&
+                         forevertas::CompileConditionScript("inside(box1)", {}, triggers).program.has_value(),
+                 "the map's triggers were not read for the conditions");
+}
+
+// A search started right after an edit (before it is saved to the map) uses
+// the edited box, shape and pose.
+bool TestConditionTriggersFollowEdits() {
+    ClearSettings();
+    SearchController controller(&Setup(), &TestTas());
+    controller.cuboidTargets()->setCenterComponent(0, QStringLiteral("x"), QStringLiteral("3.25"));
+    controller.cuboidTargets()->setSizeComponent(0, QStringLiteral("y"), QStringLiteral("4"));
+    controller.customVolumeTargets()->setOriginComponent(0, QStringLiteral("z"), QStringLiteral("-2"));
+    controller.poseTargets()->setPositionComponent(0, QStringLiteral("y"), QStringLiteral("9"));
+    const forevertas::ConditionTriggers triggers = controller.conditionTriggers();
+    const auto find = [&](forevertas::ConditionTrigger::Kind kind) {
+        return std::find_if(triggers.begin(), triggers.end(), [kind](const auto &t) { return t.kind == kind; });
+    };
+    const auto box = find(forevertas::ConditionTrigger::Kind::Box);
+    const auto shape = find(forevertas::ConditionTrigger::Kind::Shape);
+    const auto pose = find(forevertas::ConditionTrigger::Kind::Pose);
+    return Check(box != triggers.end() && box->x == 3.25 && box->sizeY == 4.0 &&
+                         shape != triggers.end() && shape->z == -2.0 && shape->polygon.size() >= 3u &&
+                         pose != triggers.end() && pose->y == 9.0,
+                 "a search right after an edit used the box from before");
+}
+
+// A settings code's box never changes the map's box of that name: a
+// different one comes in under the next free name, the same one is used.
+bool TestPastedTriggerNeverOverwrites() {
+    ClearSettings();
+    SearchController controller(&Setup(), &TestTas());
+    CuboidTargetModel *const boxes = controller.cuboidTargets();
+    boxes->setName(0, QStringLiteral("Box 1"));
+    boxes->setCenterComponent(0, QStringLiteral("x"), QStringLiteral("1"));
+    forevertas::share::ShareSettings code;
+    code.target = forevertas::OptionConfiguration{
+            "volume-entry-time",
+            {{"centerX", "5"}, {"centerY", "5"}, {"centerZ", "5"}, {"sizeX", "2"}, {"sizeY", "2"}, {"sizeZ", "2"},
+             {"measure", "time"}}};
+    code.targetShapeName = "Box 1";
+    controller.applyShareSettings(code);
+    const auto box = [&](int index) { return boxes->targets().at(index).toMap(); };
+    bool okay = Check(boxes->count() == 2 && box(0).value(QStringLiteral("centerX")).toString() == QStringLiteral("1") &&
+                              box(1).value(QStringLiteral("name")).toString() == QStringLiteral("Box 1 2") &&
+                              boxes->selectedIndex() == 1 &&
+                              box(1).value(QStringLiteral("centerX")).toString() == QStringLiteral("5"),
+                      "a pasted box changed the map's box of its name, or did not come in under a free name");
+    controller.applyShareSettings(code);
+    okay &= Check(boxes->count() == 2, "the same pasted box came in twice");
+    code.target->settings["centerX"] = "1";
+    code.target->settings["centerY"] = box(0).value(QStringLiteral("centerY")).toString().toStdString();
+    code.target->settings["centerZ"] = box(0).value(QStringLiteral("centerZ")).toString().toStdString();
+    code.target->settings["sizeX"] = box(0).value(QStringLiteral("sizeX")).toString().toStdString();
+    code.target->settings["sizeY"] = box(0).value(QStringLiteral("sizeY")).toString().toStdString();
+    code.target->settings["sizeZ"] = box(0).value(QStringLiteral("sizeZ")).toString().toStdString();
+    controller.applyShareSettings(code);
+    okay &= Check(boxes->count() == 2 && boxes->selectedIndex() == 0, "the map's same box was not the one used");
     return okay;
 }
 
@@ -772,6 +934,10 @@ bool TestCuboidControllerSynchronization() {
     bool okay = Check(cuboids != nullptr && cuboids->count() == 1,
                       "controller did not expose its cuboid collection");
     const int second = cuboids->addTarget(7.0, 8.0, 9.0);
+    // a new box is the one edited, not the target's until it is picked
+    okay &= Check(cuboids->selectedIndex() == 0 && cuboids->editedIndex() == second,
+                  "a new box became the target's before it was picked");
+    cuboids->selectTarget(second);
     okay &= Check(second == 1 &&
                           controller.evaluationTargetSettings()
                                           .value(QStringLiteral("centerX"))
@@ -808,6 +974,7 @@ bool TestCuboidControllerSynchronization() {
 bool TestCustomVolumeTargets() {
     ClearSettings();
     CustomVolumeTargetModel model(Setup());
+    model.useMap(MapStore(), {});
     QObject *const initialGeometry =
             model.selectedTarget()
                     .value(QStringLiteral("geometry"))
@@ -921,14 +1088,16 @@ bool TestCustomVolumeTargets() {
             "custom volume duplication exceeded coordinate limits");
     model.selectTarget(0);
     CustomVolumeTargetModel restored(Setup());
+    restored.useMap(MapStore(), {});
     okay &= Check(restored.selectedTarget()
                                   .value(QStringLiteral("polygon"))
                                   .toString() == drawnPolygon,
                   "custom volume did not persist");
-    Setup().setValue(
+    MapStore().setValue(
             QStringLiteral("targets/customVolumes"),
             QByteArrayLiteral("{not valid json"));
     CustomVolumeTargetModel recovered(Setup());
+    recovered.useMap(MapStore(), {});
     okay &= Check(recovered.count() == 1 &&
                           recovered.selectedTarget()
                                   .value(QStringLiteral("valid"))
@@ -952,12 +1121,13 @@ bool TestCustomVolumeTargets() {
 bool TestPoseTargets() {
     ClearSettings();
     PoseTargetModel model(Setup());
+    model.useMap(MapStore(), {});
     bool okay = Check(
             model.count() == 1 &&
                     model.selectedTarget()
                                     .value(QStringLiteral("name"))
                                     .toString() ==
-                            QStringLiteral("Car pose 1"),
+                            QStringLiteral("Pose 1"),
             "pose target model did not create its default target");
     okay &= Check(
             model.setPositionComponent(
@@ -997,13 +1167,14 @@ bool TestPoseTargets() {
     const QVariantMap edited = model.selectedTarget();
     okay &= Check(
             model.duplicateSelected() == 1 &&
-                    model.selectedTarget()
+                    model.editedTarget()
                                     .value(QStringLiteral("name"))
                                     .toString() ==
-                            QStringLiteral("Car pose 2") &&
-                    model.selectTarget(0),
+                            QStringLiteral("Pose 2") &&
+                    model.selectedIndex() == 0 && model.selectTarget(1) && model.selectTarget(0),
             "pose target list operations failed");
     PoseTargetModel restored(Setup());
+    restored.useMap(MapStore(), {});
     okay &= Check(
             restored.selectedTarget()
                             .value(QStringLiteral("position"))
@@ -1071,7 +1242,7 @@ bool TestPoseTargets() {
                     !model.removeTarget(0),
             "pose target removal did not preserve a usable final target");
 
-    Setup().setValue(
+    MapStore().setValue(
             QStringLiteral("targets/poses"),
             QByteArrayLiteral(
                     "{\"version\":2,\"selectedId\":\"missing\","
@@ -1082,6 +1253,7 @@ bool TestPoseTargets() {
                     "{\"id\":\"valid\",\"name\":\"Duplicate\","
                     "\"position\":[4,5,6],\"rotation\":[0,0,0]}]}"));
     PoseTargetModel recovered(Setup());
+    recovered.useMap(MapStore(), {});
     okay &= Check(
             recovered.count() == 1 &&
                     recovered.selectedIndex() == 0 &&
@@ -1132,6 +1304,7 @@ bool TestPoseTargets() {
             4.0,
             6.0,
             QQuaternion::fromEulerAngles(15.0F, 25.0F, 35.0F));
+    targets->selectTarget(alternateIndex);  // (picked for the target)
     okay &= Check(
             alternateIndex == 1 &&
                     controller.evaluationTargetSettings()
@@ -3415,6 +3588,10 @@ int main(int argc, char **argv) {
             TestExplicitHorizonExtension() &&
             TestAbsoluteTargetPlacement() &&
             TestCuboidTargetModel() &&
+            TestTriggersSharedByMap() &&
+            TestMapTriggersForConditions() &&
+            TestConditionTriggersFollowEdits() &&
+            TestPastedTriggerNeverOverwrites() &&
             TestCuboidControllerSynchronization() &&
             TestCustomVolumeTargets() &&
             TestPoseTargets() &&
