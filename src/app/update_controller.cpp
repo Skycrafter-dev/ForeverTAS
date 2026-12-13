@@ -3,6 +3,7 @@
 #include "app/compute_archive.h"
 #include "app/compute_modules.h"
 #include "app/network_ready.h"
+#include "app/update_manual_check.h"
 #include "compute/compute_local.h"
 #include "diagnostics/diagnostics_log.h"
 #include "forevertas_compute_abi.h"
@@ -180,7 +181,9 @@ void UpdateController::fetchCatalog(const QUrl &url,
 void UpdateController::fetchCatalogNow(const QUrl &url,
                                        std::function<void(std::optional<UpdateCatalog>)> done) {
     QNetworkReply *const reply = m_network.get(Request(url, 20000));
+    ++m_catalogFetches;
     connect(reply, &QNetworkReply::finished, this, [this, reply, done]() {
+        --m_catalogFetches;
         std::optional<UpdateCatalog> catalog;
         if (successfulResponse(reply)) {
             const QByteArray data = reply->read(2 * 1024 * 1024 + 1);
@@ -194,8 +197,10 @@ void UpdateController::fetchCatalogNow(const QUrl &url,
         }
         reply->deleteLater();
         // (the connection left open would be closed by the server a minute
-        // later, which Qt's TLS on Windows logs as a read of a closed socket)
-        if (!m_appDownload && !m_moduleDownload) m_network.clearConnectionCache();
+        // later, which Qt's TLS on Windows logs as a read of a closed socket;
+        // closed while another catalog was still on it, that one never
+        // finished: the update check at start lost to the GPU module's)
+        if (m_catalogFetches == 0 && !m_appDownload && !m_moduleDownload) m_network.clearConnectionCache();
         done(catalog);
     });
 }
@@ -215,6 +220,27 @@ void UpdateController::checkForUpdates() {
         }
         m_catalog = catalog;
         emit updateAvailableChanged();
+    });
+}
+
+void UpdateController::checkNow() {
+    if (m_manualChecking) return;
+    m_manualChecking = true;
+    m_manualCheckNote.clear();
+    emit manualCheckChanged();
+    CheckLatestRelease(this, [this](ManualUpdateCheck check) {
+        m_manualChecking = false;
+        if (check.catalog) {
+            setError({});
+            m_catalog = check.catalog;
+            emit updateAvailableChanged();
+            if (updateAvailable() && !m_supported)
+                m_manualCheckNote = tr("This copy of ForeverTAS can't install it itself: get it from the download page.");
+        } else {
+            diagnostics::Log("update: Help > Check for updates: %s", qUtf8Printable(check.failure));
+            m_manualCheckNote = tr("Could not check for updates: %1").arg(check.failure);
+        }
+        emit manualCheckChanged();
     });
 }
 

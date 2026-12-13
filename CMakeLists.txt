@@ -5,7 +5,7 @@ if(CMAKE_HOST_APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Darwin")
 endif()
 
 project(ForeverTAS
-    VERSION 0.4.6
+    VERSION 0.4.7
     DESCRIPTION "Native TrackMania Nations Forever tool-assisted search tool"
     HOMEPAGE_URL "https://github.com/Skycrafter-dev/ForeverTAS"
     LANGUAGES CXX)
@@ -728,6 +728,8 @@ qt_add_executable(forevertas
     src/app/update_controller.h
     src/app/update_hardware.cpp
     src/app/update_hardware.h
+    src/app/update_manual_check.cpp
+    src/app/update_manual_check.h
     src/app/update_release.cpp
     src/app/update_release.h)
 add_dependencies(forevertas forevertas-simulation-debug-worker forevertas_compute_abi)

@@ -488,10 +488,23 @@ ApplicationWindow {
                       ? qsTr("ForeverTAS %1 is available. You have %2.")
                             .arg(window.updater.latestVersion)
                             .arg(Qt.application.version)
-                      : window.updater && window.updater.checking
+                      : window.updater && (window.updater.checking || window.updater.manualChecking)
                         ? qsTr("Checking for updates…")
-                        : qsTr("ForeverTAS is up to date.")
+                        : window.updater && window.updater.manualCheckNote.length > 0
+                          ? "" : qsTr("ForeverTAS is up to date.")
+                visible: text.length > 0
                 color: AppTheme.text
+                wrapMode: Text.WordWrap
+            }
+
+            // Help > Check for updates: why it could not check, or that this
+            // copy cannot install the update
+            Label {
+                objectName: "manualUpdateCheckNote"
+                Layout.fillWidth: true
+                visible: text.length > 0 && !(window.updater && window.updater.manualChecking)
+                text: window.updater ? window.updater.manualCheckNote : ""
+                color: AppTheme.textMuted
                 wrapMode: Text.WordWrap
             }
 
@@ -525,7 +538,9 @@ ApplicationWindow {
             spacing: 8
 
             ThemedButton {
-                text: qsTr("Release notes")
+                // (a copy that can't install it gets it there)
+                text: window.updater && window.updater.updateAvailable && !window.updater.supported
+                      ? qsTr("Download page") : qsTr("Release notes")
                 DialogButtonBox.buttonRole: DialogButtonBox.ActionRole
                 onClicked: Qt.openUrlExternally(window.updater.releaseUrl)
             }
@@ -546,6 +561,7 @@ ApplicationWindow {
                 objectName: "installUpdateButton"
                 text: qsTr("Install")
                 highlighted: true
+                visible: !window.updater || window.updater.supported
                 enabled: window.updater && window.updater.updateAvailable
                          && !window.updater.downloading
                 DialogButtonBox.buttonRole: DialogButtonBox.ActionRole
@@ -7247,6 +7263,16 @@ ApplicationWindow {
                     objectName: "guideMenuItem"
                     text: qsTr("Guided first run")
                     onTriggered: Guide.start()
+                }
+
+                ThemedMenuItem {
+                    objectName: "checkForUpdatesMenuItem"
+                    text: qsTr("Check for updates")
+                    enabled: window.updater !== null
+                    onTriggered: {
+                        window.updater.checkNow()
+                        updateDialog.open()
+                    }
                 }
 
                 ThemedMenuItem {

@@ -45,7 +45,11 @@ finds the modules made for it.
 
 At start, ForeverTAS reads `updates.json` of the latest release. If it is
 newer, it offers the update; the download is checked against its SHA-256
-before it runs. Windows: per-user Inno Setup install, upgraded in place.
+before it runs. **Help > Check for updates** checks again at any time, on a
+network connection of its own made for that one check
+(`src/app/update_manual_check.cpp`, nothing shared with the check at start or
+the GPU modules), so it works even when the check at start did not; it only
+needs changing when the way releases publish `updates.json` changes. Windows: per-user Inno Setup install, upgraded in place.
 Linux: a writable AppImage is replaced after the old process exits (one
 `.previous` copy is kept), and started again. Read-only AppImages and copies
 not installed by the installer do not update themselves. Nothing is installed

@@ -265,6 +265,11 @@
   "text": "Closes without changing the telemetry.",
   "title": "Cancel"
  },
+ "checkForUpdatesMenuItem": {
+  "manual": "setup#updates",
+  "text": "Looks for a newer ForeverTAS now, as it does at start, and shows what it found. Install downloads it and restarts into it; a copy that can't update itself (not installed by the installer, or a read-only AppImage) offers its download page.",
+  "title": "Check for updates"
+ },
  "checkpoint-time": {
   "manual": "targets#checkpoints",
   "text": "When the car reaches a checkpoint (or the finish) you pick: the search makes it earlier. Use the numbers below to say which one; **Evaluate base** shows the numbers your base run reaches. If the base doesn't reach it yet, use Closer to a checkpoint first.\n\nIt watches the whole run, from the start to the search end.",

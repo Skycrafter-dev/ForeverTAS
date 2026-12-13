@@ -34,3 +34,7 @@ Panels can be moved, tabbed together or hidden: see [Panels](panels).
 ## Guided first run {#guide}
 
 **Help > Guided first run** walks you through two searches on A12-Speed, a map that comes with the game, starting from the game's own demo run of it.
+
+## Updates {#updates}
+
+When ForeverTAS starts, it looks for a newer version and offers it: **Install** downloads it and restarts into it. **Help > Check for updates** looks again whenever you like. A copy that can't update itself (not installed by the installer, or an AppImage in a folder you can't write to) offers its download page instead.

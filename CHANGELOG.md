@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.6
+## 0.4.7
 
 ### New and improved
 
@@ -53,9 +53,14 @@
   code, the command with it and the groups' invites show as dots until you
   click the eye beside them, and stay as you leave them. Copy still copies
   them, and a new **Copy code** button copies the code alone.
+- **Help > Check for updates** looks for a newer version whenever you like.
 
 ### Fixed
 
+- Updates weren't offered on most computers with an NVIDIA or AMD graphics
+  card, since 0.4.2: the check at start was cut off by the graphics card's
+  own check. From this version on they are offered; from an earlier version,
+  download this one by hand once.
 - Long searches made ForeverTAS take more and more memory (gigabytes over a
   night), and the window could then freeze for minutes when a menu or
   drop-down list opened. The blurred panels behind menus and lists are now
