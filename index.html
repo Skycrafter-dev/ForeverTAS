@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ForeverTAS: TAS tool for TrackMania Nations Forever and United Forever</title>
+<meta name="description" content="Free TAS tool for TrackMania Nations Forever (TMNF) and United Forever (TMUF) on Windows and Linux: bruteforce searches on CPU and GPU, exact physics, rewind, savestates and a 3D race view.">
+<link rel="canonical" href="https://skycrafter-dev.github.io/ForeverTAS/">
+<meta name="robots" content="index, follow, max-image-preview:large">
+<meta name="theme-color" content="#0d1117" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<link rel="icon" href="favicon.png" type="image/png">
+<link rel="apple-touch-icon" href="logo.png">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="ForeverTAS">
+<meta property="og:title" content="ForeverTAS: TAS tool for TrackMania Nations Forever and United Forever">
+<meta property="og:description" content="Free TAS tool for TMNF and TMUF: bruteforce searches on CPU, NVIDIA and AMD cards with the game's exact physics, rewind, savestates and a 3D race view.">
+<meta property="og:url" content="https://skycrafter-dev.github.io/ForeverTAS/">
+<meta property="og:image" content="https://skycrafter-dev.github.io/ForeverTAS/og.jpg">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta property="og:image:alt" content="ForeverTAS searching for a faster finish time on A12-Speed">
+<meta name="twitter:card" content="summary_large_image">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {"@type": "WebSite", "url": "https://skycrafter-dev.github.io/ForeverTAS/", "name": "ForeverTAS"},
+    {
+      "@type": "SoftwareApplication",
+      "name": "ForeverTAS",
+      "alternateName": ["Forever TAS", "TMNF TAS tool", "TMUF TAS tool"],
+      "description": "Free, open-source TAS (tool-assisted speedrun) tool for TrackMania Nations Forever and TrackMania United Forever, with bruteforce searches on the CPU and on NVIDIA and AMD graphics cards.",
+      "url": "https://skycrafter-dev.github.io/ForeverTAS/",
+      "image": "https://skycrafter-dev.github.io/ForeverTAS/og.jpg",
+      "screenshot": ["https://skycrafter-dev.github.io/ForeverTAS/search.jpg", "https://skycrafter-dev.github.io/ForeverTAS/in-game-view.jpg"],
+      "applicationCategory": "GameApplication",
+      "operatingSystem": "Windows, Linux",
+      "downloadUrl": "https://github.com/Skycrafter-dev/ForeverTAS/releases/latest",
+      "license": "https://opensource.org/licenses/MIT",
+      "isAccessibleForFree": true,
+      "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"},
+      "sameAs": ["https://github.com/Skycrafter-dev/ForeverTAS", "https://www.trackmania.wiki/wiki/ForeverTAS"],
+      "author": {"@type": "Person", "name": "Skycrafter", "url": "https://github.com/Skycrafter-dev"},
+      "about": [{"@type": "VideoGame", "name": "TrackMania Nations Forever"}, {"@type": "VideoGame", "name": "TrackMania United Forever"}]
+    }
+  ]
+}
+</script>
+<style>
+:root{--bg:#fff;--fg:#141a22;--mute:#5b6573;--line:#e3e7ee;--code:#f4f6f9;--accent:#d9600f}
+@media (prefers-color-scheme:dark){:root{--bg:#0d1117;--fg:#e6ebf2;--mute:#8b95a3;--line:#252c37;--code:#161b22;--accent:#ff8a3d}}
+*{box-sizing:border-box}
+html{scroll-padding-top:4rem}
+body{margin:0;background:var(--bg);color:var(--fg);font:17px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,Ubuntu,sans-serif}
+a{color:var(--accent)}
+header{position:sticky;top:0;z-index:2;background:var(--bg);border-bottom:1px solid var(--line)}
+nav{max-width:960px;margin:auto;padding:.7rem 1.25rem;display:flex;gap:1.2rem;align-items:center;flex-wrap:wrap;font-size:.95rem}
+nav a{color:var(--fg);text-decoration:none}
+nav a:hover{color:var(--accent)}
+nav .brand{font-weight:700;margin-right:auto}
+main{max-width:960px;margin:auto;padding:0 1.25rem 3rem}
+.logo{float:right;width:96px;height:96px;margin:2.2rem 0 0 1rem;border-radius:50%}
+h1{font-size:clamp(2rem,5vw,3rem);line-height:1.1;margin:2.5rem 0 .4rem;letter-spacing:-.02em}
+h1 span{display:block;font-size:.45em;font-weight:500;color:var(--mute);letter-spacing:0;margin-top:.5rem}
+h2{font-size:1.6rem;margin:3rem 0 .6rem;letter-spacing:-.01em}
+h3{font-size:1.15rem;margin:1.8rem 0 .4rem}
+.lead{font-size:1.15rem}
+main p,main ol,main ul{max-width:48rem}
+.buttons{display:flex;gap:.8rem;flex-wrap:wrap;margin:1.4rem 0 2rem}
+.btn{display:inline-block;padding:.6rem 1.1rem;border-radius:8px;text-decoration:none;font-weight:600;border:1px solid var(--line);color:var(--fg)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:var(--bg)}
+img{max-width:100%;height:auto;display:block}
+figure{margin:0}
+figcaption{color:var(--mute);font-size:.9rem;margin-top:.4rem}
+pre{background:var(--code);border:1px solid var(--line);border-radius:8px;padding:1rem;overflow-x:auto;font-size:.88rem;line-height:1.5}
+code{font-family:ui-monospace,"SFMono-Regular",Menlo,Consolas,monospace;font-size:.92em}
+p code,li code,td code{background:var(--code);padding:.1em .35em;border-radius:4px}
+table{border-collapse:collapse;width:100%;font-size:.95rem;margin:1rem 0}
+th,td{border-bottom:1px solid var(--line);padding:.45rem .6rem;text-align:left;vertical-align:top}
+.wrap{overflow-x:auto}
+ol,ul{padding-left:1.3rem}
+details{border-bottom:1px solid var(--line);padding:.7rem 0}
+summary{cursor:pointer;font-weight:600}
+details p{margin:.5rem 0 0}
+@media (max-width:700px){nav{flex-wrap:nowrap;overflow-x:auto;white-space:nowrap;gap:1rem}}
+footer{border-top:1px solid var(--line);color:var(--mute);font-size:.9rem}
+footer div{max-width:960px;margin:auto;padding:1.5rem 1.25rem}
+</style>
+
+</head>
+<body>
+<header>
+  <nav aria-label="Main">
+    <a class="brand" href="#top">ForeverTAS</a>
+    <a href="#download">Download</a>
+    <a href="#features">Features</a>
+    <a href="#start">Getting started</a>
+    <a href="#faq">FAQ</a>
+    <a href="https://discord.gg/P6bhcpW6YB">Discord</a>
+    <a href="https://github.com/Skycrafter-dev/ForeverTAS">GitHub</a>
+  </nav>
+</header>
+<main id="top">
+  <img class="logo" src="logo.png" width="96" height="96" alt="ForeverTAS logo">
+  <h1>ForeverTAS <span>TAS tool for TrackMania Nations Forever and United Forever</span></h1>
+  <p class="lead">ForeverTAS is a free, open-source TAS (tool-assisted speedrun) tool for TrackMania Nations Forever (TMNF) and TrackMania United Forever (TMUF), for Windows and Linux.</p>
+  <p>It doesn't run inside the game: it simulates the races itself with <a href="https://skycrafter-dev.github.io/ForeverValidator/">ForeverValidator</a>, the game's physics rebuilt bit for bit. That lets it try huge numbers of inputs at once on your CPU or on an NVIDIA or AMD graphics card, and every run it finds drives exactly the same in the game.</p>
+  <div class="buttons" id="download">
+    <a class="btn primary" href="https://github.com/Skycrafter-dev/ForeverTAS/releases/latest/download/ForeverTAS-Windows-Setup.exe">Download for Windows</a>
+    <a class="btn primary" href="https://github.com/Skycrafter-dev/ForeverTAS/releases/latest/download/ForeverTAS-Linux.AppImage">Download for Linux</a>
+    <a class="btn" href="https://github.com/Skycrafter-dev/ForeverTAS">Source code on GitHub</a>
+  </div>
+  <figure>
+    <img src="search.jpg" width="1600" height="900" fetchpriority="high" alt="ForeverTAS searching for a faster finish time on A12-Speed, with the In-game view, the input timeline and the search results">
+    <figcaption>A finish time search on A12-Speed: 251k attempts in about a minute.</figcaption>
+  </figure>
+
+  <h2 id="features">What ForeverTAS does</h2>
+  <h3>Bruteforce searches</h3>
+  <p>A search changes your inputs after a chosen time, simulates the run and keeps the change when the result is better. The <strong>target</strong> says what better means: finish time, speed at a moment, entry into a box, distance to a point (also measured around walls), a car pose, stunt points, or your own formula. <strong>Conditions</strong> filter the runs, for example a minimum speed or the car's angle. <strong>Passes</strong> pick how the inputs change: random or smooth steering, changed, added or deleted inputs.</p>
+  <p>Built-in setups cover the start trick, the finish time, speed into a box, getting closer to a checkpoint, the uberbug and the nosebug.</p>
+  <h3>CPU, NVIDIA and AMD</h3>
+  <p>Searches run on all CPU cores, on NVIDIA cards (CUDA) and on AMD cards (HIP), on all seven environments: Stadium, Snow, Desert, Rally, Island, Coast and Bay. On Stadium, approximate physics tries many more inputs per second and checks every new best on the exact physics before keeping it. A search can also run on a rented GPU, Google Colab or Kaggle, or on other players' computers in a group.</p>
+  <h3>Race view</h3>
+  <figure>
+    <img src="in-game-view.jpg" width="1200" height="810" loading="lazy" alt="The start of A12-Speed in ForeverTAS's In-game view, with two runs' trajectories">
+    <figcaption>The In-game view draws the map close to the game, with shadows, water reflections and the game's clouds.</figcaption>
+  </figure>
+  <p>Every run is shown in 3D. Play it tick by tick, compare it with a replay such as a world record, rewind, use savestates, or take over and drive yourself with the keyboard or a gamepad from any moment of the run.</p>
+  <h3>Tabs, History and sharing</h3>
+  <p>Several TASes can be open at once, each in its own tab and searching in the background. The History panel keeps every result found on the map, with its gain and the setup it came from. A run or a search setup fits in one line of text to paste in Discord, and with <strong>TAS together</strong> several people work on the same map and see each other's runs live.</p>
+  <h3>TMInterface inputs</h3>
+  <p>Input scripts use TMInterface's format, so inputs copy between the two tools, and a replay's inputs can be extracted straight into ForeverTAS.</p>
+
+  <h2 id="start">Getting started</h2>
+  <ol>
+    <li>Install ForeverTAS and start it.</li>
+    <li>Choose the <code>Packs</code> folder of your TrackMania United Forever install.</li>
+    <li>Open a replay (<code>.Replay.Gbx</code>) or a map (<code>.Challenge.Gbx</code>) with <strong>File &gt; Open</strong>.</li>
+    <li>Pick a target and passes, or a built-in setup from the Search panel.</li>
+    <li>Press <strong>Start</strong>. New best runs show up in Results as they are found, ready to copy as an input script.</li>
+  </ol>
+  <p>The Help panel in the app explains every control, and the <a href="https://github.com/Skycrafter-dev/ForeverTAS/blob/main/docs/GUIDE.md">guide</a> is the complete reference.</p>
+  <h3>Race view keys</h3>
+  <div class="wrap"><table>
+    <thead><tr><th>Key</th><th>What it does</th></tr></thead>
+    <tbody>
+      <tr><td>Space</td><td>play the selected run</td></tr>
+      <tr><td>Arrow keys</td><td>take over and drive from the current tick</td></tr>
+      <tr><td>R (hold)</td><td>rewind</td></tr>
+      <tr><td>D / F</td><td>one tick back / forward while paused</td></tr>
+      <tr><td>Q / E (A / E on AZERTY)</td><td>slower / faster: 1/100x to 50x</td></tr>
+      <tr><td>F1-F4, Shift+F1-F4</td><td>load, save a savestate</td></tr>
+      <tr><td>Enter or Backspace</td><td>respawn</td></tr>
+    </tbody>
+  </table></div>
+
+  <h2 id="faq">Questions</h2>
+  <details>
+    <summary>Does ForeverTAS work with TrackMania Nations Forever?</summary>
+    <p>Yes, for Stadium maps and replays. ForeverTAS reads the maps and cars from a TrackMania United Forever install, though: Nations Forever alone isn't enough, since it only has Stadium.</p>
+  </details>
+  <details>
+    <summary>How is it different from TMInterface?</summary>
+    <p>TMInterface runs inside the game. ForeverTAS simulates the races itself with the game's exact physics, so it can try many inputs at once on the CPU and the graphics card. Input scripts use the same format, so you can move inputs between the two.</p>
+  </details>
+  <details>
+    <summary>Do I need a good graphics card?</summary>
+    <p>No. Searches run on the CPU too; an NVIDIA or AMD card makes them much faster. The In-game view needs a card with Vulkan 1.2, and ForeverTAS has simpler views for older cards.</p>
+  </details>
+  <details>
+    <summary>Does it work on Mac?</summary>
+    <p>No, only Windows and Linux.</p>
+  </details>
+  <details>
+    <summary>Is it free?</summary>
+    <p>Yes, free and open source under the MIT license.</p>
+  </details>
+  <details>
+    <summary>Where do I get help?</summary>
+    <p>On the <a href="https://discord.gg/P6bhcpW6YB">ForeverTAS Discord server</a>, and on the <a href="https://www.trackmania.wiki/wiki/ForeverTAS">ForeverTAS page of trackmania.wiki</a>.</p>
+  </details>
+</main>
+<footer>
+  <div>ForeverTAS · MIT license · <a href="https://github.com/Skycrafter-dev/ForeverTAS">GitHub</a> · <a href="https://github.com/Skycrafter-dev/ForeverTAS/releases">Releases</a> · <a href="https://discord.gg/P6bhcpW6YB">Discord</a> · <a href="https://skycrafter-dev.github.io/ForeverValidator/">ForeverValidator</a>. Not affiliated with Nadeo or Ubisoft.</div>
+</footer>
+</body>
+</html>
