@@ -824,6 +824,46 @@ int main(int argc, char **argv) {
         std::cout << "typed numbers are stored as the field shows them\n";
     }
 
+    // An owner that stores an edit a moment later (a pass's time window: its
+    // settings follow the passes on the next event): Enter shows the typed
+    // value, and leaving the field keeps it (it reverted to the old one).
+    if (!drawn) {
+        QQmlComponent component(&engine);
+        component.setData("import QtQuick\nimport \"" +
+                                  QUrl::fromLocalFile(QStringLiteral(FOREVERTAS_QML_IMPORT_DIR) +
+                                                      QStringLiteral("/ForeverTAS/qml/settings")).toString().toUtf8() +
+                                  "\"\nScrubNumberField { width: 120; height: 30; integer: true; minimum: 0;"
+                                  " value: \"26000\"; onEdited: edited => Qt.callLater(() => value = edited) }",
+                          QUrl());
+        auto *const later = qobject_cast<QQuickItem *>(component.create());
+        if (later == nullptr) {
+            std::cerr << "no number field: " << component.errorString().toStdString() << '\n';
+            return 1;
+        }
+        later->setParentItem(window->contentItem());
+        later->setZ(1e6);
+        later->forceActiveFocus();
+        Settle(20);
+        later->setProperty("text", QStringLiteral("26500"));
+        PressEnter(window);
+        Settle(50);
+        const QString shownAfterEnter = later->property("text").toString();
+        const QString storedAfterEnter = later->property("value").toString();
+        window->contentItem()->forceActiveFocus();
+        Settle(50);
+        const QString storedAfterLeaving = later->property("value").toString();
+        const QString shownAfterLeaving = later->property("text").toString();
+        delete later;
+        if (shownAfterEnter != QStringLiteral("26500") || storedAfterEnter != QStringLiteral("26500") ||
+            storedAfterLeaving != QStringLiteral("26500") || shownAfterLeaving != QStringLiteral("26500")) {
+            std::cerr << "a value stored later: after Enter shown " << shownAfterEnter.toStdString() << " stored "
+                      << storedAfterEnter.toStdString() << ", after leaving shown " << shownAfterLeaving.toStdString()
+                      << " stored " << storedAfterLeaving.toStdString() << '\n';
+            return 1;
+        }
+        std::cout << "a value its owner stores later is kept on Enter and on leaving the field\n";
+    }
+
     // Current best: a live update changes the line's values in place (the
     // line and its copy button are the same objects), a new row adds a line.
     if (!drawn) {

@@ -107,11 +107,20 @@ ThemeControls.ThemedTextField {
                                                        control.font)
     }
 
+    // The text the field last put there itself (not typed): while it is
+    // the one shown, the value follows even during typing, so an owner that
+    // stores an edit a moment later (a pass's settings) shows it then.
+    property string syncedText: ""
+
     function synchronizeText() {
         const displayed = control.shown(control.displayValue())
-        if (!control.activeFocus && !control.scrubbing
-                && control.text !== displayed) {
+        if (control.scrubbing || control.text === displayed)
+            return
+        if (!control.activeFocus) {
             control.text = displayed
+        } else if (control.text === control.syncedText) {
+            control.text = control.displayValue()
+            control.syncedText = control.text
         }
     }
 
@@ -154,26 +163,37 @@ ThemeControls.ThemedTextField {
     onWidthChanged: synchronizeText()
     // typing: the whole number
     onActiveFocusChanged: {
-        if (control.activeFocus && !control.scrubbing)
+        if (control.activeFocus && !control.scrubbing) {
             control.text = control.displayValue()
-        else
+            control.syncedText = control.text
+        } else {
             control.synchronizeText()
+        }
     }
     Component.onCompleted: synchronizeText()
 
     // Qt suppresses editingFinished on an incomplete number (such as a
     // lone sign). On Enter discard that draft rather than showing it as saved.
     function discardIncomplete(event) {
-        if (!acceptableInput) text = displayValue()
-        else event.accepted = false
+        if (!acceptableInput) {
+            text = displayValue()
+            syncedText = text
+        } else {
+            event.accepted = false
+        }
     }
     Keys.onReturnPressed: event => discardIncomplete(event)
     Keys.onEnterPressed: event => discardIncomplete(event)
     onEditingFinished: {
         const committed = committedText(text)
-        if (committed !== displayValue()) edited(committed)
-        // The owner validates the edit and is the source of truth.
-        text = displayValue()
+        const before = displayValue()
+        if (committed !== before) edited(committed)
+        // The owner validates the edit and is the source of truth. One that
+        // stores it later (not yet changed here) shows the edit until then:
+        // showing the old value would send it back when the field loses focus.
+        const after = displayValue()
+        text = after === before && committed !== before ? committed : after
+        syncedText = text
     }
 
     readonly property color axisColor: axis === "x" ? "#e06c6c" : axis === "y" ? "#7ccf6a" : axis === "z" ? "#5aa0e6"
