@@ -6,6 +6,7 @@
 
 - AMD graphics cards: searches with conditions ignored them, and stopped with "The GPU and the CPU got different
   results".
+- Pass time windows: a typed time could revert to the old one on Enter.
 
 ## 0.5.0
 
