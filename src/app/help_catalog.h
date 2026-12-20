@@ -45,6 +45,8 @@ public:
     Q_INVOKABLE void watch(QQuickWindow *window);
     // An entry by its id: {title, text, manual}; {} without one.
     Q_INVOKABLE QVariantMap entry(const QString &id) const;
+    // Read-only topic resolution. Does not move the pointer/focus help.
+    QVariantMap lookup(const QString &query) const;
     Q_INVOKABLE bool has(const QString &id) const { return entries_.contains(id); }
     // Shows an entry (a control's id) as if it were pointed at.
     Q_INVOKABLE void show(const QString &id);

@@ -59,6 +59,48 @@ ColumnLayout {
         selectPass(passes.length - 1)
     }
 
+    // Resolve only the mounted, currently selected control in the same
+    // state described by the command. An old index is not an anchor.
+    // Transaction display only. Do not write to the setup or share
+    // new flags with the search worker until the controller commits the batch.
+    property var pendingVoiceFlags: ({})
+    function displayPendingFlag(row) {
+        if (!row || !enabledControl(row.number - 1, row.id, row.enabled_before))
+            return false
+        const next = Object.assign({}, pendingVoiceFlags)
+        next[row.number] = row.enabled_after
+        pendingVoiceFlags = next
+        return true
+    }
+    property var pendingVoiceWindows: ({})
+    function voiceWindowControl(index, id, end) {
+        const row = activePassIndex === index ? passRepeater.itemAt(index) : null
+        const range = row && row.passId === id && row.passEnabled ? row.settingsItem?.voiceTimeWindow : null
+        return range ? (end ? (range.voiceMaximum.visible ? range.voiceMaximum : range.voiceEndMode)
+                            : range.voiceMinimum) : null
+    }
+    function stageVoiceWindow(index, id, changes) {
+        if (!voiceWindowControl(index, id, false))
+            return false
+        const updated = Object.assign({}, pendingVoiceWindows)
+        updated[index] = Object.assign({}, updated[index] || {}, changes)
+        pendingVoiceWindows = updated
+        return true
+    }
+    function clearPendingFlags() {
+        pendingVoiceFlags = ({})
+        pendingVoiceWindows = ({})
+    }
+
+    function enabledControl(index, id, flag) {
+        const row = activePassIndex === index ? passRepeater.itemAt(index) : null
+        return row && row.passId === id && row.passEnabled === flag ? row.enabledIndicator : null
+    }
+
+    function voiceSettingsItem(index,id) {
+        const row=activePassIndex===index?passRepeater.itemAt(index):null
+        return row && row.passId===id ? row.settingsItem : null
+    }
     function selectPass(index) {
         if (index < 0 || index >= passCount)
             return
@@ -133,6 +175,11 @@ ColumnLayout {
             required property bool passEnabled
             required property var passSettings
 
+            readonly property var pendingFlag: root.pendingVoiceFlags[index + 1]
+            readonly property var draftWindow: root.pendingVoiceWindows[index]
+            readonly property var displayedSettings:
+                draftWindow ? Object.assign({}, passSettings, draftWindow) : passSettings
+            readonly property Item enabledIndicator: enabledBox.indicator
             readonly property int optionCount: passTypeCombo.count
             readonly property string selectedId:
                 passTypeCombo.currentValue.toString()
@@ -149,17 +196,13 @@ ColumnLayout {
             visible: root.activePassIndex === index
             Layout.fillWidth: true
             spacing: 6
-            onPassSettingsChanged: {
-                if (passSettingsLoader.item)
-                    passSettingsLoader.item.settings = passSettings
-
-            }
-
             ThemeControls.ThemedCheckBox {
+                id: enabledBox
                 objectName: "modifierPassEnabled" + index
                 property string helpId: "pass.enabled"
-                text: qsTr("Enabled")
-                checked: passEnabled
+                text: passDelegate.pendingFlag === undefined ? qsTr("Enabled") : qsTr("Enabled  ·  pending")
+                Accessible.description: passDelegate.pendingFlag === undefined ? "" : qsTr("Pending voice edit, not saved yet")
+                checked: passDelegate.pendingFlag === undefined ? passEnabled : passDelegate.pendingFlag
                 enabled: !(root.controller?.running ?? false)
                 onToggled: root.controller.setModifierPassEnabled(
                                passDelegate.index, checked)
@@ -200,7 +243,9 @@ ColumnLayout {
                     if (!item)
                         return
 
-                    item.settings = passSettings
+                    item.settings = Qt.binding(() => passDelegate.displayedSettings)
+                    if ("voiceTimeWindow" in item)
+                        item.voiceTimeWindow.voicePending = Qt.binding(() => !!passDelegate.draftWindow)
                     // bound: the panel stays loaded when another tab's pass
                     // of the same kind takes its place
                     if ("viewer" in item)
@@ -210,11 +255,6 @@ ColumnLayout {
                         root.controller.setModifierPassSetting(
                             passDelegate.index, key, value)
                     }
-                }
-                onDescriptorChanged: {
-                    if (item)
-                        item.settings = passSettings
-
                 }
             }
 

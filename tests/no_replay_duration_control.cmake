@@ -11,11 +11,27 @@ endif()
 set(allowed
     # GoToContext::durationMs: the shown run's length, its last frame
     "src/viewer/go_to.cpp|context\\.durationMs"
+    # a synthetic GoToContext that only checks a voice seek's wording
+    "src/app/local_intent.cpp|context\\.durationMs"
     "src/viewer/race_viewer_controller.cpp|context\\.durationMs = durationMs_"
     # FtrmVideoSettings::durationMs: the export stops where the shown run ends
     "src/viewer/video_export_process.cpp|settings\\.durationMs"
     # RaceViewerController::durationMs: the shown run's length (MCP race_view)
-    "src/app/mcp_bridge.cpp|race\\.durationMs\\(\\)")
+    "src/app/mcp_bridge.cpp|race\\.durationMs\\(\\)"
+    # ReplayEventSnapshot/ReplayEventRun::durationMs: the shown run's length
+    # (the viewer's last simulated frame), bounding local Voice seeks
+    "src/viewer/race_viewer_controller.cpp|snapshot\\.durationMs = std::min<qint64>\\(durationMs_"
+    "src/app/replay_event_reference.h|run\\.durationMs"
+    "src/app/replay_event_reference.h|result\\.durationMs"
+    "src/app/replay_event_reference.h|bound\\.durationMs"
+    "src/app/local_pass_window.h|run\\.durationMs"
+    "src/app/local_plan_ledger.cpp|origin\\.replay\\.durationMs"
+    "src/app/local_plan_ledger.cpp|view\\.replay\\.durationMs"
+    "src/app/local_plan_ledger.cpp|before\\.replay\\.durationMs"
+    "src/app/local_plan_ledger.cpp|replay\\.durationMs"
+    "src/app/local_control.cpp|snapshot\\.durationMs"
+    # GoToContext::durationMs: the shown run's length bounding a spoken seek
+    "src/app/local_control.cpp|context\\.durationMs = race\\.durationMs\\(\\)")
 
 file(GLOB_RECURSE sources
     "${FOREVERTAS_SOURCE_DIR}/src/*.cpp"

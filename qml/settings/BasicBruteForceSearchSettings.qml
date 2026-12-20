@@ -8,10 +8,12 @@ ColumnLayout {
     objectName: "basicBruteForceSearchSettings"
     property var controller
     readonly property var settings: controller.searchAlgorithmSettings
+    readonly property Item voiceBuildOnBestControl: buildOnBest.voiceControl
 
     Layout.fillWidth: true
 
     SettingSwitch {
+        id: buildOnBest
         objectName: "autoPromoteBestSwitch"
         label: qsTr("Build on each new best")
 

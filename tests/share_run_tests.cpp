@@ -105,6 +105,18 @@ void TestReplay(const std::string &packs, const std::string &replay, const std::
           name + ": the script carries the inputs");
     const RebuiltMap again = RebuildRunMap(run, maps);
     Check(again.reused && again.path == applied.scenarioPath, name + ": a second paste reuses the map");
+    // Two different maps may have the same UID. The second gets its own
+    // file, while each paste must still recover the right original.
+    RunCode variant = run;
+    variant.map.isLapRace = true;
+    variant.map.lapCount = run.map.lapCount == 2u ? 3u : 2u;
+    const RebuiltMap alternate = RebuildRunMap(variant, maps);
+    const RebuiltMap alternateAgain = RebuildRunMap(variant, maps);
+    const RebuiltMap originalAgain = RebuildRunMap(run, maps);
+    Check(alternate.error.empty() && alternate.path != applied.scenarioPath &&
+                  alternateAgain.reused && alternateAgain.path == alternate.path &&
+                  originalAgain.reused && originalAgain.path == applied.scenarioPath,
+          name + ": a map with the same UID never overwrites the original");
     // A UID that is a Windows device name, or ends in dots or spaces, still
     // names a file of its own.
     for (const auto &[uid, file] : std::vector<std::pair<std::string, std::string>>{
@@ -164,7 +176,10 @@ int main(int argc, char **argv) {
             std::filesystem::temp_directory_path() / ("forevertas-share-maps-" +
              std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     try {
-        for (int index = 2; index < argc; ++index) TestReplay(argv[1], argv[index], maps.u8string());
+        // The reserved-name cases deliberately use the same test UIDs
+        // for every replay. A prior replay must not preoccupy those names.
+        for (int index = 2; index < argc; ++index)
+            TestReplay(argv[1], argv[index], (maps / std::to_string(index)).u8string());
     } catch (const std::exception &error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());
         ++failures;

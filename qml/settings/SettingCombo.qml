@@ -4,6 +4,7 @@ import QtQuick.Layouts
 
 RowLayout {
     id: root
+    readonly property alias voiceControl: control
 
     property string label
     // Its explanation in the Help panel (help/controls.json)
@@ -31,18 +32,13 @@ RowLayout {
 
         Label {
             Layout.fillWidth: true
-            Layout.maximumWidth: implicitWidth
             text: root.label
             wrapMode: Text.WordWrap
-        }
-
-
-        Item {
-            Layout.fillWidth: true
         }
     }
 
     StyledComboBox {
+        id: control
         objectName: root.comboObjectName
         Layout.preferredWidth: 160
         model: root.options

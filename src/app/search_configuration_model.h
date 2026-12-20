@@ -27,6 +27,17 @@ struct SearchConfigurationValidation {
 
 class SetupStore;
 
+// The official Basic strategy's one native boolean. An invalid storage
+// value represents an absent override, not an ill-typed option.
+struct BasicBuildOnBestState {
+    bool enabled = false;
+    QVariant stored;
+    bool operator==(const BasicBuildOnBestState &other) const {
+        return enabled == other.enabled && stored.typeId() == other.stored.typeId() && stored == other.stored;
+    }
+    bool operator!=(const BasicBuildOnBestState &other) const { return !(*this == other); }
+};
+
 // The search, passes and target of a tab, read from and saved to its setup.
 class SearchConfigurationModel final {
 public:
@@ -48,6 +59,8 @@ public:
     bool setSearchAlgorithmId(const QString &value);
     bool setEvaluationTargetId(const QString &value);
     bool setSearchAlgorithmSetting(const QString &key, const QString &value);
+    std::optional<BasicBuildOnBestState> basicBuildOnBest() const;
+    bool setBasicBuildOnBest(const BasicBuildOnBestState &expected, const BasicBuildOnBestState &wanted);
     bool setEvaluationTargetSetting(const QString &key,
                                     const QString &value,
                                     bool persist = true);
@@ -57,6 +70,13 @@ public:
     bool moveModifierPass(int fromIndex, int toIndex);
     bool setModifierPassId(int index, const QString &id);
     bool setModifierPassEnabled(int index, bool enabled);
+    bool setModifierPassFlags(const QVariantList &expected, const QList<bool> &enabled);
+    // One atomic store write for the common window of enabled unlinked
+    // passes. Safe on a detached store for a preview; no unrelated keys.
+    // nullopt means the entire edit was refused; an empty list is a no-op.
+    std::optional<QVariantList> setEnabledModifierWindows(int startMs, int endMs, QString &problem,
+            const std::optional<QList<int>> &onlyOrdinals = std::nullopt);
+    bool restoreModifierWindows(const QVariantList &wanted);
     // A pass's window chain: {color, linked}; empty when never chained.
     QVariantMap modifierPassChain(int index) const;
     bool setModifierPassChain(int index, const QVariantMap &chain);

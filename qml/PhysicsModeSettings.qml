@@ -16,52 +16,32 @@ ColumnLayout {
     Layout.fillWidth: true
     spacing: 6
 
-    Label {
-        visible: physicsModeCombo.visible
-        text: qsTr("Physics")
-        font.weight: Font.Medium
-    }
-
-    StyledComboBox {
+    ChoiceStrip {
         id: physicsModeCombo
-
-        objectName: "physicsModeCombo"
-        Layout.fillWidth: true
+        stripObjectName: "physicsModeCombo"
         visible: root.controller.approximateOffered
-        model: [
-            { id: "exact", label: qsTr("Exact") },
-            { id: "approximate", label: qsTr("Approximate") }
+        label: qsTr("Physics")
+        options: [
+            { label: qsTr("Exact"), value: "exact" },
+            { label: qsTr("Approximate"), value: "approximate" }
         ]
-        textRole: "label"
-        valueRole: "id"
-        selectedValue: root.controller.approximatePhysics
-                       ? "approximate" : "exact"
-        enabled: !root.controller.running && !root.locked
-                 && !(root.viewer && root.viewer.loading)
-        onActivated: selectedIndex =>
-            root.controller.approximatePhysics =
-                valueAt(selectedIndex) === "approximate"
-    }
+        value: root.controller.approximatePhysics ? "approximate" : "exact"
+        running: root.controller.running || root.locked || (root.viewer && root.viewer.loading)
+        onSelected: value => root.controller.approximatePhysics = value === "approximate"
 
-    Label {
-        Layout.fillWidth: true
-        visible: physicsModeCombo.visible
-        text: root.controller.approximatePhysics
+        HoverHandler { id: physicsHover }
+        ToolTip.visible: physicsHover.hovered
+        ToolTip.delay: 700
+        ToolTip.text: root.controller.approximatePhysics
               ? qsTr("Searches with faster approximate physics and rebuilds each new best with exact physics. Results are the exact runs; History adds the approximate score and the drift between the two runs.")
               : qsTr("Searches with the game's exact physics")
-        color: AppTheme.textMuted
-        wrapMode: Text.WordWrap
-        font.pixelSize: 11
     }
-
     RowLayout {
         Layout.fillWidth: true
         visible: physicsModeCombo.visible && root.controller.approximatePhysics
-
         Label {
             text: qsTr("Tolerance")
         }
-
         ThemedSlider {
             objectName: "approximateToleranceSlider"
             Layout.fillWidth: true
@@ -73,22 +53,15 @@ ColumnLayout {
                    ? 51 : root.controller.approximateTolerance
             enabled: !root.controller.running && !root.locked
             onMoved: root.controller.approximateTolerance = value >= 51 ? 0 : value
+            ToolTip.visible: hovered
+            ToolTip.delay: 700
+            ToolTip.text: root.controller.approximateTolerance === 0
+                  ? qsTr("The search never checks how well approximate physics follows your base run. Where it can't follow, its \"bests\" can be worse than your base.")
+                  : qsTr("The search stops if approximate physics scores your base run more than this far from exact physics.")
         }
-
         Label {
             text: root.controller.approximateTolerance === 0
                   ? qsTr("Off") : root.controller.approximateTolerance + "%"
         }
-    }
-
-    Label {
-        Layout.fillWidth: true
-        visible: physicsModeCombo.visible && root.controller.approximatePhysics
-        text: root.controller.approximateTolerance === 0
-              ? qsTr("The search never checks how well approximate physics follows your base run. Where it can't follow, its \"bests\" can be worse than your base.")
-              : qsTr("The search stops if approximate physics scores your base run more than this far from exact physics.")
-        color: AppTheme.textMuted
-        wrapMode: Text.WordWrap
-        font.pixelSize: 11
     }
 }

@@ -38,6 +38,12 @@ shows the desktop draws between two
 (AMD on Windows draws nothing during one), no launch comes near the 2 s after
 which Windows resets the driver, and Stop takes effect within a launch.
 
+On Linux with a connected display, a HIP search leaves roughly one eighth of
+each detected AMD card's compute units available for drawing. This is separate
+from the batch-size limits below. Headless systems keep all units. ForeverTAS
+does not override a user-set `HSA_CU_MASK`, or guess device indices when
+`ROCR_VISIBLE_DEVICES` or `HIP_VISIBLE_DEVICES` is set.
+
 On a card with the display watchdog (CUDA says when it has one; every HIP card
 is taken to have one), batches get smaller while one launch still runs longer
 than 1 s on Windows (2.5 s on Linux; for approximate physics on AMD under

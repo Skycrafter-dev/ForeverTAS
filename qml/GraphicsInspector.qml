@@ -161,6 +161,18 @@ Rectangle {
             font.pixelSize: 11
         }
 
+        ThemedCheckBox {
+            objectName: "stadiumSphereCheckBox"
+            visible: root.renderMode === "wireframe" && !!root.viewer && root.viewer.stadium
+            Layout.fillWidth: true
+            Layout.leftMargin: 12
+            Layout.rightMargin: 12
+            Layout.topMargin: -6
+            text: qsTr("The sphere around the stadium")
+            checked: Preferences.stadiumSphere
+            onToggled: Preferences.stadiumSphere = checked
+        }
+
         Label {
             objectName: "moduleRenderProblem"
             Layout.fillWidth: true
@@ -182,7 +194,7 @@ Rectangle {
             Layout.rightMargin: 12
             Layout.topMargin: -4
             Layout.bottomMargin: 10
-            visible: root.renderMode === "module"
+            visible: (root.renderMode === "module" || root.renderMode === "simplified")
                      && root.moduleRenderStatus.length > 0
             text: root.moduleRenderLoading
                   ? root.moduleRenderStatus + " "

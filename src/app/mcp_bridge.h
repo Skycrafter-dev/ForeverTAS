@@ -8,6 +8,8 @@
 // starts the window): off, it has no socket, thread or timer at all. See
 // docs/MCP.md.
 
+#include "app/draining_simulation_pool.h"
+
 #include <QByteArray>
 #include <QHash>
 #include <QJsonObject>
@@ -33,6 +35,8 @@ namespace forevertas::app {
 class SearchController;
 class TabManager;
 struct McpSimulationCache;
+// How many times the MCP simulation cache loaded a scenario (a whole sandbox each): for tests.
+int McpSimulationCacheLoads();
 
 class McpBridge final : public QObject {
     Q_OBJECT
@@ -99,6 +103,7 @@ private:
     void toolSaveInputScript(const QJsonObject &arguments, Reply reply);
     void toolCaptureWindow(const QJsonObject &arguments, Reply reply);
     void toolListTabs(const QJsonObject &arguments, Reply reply);
+    void toolListCapabilities(const QJsonObject &arguments, Reply reply);
     void toolUiItems(const QJsonObject &arguments, Reply reply);
     void toolRaceView(const QJsonObject &arguments, Reply reply);
 
@@ -136,7 +141,7 @@ private:
     QTimer retry_;
     QTimer workersIdle_;
     QHash<QLocalSocket *, QByteArray> buffers_;
-    std::unique_ptr<QThreadPool> simulationPool_;
+    DrainingSimulationPool simulationLane_;
     std::shared_ptr<McpSimulationCache> cache_;
     // Cancel flags of running simulations, by request id.
     QHash<QString, std::shared_ptr<std::atomic<bool>>> jobs_;

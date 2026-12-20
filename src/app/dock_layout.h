@@ -37,12 +37,19 @@ struct DockNode {
     std::unique_ptr<DockNode> second;
     QStringList tabs;       // tabs: panel ids, in tab order
     QString current;        // tabs: the panel on top
+    // tabs: how the group shows its panels: tabs across ("" or "tabs"), tabs
+    // down its side ("side"), or sections one under the other ("stacked"),
+    // the open ones in `expanded`.
+    QString style;
+    QStringList expanded;
 };
 
 struct DockFloatingGroup {
     QString id;
     QStringList tabs;
     QString current;
+    QString style;
+    QStringList expanded;
     QRectF rect;
     bool collapsed = false;
     // Where it was put and the area it was put in: area changes place it
@@ -57,6 +64,8 @@ struct DockGroup {
     QString id;
     QStringList tabs;
     QString current;
+    QString style = {};
+    QStringList expanded = {};
 };
 
 struct DockPanelState {
@@ -72,6 +81,8 @@ struct DockGeometry {
         QString current;
         bool floating = false;
         bool collapsed = false;
+        QString style;
+        QStringList expanded;   // stacked: the open sections (shown ones)
     };
     struct Splitter {
         QString id;
@@ -118,6 +129,7 @@ public:
     std::optional<DockGroup> group(const QString &id) const;
     const DockNode *node(const QString &id) const;
     const DockFloatingGroup *floatingGroup(const QString &id) const;
+    QStringList floatingGroups() const;
 
     bool removePanel(const QString &panel);
     std::optional<DockGroup> removeGroup(const QString &id);
@@ -135,6 +147,13 @@ public:
     // A tab to another place in its group's row.
     bool moveTab(const QString &group, const QString &panel, int index);
     bool setCollapsed(const QString &floatingGroup, bool collapsed);
+    // How a group shows its panels ("tabs", "side", "stacked"); stacked, the
+    // panel on top opens if none is.
+    bool setStyle(const QString &group, const QString &style);
+    // A stacked group's section opened or closed.
+    bool setExpanded(const QString &group, const QString &panel, bool expanded);
+    // Every section of a stacked group closed.
+    bool collapseSections(const QString &group);
     // The area grew or shrank: floating panels keep their place from the
     // nearest edges of the race view's part of the area they were put in
     // (fromCenter; a panel in its middle third stays centred), as the docked
@@ -200,6 +219,8 @@ class DockLayoutModel : public QObject {
     Q_PROPERTY(QVariantList groups READ groups NOTIFY geometryChanged)
     Q_PROPERTY(QVariantList splitters READ splitters NOTIFY geometryChanged)
     Q_PROPERTY(QRectF center READ center NOTIFY geometryChanged)
+    // the biggest part of center that no floating panel covers (where the race view can say something)
+    Q_PROPERTY(QRectF freeCenter READ freeCenter NOTIFY geometryChanged)
     Q_PROPERTY(bool dragging READ dragging NOTIFY draggingChanged)
     Q_PROPERTY(QString dragGroup READ dragGroup NOTIFY draggingChanged)
     Q_PROPERTY(QRectF previewRect READ previewRect NOTIFY geometryChanged)
@@ -233,6 +254,7 @@ public:
     QVariantList groups() const;
     QVariantList splitters() const;
     QRectF center() const;
+    QRectF freeCenter() const;
     bool dragging() const;
     QString dragGroup() const;
     QRectF previewRect() const;
@@ -260,6 +282,21 @@ public:
     Q_INVOKABLE void setRatio(const QString &split, qreal ratio);
     Q_INVOKABLE void raise(const QString &group);
     Q_INVOKABLE void setCollapsed(const QString &group, bool collapsed);
+    // How a group shows its panels: "tabs" across, "side" tabs down its side,
+    // or "stacked" sections that open and close.
+    Q_INVOKABLE void setGroupStyle(const QString &group, const QString &style);
+    Q_INVOKABLE void setSectionExpanded(const QString &group, const QString &panel, bool expanded);
+    Q_INVOKABLE void collapseSections(const QString &group);
+    // A panel into another group (its tabs, or its sections), or into a group
+    // of its own beside the one it is in: what a drag does, from a menu.
+    Q_INVOKABLE void movePanelTo(const QString &panel, const QString &group);
+    Q_INVOKABLE void splitPanel(const QString &panel);
+    // Where a stacked group's sections lie in the frame's body (below its
+    // header): {panel: {headerY, contentY, contentHeight, expanded}} for a
+    // body `height` tall.
+    Q_INVOKABLE QVariantMap sections(const QString &group, qreal height) const;
+    static constexpr qreal kSectionHeight = 30;
+    static constexpr qreal kSectionGap = 4;
     // Floating groups: snapped against the other panels and kept inside
     // the area. Returns the rectangle actually used.
     Q_INVOKABLE QRectF moveFloating(const QString &group, const QRectF &rect);
@@ -270,6 +307,8 @@ public:
     Q_INVOKABLE QRectF placeFloating(const QString &group, const QRectF &rect);
     // Docked group: float it next to where it is. Floating: dock it back.
     Q_INVOKABLE void toggleFloating(const QString &group);
+    // Every floating group docked back (panels kept in place).
+    Q_INVOKABLE void dockFloating();
 
     // Dragging. beginDrag takes the panel (or the whole group when panel is
     // empty or alone) out of the layout. previewDrop shows where it would

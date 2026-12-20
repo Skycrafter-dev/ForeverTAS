@@ -1,0 +1,18 @@
+# Open one saved History result in a new TAS tab
+
+1. Open a TAS with its installed map loaded and idle, then manually select an eligible completed row in History. The automatic row followed by the History panel is not a selection for this command.
+2. Say **Open the selected history result in a new tab** in opt-in Voice mode, or use the same command in the typed local palette (Ctrl+E). **Copy the selected history result to a new tab** is equivalent.
+3. Voice reaches the native History New TAS control with the usual cursor cue. If a short dock clips that button, it uses the visible selected row’s normal New TAS context-menu item instead. It checks the current saved inputs and the installed map, creates a separate foreground TAS tab, and reports when the resulting native input preview is ready. This does not Keep, replace, save over or delete the original result, or start a search. Closing the new tab is not deleting the independent new TAS.
+
+The first slice is intentionally scoped to the current source TAS and the already-loaded, matching local map on the same installed packs. It accepts a saved completed local result with an actual recorded score and attempts, validated native input data and frozen source lineage. It declines current/live best, unfinished/aborted/approximate results, an automatic or changed selection, filtered-out rows, missing or different maps, unavailable or changed inputs, and a different source TAS. A stale request requires selecting and asking again. Esc cancels pending map validation before the copy exists. A separately typed read-only **What is the current search's best result?** is not a way to select or copy it.
+
+The typed path and the voice path both pin the exact explicit UI row and its model identity at request start. Independent local recognition has to agree on the complete voice action. The application uses native saved-session reads, the installed map loader and the same TAS preparation used by History's New TAS affordance. It rechecks active tab, run, scope, setup and saved result at the commit boundary. A completed interval of map validation is not proof of a loaded preview: the final success message requires the copied script's actual selected timeline and map. If preview cannot be verified after creation, the separate copy is not silently removed.
+
+This does not introduce arbitrary file paths, result promotion, implicit comparison, exports, deletion, or general access to History. The current action reads no unrelated History rows for execution. A proper comparison workflow and reference to an explicitly chosen result from another map/TAS remain separate capabilities.
+
+
+## Open, then go to a pickup
+
+Say **Open the selected completed History result in a new tab, then go to its first checkpoint.** You can also name its last checkpoint or a checkpoint number, or say “its checkpoint” when it is unique. The typed palette supports the same bounded order. The second step means the replay in the new tab, never the active source or another tab. It waits for the full native preview of the saved inputs, pins that preview's identity, and rechecks it before moving the playhead. Normal Voice reaches the new tab's actual timeline control before the move.
+
+When a pick-up reference is ambiguous, the app offers the matching occurrences. If the copied result has no matching checkpoint, its preview changes, or you cancel after the copy opens, the new tab is not closed or turned into a different result. The reply distinguishes opening from moving. A playing source must be paused first so the open does not interrupt it. Closing, replacing, launching a search, export, and arbitrary extra clauses are not part of this sequence.

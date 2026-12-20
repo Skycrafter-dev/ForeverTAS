@@ -1,3 +1,9 @@
+#include "app/action_surface.h"
+#include "app/local_voice_codec.h"
+#include "app/voice_module_check.h"
+#include "app/voice_understanding.h"
+#include "app/voice_modules.h"
+#include "app/voice_wasm_host.h"
 #include "app/app_preferences.h"
 #include "app/tab_manager.h"
 #include "app/together_link.h"
@@ -9,6 +15,15 @@
 #include "app/diagnostics_startup.h"
 #include "app/stall_watch.h"
 #include "diagnostics/diagnostics_log.h"
+#include "app/local_control.h"
+#ifdef FOREVERTAS_LOCAL_VOICE
+#include "app/local_voice.h"
+#include "app/local_moonshine.h"
+#ifdef FOREVERTAS_PARAKEET
+#include "app/local_parakeet.h"
+#endif
+#include "app/voice_model_installer.h"
+#endif
 #include "app/mcp_bridge.h"
 #include "app/mcp_protocol.h"
 #include "app/mcp_relay.h"
@@ -24,7 +39,12 @@
 #include "viewer/race_drawing_check.h"
 #include "viewer/video_export_process.h"
 
+#include <QProcess>
+#include <QMessageBox>
+#include <atomic>
+#include <memory>
 #include <QApplication>
+#include <QFont>
 #include <QCoreApplication>
 #include <QGuiApplication>
 #include <QIcon>
@@ -33,6 +53,10 @@
 #include <QSGRendererInterface>
 #include <QQuickStyle>
 #include <QSslSocket>
+#include <QCryptographicHash>
+#include <QDir>
+#include <QFile>
+#include <QStandardPaths>
 #include <QTimer>
 #include <QThreadPool>
 #include <QVariant>
@@ -51,6 +75,27 @@
 
 namespace {
 
+// The window's graphics failed before its first frame: the app starts again once on the software renderer (from the
+// AppImage itself when there is one: this process's mount goes away with it), after this one has closed.
+std::atomic<bool> g_relaunchOnSoftware{false};
+const char kGraphicsRetry[] = "FOREVERTAS_GRAPHICS_RETRY";
+
+bool StartedAgainOnSoftware() { return qEnvironmentVariable(kGraphicsRetry) == QLatin1String("software"); }
+
+void RelaunchOnSoftwareIfAsked() {
+    if (!g_relaunchOnSoftware.exchange(false)) return;
+    QProcess process;
+    const QString appImage = qEnvironmentVariable("APPIMAGE");
+    process.setProgram(appImage.isEmpty() ? QCoreApplication::applicationFilePath() : appImage);
+    process.setArguments(QCoreApplication::arguments().mid(1));
+    QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+    environment.insert(QString::fromLatin1(kGraphicsRetry), QStringLiteral("software"));
+    process.setProcessEnvironment(environment);
+    forevertas::diagnostics::Log("window: starting again on the software renderer: %s",
+                                 process.startDetached() ? "started" : "could not start");
+}
+
+
 // Ends the process once ForeverTAS has saved everything. On Windows the DLLs
 // are not unloaded: unloading them at exit can hang the process there for
 // good (the In-game module's thread-local cleanup waits for a lock that a
@@ -64,6 +109,92 @@ namespace {
 }
 
 int Run(int argc, char **argv) {
+    // Answers of voice modules carry today's commands in this codec (src/app/local_voice_codec.h).
+    forevertas::app::RegisterLocalVoiceCodec();
+    forevertas::app::AddSurfaceObjects({
+            {"updates", &forevertas::app::UpdateController::staticMetaObject, "app"},
+            {"voice_model", &forevertas::app::VoiceModelInstaller::staticMetaObject, "app"},
+            {"logs", &forevertas::app::DiagnosticsLogs::staticMetaObject, "app"},
+    });
+    if(argc==2 && QString::fromLocal8Bit(argv[1])==QStringLiteral("--check-local-voice")){
+        QCoreApplication checker(argc,argv);
+        checker.setOrganizationName(QStringLiteral("ForeverTAS"));checker.setApplicationName(QStringLiteral("ForeverTAS"));
+#ifdef FOREVERTAS_LOCAL_VOICE
+        // The runtime first (a broken runtime never prints a healthy line),
+        // then the verified first-use model, then one silent decode.
+        using namespace forevertas::app; QString problem;
+        if(!CheckMoonshineRuntime(&problem)){std::cerr<<"local voice: Moonshine runtime unavailable: "<<problem.toStdString()<<"\n";return 1;}
+        const auto overridePath=VoiceModelOverride();
+        const auto model=overridePath.isNull()?VoiceModelInstaller::InstalledModelPath(&problem):LocalVoice::modelPath(checker.applicationDirPath(),overridePath);
+        if(model.isEmpty()){
+            std::cout<<"local voice: Moonshine runtime ready; model not installed\n";
+            if(!problem.isEmpty())std::cerr<<problem.toStdString()<<"\n";
+            return 1;
+        }
+#ifdef FOREVERTAS_PARAKEET
+        if(HasParakeetFiles(model)){
+            auto reader=MakeParakeetRecognizer();
+            QString draft,stable;
+            if(reader->prepare(model)){
+                reader->reset();
+                const bool accepted=reader->push(QByteArray(6400,'\0'),draft,stable,0);
+                if(accepted && reader->finalize(true).evidence.contains("native_final_us")){
+                    std::cout<<"local voice: Parakeet Ultra decoder ready\n";return 0;
+                }
+            }
+            std::cerr<<"local voice: Parakeet Ultra decoder unusable\n";return 1;
+        }
+#endif
+        if(CheckMoonshineModel(model,&problem)){std::cout<<"local voice: Moonshine Small English decoder ready\n";return 0;}
+        std::cerr<<"local voice: Moonshine model unusable: "<<problem.toStdString()<<"\n";return 1;
+#else
+        std::cerr<<"local voice: not compiled\n";return 1;
+#endif
+    }
+    // The action surface for voice modules (docs/VOICE_MODULES.md).
+    if (argc == 3 && QString::fromLocal8Bit(argv[1]) == QStringLiteral("--export-capabilities")) {
+        QCoreApplication exporter(argc, argv);
+        QString problem;
+        if (!forevertas::app::ExportCapabilities(QString::fromLocal8Bit(argv[2]), QStringLiteral(FOREVERTAS_VERSION), &problem)) {
+            std::cerr << "capabilities not written: " << problem.toStdString() << "\n";
+            return 1;
+        }
+        std::cout << "capabilities: " << forevertas::app::ActionSurface().size() << ", surface "
+                  << forevertas::app::SurfaceHash().left(16).toStdString() << "\n";
+        return 0;
+    }
+    // Loads a voice module exactly as this app does and answers requests (docs/VOICE_MODULES.md).
+    if (argc >= 3 && argc <= 4 && QString::fromLocal8Bit(argv[1]) == QStringLiteral("--check-voice-module")) {
+        QCoreApplication checker(argc, argv);
+        return forevertas::app::RunVoiceModuleCheck(checker.arguments().mid(2), QStringLiteral(FOREVERTAS_VERSION));
+    }
+    // The bundled voice module: present, the file built in, and it loads and
+    // passes its self-test with this app's capabilities (release checks).
+    if (argc == 2 && QString::fromLocal8Bit(argv[1]) == QStringLiteral("--check-voice-module")) {
+        QCoreApplication checker(argc, argv);
+        QCoreApplication::setApplicationVersion(QStringLiteral(FOREVERTAS_VERSION));
+        const QString version = QStringLiteral(FOREVERTAS_VOICE_BUNDLED_VERSION);
+        if (version.isEmpty()) {
+            std::cout << "voice module: none bundled\n";
+            return 1;
+        }
+        QFile file(QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("voice/module/forevertas-voice.wasm")));
+        const QByteArray wasm = file.open(QIODevice::ReadOnly) ? file.read(16 << 20) : QByteArray();
+        if (QString::fromLatin1(QCryptographicHash::hash(wasm, QCryptographicHash::Sha256).toHex()) !=
+            QStringLiteral(FOREVERTAS_VOICE_BUNDLED_SHA256)) {
+            std::cerr << "voice module: the bundled file is missing or not the one this app was built with\n";
+            return 1;
+        }
+        int cases = 0;
+        qint64 maxFuel = 0;
+        if (const QString why = forevertas::app::CheckVoiceModuleFile(wasm, &cases, &maxFuel); !why.isEmpty()) {
+            std::cerr << "voice module: " << version.toStdString() << " refused: " << why.toStdString() << "\n";
+            return 1;
+        }
+        std::cout << "voice module: " << version.toStdString() << " ready (" << cases << " self-test cases, max fuel "
+                  << maxFuel << ")\n";
+        return 0;
+    }
     // The stdio MCP server an MCP client runs (no window; see app/mcp_relay.h).
     if (argc >= 2 && QString::fromLocal8Bit(argv[1]) == QStringLiteral("--mcp-stdio")) {
         return forevertas::app::RunMcpRelay(argc, argv, QStringLiteral(FOREVERTAS_VERSION));
@@ -149,6 +280,14 @@ int Run(int argc, char **argv) {
 #endif
     QQuickStyle::setStyle(QStringLiteral("Basic"));
     QApplication application(argc, argv);
+#if defined(Q_OS_WIN)
+    // "monospace" (the code boxes, the figures): Windows has no font by that
+    // name and fell back on a proportional one, where Up and Down landed a
+    // letter off in the text above or below.
+    QFont::insertSubstitutions(QStringLiteral("monospace"),
+                               {QStringLiteral("Consolas"), QStringLiteral("Cascadia Mono"),
+                                QStringLiteral("Courier New")});
+#endif
     forevertas::app::UseDecimalPointNumbers();
     QCoreApplication::setOrganizationName(QStringLiteral("ForeverTAS"));
     QCoreApplication::setOrganizationDomain(
@@ -190,8 +329,9 @@ int Run(int argc, char **argv) {
                 forevertas::app::FileWriter::Instance().shutDown();
                 forevertas::app::StopStallWatch();
                 forevertas::diagnostics::Log("closed");
+                RelaunchOnSoftwareIfAsked();
                 forevertas::app::FinishDiagnostics();
-                std::_Exit(EXIT_SUCCESS);
+                EndProcess(EXIT_SUCCESS);
             });
     shutdown.setPendingDescription([&] {
         const int background = QThreadPool::globalInstance()->activeThreadCount();
@@ -202,7 +342,13 @@ int Run(int argc, char **argv) {
     forevertas::viewer::RegisterRaceViewerQmlTypes();
     // The In-game view's module draws on its own Vulkan device, and the
     // window draws on that same device: its frames are the window's textures.
-    if (forevertas::viewer::LoadedRenderModule().loaded && forevertas::viewer::StartRenderModuleVulkan()) {
+    // Started again after the window's graphics failed: the software renderer, without In-game.
+    const bool softwareWindow = StartedAgainOnSoftware();
+    if (softwareWindow) {
+        forevertas::diagnostics::Log("window: started again on the software renderer (the graphics failed at the last start)");
+        QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
+    } else if (forevertas::viewer::LoadedRenderModule().loaded && forevertas::viewer::StartRenderModuleVulkan() &&
+               forevertas::viewer::RenderModuleCanPresent()) {
         forevertas::diagnostics::Log("render module loaded: the window draws with Vulkan on the module's device");
         QQuickWindow::setGraphicsApi(QSGRendererInterface::Vulkan);
         // (what this graphics driver is known to do with the module's races, applied to it)
@@ -217,6 +363,21 @@ int Run(int argc, char **argv) {
                      &forevertas::app::remote::RemoteSearch::refreshLocalGpus);
     // TAS together (docs/REMOTE.md): a session on the relay, tied to the tabs
     forevertas::app::TogetherLink together(tabs, &remote);
+    // A semantic, in-process command palette; independent of the MCP server.
+    forevertas::app::LocalControl localControl(tabs, [&] {
+        using Status = forevertas::app::remote::TogetherSession::Status;
+        const Status status = together.session()->status();
+        return shutdown.closing() || (status != Status::Idle && status != Status::Ended);
+    });
+#ifdef FOREVERTAS_LOCAL_VOICE
+    // Discover the packaged model without opening an audio device.
+    // Loading the model and pressing the microphone are separate gestures.
+    const auto voiceOverride=forevertas::app::VoiceModelOverride();
+    forevertas::app::VoiceModelInstaller voiceInstaller;
+    forevertas::app::LocalVoice localVoice(forevertas::app::LocalVoice::modelPath(QCoreApplication::applicationDirPath(),voiceOverride));
+    if(voiceOverride.isNull())localVoice.setOptionalInstaller(&voiceInstaller,[]{return forevertas::app::VoiceModelInstaller::InstalledModelPath();},
+        []{return forevertas::app::VoiceModelInstaller::InstalledFallbackPath();});
+#endif
     // (declared after what the window reads, so the window goes first)
     QQmlApplicationEngine engine;
     // MCP: off unless turned on in Preferences, or for this session when an
@@ -226,7 +387,43 @@ int Run(int argc, char **argv) {
                                            !smokeTest);
     engine.addImportPath(QCoreApplication::applicationDirPath() +
                          QStringLiteral("/qml"));
+    // Voice modules (docs/VOICE_MODULES.md): the bundled one and the signed
+    // updates, each loaded and self-tested by the module host before use.
+    forevertas::app::VoiceModules voiceModules([] {
+        forevertas::app::VoiceModules::Options o;
+        o.directory = QDir(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation))
+                              .filePath(QStringLiteral("voice-modules"));
+        o.appVersion = QStringLiteral(FOREVERTAS_VERSION);
+        o.interfaceVersion = forevertas::app::kVoiceInterface;
+        for (const auto &c : forevertas::app::ActionSurface()) o.capabilities.insert(c.name);
+        o.publicKey = forevertas::app::VoiceIndexPublicKey();
+        o.bundled = {QStringLiteral(FOREVERTAS_VOICE_BUNDLED_VERSION),
+                     QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("voice/module/forevertas-voice.wasm")),
+                     QStringLiteral(FOREVERTAS_VOICE_BUNDLED_SHA256), QString()};
+        o.check = [](const QByteArray &wasm) { return forevertas::app::CheckVoiceModuleFile(wasm); };
+        o.verdictKey = forevertas::app::SurfaceHash() + u':' + forevertas::app::voice_wasm::hostVersion();
+        return o;
+    }());
+    // Voice requests are answered by the modules VoiceModules chose (selected, previous, bundled).
+    localControl.beginVoiceStartup();
+    const auto installVoiceChain = [&voiceModules,&localControl]() {
+        const auto generation=localControl.nextVoiceLoad();
+        if (voiceModules.checking()) return; // A final may arrive while the bundled self-test is running.
+        const QPointer<forevertas::app::LocalControl> control(&localControl);
+        forevertas::app::InstallVoiceModuleChain(voiceModules.chain(),QStringLiteral(FOREVERTAS_VERSION),
+            [control,generation](bool usable){
+                if (auto *app=QCoreApplication::instance())
+                    QMetaObject::invokeMethod(app,[control,generation,usable]{
+                        if(control)control->finishVoiceStartup(generation,usable);
+                    },Qt::QueuedConnection);
+            });
+    };
+    installVoiceChain();
+    QObject::connect(&voiceModules, &forevertas::app::VoiceModules::activeChanged, &voiceModules, installVoiceChain);
+    if (voiceModules.updatesAvailable() && !smokeTest)
+        QTimer::singleShot(15000, &voiceModules, [&voiceModules]() { voiceModules.checkForUpdates(); });
     engine.setInitialProperties({
+            {QStringLiteral("voiceModules"), QVariant::fromValue(static_cast<QObject *>(&voiceModules))},
             // (shown once it has its graphics device: after the load)
             {QStringLiteral("shown"), false},
             {QStringLiteral("shutdown"), QVariant::fromValue(static_cast<QObject *>(&shutdown))},
@@ -237,6 +434,11 @@ int Run(int argc, char **argv) {
              QVariant::fromValue(static_cast<QObject *>(&updates))},
             {QStringLiteral("logs"),
              QVariant::fromValue(static_cast<QObject *>(&logs))},
+#ifdef FOREVERTAS_LOCAL_VOICE
+            {QStringLiteral("localVoice"), QVariant::fromValue(static_cast<QObject *>(&localVoice))},
+#endif
+            {QStringLiteral("localControl"),
+             QVariant::fromValue(static_cast<QObject *>(&localControl))},
             {QStringLiteral("mcp"),
              QVariant::fromValue(static_cast<QObject *>(&mcp))},
             {QStringLiteral("remote"),
@@ -262,6 +464,37 @@ int Run(int argc, char **argv) {
     forevertas::app::LogQmlSetup(engine);
     forevertas::app::WatchWindow(
             qobject_cast<QQuickWindow *>(engine.rootObjects().value(0)));
+    // Never a running app without a window: graphics that fail before the first frame start the app again on the
+    // software renderer once, and if that fails too it says so and ends.
+    if (auto *const window = qobject_cast<QQuickWindow *>(engine.rootObjects().value(0))) {
+        auto framed = std::make_shared<std::atomic<bool>>(false);
+        QObject::connect(window, &QQuickWindow::frameSwapped, window, [framed] { *framed = true; }, Qt::DirectConnection);
+        QObject::connect(
+                window, &QQuickWindow::sceneGraphError, &application,
+                [&shutdown, framed, softwareWindow](QQuickWindow::SceneGraphError, const QString &message) {
+                    if (*framed) return;
+                    // (the tabs and settings are saved as at any close; nothing was shown yet)
+                    const auto closeNow = [&shutdown] {
+                        if (shutdown.requestClose()) QCoreApplication::quit();
+                        else QObject::connect(&shutdown, &forevertas::app::ShutdownController::readyToClose,
+                                              QCoreApplication::instance(), [] { QCoreApplication::quit(); });
+                    };
+                    forevertas::diagnostics::Log("window: graphics failed before the first frame (%s)", qUtf8Printable(message));
+                    if (!softwareWindow) {
+                        g_relaunchOnSoftware = true;
+                        closeNow();
+                        return;
+                    }
+                    QMessageBox::critical(
+                            nullptr, QStringLiteral("ForeverTAS"),
+                            QCoreApplication::translate("main", "ForeverTAS could not start its window: the graphics "
+                                                                "driver refused both the graphics card and the software "
+                                                                "renderer (%1). Update the graphics driver and try again.")
+                                    .arg(message));
+                    closeNow();
+                },
+                Qt::QueuedConnection);
+    }
 
     if (smokeTest) {
         QTimer::singleShot(100, &application, [&]() {
@@ -297,7 +530,13 @@ int Run(int argc, char **argv) {
     const int exitCode = application.exec();
     forevertas::app::StopStallWatch();
     forevertas::diagnostics::Log("closed (%d)", exitCode);
+    RelaunchOnSoftwareIfAsked();
     forevertas::app::FinishDiagnostics();
+#if defined(_WIN32)
+    // (no teardown on Windows: destroying the window system at exit crashed in Qt's platform plugin after the log
+    // said "closed normally")
+    EndProcess(exitCode);
+#endif
     return exitCode;
 }
 

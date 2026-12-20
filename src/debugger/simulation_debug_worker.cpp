@@ -153,6 +153,10 @@ extern "C" FOREVERTAS_NOINLINE void forevertas_debugger_tick_boundary() {
 int main(int argc, char **argv) {
     using namespace forevervalidator;
     using namespace forevervalidator::experimental;
+#ifdef _WIN32
+    // The debugger reads this output through a pipe on Windows: a printf from an edited line must arrive at once.
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+#endif
 
     if (argc != 5 && argc != 6) {
         PrintError("worker requires a Packs directory, replay path, Simulation horizon, and input script, "

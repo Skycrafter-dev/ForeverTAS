@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import ".." as ThemeControls
+import ForeverTAS.Viewer 1.0
 
 ColumnLayout {
     id: root
@@ -10,6 +11,12 @@ ColumnLayout {
     property var controller
     property var viewer
     readonly property var settings: controller.evaluationTargetSettings
+    readonly property string script: settings["script"] ?? ""
+    // a saved target: its name (the script's `#: Name` line) and inputs
+    readonly property string savedName: ScriptBank.headerName(script)
+    readonly property var saved: savedName.length > 0 ? ScriptBank.item("target", savedName) : ({})
+    readonly property bool isSaved: saved.name !== undefined
+    property bool showScript: false
 
     Layout.fillWidth: true
     spacing: 8
@@ -23,8 +30,46 @@ ColumnLayout {
         viewer: root.viewer
     }
 
+    // a saved target: its inputs, its script one click away
+    ScriptInputs {
+        objectName: "savedTargetInputs"
+        visible: root.isSaved
+        script: root.script
+        inputs: root.saved.inputs ?? []
+        running: root.controller.running
+        onScriptEdited: script => root.controller.setEvaluationTargetSetting("script", script)
+    }
+    Label {
+        Layout.fillWidth: true
+        visible: root.isSaved && (root.saved.inputs ?? []).length === 0
+        text: qsTr("No inputs: it is used as written.")
+        color: ThemeControls.AppTheme.textFaint
+        font.pixelSize: 11
+    }
     RowLayout {
         Layout.fillWidth: true
+        ThemeControls.ThemedButton {
+            objectName: "editSavedTargetScriptButton"
+            visible: root.isSaved
+            text: root.showScript ? qsTr("Hide its script") : qsTr("Its script")
+            onClicked: root.showScript = !root.showScript
+        }
+        Item { Layout.fillWidth: true }
+        ThemeControls.ThemedButton {
+            objectName: "saveTargetButton"
+            text: root.isSaved ? qsTr("Save changes…") : qsTr("Save as a target…")
+            enabled: !root.controller.running && root.script.trim().length > 0
+            onClicked: saveDialog.openFor("target", root.script, root.savedName)
+        }
+    }
+    SaveScriptDialog {
+        id: saveDialog
+        onSaved: name => root.controller.setEvaluationTargetSetting("script", ScriptBank.withHeader(root.script, name))
+    }
+
+    RowLayout {
+        Layout.fillWidth: true
+        visible: !root.isSaved || root.showScript
 
         Label {
             Layout.fillWidth: true
@@ -42,6 +87,7 @@ ColumnLayout {
 
     ScrollView {
         id: scriptScroll
+        visible: !root.isSaved || root.showScript
         Layout.fillWidth: true
         Layout.preferredHeight: scriptEdge.boxHeight
         Layout.bottomMargin: -parent.spacing
@@ -50,7 +96,7 @@ ColumnLayout {
         ScrollBar.vertical.policy: ScrollBar.AsNeeded
 
         // long lines wrap: the panel is narrow
-        TextArea {
+        ThemeControls.ThemedTextArea {
             id: scriptArea
             objectName: "scriptedTargetTextArea"
             width: scriptScroll.availableWidth
@@ -87,6 +133,7 @@ ColumnLayout {
     }
     ThemeControls.BoxEdge {
         id: scriptEdge
+        visible: scriptScroll.visible
         objectName: "scriptedTargetEdge"
         name: "scriptedTarget"
         usualHeight: 160

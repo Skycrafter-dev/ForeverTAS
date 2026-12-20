@@ -28,6 +28,7 @@
 #include <QHash>
 #include <QUuid>
 
+#include <algorithm>
 #include <cmath>
 #include <mutex>
 #include <stdexcept>
@@ -531,28 +532,70 @@ void SearchSessionStore::SaveAbortedCycle(const SearchSessionLocation &session,
     SaveCycleResult(session, request, restartNumber, result, true, baseRevision, base);
 }
 
+QStringList SearchSessionStore::SessionDirectories(const QString &mapKey, const QString &root) {
+    if (mapKey.isEmpty()) return {};
+    // its folder's, and its 0.3 key's (History saved by 0.3 is filed under it)
+    QStringList suffixes{QLatin1Char('-') + mapKey.right(16)};
+    const QString legacyKey = viewer::LegacyMapKey(mapKey);
+    if (!legacyKey.isEmpty()) suffixes.append(QLatin1Char('-') + legacyKey.right(16));
+    QFileInfoList sessions;
+    for (const QFileInfo &map : QDir(Root(root)).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+        if (std::none_of(suffixes.cbegin(), suffixes.cend(),
+                         [&map](const QString &suffix) { return map.fileName().endsWith(suffix); }))
+            continue;
+        // (a session's folder is named after when it started; the map's TASes are in "tases")
+        for (const QFileInfo &entry : QDir(map.absoluteFilePath()).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot))
+            if (entry.fileName() != QLatin1String("tases")) sessions.append(entry);
+    }
+    std::sort(sessions.begin(), sessions.end(),
+              [](const QFileInfo &a, const QFileInfo &b) { return a.fileName() < b.fileName(); });
+    QStringList directories;
+    for (const QFileInfo &session : std::as_const(sessions)) directories.append(session.absoluteFilePath());
+    return directories;
+}
+
 QVariantList SearchSessionStore::SessionsForMap(
         const QString &mapKey, const QString &root) {
     QVariantList sessions;
-    // History saved by 0.3 is filed under its key for the map
     const QString legacyKey = viewer::LegacyMapKey(mapKey);
-    const QDir base(Root(root));
-    for (const QFileInfo &map : base.entryInfoList(
-                 QDir::Dirs | QDir::NoDotAndDotDot)) {
-        const QDir directory(map.absoluteFilePath());
-        for (const QFileInfo &entry : directory.entryInfoList(
-                     QDir::Dirs | QDir::NoDotAndDotDot,
-                     QDir::Time | QDir::Reversed)) {
-            const QJsonObject metadata = ReadObject(
-                    entry.absoluteFilePath() + QStringLiteral("/session.json"));
-            const QString sessionKey = metadata.value("mapKey").toString();
-            if ((sessionKey != mapKey && (legacyKey.isEmpty() || sessionKey != legacyKey)) ||
-                !QDirIterator(entry.absoluteFilePath(), {QStringLiteral("restart-*.json")},
-                              QDir::Files).hasNext()) continue;
-            sessions.append(Session(entry.absoluteFilePath()));
-        }
+    for (const QString &directory : SessionDirectories(mapKey, root)) {
+        const QJsonObject metadata = ReadObject(directory + QStringLiteral("/session.json"));
+        const QString sessionKey = metadata.value("mapKey").toString();
+        if ((sessionKey != mapKey && (legacyKey.isEmpty() || sessionKey != legacyKey)) ||
+            RestartNumbers(directory).empty())
+            continue;
+        sessions.append(SessionOf(directory, metadata));
     }
     return sessions;
+}
+
+std::vector<std::uint64_t> SearchSessionStore::RestartNumbers(const QString &directory) {
+    std::vector<std::uint64_t> numbers;
+    QDirIterator files(directory, {QStringLiteral("restart-*.json")}, QDir::Files);
+    while (files.hasNext()) {
+        files.next();
+        const QString name = files.fileName();
+        bool valid = false;
+        const auto number = name.mid(8, name.size() - 13).toULongLong(&valid);
+        if (valid) numbers.push_back(number);
+    }
+    std::sort(numbers.begin(), numbers.end());
+    return numbers;
+}
+
+QVariantMap SearchSessionStore::Summary(const QString &directory) {
+    const QJsonObject summary = ReadObject(directory + QStringLiteral("/summary.json"));
+    return summary.value("format").toInt() == 1 ? summary.toVariantMap() : QVariantMap{};
+}
+
+void SearchSessionStore::SaveSummary(const QString &directory, const QVariantMap &summary) {
+    QJsonObject saved = QJsonObject::fromVariantMap(summary);
+    saved.insert("format", 1);
+    try {
+        AtomicWrite(directory + QStringLiteral("/summary.json"), QJsonDocument(saved).toJson());
+    } catch (const std::exception &) {
+        // (only a shortcut: History reads the restarts again next time)
+    }
 }
 
 QVariantList SearchSessionStore::Cycles(const QString &directory) {
@@ -560,7 +603,10 @@ QVariantList SearchSessionStore::Cycles(const QString &directory) {
 }
 
 QVariantMap SearchSessionStore::Session(const QString &directory) {
-    const auto metadata = ReadObject(directory + QStringLiteral("/session.json"));
+    return SessionOf(directory, ReadObject(directory + QStringLiteral("/session.json")));
+}
+
+QVariantMap SearchSessionStore::SessionOf(const QString &directory, const QJsonObject &metadata) {
     // "13 Nov 06:10 · Speed · Approximate": local time (the year when not this
     // one), what was searched, and the physics when it was not exact
     const QDateTime created = QDateTime::fromString(
@@ -621,6 +667,16 @@ QVariantMap SearchSessionStore::LiveRow(const SearchRequest &request,
                                         const SearchLiveUpdate *base) {
     QVariantMap row = RowFromMetadata(CycleMetadata(request, restart, live, false, {}, baseRevision, base));
     row.insert(QStringLiteral("running"), true);
+    // Live cache only. This is native winner provenance, not inferred from
+    // attempts or improvement counts, and is not added to durable metadata.
+    switch (live.winnerSource) {
+    case SearchWinnerSource::Baseline:
+        row.insert(QStringLiteral("winnerSource"), QStringLiteral("baseline"));
+        break;
+    case SearchWinnerSource::Mutation:
+        row.insert(QStringLiteral("winnerSource"), QStringLiteral("mutation"));
+        break;
+    }
     row.insert(QStringLiteral("improvements"),
                static_cast<qulonglong>(live.mutationImprovementCount));
     if (live.lastImprovementElapsed) {

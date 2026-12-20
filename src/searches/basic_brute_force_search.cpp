@@ -436,6 +436,23 @@ PhysicsSandboxStateView AdvanceTo(PhysicsSandbox &sandbox,
     return state;
 }
 
+// AdvanceTo a tick at a time, following the conditions' windowed rules
+// (always/once) on the way; `previous` is the tick before `currentTimeMs`'s.
+PhysicsSandboxStateView AdvanceWatching(PhysicsSandbox &sandbox,
+                                        PhysicsSandboxStateView previous,
+                                        std::uint64_t targetTimeMs,
+                                        const SearchRunControl *control,
+                                        const ConditionProgram &condition,
+                                        ConditionWindowState &windows) {
+    while (previous.timeMs < targetTimeMs) {
+        CheckCancellation(control);
+        const PhysicsSandboxStateView state = Require(sandbox.AdvanceTicks(1u), "advancing sandbox");
+        condition.Tick(previous, state, {}, windows);
+        previous = state;
+    }
+    return previous;
+}
+
 struct BestIteration {
     std::optional<EvaluationSample> evaluation;
     SearchWinnerSource source = SearchWinnerSource::Baseline;
@@ -883,7 +900,8 @@ SearchResult RunGpuBasicBruteForce(
                 &originalBaselineInputs,
         bool autoPromoteBest,
         const TreeSearchSettings *treeSettings,
-        std::chrono::steady_clock::time_point started) {
+        std::chrono::steady_clock::time_point started,
+        std::uint32_t windowsMetBefore) {
     using namespace forevervalidator::experimental;
     if (context.cudaModifiers == nullptr ||
         context.cudaEvaluator == nullptr ||
@@ -1103,6 +1121,7 @@ SearchResult RunGpuBasicBruteForce(
     }
     if (context.condition != nullptr) {
         configuration.condition = context.condition->cuda;
+        configuration.condition->windowsMetBefore = windowsMetBefore;
         configuration.condition->lastImprovementTimeSeconds =
                 context.searchStartedTimeSeconds;
         configuration.condition->lastRestartTimeSeconds =
@@ -1592,19 +1611,32 @@ SearchResult RunGpuBasicBruteForce(
         Require(context.sandbox.RestoreState(branch), "restoring the branch to score the base");
         const std::uint64_t start = static_cast<std::uint64_t>(std::max<std::int64_t>(
                 branchTimeMs, evaluationPlan.startTimeMs - static_cast<std::int64_t>(context.tickDurationMs)));
-        PhysicsSandboxStateView state = AdvanceTo(context.sandbox, static_cast<std::uint64_t>(branchTimeMs), start,
-                                                  context.tickDurationMs, context.control);
+        // (windowed rules: from the base's verdict up to the branch)
+        const bool windowed = context.condition != nullptr && context.condition->HasWindows();
+        ConditionWindowState windows;
+        windows.met = windowsMetBefore;
+        PhysicsSandboxStateView state = windowed
+                ? AdvanceWatching(context.sandbox, Require(context.sandbox.ReadState(), "reading the branch"), start,
+                                  context.control, *context.condition, windows)
+                : AdvanceTo(context.sandbox, static_cast<std::uint64_t>(branchTimeMs), start,
+                            context.tickDurationMs, context.control);
         std::optional<PhysicsSandboxStateView> previous = state;
         std::unique_ptr<IterationEvaluationSession> evaluation = context.evaluator.CreateSession();
         std::optional<EvaluationSample> exact;
         const ConditionExecutionContext at{0u, context.searchStartedTimeSeconds, context.searchStartedTimeSeconds,
                                            context.searchStartedTimeSeconds};
-        while (!evaluation->IsComplete() && static_cast<std::int64_t>(state.timeMs) < evaluationPlan.endTimeMs) {
+        const std::int64_t end = windowed ? std::max<std::int64_t>(evaluationPlan.endTimeMs, std::min<std::int64_t>(
+                                                    context.condition->WindowsEndMs(), context.simulationHorizonMs))
+                                          : evaluationPlan.endTimeMs;
+        while ((windowed || !evaluation->IsComplete()) && static_cast<std::int64_t>(state.timeMs) < end && !windows.failed) {
             CheckCancellation(context.control);
             state = Require(context.sandbox.AdvanceTicks(1u), "advancing the base run");
             evaluation->SetExecutionContext(at);
-            const bool eligible = context.condition == nullptr || context.condition->Evaluate(*previous, state, at);
-            const std::optional<EvaluationSample> sample = eligible ? evaluation->Observe(previous, state) : std::nullopt;
+            const bool eligible = context.condition == nullptr ||
+                    (windowed ? context.condition->Tick(*previous, state, at, windows)
+                              : context.condition->Evaluate(*previous, state, at));
+            const bool scoring = !evaluation->IsComplete() && static_cast<std::int64_t>(state.timeMs) <= evaluationPlan.endTimeMs;
+            const std::optional<EvaluationSample> sample = eligible && scoring ? evaluation->Observe(previous, state) : std::nullopt;
             previous = state;
             if (sample && (!exact || context.evaluator.CompareAtEndOnly() ||
                            context.evaluator.IsBetter(*sample, *exact))) {
@@ -1612,6 +1644,7 @@ SearchResult RunGpuBasicBruteForce(
             }
             if (state.raceCompleted) break;
         }
+        if (windowed && !context.condition->Met(windows)) exact.reset();
         Require(context.sandbox.RestoreState(branch), "restoring the branch after scoring the base");
         const double twin = best.evaluation ? best.evaluation->score : 0.0;
         diagnostics::Log("approximate base: twin %s %.9g at %.0f ms, exact %s %.9g at %.0f ms",
@@ -2255,11 +2288,21 @@ SearchResult BasicBruteForceSearch::Run(
             static_cast<std::uint64_t>(std::min(
                     earliestMutationTimeMs, evaluationPlan.startTimeMs)) -
             context.tickDurationMs;
-    current = AdvanceTo(context.sandbox,
-                        current.timeMs,
-                        branchTimeMs,
-                        context.tickDurationMs,
-                        context.control);
+    // The conditions' windowed rules (always/once): the base up to the
+    // branch, judged once, every attempt going on from that verdict.
+    const bool windowed = context.condition != nullptr && context.condition->HasWindows();
+    ConditionWindowState prefixWindows;
+    current = windowed ? AdvanceWatching(context.sandbox, current, branchTimeMs, context.control, *context.condition,
+                                         prefixWindows)
+                       : AdvanceTo(context.sandbox,
+                                   current.timeMs,
+                                   branchTimeMs,
+                                   context.tickDurationMs,
+                                   context.control);
+    if (prefixWindows.failed) {
+        throw std::invalid_argument("the base already breaks an always rule of the conditions before the passes change "
+                                    "anything (by " + std::to_string(branchTimeMs) + " ms): no attempt can meet it");
+    }
 
     const std::vector<PhysicsSandboxInputEvent> baselineInputs = Require(
             context.sandbox.ReadInputs(), "reading baseline inputs");
@@ -2288,7 +2331,8 @@ SearchResult BasicBruteForceSearch::Run(
                 baselineInputs,
                 autoPromoteBest_,
                 gpuTreeSettings_ ? &*gpuTreeSettings_ : nullptr,
-                started);
+                started,
+                prefixWindows.met);
     }
 #endif
 
@@ -2331,23 +2375,31 @@ SearchResult BasicBruteForceSearch::Run(
                                       std::size_t mutationCount,
                                       std::size_t inputCount) {
         bool improved = false;
-        PhysicsSandboxStateView state = AdvanceTo(
-                context.sandbox,
-                branchTimeMs,
-                preEvaluationTimeMs,
-                context.tickDurationMs,
-                context.control);
+        // windowed rules: the run's best waits for them to be met (pending),
+        // and the run goes on to the last window's end
+        ConditionWindowState windows = prefixWindows;
+        std::optional<BestIteration> pending;
+        const auto incumbent = [&]() -> const BestIteration & { return pending ? *pending : best; };
+        PhysicsSandboxStateView state = windowed
+                ? AdvanceWatching(context.sandbox, Require(context.sandbox.ReadState(), "reading the branch"),
+                                  preEvaluationTimeMs, context.control, *context.condition, windows)
+                : AdvanceTo(
+                        context.sandbox,
+                        branchTimeMs,
+                        preEvaluationTimeMs,
+                        context.tickDurationMs,
+                        context.control);
         std::optional<PhysicsSandboxStateView> previous = state;
         std::unique_ptr<IterationEvaluationSession> session =
                 context.evaluator.CreateSession();
         std::optional<EvaluationSample> cumulativeSample;
         PhysicsSandboxStateView cumulativeView;
         for (std::uint64_t tick = 0u;
-             tick < evaluationTicks && !session->IsComplete(); ++tick) {
+             tick < evaluationTicks && !session->IsComplete() && !windows.failed; ++tick) {
             // Targets whose samples only get worse with time cannot improve
             // past the incumbent's sample tick, so the attempt ends there
             // with exactly the result a full evaluation would give.
-            if (source == SearchWinnerSource::Mutation && best.evaluation) {
+            if (source == SearchWinnerSource::Mutation && best.evaluation && !windowed) {
                 if (const std::optional<double> latest =
                             context.evaluator.LatestImprovingTimeMs(
                                     *best.evaluation)) {
@@ -2375,13 +2427,11 @@ SearchResult BasicBruteForceSearch::Run(
                      lastImprovementTimeSeconds,
                      context.searchStartedTimeSeconds,
                      currentTimeSeconds});
+            const ConditionExecutionContext conditionContext{conditionIterations, lastImprovementTimeSeconds,
+                                                              context.searchStartedTimeSeconds, currentTimeSeconds};
             const bool eligible = context.condition == nullptr ||
-                    context.condition->Evaluate(
-                            *previous, state,
-                            {conditionIterations,
-                             lastImprovementTimeSeconds,
-                             context.searchStartedTimeSeconds,
-                             currentTimeSeconds});
+                    (windowed ? context.condition->Tick(*previous, state, conditionContext, windows)
+                              : context.condition->Evaluate(*previous, state, conditionContext));
             const std::optional<EvaluationSample> sample = eligible
                     ? session->Observe(previous, state)
                     : std::nullopt;
@@ -2405,26 +2455,31 @@ SearchResult BasicBruteForceSearch::Run(
                 if (state.raceCompleted) break;
                 continue;
             }
-            if (best.evaluation &&
+            if (incumbent().evaluation &&
                 !ImprovesSearchResult(
                         context.evaluator,
                         *sample,
                         inputCount,
-                        *best.evaluation,
-                        best.inputs.size())) {
+                        *incumbent().evaluation,
+                        incumbent().inputs.size())) {
                 if (state.raceCompleted) break;
                 continue;
             }
 
-            best.evaluation = sample;
-            best.source = source;
-            best.iterationIndex = iterationIndex;
-            best.mutationCount = mutationCount;
-            best.view = state;
-            best.snapshot = Require(context.sandbox.CaptureState(),
+            BestIteration &into = windowed ? (pending ? *pending : pending.emplace()) : best;
+            into.evaluation = sample;
+            into.source = source;
+            into.iterationIndex = iterationIndex;
+            into.mutationCount = mutationCount;
+            into.view = state;
+            into.snapshot = Require(context.sandbox.CaptureState(),
                                     "capturing improved state");
-            best.inputs = Require(context.sandbox.ReadInputs(),
+            into.inputs = Require(context.sandbox.ReadInputs(),
                                   "reading improved inputs");
+            if (windowed) {
+                if (state.raceCompleted) break;
+                continue;
+            }
             improved = true;
             if (source == SearchWinnerSource::Mutation) {
                 ++mutationImprovementCount;
@@ -2436,6 +2491,34 @@ SearchResult BasicBruteForceSearch::Run(
                 reportLive(false);
             }
             if (state.raceCompleted) break;
+        }
+        if (windowed) {
+            // the rest of the windows, past the target's
+            const std::uint64_t windowsEnd = std::min<std::uint64_t>(
+                    static_cast<std::uint64_t>(context.condition->WindowsEndMs()), context.simulationHorizonMs);
+            while (!windows.failed && !state.raceCompleted && state.timeMs < windowsEnd) {
+                CheckCancellation(context.control);
+                const PhysicsSandboxStateView next = Require(context.sandbox.AdvanceTicks(1u), "advancing evaluation tick");
+                context.condition->Tick(state, next, {}, windows);
+                state = next;
+            }
+            if (!context.condition->Met(windows)) {
+                pending.reset();
+                cumulativeSample.reset();
+            }
+            if (pending) {
+                best = std::move(*pending);
+                improved = true;
+                if (source == SearchWinnerSource::Mutation) {
+                    ++mutationImprovementCount;
+                    lastImprovementElapsed = std::chrono::steady_clock::now() - started;
+                    lastImprovementTimeSeconds = std::chrono::duration<double>(
+                            std::chrono::system_clock::now().time_since_epoch()).count();
+                    reportLive(true);
+                } else {
+                    reportLive(false);
+                }
+            }
         }
         if (cumulativeSample &&
             (!best.evaluation || ImprovesSearchResult(

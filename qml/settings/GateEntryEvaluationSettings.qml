@@ -65,7 +65,7 @@ ColumnLayout {
         ScrollBar.horizontal.policy: ScrollBar.AsNeeded
         ScrollBar.vertical.policy: ScrollBar.AsNeeded
 
-        TextArea {
+        ThemeControls.ThemedTextArea {
             id: gatesArea
             objectName: "gateEntryTextArea"
             property string helpId: "gate-entry.gates"
@@ -120,6 +120,7 @@ ColumnLayout {
 
         helpId: "gate-entry.yawWeight"
         fieldObjectName: "gateYawWeightField"
+        visible: (root.settings["soft"] ?? "true") === "true"
         label: qsTr("Miss penalty per degree (m)")
         value: root.settings["yawWeight"] ?? "0.5"
         running: root.controller.running
@@ -134,6 +135,7 @@ ColumnLayout {
 
         helpId: "gate-entry.speedWeight"
         fieldObjectName: "gateSpeedWeightField"
+        visible: (root.settings["soft"] ?? "true") === "true"
         label: qsTr("Miss penalty per km/h (m)")
         value: root.settings["speedWeight"] ?? "0.5"
         running: root.controller.running

@@ -9,6 +9,7 @@
 #include <QVariantMap>
 
 #include <vector>
+#include <unordered_map>
 
 namespace forevertas::viewer {
 class RaceViewerController;
@@ -17,6 +18,7 @@ class RaceViewerController;
 namespace forevertas::app {
 
 class SearchController;
+struct BasicBuildOnBestState;
 
 // Undo and redo for a tab's edits (QML: EditHistory): its search settings,
 // targets, the app's preferences that shape a search, the whiteboard and the
@@ -42,10 +44,18 @@ public:
     void setController(QObject *controller);
     QObject *viewer() const;
     void setViewer(QObject *viewer);
+    Q_INVOKABLE void setTabSources(QObject *tab);
     bool canUndo() const { return position_ > 0 || pending_; }
     bool canRedo() const { return position_ + 1 < static_cast<int>(states_.size()); }
     bool restoring() const { return restoring_; }
     int gestureDepth() const { return gestureDepth_; }
+    // Counts every undo step ever recorded: tells a caller whether its gesture added one.
+    quint64 recordedSteps() const { return recordedSteps_; }
+    // Ownership belongs to the incoming edge of a history entry, not to the
+    // last Undo/Redo command. A manual entry has no voice owner.
+    void markVoiceStep(quint64 stepsBefore, const QString &tabId, const QString &caption);
+    QString voiceStep(const QString &tabId, bool undo) const;
+
 
     // Something changed: a step soon.
     Q_INVOKABLE void noteChange();
@@ -53,6 +63,12 @@ public:
     Q_INVOKABLE void reset();
     Q_INVOKABLE void beginGesture();
     Q_INVOKABLE void endGesture();
+    // Records a pending change as its step now (outside a gesture), instead of after the settle delay.
+    void flush();
+    // A native pass-window transaction records a scoped inverse, not the
+    // generic history reconstruction that can alter unrelated setup keys.
+    void endPassWindowGesture();
+    void endBasicBuildOnBestGesture(const BasicBuildOnBestState &before, const BasicBuildOnBestState &after);
     // Whether there was a step to go to.
     Q_INVOKABLE bool undo();
     Q_INVOKABLE bool redo();
@@ -69,26 +85,45 @@ private:
         QVariantMap algorithmSettings;
         QString evaluationId;
         QVariantMap evaluationSettings;
+        // Every strategy's and target's stored settings (configuration/search/..., configuration/evaluation/...),
+        // not only the chosen one's: undo restores them exactly, absent keys included.
+        QVariantMap storedOptions;
         QVariantList passes;
         QVariantList cuboids;
         QVariantList volumes;
         QVariantList poses;
         quint64 whiteboard = 0;
         QString telemetryScript;
+        // Not part of state equality or restoration.
+        quint64 stepSerial = 0;
+        QString voiceTab;
+        QString voiceCaption;
         bool operator==(const Snapshot &other) const;
     };
 
-    void connectSources();
+    struct ParkedTab {
+        std::vector<Snapshot> states;
+        int position=0;
+        QString mapKey;
+        QPointer<viewer::RaceViewerController> viewer;
+    };
+    std::unordered_map<SearchController*,ParkedTab> parked_;
+    quint64 sourceGeneration_=0;
+    void connectSources(bool resetLater=true);
     Snapshot capture() const;
     QVariantList passes() const;
     void settle();
-    void restore(const Snapshot &snapshot);
+    void endGestureWithKind(bool passWindows, const QVariantMap &buildOnBest = {});
+    void settleWithKind(bool passWindows, const QVariantMap &buildOnBest = {});
+    bool restore(const Snapshot &snapshot, bool passWindows);
+    bool restoreBasicBuildOnBest(Snapshot snapshot, const QVariantMap &record, bool undo);
     void pruneWhiteboard();
 
     QPointer<SearchController> controller_;
     QPointer<viewer::RaceViewerController> viewer_;
     std::vector<Snapshot> states_;
     int position_ = 0;
+    quint64 recordedSteps_ = 0;
     bool restoring_ = false;
     bool pending_ = false;
     qint64 lastSignal_ = 0;

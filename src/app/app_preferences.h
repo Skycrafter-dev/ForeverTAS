@@ -52,20 +52,40 @@ class AppPreferences final : public QObject {
                        computeBackendsChanged)
     // The twin on CPU threads (the multi-threaded CPU backend, two workers or more).
     Q_PROPERTY(bool approximatePhysicsCpuAvailable READ approximatePhysicsCpuAvailable CONSTANT)
+    // The panels shown compact (smaller text and spacing), by panel id.
+    Q_PROPERTY(QStringList compactPanels READ compactPanels NOTIFY compactPanelsChanged)
+    // The questions a "Remember my choice" box answers once for all, as
+    // Preferences > Questions lists them: each {id, title, choices: [{label,
+    // value}]}, "ask" (ask each time) first.
+    Q_PROPERTY(QVariantList questions READ questions CONSTANT)
+    // goes up at each answer remembered or changed (bindings on answer())
+    Q_PROPERTY(int answersRevision READ answersRevision NOTIFY answersChanged)
     // When a sound plays: "off", "first" (each restart's first improvement)
     // or "every" improvement.
     Q_PROPERTY(QString improvementSound READ improvementSound WRITE setImprovementSound NOTIFY
                        improvementSoundChanged)
     Q_PROPERTY(bool drawTargetsThroughBlocks READ drawTargetsThroughBlocks WRITE
                        setDrawTargetsThroughBlocks NOTIFY drawTargetsThroughBlocksChanged)
+    // Voice and typed commands: a clear command runs at once (one undo step) instead of showing a card first.
+    Q_PROPERTY(bool voiceFeedbackEnabled READ voiceFeedbackEnabled WRITE setVoiceFeedbackEnabled NOTIFY voiceFeedbackEnabledChanged)
+    Q_PROPERTY(QString voiceFeedbackNotice READ voiceFeedbackNotice NOTIFY voiceFeedbackNoticeChanged)
+    Q_PROPERTY(bool voiceConfirmConsequences READ voiceConfirmConsequences WRITE setVoiceConfirmConsequences NOTIFY voiceConfirmConsequencesChanged)
+    Q_PROPERTY(bool voiceRunClearCommands READ voiceRunClearCommands WRITE setVoiceRunClearCommands NOTIFY
+                       voiceRunClearCommandsChanged)
     // Graphics: eco mode (viewer/eco_mode.h), In-game only when the race
     // view is set to it; ecoModeNote says why it is on by itself ("" else).
     Q_PROPERTY(bool ecoMode READ ecoMode WRITE setEcoMode NOTIFY ecoModeChanged)
     Q_PROPERTY(QString ecoModeNote READ ecoModeNote NOTIFY ecoModeChanged)
     // Graphics: the runs of the other tabs on the same map, as ghost cars.
     Q_PROPERTY(bool tabGhosts READ tabGhosts WRITE setTabGhosts NOTIFY tabGhostsChanged)
-    // The checkpoints' numbers over the race view (while a target picks one).
+    // The checkpoints' numbers over the race view.
     Q_PROPERTY(bool checkpointNumbers READ checkpointNumbers WRITE setCheckpointNumbers NOTIFY checkpointNumbersChanged)
+    // Panels stay where they are: none dragged elsewhere or floating.
+    Q_PROPERTY(bool panelsLocked READ panelsLocked WRITE setPanelsLocked NOTIFY panelsLockedChanged)
+    // Space around and between the panels (off: edge to edge, square)
+    Q_PROPERTY(bool panelGaps READ panelGaps WRITE setPanelGaps NOTIFY panelGapsChanged)
+    // The Wireframe view: the huge sphere around the stadium (Stadium maps), off by default.
+    Q_PROPERTY(bool stadiumSphere READ stadiumSphere WRITE setStadiumSphere NOTIFY stadiumSphereChanged)
     // TAS together: the others' runs as cars in the race view.
     Q_PROPERTY(bool togetherCars READ togetherCars WRITE setTogetherCars NOTIFY togetherCarsChanged)
     Q_PROPERTY(bool viewerVisible READ viewerVisible WRITE setViewerVisible NOTIFY viewerVisibleChanged)
@@ -113,10 +133,28 @@ public:
     bool approximatePhysicsCpuAvailable() const;
     QString improvementSound() const { return improvementSound_; }
     bool drawTargetsThroughBlocks() const { return drawTargetsThroughBlocks_; }
+    bool voiceFeedbackEnabled() const { return voiceFeedbackEnabled_; }
+    QString voiceFeedbackNotice() const { return voiceFeedbackNotice_; }
+    void setVoiceFeedbackEnabled(bool enabled);
+    Q_INVOKABLE void beginVoiceFeedback();
+    Q_INVOKABLE QString feedbackModuleVersion() const;
+    Q_INVOKABLE void recordVoiceFeedback(const QString &source,const QString &engine,const QString &version,
+        const QString &transcript,const QString &command,const QString &status,const QString &message,
+        const QString &configuredVersion = {});
+    Q_INVOKABLE void openVoiceFeedbackFolder();
+    Q_INVOKABLE void copyFailedVoiceFeedback();
+    Q_INVOKABLE void clearVoiceFeedback();
+    bool voiceConfirmConsequences() const { return voiceConfirmConsequences_; }
+    bool voiceRunClearCommands() const { return voiceRunClearCommands_; }
     bool ecoMode() const;
     QString ecoModeNote() const;
     bool tabGhosts() const { return tabGhosts_; }
     bool checkpointNumbers() const { return checkpointNumbers_; }
+    bool panelsLocked() const { return panelsLocked_; }
+    void setPanelsLocked(bool value);
+    bool panelGaps() const { return panelGaps_; }
+    void setPanelGaps(bool value);
+    bool stadiumSphere() const { return stadiumSphere_; }
     bool togetherCars() const { return togetherCars_; }
     bool viewerVisible() const { return viewerVisible_; }
     bool conditionReferenceShown() const { return conditionReferenceShown_; }
@@ -143,9 +181,12 @@ public slots:
     void setHipCalibrationEnabled(bool value);
     void setImprovementSound(const QString &value);
     void setDrawTargetsThroughBlocks(bool value);
+    void setVoiceRunClearCommands(bool value);
+    void setVoiceConfirmConsequences(bool value);
     void setEcoMode(bool value);
     void setTabGhosts(bool value);
     void setCheckpointNumbers(bool value);
+    void setStadiumSphere(bool value);
     void setTogetherCars(bool value);
     void setViewerVisible(bool value);
     void setConditionReferenceShown(bool value);
@@ -169,6 +210,13 @@ public slots:
     Q_INVOKABLE void refreshComputeBackends();
     // The improvement sound, now (to hear it).
     Q_INVOKABLE void playImprovementSound();
+    QStringList compactPanels() const;
+    Q_INVOKABLE void toggleCompactPanel(const QString &panelId);
+    // A question's remembered answer: one of its choices, "ask" when none.
+    Q_INVOKABLE QString answer(const QString &question) const;
+    Q_INVOKABLE void setAnswer(const QString &question, const QString &choice);
+    QVariantList questions() const;
+    int answersRevision() const { return answersRevision_; }
     // Saved window and panel preferences (panel layout, zoom, glass look).
     Q_INVOKABLE QVariant uiSetting(const QString &key, const QVariant &fallback) const;
     Q_INVOKABLE void setUiSetting(const QString &key, const QVariant &value);
@@ -188,10 +236,19 @@ signals:
     // a GPU backend came or went (a GPU module was installed)
     void computeBackendsChanged();
     void improvementSoundChanged();
+    void answersChanged();
+    void compactPanelsChanged();
     void drawTargetsThroughBlocksChanged();
+    void voiceRunClearCommandsChanged();
+    void voiceFeedbackEnabledChanged();
+    void voiceFeedbackNoticeChanged();
+    void voiceConfirmConsequencesChanged();
     void ecoModeChanged();
     void tabGhostsChanged();
     void checkpointNumbersChanged();
+    void panelsLockedChanged();
+    void panelGapsChanged();
+    void stadiumSphereChanged();
     void togetherCarsChanged();
     void viewerVisibleChanged();
     void conditionReferenceShownChanged();
@@ -226,10 +283,19 @@ private:
     QString cudaCardName_;
     QString hipCardName_;
     QString improvementSound_ = QStringLiteral("off");
+    int answersRevision_ = 0;
     ImprovementSound chime_;
     bool drawTargetsThroughBlocks_ = false;
+    bool voiceRunClearCommands_ = false;
+    bool voiceFeedbackEnabled_ = false;
+    QString voiceFeedbackNotice_;
+    void feedbackNotice(const QString &text);
+    bool voiceConfirmConsequences_ = false;
     bool tabGhosts_ = false;
     bool checkpointNumbers_ = true;
+    bool panelsLocked_ = false;
+    bool panelGaps_ = true;
+    bool stadiumSphere_ = false;
     bool togetherCars_ = true;
     bool viewerVisible_ = true;
     bool conditionReferenceShown_ = true;

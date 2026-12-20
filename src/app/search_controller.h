@@ -3,6 +3,8 @@
 
 #include "app/autorestart_options.h"
 #include "app/improvement_sound.h"
+#include "app/local_search_plan.h"
+#include "app/local_search_watch_spec.h"
 #include "app/search_configuration_model.h"
 #include "app/search_completion.h"
 #include "app/cuboid_target_model.h"
@@ -35,6 +37,20 @@ namespace forevertas::app {
 namespace remote {
 class RemoteSearch;
 }
+
+// A detached, already validated next setup. All mutations remain local until
+// the originating UI has presented the relevant controls.
+struct LocalSpeedSearchSetup {
+    QVariantMap before, after;
+    QVariantList passes;
+    quint64 setupRevision = 0;
+    int baseRevision = -1;
+    qint64 checkpointMs = 0;
+    int horizonMs = 0;
+    quint64 searchSerial = 0;
+    LocalSearchPlan plan;
+    std::optional<ConditionProgram> baseCondition;
+};
 
 // One tab's search (docs/TABS.md): its setup (SetupStore), the TAS whose
 // base it searches from (Tas, shared with the other tabs on that TAS), the
@@ -151,6 +167,10 @@ class SearchController final : public QObject {
     Q_PROPERTY(QVariantList triggers READ triggers NOTIFY triggersChanged)
     // The kind ("box", "shape", "pose") of the one edited in the Triggers panel.
     Q_PROPERTY(QString editedTriggerKind READ editedTriggerKind NOTIFY editedTriggerKindChanged)
+    // The target's own box, shape or pose edited in the Target panel (Edit):
+    // the edited trigger follows the target's choice; its handles show in the
+    // race view as with the Triggers panel.
+    Q_PROPERTY(bool targetTriggerEditing READ targetTriggerEditing NOTIFY targetTriggerEditingChanged)
 
     Q_PROPERTY(bool canStart READ canStart NOTIFY canStartChanged)
     Q_PROPERTY(bool running READ running NOTIFY runningChanged)
@@ -300,6 +320,24 @@ public:
     bool searchingOnLocalGpu() const;
     // While running: the devices the search runs on.
     QStringList runningDeviceIds() const { return running_ ? runningDeviceIds_ : QStringList(); }
+    std::uint64_t searchSerial() const { return searchSerial_; }
+    // A one-shot monitor on a running local search, independent of the
+    // worker's composed speed watch. No controller settings or restart.
+    quint64 localAttemptAlert() const { return localAttemptAlert_; }
+    quint64 localAttemptAlertRevision() const { return localAttemptAlertRevision_; }
+    bool changeLocalAttemptAlert(quint64 serial, quint64 revision, quint64 at);
+    // Raw ticks can include "remote" even with no peers. Review the resolved
+    // request, then reject a different allocation at the actual launch point.
+    QStringList resolvedSearchDevices() const;
+    void startLocalSearch(const QStringList &reviewedDevices);
+    std::optional<QVariantList> previewLocalPassWindows(int minTimeMs, qint64 checkpointMs, QString &problem,
+            const std::optional<QList<int>> &onlyOrdinals = std::nullopt) const;
+    std::optional<QVariantList> applyLocalPassWindows(const QVariantList &expected, int minTimeMs,
+            qint64 endMs, QString &problem, const std::optional<QList<int>> &onlyOrdinals = std::nullopt);
+    bool restoreModifierPassWindows(const QVariantList &wanted);
+    std::optional<LocalSpeedSearchSetup> prepareLocalSpeedSearch(const LocalSearchPlan &plan,
+                                                                qint64 checkpointMs, QString &problem) const;
+    bool startLocalSpeedSearch(const LocalSpeedSearchSetup &prepared, QString &problem);
     // The request a search would run now (the base and settings checked as
     // for Evaluate base), for previews; none when it can't run.
     std::optional<SearchRequest> previewRequest() const { return validate(true).request; }
@@ -326,6 +364,8 @@ public:
     // The same for the conditions and custom targets (inside(box1)).
     ConditionTriggers conditionTriggers() const;
     QString editedTriggerKind() const { return editedTriggerKind_; }
+    bool targetTriggerEditing() const { return targetTriggerEditing_; }
+    Q_INVOKABLE void editTargetTrigger(bool editing);
     // A new one of that kind at `at` (the car), the one edited.
     Q_INVOKABLE int addTrigger(const QString &kind, const QVector3D &at);
     // The one the Triggers panel (and the race view's handles) edits.
@@ -438,11 +478,15 @@ public slots:
     Q_INVOKABLE void reloadSetup();
     Q_INVOKABLE void setSearchAlgorithmSetting(const QString &key,
                                                const QString &value);
+    std::optional<BasicBuildOnBestState> localBasicBuildOnBest() const { return configuration_.basicBuildOnBest(); }
+    bool setLocalBasicBuildOnBest(quint64 revision, const BasicBuildOnBestState &expected,
+                                 const BasicBuildOnBestState &wanted);
     Q_INVOKABLE void addModifierPass(const QString &id);
     Q_INVOKABLE void removeModifierPass(int index);
     Q_INVOKABLE void moveModifierPass(int fromIndex, int toIndex);
     Q_INVOKABLE void setModifierPassId(int index, const QString &id);
     Q_INVOKABLE void setModifierPassEnabled(int index, bool enabled);
+    bool setModifierPassFlags(const QVariantList &expected, const QList<bool> &enabled);
     Q_INVOKABLE void setModifierPassSetting(int index,
                                             const QString &key,
                                             const QString &value);
@@ -455,6 +499,11 @@ public slots:
                                     bool linked);
     Q_INVOKABLE void setEvaluationTargetSetting(const QString &key,
                                                 const QString &value);
+    // The names of the settings among `keys` that `settings` has changed
+    // from the defaults of the target, pass or search `componentId`, as its
+    // form shows them ("" when none): a folded part's closed line.
+    Q_INVOKABLE QString changedSettings(const QString &componentId, const QVariantMap &settings,
+                                        const QStringList &keys, const QVariantMap &labels = {}) const;
     Q_INVOKABLE void focusSelectedCuboid();
     Q_INVOKABLE void focusSelectedCustomVolume();
     Q_INVOKABLE void beginCustomVolumeDrawing();
@@ -472,6 +521,10 @@ public slots:
     Q_INVOKABLE void evaluateBase();
     Q_INVOKABLE void cancelBaseEvaluation();
     Q_INVOKABLE void stopSearch();
+    // Reads the map's sessions (sessionOptions) and chooses the newest, once
+    // after each change of map (the MCP tools ask; nothing reads them at
+    // start).
+    void listSessions();
     Q_INVOKABLE void selectSession(int index);
     Q_INVOKABLE void selectCycle(int index);
     Q_INVOKABLE void changeCyclePage(bool older);
@@ -520,6 +573,9 @@ signals:
     void liveRowChanged();
     void searchSessionReset();
     void searchStarted(std::uint64_t searchId);
+    // App-local and one-shot; does not message a service or stop the worker.
+    void localSearchPing(const QVariantMap &report);
+    void localSearchBaseline(const QVariantMap &report);
     void basePreviewRequested();
     void searchImprovement(
             forevertas::app::SearchImprovementPtr improvement);
@@ -531,6 +587,7 @@ signals:
     void customVolumeDrawingChanged();
     void triggersChanged();
     void editedTriggerKindChanged();
+    void targetTriggerEditingChanged();
     void poseTargetFocusRequested(const QVector3D &center,
                                   const QVector3D &size);
 
@@ -570,6 +627,7 @@ private:
     QString deviceSettings(PhysicsBackend backend, SearchDevice *device) const;
 
     ValidationResult validate(bool baselineOnly = false) const;
+    void startSearchChecked(const QStringList &requiredDevices, std::optional<LocalSearchWatchSpec> watch = {});
     void refreshValidation();
     void setRunning(bool value);
     void setStopping(bool value);
@@ -690,6 +748,7 @@ private:
     bool historyHasOlder_ = false;
     bool historyHasNewer_ = false;
     bool historySelectionExplicit_ = false;
+    bool sessionsListed_ = false;
     qint64 selectedCycleRestart_ = -1;
     QString selectedSessionDirectory_;
     // The packs and file whose map identifyMap reads ("" when none), and
@@ -700,8 +759,11 @@ private:
     QString triggersMapKey_;
     QTimer triggersTimer_;
     QString editedTriggerKind_ = QStringLiteral("box");
+    bool targetTriggerEditing_ = false;
     int editedIndexOf(const QString &kind) const;
     void setEditedTriggerKind(const QString &kind);
+    // (editTargetTrigger's: the target's trigger made the edited one)
+    void followTargetTrigger();
     QString searchSessionDirectory_;
     QString selectedInputsText_;
     bool valid_ = false;
@@ -724,6 +786,8 @@ private:
     std::shared_ptr<std::atomic<SearchIterationPhase>> iterationPhase_;
     SearchCompletionPtr lastCompletion_;
     std::uint64_t searchSerial_ = 0u;
+    quint64 localAttemptAlert_ = 0;
+    quint64 localAttemptAlertRevision_ = 0;
 };
 
 }  // namespace forevertas::app

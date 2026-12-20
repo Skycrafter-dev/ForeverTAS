@@ -27,8 +27,12 @@ progress, and the log says what happened.
 - AMD: one HIP module with code for each RDNA family (gfx10-1-generic,
   gfx10-3-generic, gfx11-generic, gfx12-generic: RX 5000 to 9000 and the
   Radeon graphics in Ryzen processors), plus gfx1100 and gfx1101 (RX 7900, 7800
-  and 7700: family code would spill registers there), with its HIP runtime.
+  and 7700: family code would spill registers there), with a HIP runtime.
   The driver runs a chip's own code when there is some, else its family's.
+  On Windows the app loads the HIP runtime the graphics driver installed
+  (`amdhip64_7.dll` in System32) before the module, so the module uses it;
+  the module's own copy (HIP SDK 7, which leaves out the RX 5000 and 6000
+  cards) only when the driver has none or the module can't load with it.
   With several AMD cards, HIP works on the one with the most compute units.
 
 Modules live in the app data folder (`compute/`, one folder per module). A

@@ -585,6 +585,10 @@ bool ShareCodes::readFile(const QUrl &file) {
     case GbxFileKind::NotGbx:
         break;
     }
+    if (const QString script = InputScriptFileMessage(path); !script.isEmpty()) {
+        emit pasteRefused(script);
+        return false;
+    }
     const share::ShareTextFile read = share::ReadShareTextFile(path.toStdString());
     const QString name = QFileInfo(path).fileName();
     if (read.problem) {

@@ -45,16 +45,22 @@ ColumnLayout {
         : controller.cuboidTargets.selectedIndex
     spacing: 8
 
-    function synchronizeTargetSelector() {
-        if (!controller)
+    // set once its Loader drops these settings (another target picked, or
+    // undo): a call queued before that must not touch the dropped list
+    property bool dropped: false
+    Component.onDestruction: dropped = true
+
+    // The list follows targetOptions through its binding; a new list resets
+    // its current entry, so the picked one is shown again after the change.
+    function showSelectedTarget() {
+        if (!controller || dropped)
             return
-        targetSelector.model = targetOptions
         targetSelector.currentIndex = selectedOptionIndex
     }
 
-    onControllerChanged: Qt.callLater(synchronizeTargetSelector)
-    onTargetOptionsChanged: Qt.callLater(synchronizeTargetSelector)
-    onSelectedOptionIndexChanged: Qt.callLater(synchronizeTargetSelector)
+    onControllerChanged: Qt.callLater(showSelectedTarget)
+    onTargetOptionsChanged: Qt.callLater(showSelectedTarget)
+    onSelectedOptionIndexChanged: Qt.callLater(showSelectedTarget)
 
     RowLayout {
         Layout.fillWidth: true
@@ -88,12 +94,32 @@ ColumnLayout {
                                                                measure)
             }
         }
+        ThemeControls.ThemedButton {
+            objectName: "editTargetTriggerButton"
+            text: qsTr("Edit")
+            checkable: true
+            checked: root.controller.targetTriggerEditing
+            enabled: !root.controller.running && root.targetOptions.length > 0
+            onClicked: root.controller.editTargetTrigger(checked)
+        }
     }
 
-    SettingCombo {
+    // the chosen box or shape, edited here as in the Triggers panel
+    Loader {
+        Layout.fillWidth: true
+        active: !!root.controller && root.controller.targetTriggerEditing === true
+        visible: active
+        sourceComponent: ThemeControls.TriggerShapeEditor {
+            kind: root.controller.editedTriggerKind
+            controller: root.controller
+            viewer: root.viewer
+            viewport: root.viewport
+        }
+    }
 
+    ChoiceStrip {
         helpId: "volume-entry.measure"
-        comboObjectName: "shapeMeasureCombo"
+        stripObjectName: "shapeMeasureCombo"
         label: qsTr("Measure")
         options: [
             { label: qsTr("Earliest entry"), value: "time" },
@@ -110,6 +136,7 @@ ColumnLayout {
         wrapMode: Text.WordWrap
         font.pixelSize: 12
         color: ThemeControls.AppTheme.textMuted
-        text: qsTr("Add, move and shape boxes and shapes in the Triggers panel.")
+        visible: !root.controller.targetTriggerEditing
+        text: qsTr("Edit changes the chosen one here; add more in the Triggers panel.")
     }
 }

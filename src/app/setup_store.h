@@ -28,6 +28,8 @@ public:
     void remove(const QString &key);
 
     QVariantMap values() const { return values_; }
+    // Monotonic even when an edit restores an earlier value.
+    quint64 revision() const { return revision_; }
     // Everything at once (a TAS's default setup, a settings code).
     void replace(const QVariantMap &values);
 
@@ -37,6 +39,7 @@ signals:
 
 private:
     static QVariant Normalized(const QVariant &value);
+    quint64 revision_ = 0;
     QVariantMap values_;
 };
 

@@ -1,3 +1,4 @@
+#include "searches/idle_lease_cache.h"
 #include "searches/search_runner.h"
 #include "searches/loaded_maps.h"
 #include "diagnostics/diagnostics_log.h"
@@ -109,6 +110,8 @@ forevervalidator::experimental::PhysicsSandboxOptions CanonicalOptions(
             PhysicsSandboxTimelineMode::Canonical;
     options.simulationHorizonMs = request.simulationHorizonMs;
     options.validationSeed = request.validationSeed;
+    // the Distance target measures where the game looked for contacts
+    options.recordContactChecks = request.evaluationTarget.id == kDistanceTargetEvaluationId;
     return options;
 }
 
@@ -535,17 +538,23 @@ private:
                                     "reading optimized CPU winner state");
                 auto session = evaluator->CreateSession();
                 std::optional<EvaluationSample> evaluation;
+                // the conditions' windowed rules: over the whole run, from
+                // its start to the last window's end
+                const bool windowed = request_.condition && request_.condition->HasWindows();
+                ConditionWindowState windows;
                 for (std::uint32_t simulatedTick = 1u;
                      simulatedTick <= task->tick; ++simulatedTick) {
                     const auto previous = view;
                     view = Require(runtime->sandbox.AdvanceTicks(1u),
                                    "simulating optimized CPU winner");
+                    const bool counts = !windowed || request_.condition->Tick(previous, view, task->context, windows);
                     if (static_cast<std::int64_t>(view.timeMs) >=
                         task->evaluationStartTimeMs) {
                         session->SetExecutionContext(task->context);
                         const bool eligible = !request_.condition ||
-                                request_.condition->Evaluate(
-                                        previous, view, task->context);
+                                (windowed ? counts
+                                          : request_.condition->Evaluate(
+                                                    previous, view, task->context));
                         if (auto sample = eligible
                                     ? session->Observe(previous, view)
                                     : std::nullopt) {
@@ -557,6 +566,17 @@ private:
                         Require(
                                 runtime->sandbox.CaptureState(),
                                 "capturing reference winner state");
+                if (windowed) {
+                    auto after = view;
+                    while (!windows.failed && !after.raceCompleted &&
+                           static_cast<std::int64_t>(after.timeMs) < request_.condition->WindowsEndMs() &&
+                           after.timeMs < request_.simulationHorizonMs) {
+                        const auto previous = after;
+                        after = Require(runtime->sandbox.AdvanceTicks(1u), "simulating optimized CPU winner");
+                        request_.condition->Tick(previous, after, task->context, windows);
+                    }
+                    if (!request_.condition->Met(windows)) evaluation.reset();
+                }
                 task->result.set_value(
                         {view, std::move(snapshot), std::move(evaluation)});
             } catch (...) {
@@ -594,65 +614,15 @@ struct CachedSearchSandbox {
     std::optional<TimelineSamplingRuntime> winnerChecker;
 };
 
-// the map's settings (the race's seed too: where the car starts), and
-// which of its copies (searches running at once on one map, in several
-// tabs, each have their own)
-using SandboxCacheKey = std::tuple<std::string,
-                                   std::string,
-                                   PhysicsBackend,
-                                   std::uint32_t,
-                                   bool,
-                                   std::optional<std::uint32_t>,
-                                   std::uint32_t>;
-struct SandboxCacheEntry {
-    std::shared_ptr<CachedSearchSandbox> sandbox;
-    std::uint64_t lastUse = 0u;
-};
-std::mutex gSandboxCacheLock;
-std::map<SandboxCacheKey, SandboxCacheEntry> gSandboxCache;
-std::uint64_t gSandboxCacheUses = 0u;
+// A cache lease is returned exactly once when its active search ends, also on
+// cancellation and exceptions. The most recent two idle simulations stay warm.
+using SandboxCacheKey = std::tuple<std::string, std::string, PhysicsBackend, std::uint32_t,
+                                   bool, std::optional<std::uint32_t>>;
+IdleLeaseCache<SandboxCacheKey, CachedSearchSandbox> gSandboxCache(2);
 
-std::shared_ptr<CachedSearchSandbox> CachedSandboxFor(
-        const SearchRequest &request) {
-    using Key = SandboxCacheKey;
-    using Entry = SandboxCacheEntry;
-    // A loaded map is hundreds of MB: only the most recently used ones no
-    // search holds stay (two: a search on two GPUs at once uses one each);
-    // one no search holds goes when a newer one is needed.
-    constexpr std::size_t kKept = 2u;
-    auto &cacheLock = gSandboxCacheLock;
-    auto &cache = gSandboxCache;
-    auto &uses = gSandboxCacheUses;
-    std::lock_guard<std::mutex> guard(cacheLock);
-    // the first copy of this map no search holds, else a new one
-    Key key;
-    for (std::uint32_t copy = 0;; ++copy) {
-        key = Key{request.packDirectory, request.replayPath, request.backend,
-                  request.simulationHorizonMs, request.approximatePhysics, request.validationSeed, copy};
-        const auto existing = cache.find(key);
-        if (existing == cache.end() || existing->second.sandbox.use_count() == 1) break;
-    }
-    Entry &entry = cache[key];
-    if (!entry.sandbox) {
-        entry.sandbox = std::make_shared<CachedSearchSandbox>();
-    }
-    entry.lastUse = ++uses;
-    std::shared_ptr<CachedSearchSandbox> found = entry.sandbox;
-    const auto idle = [&] {
-        return static_cast<std::size_t>(std::count_if(cache.begin(), cache.end(), [](const auto &item) {
-            return item.second.sandbox.use_count() == 1;
-        }));
-    };
-    while (idle() > kKept) {
-        auto oldest = cache.end();
-        for (auto it = cache.begin(); it != cache.end(); ++it) {
-            if (it->first == key || it->second.sandbox.use_count() > 1) continue;
-            if (oldest == cache.end() || it->second.lastUse < oldest->second.lastUse) oldest = it;
-        }
-        if (oldest == cache.end()) break;
-        cache.erase(oldest);
-    }
-    return found;
+auto CachedSandboxFor(const SearchRequest &request) {
+    return gSandboxCache.acquire({request.packDirectory, request.replayPath, request.backend,
+                                  request.simulationHorizonMs, request.approximatePhysics, request.validationSeed});
 }
 
 // The device and the setup (all but the seeds, which change from one
@@ -719,6 +689,8 @@ void PrepareCachedSandbox(CachedSearchSandbox &cached,
         Require(cached.sandbox->RestoreState(*cached.initialState), "restoring cached initial state");
         Require(cached.sandbox->ReplaceInputs(cached.initialInputs), "restoring cached initial inputs");
     }
+    // (a copy of the race view's map, or one cached for another target)
+    cached.sandbox->SetRecordContactChecks(options.recordContactChecks);
 }
 
 SearchResult RunLoadedSearch(
@@ -1166,7 +1138,7 @@ SearchResult RunWorkerPool(
     // the map stays loaded from one search to the next (CachedSandboxFor)
     SearchRequest sourceRequest = request;
     sourceRequest.backend = PhysicsBackend::OptimizedCpu;
-    const std::shared_ptr<CachedSearchSandbox> cachedSource = CachedSandboxFor(sourceRequest);
+    const auto cachedSource = CachedSandboxFor(sourceRequest);
     std::lock_guard<std::mutex> sourceGuard(cachedSource->lock);
     PrepareCachedSandbox(*cachedSource, sourceRequest, identity,
                          CanonicalOptions(request, SimulationBackend::OptimizedCpu), control);
@@ -1917,10 +1889,7 @@ SearchResult RunWorkerPool(
 }  // namespace
 
 void DropCachedGpuSandboxes(PhysicsBackend backend) {
-    std::lock_guard<std::mutex> guard(gSandboxCacheLock);
-    for (auto it = gSandboxCache.begin(); it != gSandboxCache.end();) {
-        it = std::get<2>(it->first) == backend ? gSandboxCache.erase(it) : std::next(it);
-    }
+    gSandboxCache.dropIf([backend](const SandboxCacheKey &key) { return std::get<2>(key) == backend; });
 }
 
 namespace {
@@ -2075,8 +2044,7 @@ SearchResult RunSearch(const SearchRequest &request,
                     ? ToForeverValidatorBackend(kAuxiliarySimulationBackend)
                     : ToForeverValidatorBackend(request.backend));
     if (control != nullptr && control->reuseLoadedSandbox) {
-        const std::shared_ptr<CachedSearchSandbox> cached =
-                CachedSandboxFor(request);
+        const auto cached = CachedSandboxFor(request);
         std::lock_guard<std::mutex> guard(cached->lock);
         PrepareCachedSandbox(*cached, request, identity, options, control);
         ReportProgress(
@@ -2185,6 +2153,7 @@ AttemptsPreview PreviewAttempts(const SearchRequest &request, std::size_t count,
         sandbox.emplace(Require(CreatePhysicsSandbox(std::move(source), options), "creating sandbox"));
         Require(sandbox->LoadScenario({replay.data(), replay.size()}, identity), "loading scenario");
     }
+    sandbox->SetRecordContactChecks(options.recordContactChecks);
     CheckCancellation(control);
     const PhysicsSandboxState start = Require(sandbox->CaptureState(), "capturing the start");
     const std::vector<PhysicsSandboxInputEvent> baseline =
@@ -2206,25 +2175,32 @@ AttemptsPreview PreviewAttempts(const SearchRequest &request, std::size_t count,
     const EvaluationPlan plan = evaluator->Plan(request.simulationHorizonMs, earliest, kSearchTickDurationMs);
     const ConditionProgram *const condition = request.condition ? &*request.condition : nullptr;
     const ConditionExecutionContext at{};
+    // the conditions' windowed rules: runs followed to the last window's end
+    const bool windowed = condition != nullptr && condition->HasWindows();
+    const std::int64_t runEnd = windowed ? std::max<std::int64_t>(plan.endTimeMs, condition->WindowsEndMs())
+                                         : plan.endTimeMs;
     // a run from the state given to its end, scored from the plan's start
-    const auto run = [&](PreviewedRun &into, PhysicsSandboxStateView state) {
+    const auto run = [&](PreviewedRun &into, PhysicsSandboxStateView state, ConditionWindowState windows) {
         std::optional<PhysicsSandboxStateView> previous;
         std::unique_ptr<IterationEvaluationSession> session = evaluator->CreateSession();
         const std::int64_t observeFrom = plan.startTimeMs - static_cast<std::int64_t>(kSearchTickDurationMs);
-        while (static_cast<std::int64_t>(state.timeMs) < plan.endTimeMs &&
-               state.timeMs < request.simulationHorizonMs) {
+        while (static_cast<std::int64_t>(state.timeMs) < runEnd &&
+               state.timeMs < request.simulationHorizonMs && !windows.failed) {
             CheckCancellation(control);
+            const PhysicsSandboxStateView last = state;
             if (static_cast<std::int64_t>(state.timeMs) >= observeFrom) previous = state;
             state = Require(sandbox->AdvanceTicks(1u), "advancing a previewed run");
             into.positions.push_back({state.car.position.x, state.car.position.y, state.car.position.z});
-            if (!previous || session->IsComplete()) continue;
+            const bool counts = !windowed || condition->Tick(last, state, at, windows);
+            if (!previous || session->IsComplete() || static_cast<std::int64_t>(state.timeMs) > plan.endTimeMs) continue;
             session->SetExecutionContext(at);
-            const bool eligible = condition == nullptr || condition->Evaluate(*previous, state, at);
+            const bool eligible = condition == nullptr || (windowed ? counts : condition->Evaluate(*previous, state, at));
             const std::optional<EvaluationSample> sample = eligible ? session->Observe(previous, state) : std::nullopt;
             if (sample && (!into.sample || evaluator->CompareAtEndOnly() || evaluator->IsBetter(*sample, *into.sample)))
                 into.sample = sample;
             if (state.raceCompleted) break;
         }
+        if (windowed && !condition->Met(windows)) into.sample.reset();
     };
     AttemptsPreview preview;
     // the base run, and the state the attempts branch from (the tick before
@@ -2233,21 +2209,24 @@ AttemptsPreview PreviewAttempts(const SearchRequest &request, std::size_t count,
     const std::int64_t branchMs = std::max<std::int64_t>(0, earliest - static_cast<std::int64_t>(kSearchTickDurationMs));
     PhysicsSandboxStateView state = Require(sandbox->ReadState(), "reading the start");
     std::vector<std::array<float, 3>> before;
+    ConditionWindowState prefixWindows;   // (the base up to the branch, the same for every attempt)
     while (static_cast<std::int64_t>(state.timeMs) < branchMs) {
         CheckCancellation(control);
+        const PhysicsSandboxStateView last = state;
         state = Require(sandbox->AdvanceTicks(1u), "advancing the base run");
+        if (windowed) condition->Tick(last, state, at, prefixWindows);
         before.push_back({state.car.position.x, state.car.position.y, state.car.position.z});
     }
     const PhysicsSandboxState branch = Require(sandbox->CaptureState(), "capturing the branch");
     preview.base.positions = before;
-    run(preview.base, state);
+    run(preview.base, state, prefixWindows);
     for (std::size_t index = 0u; index < count; ++index) {
         const MutationResult mutated = mutator.Mutate({baseline, index, 0u, kSearchTickDurationMs});
         Require(sandbox->RestoreState(branch), "restoring the branch");
         Require(sandbox->ReplaceInputs(mutated.inputs), "applying an attempt's inputs");
         PreviewedRun attempt;
         attempt.positions = before;
-        run(attempt, Require(sandbox->ReadState(), "reading the branch"));
+        run(attempt, Require(sandbox->ReadState(), "reading the branch"), prefixWindows);
         preview.attempts.push_back(std::move(attempt));
     }
     std::stable_sort(preview.attempts.begin(), preview.attempts.end(),

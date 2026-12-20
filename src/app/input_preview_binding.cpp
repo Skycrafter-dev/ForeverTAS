@@ -20,9 +20,14 @@ QMetaObject::Connection BindInputPreview(
     // a time), independent of the search end and of any session's horizon.
     // An invalid entry keeps the last valid extent while the field shows the
     // error.
+    // "After the last input": every run to its own last input plus that
+    // time (the viewer works it out run by run).
     const auto updatePreviewHorizon = [&controller, &viewer]() {
         const qint64 extent = controller.previewEndMs();
         if (extent < 10 || extent > kMaximumSimulationHorizonMs || extent % 10 != 0) return;
+        bool ok = false;
+        const qint64 after = controller.previewExtentAfterMs().toLongLong(&ok);
+        viewer.setPreviewAfterInputsMs(controller.previewExtentAfterInputs() && ok ? after : -1);
         viewer.setSimulationHorizonMs(extent);
     };
     updatePreviewHorizon();

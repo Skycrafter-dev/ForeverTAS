@@ -1,11 +1,13 @@
-// The History panel's rows (HistoryModel, docs/TABS.md): a map's sessions of
-// every TAS, filtered by TAS, search and words, the gain on the base each
-// restart searched from, kept rows, search numbers, sorting, rows of other
-// sources (TAS together) and when the owner shows; and what the TASes panel
-// does through the tabs (rename, branch, new from the start, open, delete).
-// The History panel itself (HistoryPanel.qml) on those rows: a restart chosen
-// by a search does not change the race view, a row chosen does; Keep, the
-// TAS choice, keys, the owner column, what it says with nothing to show. The
+// History (HistoryModel, docs/TABS.md): nothing read until a panel shows
+// it; a map's searches of every TAS (not another map's), their summaries
+// (restarts, gains, best) kept and brought up to date, filtered by TAS and
+// words, search numbers, sorting; a search opened: its restarts, the gain on
+// the base each searched from, kept rows; searches of other sources (TAS
+// together) and when the owner shows; and what the TASes panel does through
+// the tabs (rename, branch, new from the start, open, delete). The History
+// panel itself (HistoryPanel.qml): a search opened and back, a restart
+// chosen by a search does not change the race view, a row chosen does; Keep,
+// the TAS choice, keys, the owner column, what it says with nothing to show. The
 // open dialog (OpenRunDialog.qml): one Open makes one TAS in one tab. What a
 // row's search started with: its setup (with the restart's pass seeds) used in
 // a tab, saved as a setup, and the base it searched from (the session's copy,
@@ -16,6 +18,7 @@
 #include "app/app_settings.h"
 #include "app/history_model.h"
 #include "app/search_controller.h"
+#include "app/search_session_store.h"
 #include "app/setup_library.h"
 #include "app/tab_manager.h"
 #include "app/tas.h"
@@ -27,9 +30,17 @@
 #include "viewer/race_timeline_item.h"
 
 #include <QElapsedTimer>
+#include <QFile>
+#include <QFileInfo>
+#include <QThread>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QQmlComponent>
 #include <QQmlContext>
 #include <QQmlEngine>
+#include <QQmlExpression>
+#include <QJSValue>
 #include <QQuickItem>
 #include <QQuickStyle>
 #include <QQuickWindow>
@@ -84,6 +95,36 @@ QVariant Role(const HistoryModel &model, int row, const char *role) {
     return model.get(row).value(QString::fromLatin1(role));
 }
 
+// Settles until History has read what it was asked to: its searches, the
+// restarts of the search opened.
+void WaitRead(const HistoryModel &model) {
+    QElapsedTimer waited;
+    waited.start();
+    do Settle(10);
+    while ((model.loading() || model.readingRows()) && waited.elapsed() < 5000);
+    Settle();
+}
+
+// A restart more in a session already written: restart `from`'s, with another number and result.
+void AddRestart(const QString &directory, qint64 from, qint64 restart, double result) {
+    const auto path = [&directory](qint64 number) {
+        return directory + QStringLiteral("/restart-%1.json").arg(number, 6, 10, QLatin1Char('0'));
+    };
+    QFile file(path(from));
+    if (!file.open(QIODevice::ReadOnly)) {
+        std::fprintf(stderr, "Cannot read %s: %s\n", qPrintable(file.fileName()), qPrintable(file.errorString()));
+        Check(false, "read the restart to copy");
+        return;
+    }
+    QJsonObject cycle = QJsonDocument::fromJson(file.readAll()).object();
+    QJsonArray metrics = cycle.value(QStringLiteral("metrics")).toArray();
+    metrics.replace(0, result);
+    cycle.insert(QStringLiteral("metrics"), metrics);
+    cycle.insert(QStringLiteral("score"), result);
+    cycle.insert(QStringLiteral("restart"), restart);
+    forevertas::tests::WriteJson(path(restart), cycle);
+}
+
 void TestModel() {
     TasLibrary library;
     TabManager tabs(library);
@@ -93,6 +134,7 @@ void TestModel() {
     tabs.openTas(wall->id(), false);
     const QString tabId = tabs.current()->id();
     HistoryModel &model = *tabs.history();
+    HistorySearchesModel &searches = *model.searches();
     Check(model.mapKey() == kMap, "History follows the shown tab's map");
 
     // Wall line: two searches; Late brake: one, on another target
@@ -123,81 +165,116 @@ void TestModel() {
     other.restarts = {{0, 59.99e9, 60.0e9, 1, 2000, 5000, QStringLiteral("0.00 press up\n1.90 press down\n"), 100000},
                       {1, 60.1e9, std::nan(""), 1, 2000, 5000, QStringLiteral("0.00 press up\n"), 50000}};
     const QString otherDirectory = WriteSession(other);
-    model.reload();
+    // a search of another map, in another map's folder
+    FixtureSession elsewhere = first;
+    elsewhere.mapKey = QStringLiteral("ffeeddccbbaa99887766554433221100");
+    WriteSession(elsewhere);
 
-    Check(model.totalCount() == 5 && model.count() == 5, "every TAS's restarts of the map are rows");
+    model.reload();
+    Settle(50);
+    Check(model.searchCount() == 0 && !model.loading() && searches.count() == 0,
+          "nothing is read while no panel shows History");
+    model.setHistoryShown(true);
+    WaitRead(model);
+    Check(model.searchCount() == 3 && searches.count() == 3 && model.count() == 0,
+          "shown: every TAS's searches of the map (not another map's), no restart until one is opened");
+    Check(QFileInfo::exists(firstDirectory + QStringLiteral("/summary.json")) &&
+                  SearchSessionStore::Summary(firstDirectory).value(QStringLiteral("upTo")).toLongLong() == 1,
+          "each search's summary is saved, up to its last restart");
     model.setTasFilter(wall->id());
     Settle();
-    Check(model.count() == 3 && model.tasCount() == 3 && !model.severalTases(), "filtered on a TAS: its rows only");
+    Check(searches.count() == 2 && model.tasSearchCount() == 2 && !model.severalTases(),
+          "filtered on a TAS: its searches only");
     model.setTasFilter({});
     Settle();
-    Check(model.count() == 5 && model.severalTases(), "every TAS: several TASes shown");
+    Check(searches.count() == 3 && model.severalTases(), "every TAS: several TASes shown");
 
+    const auto search = [&searches](const QString &key) { return searches.get(searches.indexOfKey(key)); };
+    Check(search(firstDirectory).value(QStringLiteral("restarts")).toInt() == 2 &&
+                  search(firstDirectory).value(QStringLiteral("gains")).toInt() == 1 &&
+                  search(firstDirectory).value(QStringLiteral("best")).toDouble() == 105.0 &&
+                  search(firstDirectory).value(QStringLiteral("bestRestart")).toLongLong() == 0,
+          "a search: its restarts, its gains and its best");
+    Check(search(otherDirectory).value(QStringLiteral("best")).toDouble() == 59.99e9 &&
+                  search(otherDirectory).value(QStringLiteral("gains")).toInt() == 1,
+          "a search's best: lower is better for a time");
+    Check(search(secondDirectory).value(QStringLiteral("searchNumber")).toInt() == 2 &&
+                  search(firstDirectory).value(QStringLiteral("searchNumber")).toInt() == 1 &&
+                  search(otherDirectory).value(QStringLiteral("searchNumber")).toInt() == 1,
+          "searches are counted per TAS, oldest first");
+    Check(search(firstDirectory).value(QStringLiteral("tabOpen")).toBool() &&
+                  search(firstDirectory).value(QStringLiteral("tabName")).toString() == tabs.current()->name() &&
+                  !search(otherDirectory).value(QStringLiteral("tabOpen")).toBool() &&
+                  search(otherDirectory).value(QStringLiteral("tabName")).toString() == QStringLiteral("Old tab"),
+          "a search's tab: the open tab's name, else the saved one");
+    Check(search(firstDirectory).value(QStringLiteral("settings")).toString() == QStringLiteral("Brute force · 1 pass · CPU") &&
+                  search(secondDirectory).value(QStringLiteral("passes")).toStringList().size() == 2,
+          "what searched, in words, and its passes");
+    Check(search(secondDirectory).value(QStringLiteral("tasBest")).toBool() &&
+                  !search(firstDirectory).value(QStringLiteral("tasBest")).toBool() &&
+                  search(otherDirectory).value(QStringLiteral("tasBest")).toBool(),
+          "each TAS's best search is marked");
+
+    // the searches' order
+    searches.setSortKey(QStringLiteral("best"));
+    searches.setSortAscending(false);
+    Settle();
+    Check(searches.get(0).value(QStringLiteral("resultLabel")).toString() == QStringLiteral("Finish time") &&
+                  searches.get(1).value(QStringLiteral("best")).toDouble() == 110.0 &&
+                  searches.get(2).value(QStringLiteral("best")).toDouble() == 105.0,
+          "searches by best: grouped by result column, best first");
+    searches.setSortKey(QStringLiteral("when"));
+    Settle();
+    Check(searches.get(0).value(QStringLiteral("key")).toString() == otherDirectory, "searches by when: newest first");
+    model.setTextFilter(QStringLiteral("finish"));
+    Settle();
+    Check(searches.count() == 1, "words: the target");
+    model.setTextFilter(QStringLiteral("wall steering"));
+    Settle();
+    Check(searches.count() == 1 && searches.get(0).value(QStringLiteral("key")).toString() == secondDirectory,
+          "words: every word, TAS and passes");
+    model.setTextFilter({});
+    Settle();
+
+    // a search opened: its restarts
+    model.setSearch(firstDirectory);
+    WaitRead(model);
+    Check(model.count() == 2 && model.totalCount() == 2 &&
+                  model.openedSearch().value(QStringLiteral("key")).toString() == firstDirectory,
+          "a search opened: its restarts, and only its");
     const int gained = RowOf(model, firstDirectory, 0);
     const int same = RowOf(model, firstDirectory, 1);
-    const int finish = RowOf(model, otherDirectory, 0);
-    const int unknown = RowOf(model, otherDirectory, 1);
     Check(gained >= 0 && std::abs(Role(model, gained, "gain").toDouble() - 5.0) < 1e-9 &&
                   std::abs(Role(model, gained, "change").toDouble() - 5.0) < 1e-9,
           "gain: the result less the base's own result (higher better)");
     Check(same >= 0 && Role(model, same, "gain").toDouble() == 0.0, "no gain when the base stayed the best");
+    Check(Role(model, gained, "searchNumber").toInt() == 1 && Role(model, gained, "tabOpen").toBool(),
+          "a restart says its search and tab");
+    model.setSortKey(QStringLiteral("result"));
+    model.setSortAscending(false);
+    Settle();
+    Check(Role(model, 0, "result").toDouble() == 105.0, "restarts by result: best first");
+    model.setSortAscending(true);
+    Settle();
+    Check(Role(model, 0, "result").toDouble() == 100.0, "by result, ascending: worst first");
+    model.setSortAscending(false);
+    model.setImprovedOnly(true);
+    Settle();
+    Check(model.count() == 1, "gains only: the restarts better than their base");
+    model.setImprovedOnly(false);
+    model.setSearch(otherDirectory);
+    WaitRead(model);
+    const int finish = RowOf(model, otherDirectory, 0);
+    const int unknown = RowOf(model, otherDirectory, 1);
     Check(finish >= 0 && std::abs(Role(model, finish, "gain").toDouble() - 0.01e9) < 1 &&
                   Role(model, finish, "change").toDouble() < 0,
           "gain: a time 10 ms lower is a gain (lower better), its change negative");
     Check(unknown >= 0 && !Role(model, unknown, "gain").isValid(), "no gain when the base's result is unknown");
-    Check(Role(model, RowOf(model, secondDirectory, 0), "searchNumber").toInt() == 2 &&
-                  Role(model, gained, "searchNumber").toInt() == 1 &&
-                  Role(model, finish, "searchNumber").toInt() == 1,
-          "searches are counted per TAS, oldest first");
-    Check(Role(model, gained, "tabOpen").toBool() && Role(model, gained, "tabName").toString() == tabs.current()->name() &&
-                  !Role(model, finish, "tabOpen").toBool() &&
-                  Role(model, finish, "tabName").toString() == QStringLiteral("Old tab"),
-          "a row's tab: the open tab's name, else the saved one");
-    Check(Role(model, gained, "settings").toString() == QStringLiteral("Brute force · 1 pass · CPU") &&
-                  Role(model, RowOf(model, secondDirectory, 0), "passes").toStringList().size() == 2,
-          "what searched, in words, and its passes");
-
-    // best first, by result column; the best of each TAS marked
-    model.setSortKey(QStringLiteral("result"));
-    model.setSortAscending(false);
-    Settle();
-    Check(Role(model, 0, "resultLabel").toString() == QStringLiteral("Finish time") &&
-                  Role(model, 0, "restart").toLongLong() == 0 &&
-                  Role(model, 2, "result").toDouble() == 110.0 && Role(model, 4, "result").toDouble() == 100.0,
-          "by result: grouped by result column, best first (lower or higher)");
-    Check(Role(model, 2, "best").toBool() && !Role(model, 3, "best").toBool() && Role(model, 0, "best").toBool(),
-          "each TAS's best row is marked");
-    model.setSortAscending(true);
-    Settle();
-    Check(Role(model, 2, "result").toDouble() == 100.0, "by result, ascending: worst first");
-    model.setSortKey(QStringLiteral("when"));
-    model.setSortAscending(false);
-    Settle();
-    Check(Role(model, 0, "session").toString() == otherDirectory && Role(model, 0, "restart").toLongLong() == 1,
-          "by when: newest first");
-    model.setSortKey(QStringLiteral("gain"));
-    Settle();
-    Check(std::abs(Role(model, 0, "gain").toDouble() - 0.01e9) < 1 && !Role(model, 4, "gain").isValid(),
-          "by gain: biggest first, unknown last");
-
-    model.setImprovedOnly(true);
-    Settle();
-    Check(model.count() == 3, "gains only: the rows better than their base");
-    model.setImprovedOnly(false);
-    model.setTextFilter(QStringLiteral("finish"));
-    Settle();
-    Check(model.count() == 2, "words: the target");
-    model.setTextFilter(QStringLiteral("wall steering"));
-    Settle();
-    Check(model.count() == 1, "words: every word, TAS and passes");
-    model.setTextFilter({});
-    model.setSessionFilter(firstDirectory);
-    Settle();
-    Check(model.count() == 2, "one search's rows");
-    model.setSessionFilter({});
-    Settle();
+    Check(Role(model, finish, "best").toBool() && !Role(model, unknown, "best").toBool(), "the TAS's best restart is marked");
 
     // a row chosen and kept
+    model.setSearch(firstDirectory);
+    WaitRead(model);
     SearchController *const controller = tabs.current()->controller();
     const int keptRow = RowOf(model, firstDirectory, 0);
     Check(controller->selectHistoryRow(firstDirectory, 0) &&
@@ -216,16 +293,31 @@ void TestModel() {
           "a row says the base revision it searched from and the TAS's now");
     const QVariantMap best = model.bestOfTas(wall->id());
     Check(best.value(QStringLiteral("result")).toDouble() == 110.0 &&
-                  best.value(QStringLiteral("searchNumber")).toInt() == 2,
+                  best.value(QStringLiteral("searchNumber")).toInt() == 2 &&
+                  best.value(QStringLiteral("key")).toString() == secondDirectory + QStringLiteral("#0"),
           "a TAS's best (for the TASes panel)");
     Check(model.rowsOfTas(late->id()) == 2 && model.searchOf(secondDirectory).value(QStringLiteral("searchNumber")) == 2,
-          "rows of a TAS, a session's search number");
+          "restarts of a TAS, a session's search number");
     wall->setName(QStringLiteral("Wall"));
     Settle();
-    Check(Role(model, RowOf(model, firstDirectory, 0), "tasName").toString() == QStringLiteral("Wall"),
-          "a renamed TAS's rows show its name now");
+    Check(Role(model, RowOf(model, firstDirectory, 0), "tasName").toString() == QStringLiteral("Wall") &&
+                  search(firstDirectory).value(QStringLiteral("tasName")).toString() == QStringLiteral("Wall"),
+          "a renamed TAS's searches and rows show its name now");
 
-    // other people's rows (TAS together): their own role names
+    // a restart saved after the summary: counted when History reads it again
+    AddRestart(firstDirectory, 0, 2, 130.0);
+    model.reload();
+    WaitRead(model);
+    Check(search(firstDirectory).value(QStringLiteral("restarts")).toInt() == 3 &&
+                  search(firstDirectory).value(QStringLiteral("best")).toDouble() == 130.0 &&
+                  SearchSessionStore::Summary(firstDirectory).value(QStringLiteral("upTo")).toLongLong() == 2 &&
+                  model.count() == 3,
+          "a restart saved after the summary: counted, the summary saved again, the opened search read again");
+    model.setSearch({});
+    Settle();
+    Check(model.count() == 0, "no search opened: no restart");
+
+    // other people's rows (TAS together): their own role names, as a search of theirs
     Check(!model.ownerShown(), "one owner: no owner shown");
     QStandardItemModel together;
     together.setItemRoleNames({{Qt::UserRole + 1, "personName"}, {Qt::UserRole + 2, "tasName"},
@@ -248,60 +340,68 @@ void TestModel() {
                                  {QStringLiteral("changeText"), QStringLiteral("gain")}};
     model.addSource(&together, theirRoles, QStringLiteral("another map"));
     Settle();
-    Check(!model.ownerShown() && model.count() == 5, "a source on another map: its rows don't show here");
+    Check(!model.ownerShown() && searches.count() == 3, "a source on another map: its searches don't show here");
     model.addSource(&together, theirRoles, kMap);
     Settle();
     int theirs = -1;
-    for (int row = 0; row < model.count(); ++row)
-        if (!Role(model, row, "local").toBool()) theirs = row;
-    Check(model.ownerShown() && model.count() == 6 && theirs >= 0 &&
-                  Role(model, theirs, "owner").toString() == QStringLiteral("Rio") &&
-                  Role(model, theirs, "resultText").toString() == QStringLiteral("512.31 km/h") &&
-                  Role(model, theirs, "changeText").toString() == QStringLiteral("+0.12") &&
-                  Role(model, theirs, "tasName").toString() == QStringLiteral("Nosebug") &&
-                  Role(model, theirs, "ownerId").toString() == QStringLiteral("p7") &&
-                  Role(model, theirs, "rowId").toString() == QStringLiteral("r12") &&
-                  model.inputsOf(theirs).isEmpty(),
-          "another source's rows join, mapped from their role names; the owner shows");
-    model.setTasFilter(wall->id());
+    for (int row = 0; row < searches.count(); ++row)
+        if (!searches.get(row).value(QStringLiteral("local")).toBool()) theirs = row;
+    const QVariantMap theirSearch = searches.get(theirs);
+    Check(model.ownerShown() && searches.count() == 4 && model.othersCount() == 1 && theirs >= 0 &&
+                  theirSearch.value(QStringLiteral("owner")).toString() == QStringLiteral("Rio") &&
+                  theirSearch.value(QStringLiteral("bestText")).toString() == QStringLiteral("512.31 km/h") &&
+                  theirSearch.value(QStringLiteral("restarts")).toInt() == 1,
+          "another source's rows make a search of theirs; the owner shows");
+    model.setSearch(theirSearch.value(QStringLiteral("key")).toString());
     Settle();
-    Check(model.count() == 3, "others' rows are not this TAS's");
-    model.setTasFilter({});
+    Check(model.count() == 1 && Role(model, 0, "owner").toString() == QStringLiteral("Rio") &&
+                  Role(model, 0, "resultText").toString() == QStringLiteral("512.31 km/h") &&
+                  Role(model, 0, "changeText").toString() == QStringLiteral("+0.12") &&
+                  Role(model, 0, "tasName").toString() == QStringLiteral("Nosebug") &&
+                  Role(model, 0, "ownerId").toString() == QStringLiteral("p7") &&
+                  Role(model, 0, "rowId").toString() == QStringLiteral("r12") && model.inputsOf(0).isEmpty(),
+          "their search opened: their rows, mapped from their role names");
     together.item(0)->setData(QStringLiteral("513.00 km/h"), Qt::UserRole + 3);
     Settle();
-    Check(Role(model, model.indexOfKey(Role(model, theirs, "key").toString()), "resultText").toString() ==
-                  QStringLiteral("513.00 km/h"),
-          "a source's change shows");
+    Check(Role(model, 0, "resultText").toString() == QStringLiteral("513.00 km/h"), "a source's change shows");
+    model.setTasFilter(wall->id());
+    Settle();
+    Check(searches.count() == 2, "others' searches are not this TAS's");
+    model.setTasFilter({});
     model.removeSource(&together);
     Settle();
-    Check(!model.ownerShown() && model.count() == 5, "a source removed: its rows go, the owner hides");
-    // a map where only someone else has rows: the owner shows (else their rows would look like yours)
+    Check(!model.ownerShown() && searches.count() == 3 && model.count() == 0,
+          "a source removed: its searches and rows go, the owner hides");
+    model.setSearch({});
+    // a map where only someone else has rows: the owner shows (else theirs would look like yours)
     HistoryModel only(nullptr, nullptr);
-    const QString emptyMap = QStringLiteral("ffeeddccbbaa99887766554433221100");
+    const QString emptyMap = QStringLiteral("0123456789abcdef0123456789abcdef");
     only.setMapKey(emptyMap);
+    only.setHistoryShown(true);
     only.addSource(&together, theirRoles, emptyMap);
-    Settle();
-    Check(only.ownerShown() && only.count() == 1 && only.totalCount() == 1 && only.othersCount() == 1,
-          "only someone else's rows: the owner still shows");
+    WaitRead(only);
+    Check(only.ownerShown() && only.searches()->count() == 1 && only.searchCount() == 1 && only.othersCount() == 1,
+          "only someone else's search: the owner still shows");
     only.removeSource(&together);
 
-    // rows coming, going and moving: never a reset (a view would jump back
-    // to its top on every live update of a search)
+    // searches coming and moving: never a reset (a view would jump back to
+    // its top on every live update of a search)
     int resets = 0, inserted = 0, moved = 0;
-    QObject::connect(&model, &QAbstractItemModel::modelAboutToBeReset, [&resets] { ++resets; });
-    QObject::connect(&model, &QAbstractItemModel::rowsInserted, [&inserted] { ++inserted; });
-    QObject::connect(&model, &QAbstractItemModel::layoutChanged, [&moved] { ++moved; });
-    const int before = model.count();
+    QObject::connect(&searches, &QAbstractItemModel::modelAboutToBeReset, [&resets] { ++resets; });
+    QObject::connect(&searches, &QAbstractItemModel::rowsInserted, [&inserted] { ++inserted; });
+    QObject::connect(&searches, &QAbstractItemModel::layoutChanged, [&moved] { ++moved; });
+    const int before = searches.count();
     FixtureSession third = first;
     third.createdMsAgo = 1000;
     third.restarts = {{0, 120.0, 100.0, 1, 1000, 2000, QStringLiteral("0.00 press up\n"), 1000}};
     WriteSession(third);
     model.reload();
+    WaitRead(model);
+    Check(searches.count() == before + 1 && inserted >= 1 && resets == 0, "a new search: inserted, no reset");
+    searches.setSortKey(QStringLiteral("best"));
     Settle();
-    Check(model.count() == before + 1 && inserted >= 1 && resets == 0, "a new row: inserted, no reset");
-    model.setSortKey(QStringLiteral("result"));
-    Settle();
-    Check(moved >= 1 && resets == 0 && model.count() == before + 1, "a new order: rows moved, no reset");
+    Check(moved >= 1 && resets == 0 && searches.count() == before + 1, "a new order: searches moved, no reset");
+    model.setHistoryShown(false);
 }
 
 QObject *Find(QObject *root, const QString &name) {
@@ -335,7 +435,6 @@ void TestPanel() {
     other.tasName = late->name();
     other.restarts = {{0, 99.0, 98.0, 1, 5000, 20000, QStringLiteral("other\n"), 1000}};
     WriteSession(other);
-    tabs.history()->reload();
 
     QQmlEngine engine;
     engine.rootContext()->setContextProperty(QStringLiteral("theTabs"), &tabs);
@@ -393,7 +492,27 @@ void TestPanel() {
     QObject *const c = window->property("c").value<QObject *>();
     QObject *const v = window->property("v").value<QObject *>();
     HistoryModel &model = *tabs.history();
-    Check(model.count() == 2 && model.tasFilter() == wall->id(), "the panel shows this TAS's rows first");
+    HistorySearchesModel &searches = *model.searches();
+    WaitRead(model);
+    Check(model.historyShown() && searches.count() == 1 && model.tasFilter() == wall->id() && model.count() == 0,
+          "the panel shows: this TAS's searches first, no restart until one is opened");
+    QMetaObject::invokeMethod(panel, "openSearch", Q_ARG(QVariant, 0));
+    WaitRead(model);
+    Check(model.search() == directory && model.count() == 2 && panel->property("opened").toBool(),
+          "a search clicked: its restarts");
+    // refreshes of the rows (a restart saved, a filter, a reading again) keep
+    // the columns: the rows' cells are not made again each time
+    QQmlExpression keepColumns(QQmlEngine::contextForObject(panel), panel,
+                        QStringLiteral("(function () { const rows = layoutColumns, listed = searchLayoutColumns;"
+                                       " return function () { return rows === layoutColumns"
+                                       " && listed === searchLayoutColumns } })()"));
+    QJSValue columnsKept = keepColumns.evaluate().value<QJSValue>();
+    model.setImprovedOnly(true);
+    model.setImprovedOnly(false);
+    model.reload();
+    WaitRead(model);
+    Check(columnsKept.isCallable() && columnsKept.call().toBool() && model.count() == 2,
+          "refreshes of the rows keep the columns (the cells are not made again)");
     // a search picks its newest restart: the race view stays as it is
     c->setProperty("selectedSessionDirectory", directory);
     c->setProperty("selectedCycleRestart", 1);
@@ -441,18 +560,32 @@ void TestPanel() {
     Check(panel->property("selectedKey").toString() != directory + QStringLiteral("#0") &&
                   v->property("previewInputScript").toString().startsWith(QStringLiteral("winner")),
           "Down chooses the next row");
+    const auto columns = [&](const char *which) {
+        QStringList ids;
+        for (const QVariant &column : panel->property(which).toList())
+            ids.append(column.toMap().value(QStringLiteral("id")).toString());
+        return ids;
+    };
+    qobject_cast<QQuickWindow *>(window.get())->setWidth(330);
+    Settle();
+    Check(columns("layoutColumns").contains(QStringLiteral("result")) && columns("layoutColumns").contains(QStringLiteral("gain")) &&
+                  !columns("layoutColumns").contains(QStringLiteral("elapsed")),
+          "narrow, a search's restarts: result and gain stay");
+    qobject_cast<QQuickWindow *>(window.get())->setWidth(900);
+    // back to the searches
+    QKeyEvent backspace(QEvent::KeyPress, Qt::Key_Backspace, Qt::NoModifier);
+    QCoreApplication::sendEvent(qobject_cast<QQuickWindow *>(window.get()), &backspace);
+    Settle();
+    Check(model.search().isEmpty() && !panel->property("opened").toBool() && model.count() == 0 &&
+                  panel->property("selectedSearchKey").toString() == directory,
+          "Backspace: back to the searches, the one opened still chosen");
     // every TAS, one click away; the TAS column then
     auto *const all = Find(window.get(), QStringLiteral("historyAllTases"));
     QMetaObject::invokeMethod(all, "clicked");
     Settle();
-    const auto columns = [&] {
-        QStringList ids;
-        for (const QVariant &column : panel->property("layoutColumns").toList())
-            ids.append(column.toMap().value(QStringLiteral("id")).toString());
-        return ids;
-    };
-    Check(model.count() == 3 && columns().contains(QStringLiteral("tas")) && !columns().contains(QStringLiteral("owner")),
-          "All TASes: every TAS's rows, with their TAS; no owner while all rows are yours");
+    Check(searches.count() == 2 && columns("searchLayoutColumns").contains(QStringLiteral("tas")) &&
+                  !columns("searchLayoutColumns").contains(QStringLiteral("owner")),
+          "All TASes: every TAS's searches, with their TAS; no owner while all are yours");
     QStandardItemModel together;
     together.setItemRoleNames({{Qt::UserRole + 1, "owner"}, {Qt::UserRole + 2, "tasName"},
                                {Qt::UserRole + 3, "resultText"}});
@@ -463,33 +596,40 @@ void TestPanel() {
     together.appendRow(item);
     model.addSource(&together);
     Settle();
-    Check(columns().contains(QStringLiteral("owner")) && model.count() == 4, "someone else's rows: the owner shows");
-    // a TAS of this map with no row yet, beside someone else's: the panel says where the rows are
+    Check(columns("searchLayoutColumns").contains(QStringLiteral("owner")) && searches.count() == 3,
+          "someone else's search: the owner shows");
+    // a TAS of this map with no search yet, beside someone else's: the panel says where the searches are
     Tas *const fresh = MakeTas(library, QStringLiteral("Fresh line"), QStringLiteral("base\n"));
     QMetaObject::invokeMethod(panel, "showTas", Q_ARG(QVariant, fresh->id()));
     Settle();
     auto *const emptyText = Find(window.get(), QStringLiteral("historyEmptyText"));
     auto *const showAll = qobject_cast<QQuickItem *>(Find(window.get(), QStringLiteral("historyShowAll")));
-    Check(model.count() == 0 && emptyText != nullptr && emptyText->property("text").toString().contains(QStringLiteral("4 rows")) &&
+    Check(searches.count() == 0 && emptyText != nullptr && emptyText->property("text").toString().contains(QStringLiteral("3 searches")) &&
                   emptyText->property("text").toString().contains(QStringLiteral("someone else's")) &&
                   showAll != nullptr && showAll->isVisible(),
-          "a TAS with no row: says how many rows other TASes have (someone else's too), and shows them in a click");
+          "a TAS with no search: says how many other TASes have (someone else's too), and shows them in a click");
     QMetaObject::invokeMethod(showAll, "clicked");
     Settle();
-    Check(model.count() == 4 && panel->property("scope").toString() == QStringLiteral("all"), "Show all TASes: every row");
+    Check(searches.count() == 3 && panel->property("scope").toString() == QStringLiteral("all"), "Show all TASes: every search");
     model.removeSource(&together);
     Settle();
-    // narrow: the least needed columns go first; the result, gain and TAS stay
+    // narrow: the least needed columns go first; the number, best and TAS stay
     qobject_cast<QQuickWindow *>(window.get())->setWidth(330);
     Settle();
-    Check(columns().contains(QStringLiteral("result")) && columns().contains(QStringLiteral("gain")) &&
-                  columns().contains(QStringLiteral("tas")) && !columns().contains(QStringLiteral("when")),
-          "narrow, every TAS: result, gain and TAS stay");
+    Check(columns("searchLayoutColumns").contains(QStringLiteral("best")) &&
+                  columns("searchLayoutColumns").contains(QStringLiteral("tas")) &&
+                  !columns("searchLayoutColumns").contains(QStringLiteral("when")),
+          "narrow, every TAS: best and TAS stay");
     QMetaObject::invokeMethod(Find(window.get(), QStringLiteral("historyThisTas")), "clicked");
     Settle();
-    Check(columns().contains(QStringLiteral("result")) && columns().contains(QStringLiteral("gain")) &&
-                  columns().contains(QStringLiteral("when")) && !columns().contains(QStringLiteral("tas")),
-          "narrow, this TAS: result, gain and when");
+    Check(columns("searchLayoutColumns").contains(QStringLiteral("best")) &&
+                  columns("searchLayoutColumns").contains(QStringLiteral("when")) &&
+                  !columns("searchLayoutColumns").contains(QStringLiteral("tas")),
+          "narrow, this TAS: best and when");
+    // hidden (another tab of its dock group shown): History no longer shown
+    panel->setProperty("visible", false);
+    Settle();
+    Check(!model.historyShown(), "the panel hidden: History is not shown");
 }
 
 // A view reads the rows shown at any time: also between a change of the
@@ -564,6 +704,61 @@ void TestOpenOnce() {
     Settle(100);
 }
 
+void UseFixtureRoot(const QTemporaryDir &root) {
+    if (!root.isValid() || !qputenv("FOREVERTAS_AUTORESTARTS_ROOT", root.path().toUtf8()) ||
+        SearchSessionStore::Root({}) != root.path())
+        qFatal("Cannot isolate the History test directory: %s", qPrintable(root.errorString()));
+}
+
+void TestLivePageLimit() {
+    TasLibrary library; TabManager tabs(library); tabs.restore();
+    auto *tas=MakeTas(library,QStringLiteral("Page limit"),QStringLiteral("0.00 press up\n"));
+    tabs.openTas(tas->id(),false);
+    auto &model=*tabs.history();
+    FixtureSession data; data.mapKey=kMap;data.tasId=tas->id();data.tasName=tas->name();data.tabId=tabs.current()->id();
+    data.restarts={{0,100.0,100.0,1,5000,20000,QStringLiteral("0.00 press up\n"),1000}};
+    auto directory=WriteSession(data);
+    model.setHistoryShown(true);WaitRead(model);model.setSearch(directory);
+    // Deliberately do not deliver the page-read completion until the live burst ends.
+    constexpr int last=300;
+    for(int r=1;r<=last;++r) {AddRestart(directory,0,r,100.0+r);emit tabs.historyRowSaved(kMap,directory,r);}
+    WaitRead(model);
+    QSet<int> seen; for(int row=0;row<model.count();++row) seen.insert(model.get(row).value(QStringLiteral("restart")).toInt());
+    Check(model.truncated() && model.count()==int(SearchSessionStore::kCyclePageSize) &&
+          seen.contains(last) && !seen.contains(last-int(SearchSessionStore::kCyclePageSize)),
+          "live saves during page read retain only the newest 256 restart rows");
+    for(int r=last+1;r<=last+5;++r) {AddRestart(directory,0,r,100.0+r);emit tabs.historyRowSaved(kMap,directory,r);}
+    WaitRead(model);
+    Check(model.truncated() && model.count()==int(SearchSessionStore::kCyclePageSize),
+          "live saves after page read remain capped");
+    model.setAllRestarts(true); WaitRead(model);
+    Check(model.count()==last+6 && !model.truncated(),"All restarts reloads every retained on-disk row");
+}
+
+void TestListingSaveRace() {
+    TasLibrary library; TabManager tabs(library); tabs.restore();
+    auto *tas=MakeTas(library,QStringLiteral("Listing race"),QStringLiteral("0.00 press up\n"));
+    tabs.openTas(tas->id(),false);
+    auto &model=*tabs.history();
+    FixtureSession data; data.mapKey=kMap;data.tasId=tas->id();data.tasName=tas->name();data.tabId=tabs.current()->id();
+    data.restarts={{0,100.0,100.0,1,5000,20000,QStringLiteral("0.00 press up\n"),1000}};
+    auto first=WriteSession(data);
+    const auto summary=first+QStringLiteral("/summary.json");
+    QFile::remove(summary); // our temporary fixture: serializer writes this after enumerating directories
+    model.setHistoryShown(true);
+    model.reload(); // starts the worker synchronously; do not deliver its queued reply yet
+    QElapsedTimer clock; clock.start();
+    while(!QFileInfo::exists(summary) && clock.elapsed()<5000) QThread::msleep(3);
+    Check(QFileInfo::exists(summary) && model.loading(),"fixture listing has captured its directory snapshot");
+    auto late=WriteSession(data);
+    emit tabs.historySessionCreated(kMap,late); emit tabs.historyRowSaved(kMap,late,0);
+    WaitRead(model);
+    bool present=false;
+    for(int r=0;r<model.searches()->count();++r)
+        present |= model.searches()->get(r).value(QStringLiteral("key")).toString()==late;
+    Check(present,"a completed session notified during listing still appears without reopening History");
+}
+
 void TestRowsReadBeforeRefresh() {
     TasLibrary library;
     TabManager tabs(library);
@@ -578,8 +773,11 @@ void TestRowsReadBeforeRefresh() {
     first.tabId = tabs.current()->id();
     first.tabName = QStringLiteral("Main");
     first.restarts = {{0, 100.0, 100.0, 1, 5000, 20000, QStringLiteral("0.00 press up\n"), 1000}};
-    WriteSession(first);
-    model.reload();
+    const QString directory = WriteSession(first);
+    model.setHistoryShown(true);
+    WaitRead(model);
+    model.setSearch(directory);
+    WaitRead(model);
     Check(model.count() == 1, "rows read before a refresh: one row to start with");
 
     int reads = 0;
@@ -595,17 +793,15 @@ void TestRowsReadBeforeRefresh() {
     };
     // restarts saved one after another, each read at once (the list of
     // saved rows grows, and moves, before the refresh)
-    FixtureSession second = first;
-    second.restarts.clear();
-    for (qint64 restart = 0; restart < 40; ++restart)
-        second.restarts.push_back({restart, 100.0 + static_cast<double>(restart), 100.0, 1, 5000, 20000,
-                                   QStringLiteral("0.00 press up\n"), 0});
-    const QString secondDirectory = WriteSession(second);
+    for (qint64 restart = 1; restart < 40; ++restart)
+        AddRestart(directory, 0, restart, 100.0 + static_cast<double>(restart));
     const QMetaObject::Connection saved = QObject::connect(&tabs, &TabManager::historyRowSaved, readShown);
-    for (qint64 restart = 0; restart < 40; ++restart) emit tabs.historyRowSaved(kMap, secondDirectory, restart);
+    for (qint64 restart = 1; restart < 40; ++restart) emit tabs.historyRowSaved(kMap, directory, restart);
     QObject::disconnect(saved);
     Settle();
-    Check(consistent && model.count() == 41, "restarts saved: the rows shown read right until the refresh");
+    Check(consistent && model.count() == 40 &&
+                  model.searches()->get(0).value(QStringLiteral("restarts")).toInt() == 40,
+          "restarts saved: the rows shown read right until the refresh, the search counts them");
 
     // another source's rows read again, then removed, each read at once
     QStandardItemModel together;
@@ -620,20 +816,27 @@ void TestRowsReadBeforeRefresh() {
     }
     model.addSource(&together, {}, kMap);
     Settle();
-    Check(model.count() == 44, "rows read before a refresh: a source's rows");
+    HistorySearchesModel &searches = *model.searches();
+    for (int row = 0; row < searches.count(); ++row)
+        if (!searches.get(row).value(QStringLiteral("local")).toBool())
+            model.setSearch(searches.get(row).value(QStringLiteral("key")).toString());
+    Settle();
+    Check(model.count() == 3, "rows read before a refresh: a source's rows, as one search of theirs");
     const QMetaObject::Connection changed = QObject::connect(&together, &QAbstractItemModel::dataChanged, readShown);
     together.item(1)->setData(QStringLiteral("520.00 km/h"), Qt::UserRole + 3);
     QObject::disconnect(changed);
     model.removeSource(&together);
     readShown();
     Settle();
-    Check(consistent && model.count() == 41, "a source's rows read again or removed: the rows shown read right");
+    Check(consistent && model.count() == 0, "a source's rows read again or removed: the rows shown read right");
 
     // another map: the rows shown until the refresh are the old map's
+    model.setSearch(directory);
+    WaitRead(model);
     const QMetaObject::Connection moved = QObject::connect(&model, &HistoryModel::mapKeyChanged, readShown);
     model.setMapKey(QStringLiteral("another map"));
     QObject::disconnect(moved);
-    Check(consistent && model.count() == 0 && reads >= 40 + 44 + 44 + 41,
+    Check(consistent && model.count() == 0 && model.search().isEmpty() && reads >= 39 + 3 + 3 + 40,
           "another map: the rows shown read right until it shows");
 }
 
@@ -704,14 +907,20 @@ void TestSearchSetupAndBase() {
     fixture.restarts = {{0, 10.0, 5.0, firstRevision}, {1, 12.0, 5.0, secondRevision}};
     const QString session = WriteSession(fixture);
     QFile file(session + QStringLiteral("/session.json"));
-    file.open(QIODevice::ReadOnly);
+    if (!file.open(QIODevice::ReadOnly)) {
+        Check(false, "read the session setup fixture");
+        return;
+    }
     QJsonObject metadata = QJsonDocument::fromJson(file.readAll()).object();
     file.close();
     metadata.insert(QStringLiteral("setup"), QJsonObject::fromVariantMap(started));
     forevertas::tests::WriteJson(session + QStringLiteral("/session.json"), metadata);
     const QString restartPath = session + QStringLiteral("/restart-000001.json");
     file.setFileName(restartPath);
-    file.open(QIODevice::ReadOnly);
+    if (!file.open(QIODevice::ReadOnly)) {
+        Check(false, "read the restarted search fixture");
+        return;
+    }
     QJsonObject restart = QJsonDocument::fromJson(file.readAll()).object();
     file.close();
     restart.insert(QStringLiteral("modifierSeeds"), QJsonArray{QStringLiteral("222")});
@@ -721,8 +930,10 @@ void TestSearchSetupAndBase() {
     SearchSessionStore::SaveBase(session, secondRevision, QStringLiteral("not written twice"));
 
     HistoryModel &model = *tabs.history();
-    model.reload();
-    Settle();
+    model.setHistoryShown(true);
+    WaitRead(model);
+    model.setSearch(session);
+    WaitRead(model);
     const int row0 = RowOf(model, session, 0);
     const int row1 = RowOf(model, session, 1);
     Check(row0 >= 0 && row1 >= 0, "the session's two restarts are rows");
@@ -766,7 +977,9 @@ void TestSearchSetupAndBase() {
     older.restarts = {{0, 10.0, 5.0, -1}};
     const QString olderSession = WriteSession(older);
     model.reload();
-    Settle();
+    WaitRead(model);
+    model.setSearch(olderSession);
+    WaitRead(model);
     const int olderRow = RowOf(model, olderSession, 0);
     Check(olderRow >= 0 && model.setupOf(olderRow).isEmpty() && model.baseOf(olderRow).isEmpty(),
           "an older search: no setup, no base");
@@ -782,34 +995,40 @@ int main(int argc, char **argv) {
     QCoreApplication::setApplicationName(QStringLiteral("HistoryTests"));
     QStandardPaths::setTestModeEnabled(true);
     AppSettings::Instance().clear();
+    if (argc==2) {
+        QTemporaryDir root; UseFixtureRoot(root);
+        const auto mode=QString::fromLocal8Bit(argv[1]);
+        if (mode==QStringLiteral("--live-page")) { TestLivePageLimit(); return failures==0?0:1; }
+        if (mode==QStringLiteral("--listing-save")) { TestListingSaveRace(); return failures==0?0:1; }
+    }
     {
         QTemporaryDir root;
-        qputenv("FOREVERTAS_AUTORESTARTS_ROOT", root.path().toUtf8());
+        UseFixtureRoot(root);
         TestModel();
     }
     {
         QTemporaryDir root;
-        qputenv("FOREVERTAS_AUTORESTARTS_ROOT", root.path().toUtf8());
+        UseFixtureRoot(root);
         TestTasesActions();
     }
     {
         QTemporaryDir root;
-        qputenv("FOREVERTAS_AUTORESTARTS_ROOT", root.path().toUtf8());
+        UseFixtureRoot(root);
         TestRowsReadBeforeRefresh();
     }
     {
         QTemporaryDir root;
-        qputenv("FOREVERTAS_AUTORESTARTS_ROOT", root.path().toUtf8());
+        UseFixtureRoot(root);
         TestSearchSetupAndBase();
     }
     {
         QTemporaryDir root;
-        qputenv("FOREVERTAS_AUTORESTARTS_ROOT", root.path().toUtf8());
+        UseFixtureRoot(root);
         TestPanel();
     }
     {
         QTemporaryDir root;
-        qputenv("FOREVERTAS_AUTORESTARTS_ROOT", root.path().toUtf8());
+        UseFixtureRoot(root);
         TestOpenOnce();
     }
     Settle(50);

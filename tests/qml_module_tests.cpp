@@ -21,6 +21,7 @@
 #include "test_tabs.h"
 #include "viewer/race_timeline_item.h"
 #include "viewer/race_viewer_controller.h"
+#include "viewer/target_readout.h"
 #include "viewer/render_module_library.h"
 
 #include <QApplication>
@@ -314,6 +315,14 @@ int main(int argc, char **argv) {
         std::cerr << "the ForeverTAS module's Main did not load\n";
         return 1;
     }
+    // The offscreen plugin has no window manager to maximize the window.
+    // On a fresh profile it can report 1x1; layout assertions on that window
+    // neither exercise the production geometry nor say anything about a
+    // user's compact desktop. Give the fixture a real, reproducible viewport.
+    if (QGuiApplication::platformName() == QStringLiteral("offscreen")) {
+        window->setVisibility(QWindow::Windowed);
+        window->resize(1280, 720);
+    }
     window->show();
     Settle(500);
     // A long run's base script (users froze for seconds at the start and at
@@ -510,9 +519,26 @@ int main(int argc, char **argv) {
         std::cout << "a box's arrow drags the box\n";
 
     }
+    QQuickItem *const space = window->findChild<QQuickItem *>(QStringLiteral("dockSpace"));
+    QObject *const layout = space != nullptr ? space->property("layout").value<QObject *>() : nullptr;
+    if (layout == nullptr) {
+        std::cerr << "no dock layout\n";
+        return 1;
+    }
+    const auto show = [&](const QString &panel) {
+        QMetaObject::invokeMethod(layout, "setOpen", Q_ARG(QString, panel), Q_ARG(bool, true));
+        QString group;
+        QMetaObject::invokeMethod(layout, "groupOf", Q_RETURN_ARG(QString, group), Q_ARG(QString, panel));
+        QMetaObject::invokeMethod(layout, "setCurrent", Q_ARG(QString, group), Q_ARG(QString, panel));
+        Settle();
+    };
     // The scripted telemetry's edit button lies inside its panel and has an
     // icon (users saw no way to edit it).
     if (argc == 3) {
+        // A small screen deliberately starts with Scripted telemetry closed.
+        // Open/select its real dock before measuring the button, rather than
+        // measuring the zero-width placeholder behind a closed panel.
+        show(QStringLiteral("telemetry"));
         viewer.setProperty("telemetryScript", QStringLiteral(
                 "Camera pos: X {camera.x} Y {camera.y} Z {camera.z} and a long tail of text to fill the line"));
         Settle(200);
@@ -521,9 +547,14 @@ int main(int argc, char **argv) {
         if (panel == nullptr || edit == nullptr)
             return std::cerr << "no scripted telemetry panel or edit button\n", 1;
         const QRectF inPanel = edit->mapRectToItem(panel, QRectF(0, 0, edit->width(), edit->height()));
-        if (!edit->isVisible() || inPanel.right() > panel->width() + 0.5 || inPanel.left() < 0) {
-            std::cerr << "the telemetry edit button is outside its panel (" << inPanel.left() << ".."
-                      << inPanel.right() << " of " << panel->width() << ")\n";
+        if (!panel->isVisible() || !edit->isVisible() || panel->width() <= 0 ||
+            panel->height() <= 0 || inPanel.isEmpty() || inPanel.right() > panel->width() + 0.5 ||
+            inPanel.left() < -0.5 || inPanel.top() < -0.5 || inPanel.bottom() > panel->height() + 0.5) {
+            std::cerr << "telemetry panel " << panel->width() << 'x' << panel->height()
+                      << " (visible " << panel->isVisible() << "), button " << inPanel.x() << ','
+                      << inPanel.y() << ' ' << inPanel.width() << 'x' << inPanel.height()
+                      << " (visible " << edit->isVisible() << "), window " << window->width()
+                      << 'x' << window->height() << '\n';
             return 1;
         }
         // drawn with an icon, not a character a font may lack
@@ -626,19 +657,6 @@ int main(int argc, char **argv) {
                      " the Car buttons set the time when asked\n";
     }
     // the settings live in these panels, a tab each: one shown at a time
-    QQuickItem *const space = window->findChild<QQuickItem *>(QStringLiteral("dockSpace"));
-    QObject *const layout = space != nullptr ? space->property("layout").value<QObject *>() : nullptr;
-    if (layout == nullptr) {
-        std::cerr << "no dock layout\n";
-        return 1;
-    }
-    const auto show = [&](const QString &panel) {
-        QMetaObject::invokeMethod(layout, "setOpen", Q_ARG(QString, panel), Q_ARG(bool, true));
-        QString group;
-        QMetaObject::invokeMethod(layout, "groupOf", Q_RETURN_ARG(QString, group), Q_ARG(QString, panel));
-        QMetaObject::invokeMethod(layout, "setCurrent", Q_ARG(QString, group), Q_ARG(QString, panel));
-        Settle();
-    };
     // The target panel's header hidden, then a click in the middle of its top edge.
     show(QStringLiteral("target"));
     QVariant shown;
@@ -730,6 +748,10 @@ int main(int argc, char **argv) {
     // box opens over the race view (needs the replay loaded).
     if (argc == 3 && !drawn) {
         QObject *const controls = window->findChild<QObject *>(QStringLiteral("raceControls"));
+        // The Enter presses above changed fields the inputs' preview depends
+        // on: it is rebuilt (some edits make it a few frames long) before the
+        // run shown reaches 1.5 s again. Go to clamps to the run that exists.
+        for (int waited = 0; waited < 10000 && viewer.durationMs() < 2000; waited += 20) Settle(20);
         QString error;
         QMetaObject::invokeMethod(controls, "goTo", Q_RETURN_ARG(QString, error),
                                   Q_ARG(QString, QStringLiteral("0:01.5")));
@@ -783,7 +805,9 @@ int main(int argc, char **argv) {
         const std::pair<QString, QString> cases[] = {
                 {QStringLiteral("-5"), QString::number(minimum)},
                 {QString::number(minimum + 2) + QStringLiteral(".6"), QString::number(minimum + 3)},
-                {QStringLiteral("25"), QStringLiteral("10")}};
+                {QStringLiteral("25"), QStringLiteral("10")},
+                {QStringLiteral(".6"), QStringLiteral("1")},
+                {QStringLiteral("-"), QStringLiteral("1")}};
         for (const auto &[typed, stored] : cases) {
             whole->forceActiveFocus();
             whole->setProperty("text", typed);
@@ -852,6 +876,127 @@ int main(int argc, char **argv) {
         }
         delete table;
         std::cout << "result lines update in place\n";
+    }
+    if (argc == 3) {
+        auto *overlay = window->findChild<QObject *>(QStringLiteral("evaluationRaceOverlay"));
+        auto *readout = overlay ? overlay->findChild<forevertas::viewer::TargetReadout *>() : nullptr;
+        if (!readout) return 1;
+        const QString savedTarget = controller.evaluationTargetId();
+        int checked = 0, nonempty = 0;
+        for (const QVariant &option : controller.evaluationTargetOptions()) {
+            const QString target = option.toMap().value(QStringLiteral("id")).toString();
+            controller.setEvaluationTargetId(target);
+            Settle(30);
+            // Compare against the old full request on the same live replay.
+            // If a future target needs a new field for its live reading, the
+            // fast projection must pass that field, too.
+            QVariant full;
+            if (!QMetaObject::invokeMethod(overlay, "targetRequest", Q_RETURN_ARG(QVariant, full))) return 1;
+            const QVariantMap map = full.metaType() == QMetaType::fromType<QJSValue>()
+                    ? full.value<QJSValue>().toVariant().toMap() : full.toMap();
+            if (map.value(QStringLiteral("targetId")).toString() != target) return 1;
+            const QString expected = readout->now(map, viewer.carPosition(), viewer.carRotation(), viewer.carVelocity());
+            if (overlay->property("current").toString() != expected) {
+                std::cerr << "live readout differs for " << target.toStdString() << ": expected "
+                          << expected.toStdString() << '\n';
+                return 1;
+            }
+            ++checked;
+            if (!expected.isEmpty()) ++nonempty;
+        }
+        controller.setEvaluationTargetId(savedTarget);
+        if (!nonempty || !checked) return 1;
+        std::cout << "matched full-request live readouts for " << checked << " targets (" << nonempty
+                  << " nonempty)\n";
+    }
+
+    // The box target's settings, dropped by their Loader (undo back to the
+    // Speed target) while a change to its box list is still waiting to reach
+    // the box list: nothing touches the dropped list (RC6 crashed in
+    // ComboBox::setModel on the dropped list).
+    {
+        controller.setEvaluationTargetId(QStringLiteral("volume-entry-time"));
+        QQmlComponent component(&engine);
+        component.setData("import QtQuick\nLoader { property var controller\n"
+                          "    source: \"" +
+                                  QUrl::fromLocalFile(QStringLiteral(FOREVERTAS_QML_IMPORT_DIR) +
+                                                      QStringLiteral("/ForeverTAS/qml/settings/"
+                                                                     "VolumeEntryEvaluationSettings.qml"))
+                                          .toString()
+                                          .toUtf8() +
+                                  "\"\n    onLoaded: item.controller = controller }",
+                          QUrl());
+        auto *const loader = qobject_cast<QQuickItem *>(component.createWithInitialProperties(
+                {{QStringLiteral("controller"), QVariant::fromValue(static_cast<QObject *>(&controller))}}));
+        if (loader == nullptr || loader->property("item").value<QObject *>() == nullptr) {
+            std::cerr << "no box target settings: " << component.errorString().toStdString() << '\n';
+            return 1;
+        }
+        loader->setParentItem(window->contentItem());
+        const QUrl settingsUrl = QUrl::fromLocalFile(QStringLiteral(FOREVERTAS_QML_IMPORT_DIR) +
+                                                     QStringLiteral("/ForeverTAS/qml/settings/"
+                                                                    "VolumeEntryEvaluationSettings.qml"));
+        // the list shows every box and shape, the picked box current
+        const auto entries = [&] {
+            return controller.cuboidTargets()->count() + controller.customVolumeTargets()->count();
+        };
+        const auto listShown = [&] {
+            QObject *const settings = loader->property("item").value<QObject *>();
+            QObject *const selector = settings == nullptr ? nullptr
+                                      : settings->findChild<QObject *>(QStringLiteral("shapeTargetSelector"));
+            const bool ok = selector != nullptr &&
+                            selector->property("count").toInt() == entries() &&
+                            selector->property("currentIndex").toInt() == controller.cuboidTargets()->selectedIndex();
+            if (!ok)
+                std::cerr << "box list: " << (selector == nullptr ? -1 : selector->property("count").toInt())
+                          << " shown, current " << (selector == nullptr ? -1 : selector->property("currentIndex").toInt())
+                          << "; boxes and shapes " << entries() << ", picked "
+                          << controller.cuboidTargets()->selectedIndex() << '\n';
+            return ok;
+        };
+        bool shown = true;
+        for (int round = 0; shown && round < 3; ++round) {
+            // a new box reaches the shown list
+            controller.cuboidTargets()->selectTarget(controller.cuboidTargets()->addTarget(10.0 + round, 3.0, -2.0));
+            Settle(20);
+            shown = listShown();
+            if (!shown) std::cerr << "(after a new box, round " << round << ")\n";
+            // a new box (the list is told later), then the settings dropped
+            // in the same turn, as undo's target switch does
+            controller.cuboidTargets()->selectTarget(controller.cuboidTargets()->addTarget(20.0 + round, 3.0, -2.0));
+            loader->setProperty("source", QString());
+            Settle(20);
+            loader->setProperty("source", settingsUrl);
+            Settle(20);
+            shown = shown && listShown();
+            if (!shown) std::cerr << "(after the settings came back, round " << round << ")\n";
+        }
+        delete loader;
+        if (!shown) {
+            std::cerr << "the box list did not show every box with the picked one current\n";
+            return 1;
+        }
+        std::cout << "box target settings dropped with a box list change pending\n";
+    }
+    // The mic follows the saved execution choice (Preferences > Voice), both ways.
+    {
+        auto *const bar = window->findChild<QObject *>(QStringLiteral("localVoiceControl"));
+        if (bar == nullptr) {
+            std::cerr << "no voice bar\n";
+            return 1;
+        }
+        auto &preferences = forevertas::app::AppPreferences::Instance();
+        const bool saved = preferences.voiceRunClearCommands();
+        for (const bool run : {true, false, true}) {
+            preferences.setVoiceRunClearCommands(run);
+            Settle(20);
+            if (bar->property("runOnRelease").toBool() != run) {
+                std::cerr << "the voice bar does not follow the saved Run clear commands choice\n";
+                return 1;
+            }
+        }
+        preferences.setVoiceRunClearCommands(saved);
+        std::cout << "the voice bar follows the saved execution choice\n";
     }
     return 0;
 }

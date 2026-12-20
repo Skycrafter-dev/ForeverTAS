@@ -240,9 +240,9 @@ QString ManualDiagram::caption() const {
             {QStringLiteral("improvement-steps"), tr("The best so far, attempt after attempt, for two kinds of target.")},
             {QStringLiteral("passes-chain"), tr("Real attempts of ForeverTAS's own passes on a sample run: steering up is right, down is left; the green strip is acceleration.")},
             {QStringLiteral("butterfly"), tr("Three runs seen from above: the same small change, made early and made late.")},
-            {QStringLiteral("pass-insertion"), tr("Input insertion on a sample run (steering up is right, down is left; the strip is acceleration).")},
+            {QStringLiteral("pass-insertion"), tr("Added inputs on a sample run (steering up is right, down is left; the strip is acceleration).")},
             {QStringLiteral("pass-perturbation"), tr("Input changes on a sample run.")},
-            {QStringLiteral("pass-deletion"), tr("Input deletion on a sample run.")},
+            {QStringLiteral("pass-deletion"), tr("Removed inputs on a sample run.")},
             {QStringLiteral("pass-smooth"), tr("Smooth steering on a sample run.")},
             {QStringLiteral("pass-random"), tr("Random steering on a sample run.")},
             {QStringLiteral("evaluation-window"), tr("Drag the window's ends: the target judges the best moment inside the window, not the best of the run.")},
@@ -292,7 +292,7 @@ QString ManualDiagram::narration() const {
                                                                                           : kRandomSteeringModifierId};
         const PassRun &run = passRun(passes, static_cast<std::uint64_t>(s));
         if (run.after.size() != passes.size()) return {};
-        const QStringList names{tr("Input insertion"), tr("Input changes")};
+        const QStringList names{tr("Added inputs"), tr("Input changes")};
         if (!chain) {
             if (t < 0.18) return tr("Attempt %1 starts from the base run.").arg(s + 1);
             return describe(QString::fromStdString(FindModifier(passes.front())->displayName),
@@ -1526,10 +1526,10 @@ void ManualDiagram::paint(QPainter *p) {
     const QRectF r = boundingRect().adjusted(1, 1, -1, -1);
     if (kind_ == QStringLiteral("passes-chain"))
         drawPasses(p, r, {kInputInsertionModifierId, kExistingEventPerturbationModifierId},
-                   {tr("1  The base run"), tr("2  After Input insertion"), tr("3  After Input changes: the attempt")});
-    else if (kind_ == QStringLiteral("pass-insertion")) drawPasses(p, r, {kInputInsertionModifierId}, {tr("Input insertion")});
+                   {tr("1  The base run"), tr("2  After Added inputs"), tr("3  After Input changes: the attempt")});
+    else if (kind_ == QStringLiteral("pass-insertion")) drawPasses(p, r, {kInputInsertionModifierId}, {tr("Added inputs")});
     else if (kind_ == QStringLiteral("pass-perturbation")) drawPasses(p, r, {kExistingEventPerturbationModifierId}, {tr("Input changes")});
-    else if (kind_ == QStringLiteral("pass-deletion")) drawPasses(p, r, {kInputDeletionModifierId}, {tr("Input deletion")});
+    else if (kind_ == QStringLiteral("pass-deletion")) drawPasses(p, r, {kInputDeletionModifierId}, {tr("Removed inputs")});
     else if (kind_ == QStringLiteral("pass-smooth")) drawPasses(p, r, {kSmoothSteeringModifierId}, {tr("Smooth steering")});
     else if (kind_ == QStringLiteral("pass-random")) drawPasses(p, r, {kRandomSteeringModifierId}, {tr("Random steering")});
     else if (kind_ == QStringLiteral("core-loop")) drawCoreLoop(p, r);

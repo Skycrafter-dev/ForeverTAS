@@ -9,6 +9,8 @@
 #include <QString>
 #include <QTimer>
 
+#include <functional>
+
 class QQuickItem;
 class QQuickWindow;
 
@@ -66,6 +68,15 @@ public:
     Q_INVOKABLE void attach(QObject *window, QObject *tabs, QObject *layout);
     // Opens the sample in a new tab and starts at the first step.
     Q_INVOKABLE void start();
+    struct LocalOpen { quint64 ticket=0; QString problem; };
+    using SourceStillValid=std::function<bool()>;
+    using Opened=std::function<void(TabSession *, const QString &)>;
+    // Same native guide and installed sample. Never reuses even an unsaved
+    // source tab, never listens to the file picker, and applies only if the
+    // caller's held source scope still belongs to this request.
+    LocalOpen startLocal(TabManager &tabs, SourceStillValid valid, Opened done);
+    void cancelLocal(quint64 ticket);
+    bool showingSample(const TabSession *tab) const;
     Q_INVOKABLE void next();
     Q_INVOKABLE void back();
     Q_INVOKABLE void close();
@@ -82,6 +93,7 @@ signals:
 
 private:
     GuidedRun();
+    LocalOpen openSample(bool isolated, SourceStillValid valid, Opened done);
     void enter(int step);
     void follow();
     void watchTab();
@@ -96,6 +108,7 @@ private:
     QString sampleTabId_;
     bool active_ = false;
     bool opening_ = false;
+    quint64 openSerial_ = 0;
     int step_ = 0;
     QString problem_;
     QRectF highlight_;

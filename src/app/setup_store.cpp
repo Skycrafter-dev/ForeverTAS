@@ -32,6 +32,7 @@ void SetupStore::setValue(const QString &key, const QVariant &value) {
         existing.value().typeId() == normalized.typeId())
         return;
     values_.insert(key, normalized);
+    ++revision_;
     emit changed();
 }
 
@@ -46,7 +47,9 @@ void SetupStore::remove(const QString &key) {
             ++entry;
         }
     }
-    if (removed) emit changed();
+    if (!removed) return;
+    ++revision_;
+    emit changed();
 }
 
 void SetupStore::replace(const QVariantMap &values) {
@@ -55,6 +58,7 @@ void SetupStore::replace(const QVariantMap &values) {
         normalized.insert(entry.key(), Normalized(entry.value()));
     if (normalized == values_) return;
     values_ = std::move(normalized);
+    ++revision_;
     emit changed();
 }
 

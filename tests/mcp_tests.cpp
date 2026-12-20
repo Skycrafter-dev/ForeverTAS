@@ -5,10 +5,12 @@
 // off and on with a client connected; the relay with no window, a window with
 // MCP off, and one it cannot start. With PACKS REPLAY, also on a map.
 #include "app/app_settings.h"
+#include "app/app_preferences.h"
 #include "app/mcp_bridge.h"
 #include "app/mcp_protocol.h"
 #include "app/mcp_relay.h"
 #include "app/search_controller.h"
+#include "app/script_editor.h"
 #include "test_tabs.h"
 
 #include <QApplication>
@@ -20,8 +22,11 @@
 #include <QJsonDocument>
 #include <QLocalSocket>
 #include <QQmlApplicationEngine>
+#include <QQuickWindow>
+#include <QKeyEvent>
 #include <QStandardPaths>
 #include <QThread>
+#include <QTimer>
 
 #include <functional>
 #include <iostream>
@@ -113,11 +118,150 @@ std::pair<QJsonObject, bool> Payload(const QJsonObject &answer) {
     return {QJsonDocument::fromJson(text.toUtf8()).object(), result.value(QStringLiteral("isError")).toBool()};
 }
 
+// If File > Open replaces a tab's document during a load_scenario, the first client
+// must not get a successful answer describing the replacement file.
+void CheckSamePathReload(const QString &packs, const QString &a, const QString &b) {
+    QTemporaryDir files;
+    const auto path = files.filePath(QStringLiteral("current.Replay.Gbx"));
+    Check(QFile::copy(a, path), "could not stage initial local replay");
+    forevertas::tests::TestTabs tabs;
+    forevertas::app::AppPreferences::Instance().setPacksDirectory(packs);
+    QVariantMap plan;
+    bool prepared = false;
+    tabs.tabs().planFileOpen(path, [&](const QVariantMap &p, const QString &) {plan=p; prepared=true;}, false);
+    Check(WaitFor([&] { return prepared; }, 10000) && !plan.isEmpty() &&
+          tabs.tabs().openPreparedIn(0,plan,QStringLiteral("new")) >= 0, "could not open stored TAS fixture");
+    auto *viewer = tabs.tabs().current()->viewer();
+    viewer->loadMap(packs, path);
+    Check(WaitFor([&]{return viewer->isMapLoaded(packs,path);}, 20000), "could not load viewer baseline");
+    QQmlApplicationEngine engine;
+    McpBridge bridge(tabs.tabs(), &engine, true);
+    Client client; Check(client.connect(), "could not connect to local test socket");
+    const auto call = [&](const char *name, const QJsonObject &args) {
+        const auto [v,failed] = Payload(client.call(Tool(QString::fromLatin1(name),args),60000));
+        Check(!failed, std::string(name) + ": " + QJsonDocument(v).toJson().toStdString());
+        return v;
+    };
+    const auto mapName = QStringLiteral("map_name"), blocks = QStringLiteral("block_count");
+    const auto first = call("get_map_layout", {});
+    Check(QFile::remove(path) && QFile::copy(b,path), "could not replace private replay copy");
+    const auto response = call("load_scenario", {{QStringLiteral("path"),path}});
+    const auto replacement = call("get_map_layout", {});
+    Check(!response.value(mapName).toString().isEmpty() && first.value(mapName)!=response.value(mapName),
+          "same path reload returned the old visible scenario");
+    Check(response.value(mapName)==replacement.value(mapName) && first.value(blocks)!=replacement.value(blocks),
+          "same path reload returned the old simulated layout");
+    Check(viewer->loadedMapName()==response.value(mapName).toString(),
+          "viewer and fresh simulation disagree about the loaded map");
+}
+
+void CheckSupersededScenario(const QString &packs, const QString &first) {
+    // An absolute path with a redundant segment is valid and also exercises the
+    // fallback which previously reread the switched tab.
+    const QFileInfo replay(first);
+    const QString requested = replay.absolutePath() + QStringLiteral("/./") + replay.fileName();
+    QTemporaryDir files;
+    const QString second = files.filePath(QStringLiteral("replacement.Replay.Gbx"));
+    Check(QFile::copy(first, second), "cannot make the second scenario fixture");
+    forevertas::tests::TestTabs tabs;
+    forevertas::app::AppPreferences::Instance().setPacksDirectory(packs);
+    QVariantMap plan;
+    QString planError;
+    bool prepared = false;
+    tabs.tabs().planFileOpen(second, [&](const QVariantMap &out, const QString &error) {
+        planError = error;
+        plan = out;
+        prepared = true;
+    }, false);
+    Check(WaitFor([&] { return prepared; }, 10000) && !plan.isEmpty(), "cannot prepare File > Open: " + planError.toStdString());
+    QQmlApplicationEngine engine;
+    McpBridge bridge(tabs.tabs(), &engine, true);
+    Client client;
+    Check(client.connect(), "cannot connect for overlapping load test");
+    bool scheduled = false, switched = false;
+    QObject::connect(&tabs.controller(), &forevertas::app::SearchController::replayPathChanged, &bridge, [&] {
+        if (scheduled || tabs.controller().replayPath() != requested) return;
+        scheduled = true;
+        QTimer::singleShot(0, &bridge, [&] {
+            switched = tabs.tabs().openPreparedIn(0, plan, QStringLiteral("new")) >= 0;
+        });
+    });
+    const auto request = Tool(QStringLiteral("load_scenario"),
+                              {{QStringLiteral("path"), requested}, {QStringLiteral("packs_directory"), packs}});
+    const auto [response, error] = Payload(client.call(request, 30000));
+    Check(switched && tabs.controller().replayPath() == second, "test did not replace the first scenario");
+    Check(error && response.value("error").toString().contains("changed", Qt::CaseInsensitive),
+          "superseded load_scenario answered for the wrong document or failed ambiguously: " +
+          QJsonDocument(response).toJson(QJsonDocument::Compact).toStdString());
+}
+
+// The editor deliberately keeps a draft until blur/commit. A local client must
+// see the focused tab's current draft without clicking away or sleeping.
+void CheckFocusedEditorRead() {
+    forevertas::tests::TestTabs tabs;
+    const QString first = tabs.tabs().current()->id();
+    const QString otherText = QStringLiteral("0.00 press up");
+    tabs.controller().setBaseInputScript(otherText);
+    tabs.tabs().newTab();
+    const QString second = tabs.tabs().current()->id();
+    Check(first != second, "need two distinct test tabs");
+    auto &shown = tabs.controller();
+    const QString initial = QStringLiteral("0.10 press up");
+    const QString edited = QStringLiteral("0.20 press up");
+    shown.setBaseInputScript(initial);
+    QQmlApplicationEngine engine;
+    engine.loadData("import QtQuick\nWindow { width: 320; height: 160; visible: true }");
+    auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().value(0));
+    Check(window != nullptr, "no editor test window");
+    forevertas::app::ScriptEditor editor(window->contentItem());
+    editor.setObjectName(QStringLiteral("baseInputScriptTextArea"));
+    editor.setSize(QSizeF(300, 130));
+    editor.setText(initial);
+    window->requestActivate();
+    editor.forceActiveFocus();
+    Check(WaitFor([&]{return editor.hasActiveFocus();}, 3000), "native Base editor did not get focus");
+    editor.selectAll();
+    for (const QChar c : edited) {
+        QKeyEvent key(QEvent::KeyPress, 0, Qt::NoModifier, QString(c));
+        QCoreApplication::sendEvent(&editor, &key);
+    }
+    Check(editor.text() == edited && shown.baseInputScript() == initial, "need a real, still uncommitted keyboard edit");
+    McpBridge bridge(tabs.tabs(), &engine, true);
+    Client client;
+    Check(client.connect(), "cannot connect to focused editor test");
+    const auto read = [&](const QString &id) {
+        const auto [value, failed] = Payload(client.call(Tool(QStringLiteral("get_input_script"), {{QStringLiteral("tab"), id}})));
+        Check(!failed, "script read failed");
+        return value;
+    };
+    Check(read(first).value("script").toString() == otherText && shown.baseInputScript() == initial,
+          "reading a background tab committed or leaked the foreground draft");
+    const auto value = read(second);
+    Check(value.value("script").toString() == edited && value.value("parse_error").toString().isEmpty() &&
+          shown.baseInputScript() == edited && editor.hasActiveFocus(),
+          "MCP did not commit and read the current editor draft while focus stayed put");
+    editor.selectAll();
+    editor.insert(QStringLiteral("0.30 not-an-input up"));
+    const auto invalid = read(second);
+    Check(invalid.value("script").toString() == editor.text() && !invalid.value("parse_error").toString().isEmpty(),
+          "MCP mixed draft text with a stale parse result");
+    Check(tabs.tabs().tabAt(tabs.tabs().indexOf(first))->controller()->baseInputScript() == otherText,
+          "reading the foreground editor modified the other tab");
+    std::cout << "focused native editor: current input, matching parse result and named-tab isolation hold\n";
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
+    // A real, launchable process that returns before opening a window. Using
+    // this same test executable keeps the timeout test meaningful on Windows,
+    // where /bin/true does not exist and exercises a different error path.
+    if (argc == 2 && QString::fromLatin1(argv[1]) == QStringLiteral("--exit-without-window"))
+        return 0;
     qputenv("FOREVERTAS_MCP_SOCKET", QByteArrayLiteral("forevertas-mcp-tests-") +
                                              QByteArray::number(QCoreApplication::applicationPid()));
+    if (argc == 2 && QString::fromLatin1(argv[1]) == QStringLiteral("--focused-editor"))
+        QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
     QApplication application(argc, argv);
     QCoreApplication::setOrganizationName(QStringLiteral("ForeverTASTests"));
     QCoreApplication::setApplicationName(QStringLiteral("McpTests"));
@@ -126,6 +270,18 @@ int main(int argc, char **argv) {
     const bool withMap = argc == 3;
     try {
         // the window's tabs: the tools work on the shown one
+        if (argc == 5 && QString::fromLatin1(argv[1]) == QStringLiteral("--same-path-reload")) {
+            CheckSamePathReload(QString::fromLocal8Bit(argv[2]),QString::fromLocal8Bit(argv[3]),QString::fromLocal8Bit(argv[4]));
+            return 0;
+        }
+        if (argc == 4 && QString::fromLatin1(argv[1]) == QStringLiteral("--superseded-scenario")) {
+            CheckSupersededScenario(QString::fromLocal8Bit(argv[2]), QString::fromLocal8Bit(argv[3]));
+            return 0;
+        }
+        if (argc == 2 && QString::fromLatin1(argv[1]) == QStringLiteral("--focused-editor")) {
+            CheckFocusedEditorRead();
+            return 0;
+        }
         forevertas::tests::TestTabs testTabs;
         forevertas::app::SearchController &controller = testTabs.controller();
         QQmlApplicationEngine engine;
@@ -160,7 +316,22 @@ int main(int argc, char **argv) {
               "initialize did not agree on the protocol version");
         const QJsonArray tools =
                 client.call(Request(QStringLiteral("tools/list"))).value(QStringLiteral("result")).toObject().value(QStringLiteral("tools")).toArray();
-        Check(tools.size() == 19, "tools/list has " + std::to_string(tools.size()) + " tools");
+        Check(tools.size() == 20, "tools/list has " + std::to_string(tools.size()) + " tools");
+        {
+            // The action surface, the same document as --export-capabilities (docs/VOICE_MODULES.md).
+            const QJsonObject surface = client.call(Request(QStringLiteral("tools/call"),
+                    {{QStringLiteral("name"), QStringLiteral("list_capabilities")},
+                     {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("prefix"), QStringLiteral("search.")}}}}));
+            const QString text = surface.value(QStringLiteral("result")).toObject().value(QStringLiteral("content")).toArray()
+                                         .at(0).toObject().value(QStringLiteral("text")).toString();
+            const QJsonObject doc = QJsonDocument::fromJson(text.toUtf8()).object();
+            Check(doc.value(QStringLiteral("schema")).toString() == QStringLiteral("forevertas.capabilities/1"),
+                  "list_capabilities did not return the capabilities document");
+            bool onlySearch = !doc.value(QStringLiteral("capabilities")).toArray().isEmpty();
+            for (const auto &c : doc.value(QStringLiteral("capabilities")).toArray())
+                onlySearch = onlySearch && c.toObject().value(QStringLiteral("name")).toString().startsWith(QStringLiteral("search."));
+            Check(onlySearch, "list_capabilities prefix did not filter");
+        }
         client.sendRaw("{this is not json");
         Check(client.readAny().value(QStringLiteral("error")).toObject().value(QStringLiteral("code")).toInt() == -32700,
               "a malformed line got no parse error");
@@ -221,6 +392,27 @@ int main(int argc, char **argv) {
         std::cout << "a second window leaves the socket to the first\n";
 
         if (withMap) {
+            // Without input extraction the answer comes from the map the window loads: no second simulation
+            // sandbox until a tool simulates, and the same fields as the simulation cache gives.
+            const int cacheLoadsBefore = forevertas::app::McpSimulationCacheLoads();
+            const QFileInfo replay(QString::fromLocal8Bit(argv[2]));
+            const QString alternateSpelling = replay.absolutePath() + QStringLiteral("/./") + replay.fileName();
+            const auto [light, lightFailed] = Payload(client.call(
+                    Tool(QStringLiteral("load_scenario"),
+                         {{QStringLiteral("path"), alternateSpelling},
+                          {QStringLiteral("packs_directory"), QString::fromLocal8Bit(argv[1])}}),
+                    60000));
+            Check(!lightFailed, "load_scenario without extraction failed: " + QJsonDocument(light).toJson().toStdString());
+            Check(forevertas::app::McpSimulationCacheLoads() == cacheLoadsBefore,
+                  "load_scenario without extraction loaded a simulation cache");
+            // The ordinary spelling of the same scenario: the same answer, still no simulation cache.
+            const auto [plain, plainFailed] = Payload(client.call(
+                    Tool(QStringLiteral("load_scenario"),
+                         {{QStringLiteral("path"), QString::fromLocal8Bit(argv[2])},
+                          {QStringLiteral("packs_directory"), QString::fromLocal8Bit(argv[1])}}),
+                    60000));
+            Check(!plainFailed && forevertas::app::McpSimulationCacheLoads() == cacheLoadsBefore,
+                  "an ordinary load_scenario without extraction failed or loaded a simulation cache");
             const auto [loaded, loadFailed] = Payload(client.call(
                     Tool(QStringLiteral("load_scenario"),
                          {{QStringLiteral("path"), QString::fromLocal8Bit(argv[2])},
@@ -228,6 +420,49 @@ int main(int argc, char **argv) {
                           {QStringLiteral("extract_inputs"), true}}),
                     60000));
             Check(!loadFailed, "load_scenario failed: " + QJsonDocument(loaded).toJson().toStdString());
+            for (const char *field : {"map_name", "checkpoints", "laps", "environment", "vehicle", "start_position",
+                                      "start_yaw_degrees", "packs_directory", "scenario_path"})
+                // (scenario_path echoes the request's spelling: the /./ one is the same file)
+                Check((std::string_view(field) == "scenario_path"
+                               ? QFileInfo(light.value(QLatin1String(field)).toString()).canonicalFilePath() ==
+                                         QFileInfo(loaded.value(QLatin1String(field)).toString()).canonicalFilePath()
+                               : light.value(QLatin1String(field)) == loaded.value(QLatin1String(field))) &&
+                              plain.value(QLatin1String(field)) == loaded.value(QLatin1String(field)),
+                      std::string("load_scenario without extraction answers another ") + field + ": " +
+                              QJsonDocument(QJsonArray{light.value(QLatin1String(field)), loaded.value(QLatin1String(field))})
+                                      .toJson(QJsonDocument::Compact).toStdString());
+            std::cout << "load_scenario without extraction: the window's map answers, no simulation cache\n";
+            // The native panel and MCP read the same search from the map,
+            // even if the replay was opened into a scratch TAS, without File > Open.
+            {
+                auto &tabs = testTabs.tabs();
+                auto &history = *tabs.history();
+                const QString originalId = tabs.current()->id();
+                history.setHistoryShown(true);
+                Check(WaitFor([&] { return !history.mapKey().isEmpty() &&
+                                           history.mapKey() == controller.tas()->mapKey(); }, 15000),
+                      "native History did not follow the identified map in the fresh MCP tab");
+                controller.setSimulationBackendId(QStringLiteral("optimized-cpu"));
+                const auto [started, startFailed] = Payload(client.call(Tool(QStringLiteral("start_search"))));
+                Check(!startFailed && started.value(QStringLiteral("started")).toBool() &&
+                              WaitFor([&] { return controller.attemptCount() > 0; }, 20000),
+                      "fresh replay search made no attempts");
+                const auto [stopped, stopFailed] = Payload(client.call(Tool(QStringLiteral("stop_search")), 30000));
+                Check(!stopFailed && stopped.value(QStringLiteral("stopped")).toBool(), "search did not stop");
+                const auto [sessions, historyFailed] = Payload(client.call(Tool(QStringLiteral("get_search_history"))));
+                const QString saved = sessions.value(QStringLiteral("selected_session")).toString();
+                const auto hasSearch = [&] { return history.searches()->indexOfKey(saved) >= 0; };
+                Check(!historyFailed && !saved.isEmpty() && WaitFor(hasSearch, 5000),
+                      "MCP's completed search is missing in native History");
+                const int blank = tabs.newTab();
+                Check(history.mapKey().isEmpty() && !hasSearch(), "blank tab shows another map's History");
+                tabs.setCurrentIndex(tabs.indexOf(originalId));
+                Check(WaitFor(hasSearch, 5000), "returning to the replay lost its native History");
+                tabs.closeTab(blank);
+                history.setHistoryShown(false);
+                std::cout << "fresh MCP replay and native History agree on the completed search and tab switches"
+                          << std::endl;
+            }
             const QJsonObject baseResult = loaded.value(QStringLiteral("base_script_result")).toObject();
             Check(baseResult.value(QStringLiteral("checkpoints_collected")).toInt() > 0,
                   "the replay's own inputs collected no checkpoint");
@@ -350,7 +585,7 @@ int main(int argc, char **argv) {
         options.appRunning = [] { return true; };
         // tools/list without a window at all
         Check(relayCall(options, Request(QStringLiteral("tools/list")), 1000).value(QStringLiteral("result")).toObject()
-                              .value(QStringLiteral("tools")).toArray().size() == 19,
+                              .value(QStringLiteral("tools")).toArray().size() == 20,
               "the relay did not list the tools itself");
         Check(Payload(relayCall(options, Tool(QStringLiteral("get_status")), 5000)).first.contains(QStringLiteral("version")),
               "the relay did not reach the window");
@@ -364,7 +599,16 @@ int main(int argc, char **argv) {
         Check(Payload(relayCall(options, Tool(QStringLiteral("get_status")), 3000)).first.value(QStringLiteral("error"))
                       .toString().contains(QStringLiteral("not open")),
               "the relay did not say ForeverTAS is not open");
-        options.appProgram = QStringLiteral("/bin/true");
+        // A missing executable should fail immediately, rather than report a
+        // timeout. This also distinguishes the two errors in regression output.
+        options.appProgram = QDir(QCoreApplication::applicationDirPath()).filePath(
+                QStringLiteral("forevertas-mcp-intentionally-absent-fixture"));
+        Check(!QFileInfo::exists(options.appProgram), "missing-binary fixture unexpectedly exists");
+        Check(Payload(relayCall(options, Tool(QStringLiteral("get_status")), 3000)).first.value(QStringLiteral("error"))
+                      .toString().contains(QStringLiteral("Could not start")),
+              "the relay did not distinguish a missing executable from a window timeout");
+        options.appProgram = QCoreApplication::applicationFilePath();
+        options.appArguments = QStringList{QStringLiteral("--exit-without-window")};
         options.launchTimeoutMs = 1500;
         Check(Payload(relayCall(options, Tool(QStringLiteral("get_status")), 6000)).first.value(QStringLiteral("error"))
                       .toString().contains(QStringLiteral("did not open")),

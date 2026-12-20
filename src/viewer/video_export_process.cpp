@@ -6,6 +6,7 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QSaveFile>
@@ -76,6 +77,8 @@ int RunVideoExport(const QString &folder) {
     };
     const QJsonObject request = ReadJson(QDir(folder).filePath(QStringLiteral("request.json")));
     if (request.isEmpty()) return fail(QStringLiteral("the export request could not be read"));
+    const auto stopMarker = QDir(folder).filePath(QStringLiteral("stop"));
+    if (QFileInfo::exists(stopMarker)) return fail(QStringLiteral("Stopped."));
     const RenderModuleLibrary &module = LoadedRenderModule();
     if (module.exportVideo == nullptr) return fail(QStringLiteral("the In-game module cannot export video"));
     // (this graphics driver draws races only without 64-bit floats: race_drawing_check.h)
@@ -115,7 +118,8 @@ int RunVideoExport(const QString &folder) {
     diagnostics::Log("video export: the module starts");
     Progress progress;
     progress.status = &status;
-    progress.stopPath = QDir(folder).filePath(QStringLiteral("stop"));
+    progress.stopPath = stopMarker;
+    if (QFileInfo::exists(stopMarker)) return fail(QStringLiteral("Stopped."));
     std::array<char, 1024> error{};
     const int succeeded = module.exportVideo(
             &settings,

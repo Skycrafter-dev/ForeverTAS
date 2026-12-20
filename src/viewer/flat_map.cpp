@@ -44,6 +44,10 @@ std::vector<FlatMap::Mesh> Load(const QString &packs, const QString &map, QStrin
     if (flat == nullptr) {
         *error = QString::fromUtf8(message.data());
         if (error->isEmpty()) *error = QObject::tr("The map could not be loaded.");
+        if (const QString problem = GameFolderProblem(packs); !problem.isEmpty()) {
+            diagnostics::Log("simplified view: %s", qUtf8Printable(*error));
+            *error = problem;
+        }
         return meshes;
     }
     const float length = std::sqrt(kLight[0] * kLight[0] + kLight[1] * kLight[1] + kLight[2] * kLight[2]);
@@ -78,6 +82,17 @@ std::vector<FlatMap::Mesh> Load(const QString &packs, const QString &map, QStrin
                 mesh.boundsMin[a] = std::min(mesh.boundsMin[a], in.position[a]);
                 mesh.boundsMax[a] = std::max(mesh.boundsMax[a], in.position[a]);
             }
+        }
+        // Flat-map batches are grouped by translucency and sidedness, not by
+        // material. A railing in the same batch does not stop horizontal water
+        // from having a well-defined height. Ignore inclined/degenerate faces.
+        if (mesh.translucent) for (int v = 0; v + 2 < vertexCount; v += 3) {
+            const auto &a = out[v], &b = out[v + 1], &c = out[v + 2];
+            const float lo = std::min({a.y,b.y,c.y}), hi = std::max({a.y,b.y,c.y});
+            const float area2 = (b.x-a.x)*(c.z-a.z) - (b.z-a.z)*(c.x-a.x);
+            if (hi-lo >= 0.003f || std::abs(area2) < 0.001f) continue;
+            if (!mesh.hasPlane) { mesh.planarMinY=lo; mesh.planarMaxY=hi; mesh.hasPlane=true; }
+            else { mesh.planarMinY=std::min(mesh.planarMinY,lo); mesh.planarMaxY=std::max(mesh.planarMaxY,hi); }
         }
         meshes.push_back(std::move(mesh));
     }
@@ -220,6 +235,10 @@ void FlatMap::loaded(quint64 generation, const QString &identity, std::vector<Me
         item.insert(QStringLiteral("geometry"), QVariant::fromValue(static_cast<QObject *>(geometry.get())));
         item.insert(QStringLiteral("translucent"), mesh.translucent);
         item.insert(QStringLiteral("doubleSided"), mesh.doubleSided);
+        if (mesh.hasPlane) {
+            item.insert(QStringLiteral("planarMinY"), mesh.planarMinY);
+            item.insert(QStringLiteral("planarMaxY"), mesh.planarMaxY);
+        }
         map.meshes.push_back(item);
         map.geometries.push_back(std::move(geometry));
     }

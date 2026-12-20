@@ -5,6 +5,7 @@ import ".." as ThemeControls
 
 RowLayout {
     id: root
+    readonly property alias voiceControl: slider
 
     property string label
     // Its explanation in the Help panel (help/controls.json)
@@ -47,14 +48,8 @@ RowLayout {
 
         Label {
             Layout.fillWidth: true
-            Layout.maximumWidth: implicitWidth
             text: root.label
             wrapMode: Text.WordWrap
-        }
-
-
-        Item {
-            Layout.fillWidth: true
         }
     }
 

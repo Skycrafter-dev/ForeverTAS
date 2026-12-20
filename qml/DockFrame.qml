@@ -1,8 +1,12 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Controls.impl
+import ForeverTAS.Viewer 1.0
 
-// The glass sheet around one group of tabbed panels: header with the tabs,
+// The glass sheet around one group of panels: header with the tabs,
 // float/dock, collapse and close buttons, and resize edges when floating.
+// The group shows its panels as tabs across the header, tabs down its side,
+// or stacked sections that open and close (its layout button).
 // DockSpace creates one per group and moves it with place().
 Item {
     id: frame
@@ -13,6 +17,15 @@ Item {
     property string currentPanel
     property bool floating: false
     property bool collapsed: false
+    // "tabs", "side" or "stacked", and the open sections when stacked
+    property string style: "tabs"
+    property var expanded: []
+    readonly property real sideWidth: style === "side" ? 132 : 0
+    // stacked: where each panel's section lies below the header
+    readonly property var sections: style === "stacked" && space !== null
+        ? (expanded, space.layout.sections(groupId, Math.max(0, height - headerSpace - 8)))
+        : ({})
+    readonly property string groupTitle: tabs.map(panelTitle).join(" · ")
     property bool dragging: false
     property bool resizing: false
     readonly property bool maximized: space !== null && space.maximizedPanel !== ""
@@ -153,9 +166,16 @@ Item {
                          frame.space.backdropOrigin.y + frame.y * AppTheme.zoom)
         radius: Math.min(AppTheme.panelRadius, frame.height / 2)
         lift: frame.dragging ? 1 : 0
-        shadowAlpha: frame.dragging ? 0.58 : frame.floating ? 0.44 : 0.34
+        // edge to edge (no space around panels): docked ones cast no shadow
+        // on their neighbours
+        shadowAlpha: frame.dragging ? 0.58 : frame.floating ? 0.44 : AppTheme.panelGaps ? 0.34 : 0
         shadowRadius: frame.dragging ? 30 : frame.floating ? 22 : 16
         shadowOffset: frame.dragging ? 16 : frame.floating ? 9 : 6
+    }
+
+    function tabItem(panel) {
+        const index = tabs.indexOf(panel)
+        return index >= 0 ? dockTabItems.itemAt(index) : null
     }
 
     // ---- header ---------------------------------------------------------
@@ -213,7 +233,8 @@ Item {
                 if (!moved && pressedTab !== "" && frame.tabs.length > 1) {
                     const pulledOut = mouse.y < -tabPull || mouse.y > height + tabPull
                                       || mouse.x < -tabPull || mouse.x > width + tabPull
-                    if (!pulledOut) {
+                    // (kept in place: tabs only change order)
+                    if (!pulledOut || Preferences.panelsLocked) {
                         const index = tabIndexAt(mapToItem(tabRow, mouse.x, mouse.y).x)
                         if (frame.tabs[index] !== pressedTab)
                             frame.space.layout.moveTab(frame.groupId, pressedTab, index)
@@ -222,7 +243,8 @@ Item {
                     moved = true
                     frame.space.beginDrag(frame, pressedTab, pressPoint)
                 }
-                if (!moved && Math.hypot(p.x - pressPoint.x, p.y - pressPoint.y) > 5) {
+                if (!moved && !Preferences.panelsLocked
+                        && Math.hypot(p.x - pressPoint.x, p.y - pressPoint.y) > 5) {
                     moved = true
                     frame.space.beginDrag(frame, pressedTab, pressPoint)
                 }
@@ -245,8 +267,23 @@ Item {
             }
         }
 
+        Label {
+            objectName: "dockGroupTitle"
+            visible: frame.style !== "tabs"
+            anchors.left: parent.left
+            anchors.leftMargin: 12
+            y: header.rowCenter - height / 2
+            width: Math.max(0, buttons.x - 20)
+            elide: Text.ElideRight
+            text: frame.groupTitle
+            color: AppTheme.textMuted
+            font.pixelSize: 12
+            font.weight: Font.DemiBold
+        }
+
         Row {
             id: tabRow
+            visible: frame.style === "tabs"
             anchors.left: parent.left
             anchors.leftMargin: 8
             y: header.rowCenter - height / 2
@@ -271,6 +308,7 @@ Item {
             }
 
             Repeater {
+                id: dockTabItems
                 model: frame.tabs
                 Item {
                     objectName: "dockTab"
@@ -314,6 +352,40 @@ Item {
             spacing: 0
 
             DockHeaderButton {
+                objectName: "dockCloseSectionsButton"
+                visible: frame.style === "stacked" && frame.expanded.length > 0
+                iconName: "minus"
+                tip: qsTr("Close every section")
+                onClicked: frame.space.layout.collapseSections(frame.groupId)
+            }
+            DockHeaderButton {
+                id: styleButton
+                objectName: "dockStyleButton"
+                iconName: frame.style === "side" ? "panel-left" : frame.style === "stacked" ? "rows-3" : "panel-top"
+                tip: qsTr("Show this group as tabs, side tabs or stacked sections")
+                // (made when first opened: a menu per frame at the start cost every start a frame's worth)
+                onClicked: {
+                    if (!frame.styleMenu)
+                        frame.styleMenu = styleMenuComponent.createObject(styleButton)
+                    frame.styleMenu.popup(styleButton, 0, styleButton.height)
+                }
+            }
+            DockHeaderButton {
+                id: panelMenuButton
+                objectName: "dockPanelMenuButton"
+                visible: frame.style !== "stacked"
+                iconName: "ellipsis"
+                tip: qsTr("Move or close %1").arg(frame.panelTitle(frame.currentPanel))
+                onClicked: frame.openPanelMenu(frame.currentPanel, panelMenuButton)
+            }
+            DockHeaderButton {
+                objectName: "dockCompactButton"
+                readonly property bool compact: Preferences.compactPanels.indexOf(frame.currentPanel) >= 0
+                iconName: compact ? "maximize-2" : "minimize-2"
+                tip: compact ? qsTr("Normal size") : qsTr("Compact: smaller text and spacing in this panel")
+                onClicked: Preferences.toggleCompactPanel(frame.currentPanel)
+            }
+            DockHeaderButton {
                 objectName: "dockCollapseButton"
                 visible: frame.floating
                 iconName: frame.collapsed ? "chevron-down" : "minus"
@@ -322,7 +394,7 @@ Item {
             }
             DockHeaderButton {
                 objectName: "dockFloatButton"
-                visible: !frame.maximized
+                visible: !frame.maximized && !Preferences.panelsLocked
                 iconName: frame.floating ? "panel-left" : "detach"
                 tip: frame.floating ? qsTr("Dock") : qsTr("Float")
                 onClicked: frame.space.toggleFloating(frame.groupId)
@@ -332,6 +404,232 @@ Item {
                 iconName: "x"
                 tip: qsTr("Close %1").arg(frame.panelTitle(frame.currentPanel))
                 onClicked: frame.space.closePanel(frame.currentPanel)
+            }
+        }
+    }
+
+    // ---- a panel's tab down the side, or its section's header -------------
+    // A click shows it (side) or opens and closes it (stacked); a drag takes
+    // it out, as a tab in the header does.
+    component PanelGrip: MouseArea {
+        id: grip
+        property string panelId
+        signal clickedPanel()
+        preventStealing: true
+        property point pressPoint
+        property bool moved: false
+        onPressed: mouse => {
+            pressPoint = mapToItem(frame.space, mouse.x, mouse.y)
+            moved = false
+            frame.space.raise(frame)
+        }
+        onPositionChanged: mouse => {
+            if (!pressed)
+                return
+            const p = mapToItem(frame.space, mouse.x, mouse.y)
+            if (!moved && !Preferences.panelsLocked && Math.hypot(p.x - pressPoint.x, p.y - pressPoint.y) > 5) {
+                moved = true
+                frame.space.beginDrag(frame, frame.tabs.length > 1 ? panelId : "", pressPoint)
+            }
+            if (moved)
+                frame.space.updateDrag(p)
+        }
+        onReleased: mouse => {
+            if (moved)
+                frame.space.endDrag(mapToItem(frame.space, mouse.x, mouse.y))
+            else
+                grip.clickedPanel()
+            moved = false
+        }
+        onCanceled: {
+            if (moved)
+                frame.space.endDrag()
+            moved = false
+        }
+    }
+
+    Column {
+        objectName: "dockSideTabs"
+        visible: frame.style === "side" && !frame.collapsed
+        x: 6
+        y: frame.headerSpace + 6
+        width: frame.sideWidth - 12
+        spacing: 2
+
+        Repeater {
+            model: frame.style === "side" ? frame.tabs : []
+            Item {
+                objectName: "dockSideTab"
+                readonly property string panelId: modelData
+                readonly property bool active: modelData === frame.currentPanel
+                Accessible.role: Accessible.PageTab
+                Accessible.name: frame.panelTitle(modelData)
+                Accessible.checked: active
+                width: parent.width
+                height: 28
+
+                Gloss {
+                    anchors.fill: parent
+                    fill: parent.active ? Qt.rgba(1, 1, 1, 0.13) : sideGrip.containsMouse ? Qt.rgba(1, 1, 1, 0.06) : Qt.rgba(1, 1, 1, 0)
+                    rimLight: parent.active ? 0.55 : 0
+                    radius: 7 * AppTheme.cornerScale
+                }
+                Label {
+                    anchors.verticalCenter: parent.verticalCenter
+                    x: 8
+                    width: parent.width - 16
+                    elide: Text.ElideRight
+                    text: frame.panelTitle(modelData)
+                    color: parent.active ? AppTheme.text : AppTheme.textMuted
+                    font.pixelSize: 12
+                    font.weight: parent.active ? Font.DemiBold : Font.Normal
+                }
+                PanelGrip {
+                    id: sideGrip
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    panelId: modelData
+                    onClickedPanel: frame.space.layout.setCurrent(frame.groupId, modelData)
+                }
+            }
+        }
+    }
+    Rectangle {
+        visible: frame.style === "side" && !frame.collapsed
+        x: frame.sideWidth - 1
+        y: frame.headerSpace + 6
+        width: 1
+        height: Math.max(0, frame.height - frame.headerSpace - 12)
+        color: Qt.rgba(1, 1, 1, 0.08)
+    }
+
+    Repeater {
+        model: frame.style === "stacked" && !frame.collapsed ? frame.tabs : []
+        Item {
+            id: section
+            objectName: "dockSection"
+            readonly property string panelId: modelData
+            readonly property var place: frame.sections[modelData] ?? ({ headerY: 0, expanded: false })
+            readonly property bool open: place.expanded === true
+            Accessible.role: Accessible.Button
+            Accessible.name: frame.panelTitle(modelData)
+            x: 6
+            y: frame.headerSpace + 4 + place.headerY
+            width: frame.width - 12
+            height: 30
+
+            Gloss {
+                anchors.fill: parent
+                fill: sectionGrip.containsMouse ? Qt.rgba(1, 1, 1, 0.09) : Qt.rgba(1, 1, 1, 0.05)
+                rimLight: section.open ? 0.35 : 0
+                radius: 8 * AppTheme.cornerScale
+            }
+            IconImage {
+                id: chevron
+                x: 8
+                anchors.verticalCenter: parent.verticalCenter
+                width: 14
+                height: 14
+                source: "qrc:/icons/" + (section.open ? "chevron-down" : "chevron-right") + ".svg"
+                sourceSize: Qt.size(14, 14)
+                color: AppTheme.textMuted
+            }
+            Label {
+                anchors.left: chevron.right
+                anchors.leftMargin: 8
+                anchors.right: sectionMenuButton.left
+                anchors.rightMargin: 6
+                anchors.verticalCenter: parent.verticalCenter
+                elide: Text.ElideRight
+                text: frame.panelTitle(modelData)
+                color: section.open ? AppTheme.text : AppTheme.textMuted
+                font.pixelSize: 12
+                font.weight: Font.DemiBold
+            }
+            PanelGrip {
+                id: sectionGrip
+                anchors.fill: parent
+                hoverEnabled: true
+                panelId: modelData
+                onClickedPanel: frame.space.layout.setSectionExpanded(frame.groupId, modelData, !section.open)
+            }
+            DockHeaderButton {
+                id: sectionMenuButton
+                objectName: "dockSectionMenuButton"
+                anchors.right: parent.right
+                anchors.rightMargin: 3
+                anchors.verticalCenter: parent.verticalCenter
+                iconName: "ellipsis"
+                tip: qsTr("Move or close %1").arg(frame.panelTitle(modelData))
+                onClicked: frame.openPanelMenu(modelData, sectionMenuButton)
+            }
+        }
+    }
+
+    // ---- a panel's menu: into another group, a group of its own, closed ----
+    property string menuPanel: ""
+    property var panelMenu: null
+    function openPanelMenu(panel, button) {
+        menuPanel = panel
+        // (made when first opened: its rows follow every group of the layout, at every layout change)
+        if (!panelMenu)
+            panelMenu = panelMenuComponent.createObject(frame)
+        panelMenu.popup(button, 0, button.height)
+    }
+    property var styleMenu: null
+    Component {
+        id: styleMenuComponent
+        GlassMenu {
+            objectName: "dockStyleMenu"
+            ThemedMenuItem {
+                objectName: "dockStyleTabs"
+                text: qsTr("Tabs")
+                showMark: true
+                marked: frame.style === "tabs"
+                onTriggered: frame.space.layout.setGroupStyle(frame.groupId, "tabs")
+            }
+            ThemedMenuItem {
+                objectName: "dockStyleSide"
+                text: qsTr("Side tabs")
+                showMark: true
+                marked: frame.style === "side"
+                onTriggered: frame.space.layout.setGroupStyle(frame.groupId, "side")
+            }
+            ThemedMenuItem {
+                objectName: "dockStyleStacked"
+                text: qsTr("Stacked sections")
+                showMark: true
+                marked: frame.style === "stacked"
+                onTriggered: frame.space.layout.setGroupStyle(frame.groupId, "stacked")
+            }
+        }
+    }
+    Component {
+        id: panelMenuComponent
+        GlassMenu {
+            objectName: "dockPanelMenu"
+
+            Repeater {
+                model: frame.space ? frame.space.layout.groups : []
+                ThemedMenuItem {
+                    required property var modelData
+                    visible: modelData.id !== frame.groupId
+                    height: visible ? implicitHeight : 0
+                    text: qsTr("Move to %1").arg(modelData.tabs.map(frame.panelTitle).join(" · "))
+                    onTriggered: frame.space.layout.movePanelTo(frame.menuPanel, modelData.id)
+                }
+            }
+            ThemedMenuItem {
+                objectName: "dockPanelOwnGroup"
+                text: qsTr("A group of its own")
+                visible: frame.tabs.length > 1
+                height: visible ? implicitHeight : 0
+                onTriggered: frame.space.layout.splitPanel(frame.menuPanel)
+            }
+            ThemedMenuItem {
+                objectName: "dockPanelClose"
+                text: qsTr("Close (View brings it back)")
+                onTriggered: frame.space.closePanel(frame.menuPanel)
             }
         }
     }

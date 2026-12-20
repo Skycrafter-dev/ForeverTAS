@@ -171,6 +171,13 @@ void TestModel() {
     model.toggleFloating(model.groupOf("code"));
     Check(RectOf(GroupWith(model, "code")) == docked, "toggle docks back where it was");
 
+    // Kept in place: every floating panel docks back, each where it was.
+    model.toggleFloating(model.groupOf("code"));
+    Check(model.isFloating(model.groupOf("code")), "floats again");
+    model.dockFloating();
+    Check(!model.isFloating(model.groupOf("code")) && RectOf(GroupWith(model, "code")) == docked,
+          "panels kept in place dock where they were");
+
     // Floating panels can't leave the window.
     const QString playback = model.groupOf("playback");
     const QRectF moved = model.moveFloating(playback, QRectF(1500, 990, 430, 90));
@@ -247,9 +254,91 @@ void TestModel() {
               "a default made for a wider area put a floating panel over a docked column");
     }
 
+    // Each group shows its panels its own way: tabs across, side tabs, or
+    // stacked sections; kept in the saved layout and through moves.
+    {
+        DockLayoutModel styled;
+        styled.setDefaultState(DefaultState());
+        styled.setArea(QRectF(0, 0, 1600, 1000));
+        for (const QString &panel : QStringList{"inputs", "graphics", "bruteforce", "code", "playback"})
+            styled.setPanel(panel, true, 220, 60);
+        styled.setState(QString());
+        const QString right = GroupWith(styled, "bruteforce").value("id").toString();
+        Check(GroupWith(styled, "bruteforce").value("style").toString() == "tabs", "groups start as tabs");
+        styled.setGroupStyle(right, "stacked");
+        QVariantMap group = GroupWith(styled, "bruteforce");
+        Check(group.value("style").toString() == "stacked" &&
+                      group.value("expanded").toStringList() == QStringList{"bruteforce"},
+              "stacked: the panel on top opens");
+        styled.setSectionExpanded(right, "code", true);
+        const QVariantMap sections = styled.sections(right, 500);
+        const QVariantMap first = sections.value("bruteforce").toMap();
+        const QVariantMap second = sections.value("code").toMap();
+        Check(first.value("expanded").toBool() && second.value("expanded").toBool() &&
+                      std::abs(first.value("contentHeight").toDouble() - second.value("contentHeight").toDouble()) < 0.01 &&
+                      second.value("headerY").toDouble() > first.value("contentY").toDouble() +
+                                                                   first.value("contentHeight").toDouble() - 0.01,
+              "open sections share the height, one under the other");
+        const QString saved = styled.state();
+        DockLayoutModel restored;
+        restored.setArea(QRectF(0, 0, 1600, 1000));
+        for (const QString &panel : QStringList{"inputs", "graphics", "bruteforce", "code", "playback"})
+            restored.setPanel(panel, true, 220, 60);
+        restored.setState(saved);
+        Check(GroupWith(restored, "code").value("style").toString() == "stacked" &&
+                      GroupWith(restored, "code").value("expanded").toStringList().size() == 2,
+              "a group's style is not kept in the saved layout");
+        // floated and docked back, the group keeps its style
+        styled.toggleFloating(right);
+        Check(GroupWith(styled, "bruteforce").value("style").toString() == "stacked", "floating lost the style");
+        styled.toggleFloating(GroupWith(styled, "bruteforce").value("id").toString());
+        Check(GroupWith(styled, "bruteforce").value("style").toString() == "stacked", "docking lost the style");
+        // from a menu: into another group, then a group of its own
+        styled.setGroupStyle(GroupWith(styled, "inputs").value("id").toString(), "side");
+        styled.movePanelTo("code", GroupWith(styled, "inputs").value("id").toString());
+        Check(GroupWith(styled, "code").value("tabs").toStringList() == QStringList({"inputs", "code"}) &&
+                      GroupWith(styled, "code").value("style").toString() == "side" &&
+                      !GroupWith(styled, "bruteforce").value("tabs").toStringList().contains("code"),
+              "moving a panel into another group");
+        styled.splitPanel("code");
+        Check(GroupWith(styled, "code").value("tabs").toStringList() == QStringList{"code"} &&
+                      GroupWith(styled, "inputs").value("tabs").toStringList() == QStringList{"inputs"},
+              "a panel into a group of its own");
+        styled.setGroupStyle(GroupWith(styled, "bruteforce").value("id").toString(), "nonsense");
+        Check(GroupWith(styled, "bruteforce").value("style").toString() == "tabs", "unknown style not refused");
+    }
+
     // Hide all panels: the race view gets the whole area.
     model.setHideAll(true);
     Check(model.groups().isEmpty() && model.center() == model.area(), "hide all");
+}
+
+// Where the race view's own words go: inside the free center, under no floating panel.
+void TestFreeCenter() {
+    DockLayoutModel model;
+    model.setDefaultState(DefaultState());
+    model.setArea(QRectF(0, 0, 1600, 1000));
+    for (const QString &panel : QStringList{"inputs", "graphics", "bruteforce", "code", "playback", "splits"})
+        model.setPanel(panel, true, 220, 140);
+    model.setState(QString());
+    const QRectF center = model.center();
+    const QRectF free = model.freeCenter();
+    int floating = 0;
+    for (const QVariant &value : model.groups()) {
+        const QVariantMap group = value.toMap();
+        if (!group.value("floating").toBool()) continue;
+        ++floating;
+        const QRectF rect(group.value("x").toDouble(), group.value("y").toDouble(), group.value("width").toDouble(),
+                          group.value("height").toDouble());
+        Check(!free.intersects(rect), "the free center is under a floating panel");
+    }
+    Check(floating > 0, "the default layout has floating panels");
+    Check(center.contains(free) && free.width() > 200 && free.height() > 100, "the free center is a usable part of center");
+    for (const QVariant &value : model.groups()) {
+        const QVariantMap group = value.toMap();
+        if (group.value("floating").toBool()) model.setOpen(group.value("tabs").toStringList().value(0), false);
+    }
+    Check(model.freeCenter() == model.center(), "with no floating panel the whole center is free");
 }
 
 }  // namespace
@@ -260,6 +349,7 @@ int main(int argc, char **argv) {
         TestTree();
         TestSnapping();
         TestModel();
+        TestFreeCenter();
     } catch (const std::exception &error) {
         std::cerr << "dock layout test failed: " << error.what() << '\n';
         return 1;

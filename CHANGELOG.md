@@ -1,5 +1,200 @@
 # Changelog
 
+## 0.5.0
+
+### New and improved
+
+- **Voice control (preview), on your computer:** hold V or the microphone at the
+  end of the tab strip and say what to
+  do: "start the search", "go to the second checkpoint", "set a box target
+  5 m in front of the car, 5 by 2 m, and the time window to 6.3 to 7 s". A
+  request of several parts is one undo step; changes that are hard to take
+  back ask first. Speech is recognized by ForeverTAS's own engine, on your
+  computer: nothing you say leaves it. The English speech model (142 MB)
+  downloads the first time, after you agree. Ctrl+E opens typed commands.
+  Optional always-listening mode ends a command on a pause; V mutes instead.
+  Choose the mic, hold/toggle, pause and cursor feedback in Voice preferences.
+- **Voice control gets better between releases:** what you say is understood
+  by a voice module that updates by itself, checked against ForeverTAS's
+  signature and its own tests before use. **Edit > Preferences > Voice**
+  lists its versions with their changes: Latest compatible, or keep one.
+- **MCP:** `list_capabilities` lists what the app can do, with its argument
+  types, for MCP clients and voice modules (`--export-capabilities FILE`
+  writes the same list).
+- **Time windows on two bars:** a target's or pass's window shows over the
+  run's inputs, checkpoints and the time shown. The thin bar is the whole
+  run: a click puts the window there and a drag carries it, its length
+  kept, so even on a long run it never resizes the window by accident. The
+  bar under it shows the window up close with its times, where its ends are
+  dragged; after grabbing an end, ← and → move it a tick (Shift: ten). The
+  start and end can still be typed (m:ss too), a small clock in each sets it
+  to the time shown, and **⋯** has Full run, Now to end and Until the
+  search's end.
+- **Each group of panels your way:** a group's layout button shows its
+  panels as tabs across, tabs down its side, or stacked sections that open
+  and close (the open ones share the height). A panel's **⋯** moves it into
+  another group or a group of its own, or closes it; dragging a tab, side
+  tab or section header still works.
+- **Simpler forms** for every target, pass and search: choices of two to
+  four side by side, a lowest and highest value on one row, a card per
+  input (steering, accelerate, brake) in the passes that treat them alike,
+  and what is needed less often under **More**, whose line says what you
+  changed. Codes like "(-1 = any)" became plain choices. Checkpoint time
+  and Distance list the shown run's checkpoints with the time it reaches
+  each: a click picks one (the finish is Finish time's, or Distance's).
+  Rows fit the panel: titles go above their choices and fields get
+  narrower instead of being cut off at the panel's edge.
+- **Triggers:** one line each, its glyph lit when the target uses it, its
+  editor opening under it. x, y and z are separate fields; every number field
+  changes by dragging it sideways (Shift: finer, Ctrl: coarser) or takes a
+  click to type. A car pose's yaw, pitch and roll are dials showing the car
+  from above, the side and the front, with the car's or camera's rotation
+  and a reset beside them.
+- **Search panel:** the search algorithms as tiles, physics as a strip, the
+  search's end as a bar like a window's (the preview fainter after it), with
+  **Extend** beside it when a window goes past it, restarts as one switch
+  per limit, each a sentence with its value, new seeds on each Start under
+  **Advanced**, Setups and the settings code in one menu.
+- **Compact** is a denser design instead of a smaller one: same text size,
+  shorter controls, no section frames, titles or explanations.
+- **Saved targets and conditions:** `let NAME = VALUE` names a value in a
+  script. **Save as a target…** and **Save as a condition…** keep a script
+  for every map and choose which of its numbers you change each time
+  (number boxes or sliders); the others stay fixed. A saved target is a tile
+  of its own (its bin deletes it, after asking); a saved condition goes
+  into the rules as a block and shows as a chip with its inputs.
+- **One name each:** Speed, Stunt points, Finish time, Checkpoint time,
+  Distance (to a checkpoint or the finish), Box or shape (one tile for boxes
+  and shapes), Car pose and Custom; the passes Smooth steering, Added inputs
+  and Removed inputs. The tiles, menus, manual and messages all use them.
+- **Times in seconds and steering in its native units (±65536)** by
+  default (Edit > Preferences changes them).
+- **History** lists the map's searches, one row each: when it ran, its
+  target, its best result, its restarts and how many of them gained. Click
+  a search to see its restarts; **← Searches** goes back. Searches no
+  longer mix in one list. Sort by best to compare them, or filter them by
+  words.
+- **Wireframe view:** the lines are coloured by how many triangles meet at
+  their ends, from blue (a few) through green and orange to red and pink
+  (128 and more), where uberbugs like to happen. On a dark ground, two
+  pixels wide. What only the map editor shows of a block (a checkpoint's
+  arrow and frame) is no longer drawn. The lines are made when you pick
+  Wireframe, not at every map load. On Stadium maps the huge sphere around the stadium is left out;
+  **The sphere around the stadium** (under Render) draws it.
+- **Conditions over a stretch of the race:** `always 2.0-4.5: rule` must
+  hold on every tick of the stretch, `once 3-5: rule` on at least one; a run
+  that breaks one has no score. Every engine, except Tree search on the CPU
+  for now.
+- **The whole run beside the timeline:** a thin strip shows the run at once;
+  hovering shows the time a click goes to, a click jumps there exactly (whole
+  ticks a pixel), and holding while moving away from the strip goes finer,
+  down to single ticks.
+- **Speedometer** and **Gear and revs** panels (View menu, closed at
+  first): the shown run's speed in big figures, and its gear with a revs bar
+  up to the engine's top.
+- **Space around panels** (View menu, on at first): turned off, docked
+  panels sit edge to edge, square, without the floating look.
+- **Keep panels in place** (View menu): panels can no longer be dragged
+  elsewhere, floated or docked; turning it on moves nothing. Off by default.
+- **Edit the target's trigger in place:** **Edit** beside the Box or
+  shape or Car pose target's list edits the chosen trigger right in the
+  Target panel, handles in the race view included.
+- **Wheel distance in scripts:** `distance(car.wheels.frontleft.geometry,
+  (x, y, z))` measures from a wheel's collision shape (where the body and
+  that wheel's suspension have it) to a point, in conditions and custom
+  targets, on every engine.
+- **Every car value of the previous tick:** `car.prev.` now reads any car
+  or wheel value as the previous tick left it, not only the position,
+  speeds and angles: `car.wheels.frontleft.groundcontact = 1 and
+  car.prev.wheels.frontleft.groundcontact = 0` holds on the tick that wheel
+  lands, `car.prev.gear < car.gear` on a gear change. On every engine; a
+  search on a graphics card reads up to 8 different ones.
+- **Comments over several lines** in conditions and custom targets:
+  `/*` starts one and `*/` ends it.
+- **Car pose: Lock wheel**, for editing (the target doesn't use it): click
+  a wheel of the little car to keep its lowest point where it is, or on a
+  point you type: turning the pose then turns the car about it, so the
+  wheel stays on that point.
+- **Back to an older base:** in a TAS's lineage (TASes panel), **Make it
+  the base** on a revision makes its inputs the base again, as a new
+  revision; the later ones stay in the lineage.
+- **Car pose:** **Down to the ground** lowers a pose until the car rests
+  on what is under it (a wheel touching), keeping x, z and the rotation.
+- **Free camera:** Page Up and Page Down move it up and down as it looks,
+  like the game's free camera, and the mouse wheel changes its field of
+  view (70° at first, as in the game; remembered).
+- **Compact panels:** a panel's header has a Compact button, panel by
+  panel. The Inputs panel,
+  docked wide (time across), puts its time, tick and colours on one line
+  instead of a two-line header and a strip of colours below the timeline.
+  The race view no longer repeats its title.
+- **Remember my choice:** opening a map or replay into a tab that has
+  something (which TAS, which tab), replacing the base inputs with a
+  replay's, and closing a tab that is searching can each be answered once
+  for all. **Preferences > Questions** lists the answers to change them or
+  ask again.
+
+### Fixed
+
+- The Splits panel no longer appears and disappears as a run plays past its
+  first checkpoint (it moved the race view and the other panels each time):
+  it stays, and says what it will show until the first checkpoint.
+- Distance around walls: near a floor the quick way missed a shorter route
+  coming into sight (up to 1.4 m too long for a tick or two); it now tries
+  those routes too, on the processor and the graphics card alike.
+- Runs shown in the race view now all end at the Preview extent: with
+  "After the last input", each run (a search's best, a Results or History
+  row, a TAS revision, pasted inputs) runs to its own last input plus that
+  time, not to the base's end or the search's; a kept drive is cut there.
+  A run still stops at the finish.
+- Car pose: the yaw and pitch dials turned the car the opposite way from
+  the world; the rotation's buttons sit in a row like the position's.
+- The Speed target drew its direction arrow even when no direction was
+  used: it shows only for speed along a direction, or when only runs
+  heading that way count.
+- ForeverTAS took up to a minute to open with a long History: it read
+  every saved restart of the map before showing the window. History now
+  reads nothing until it's shown, then only the list of searches, and a
+  search's restarts when you open it.
+- In-game: cars and targets behind the In-game car showed through it. The
+  car now hides what is behind it.
+- In-game: the car jittered against the camera while a run played or was
+  driven, worst with the game's cameras (keys 1, 2 and 3): In-game moved it
+  a millisecond at a time while the camera moved smoothly. Driving also
+  restarted the game's cameras at every tick.
+- Menus and drop-down lists still answered the mouse late on some PCs:
+  each item the mouse passed over kept the whole window drawing for up to
+  two seconds.
+- Windows: the code boxes (Conditions, the base inputs...) and the figures
+  were in a proportional font, so Up and Down landed a letter off in the
+  line above or below. They are in Consolas now.
+- A finish search whose passes all start after the base run finishes now
+  stops at once and says so ("Move a pass's start before 21.36"). It used
+  to search for nothing on the CPU, and on a graphics card it failed saying
+  the run reached physics the GPU does not support.
+- Checkpoint numbers over the race view showed only while the Distance
+  target was picked. They now show whatever the target, and the checkpoint
+  the Distance or Checkpoint time target aims for
+  stands out.
+- The Distance target could read 0 m without the run ever finishing (or
+  taking the checkpoint): it measured the car at the end of each tick, with
+  its wheels at rest. It now measures where the game looks for touches
+  (within the tick, before a bounce, wheels where suspension and steering
+  hold them, only the trigger's sides the car can touch), and a car
+  overlapping without the game counting it reads below 0 m, so searches
+  keep pushing in.
+- In-game and Simplified drew only the sky, without a word, when the Packs
+  folder picked was a copy without the game's GameData folder beside it.
+  The race view now says what to pick, and draws the map as Neutral does
+  meanwhile.
+- On Linux desktops, AMD GPU searches now leave some compute units for drawing.
+  This helps the race view and the desktop keep updating during long searches.
+  If you already set a ROCm compute-unit mask, ForeverTAS leaves it alone.
+- Windows: Radeon RX 5000 and RX 6000 cards couldn't search ("HIP runtime
+  reported no HIP-capable devices"): the HIP runtime ForeverTAS brought
+  doesn't run them. ForeverTAS now uses the one your graphics driver
+  installed.
+
 ## 0.4.7
 
 ### New and improved
@@ -82,6 +277,9 @@
 - GPU searches on a bug finish stopped at once ("The GPU and the CPU got
   different results"): when the car touched a wall as it crossed the line,
   the GPU put the finish a few microseconds earlier than the CPU.
+- Scripts copied to TMInterface steered differently there after the
+  steering keys were released: ForeverTAS now writes `steer 0` at that
+  moment, as TMInterface needs.
 - When the graphics card stopped and the system restarted it, the window
   stayed frozen until ForeverTAS was closed. It now draws again within
   seconds, and In-game and the cards' pictures load again.

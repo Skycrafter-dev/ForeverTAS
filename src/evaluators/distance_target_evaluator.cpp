@@ -140,6 +140,7 @@ struct Shape {
     Quat rotation;
     Vec radii;
     Vec inverseRadii;
+    std::size_t index = 0u;   // in the scene's carEllipsoids (a contact check's shapes)
 };
 
 struct CarShape {
@@ -167,6 +168,7 @@ CarShape MakeCarShape(const std::vector<sandbox::PhysicsSandboxEllipsoid> &ellip
         }
         shape.inverseRadii = {1.0 / shape.radii.x, 1.0 / shape.radii.y,
                               1.0 / shape.radii.z};
+        shape.index = static_cast<std::size_t>(&ellipsoid - ellipsoids.data());
         car.radius = std::max(
                 car.radius,
                 std::sqrt(Dot(shape.center, shape.center)) +
@@ -213,28 +215,47 @@ Surface MakeSurface(const std::vector<sandbox::PhysicsSandboxCollisionTriangle> 
     return surface;
 }
 
-// Each shape becomes a unit sphere once the triangles are moved into its
-// frame and scaled by its radii; the closest triangle point there is
-// measured back in metres against the sphere point in its direction.
+// A triangle in a shape's unit-sphere space (its corners moved into the
+// shape's frame and scaled by its radii) against the sphere: the gap in
+// metres, or minus how deep they overlap (a touch the game did not count).
+// As the game looks for contacts, a shape only meets a triangle's front (its
+// corners turn counter-clockwise seen from the shape's centre): behind its
+// plane, nothing (the largest double).
+double UnitTriangleDistance(Vec a, Vec b, Vec c, Vec radii) {
+    const Vec normal = Cross(b - a, c - a);
+    if (Dot(a, normal) > 0.0) return std::numeric_limits<double>::max();
+    const Vec closest = ClosestToOrigin(a, b, c);
+    const double length = std::sqrt(Dot(closest, closest));
+    if (length > 1.0) {
+        const Vec gap = Scale(closest - closest * (1.0 / length), radii);
+        return std::sqrt(Dot(gap, gap));
+    }
+    // (through the centre: as deep as the shape is along the normal)
+    const double normalLength = std::sqrt(Dot(normal, normal));
+    const Vec out = length > 1e-12 ? closest * (1.0 / length)
+            : normalLength > 0.0 ? normal * (-1.0 / normalLength) : Vec{0.0, 1.0, 0.0};
+    const Vec depth = Scale(out - closest, radii);
+    return -std::sqrt(Dot(depth, depth));
+}
+
+double ShapeDistance(const Shape &shape, Vec center, Quat orientation, const Surface &surface) {
+    double best = std::numeric_limits<double>::max();
+    const auto toUnit = [&](Vec v) {
+        return Scale(InverseRotate(orientation, v - center), shape.inverseRadii);
+    };
+    for (const Triangle &triangle : surface.triangles) {
+        best = std::min(best, UnitTriangleDistance(toUnit(triangle.a), toUnit(triangle.b),
+                                                   toUnit(triangle.c), shape.radii));
+    }
+    return best;
+}
+
 double ExactDistance(const CarShape &car, const Surface &surface,
                      Vec position, Quat rotation) {
     double best = std::numeric_limits<double>::max();
     for (const Shape &shape : car.shapes) {
-        const Vec center = position + Rotate(rotation, shape.center);
-        const Quat orientation = rotation * shape.rotation;
-        const auto toUnit = [&](Vec v) {
-            return Scale(InverseRotate(orientation, v - center),
-                         shape.inverseRadii);
-        };
-        for (const Triangle &triangle : surface.triangles) {
-            const Vec closest = ClosestToOrigin(
-                    toUnit(triangle.a), toUnit(triangle.b), toUnit(triangle.c));
-            const double length = std::sqrt(Dot(closest, closest));
-            if (length <= 1.0) return 0.0;
-            const Vec gap = Scale(closest - closest * (1.0 / length),
-                                  shape.radii);
-            best = std::min(best, std::sqrt(Dot(gap, gap)));
-        }
+        best = std::min(best, ShapeDistance(shape, position + Rotate(rotation, shape.center),
+                                            rotation * shape.rotation, surface));
     }
     return best;
 }
@@ -259,6 +280,39 @@ double DistanceToSurface(const CarShape &car, const Surface &surface,
     const double coarse = surface.box.DistanceTo(position) - car.radius;
     if (coarse > kExactRange) return coarse;
     return ExactDistance(car, surface, position, rotation);
+}
+
+// At a contact check: each shape where the game looked for it (the wheels
+// moved by their suspension and steering), as the GPU measures it.
+double DistanceAtCheck(const CarShape &car, const Surface &surface,
+                       const sandbox::PhysicsSandboxContactCheck &check) {
+    if (surface.triangles.empty()) return std::numeric_limits<double>::max();
+    double coarse = std::numeric_limits<double>::max();
+    for (const Shape &shape : car.shapes) {
+        if (shape.index >= check.shapes.size()) continue;
+        coarse = std::min(coarse, surface.box.DistanceTo(Of(check.shapes[shape.index].translation)) -
+                                          std::max({shape.radii.x, shape.radii.y, shape.radii.z}));
+    }
+    if (coarse > kExactRange) return coarse;
+    double best = std::numeric_limits<double>::max();
+    for (const Shape &shape : car.shapes) {
+        if (shape.index >= check.shapes.size()) continue;
+        const sandbox::PhysicsSandboxTransform &placed = check.shapes[shape.index];
+        const Vec axisX = Of(placed.basisX);
+        const Vec axisY = Of(placed.basisY);
+        const Vec axisZ = Of(placed.basisZ);
+        const Vec centre = Of(placed.translation);
+        const auto toUnit = [&](Vec v) {
+            const Vec d = v - centre;
+            return Vec{Dot(axisX, d) * shape.inverseRadii.x, Dot(axisY, d) * shape.inverseRadii.y,
+                       Dot(axisZ, d) * shape.inverseRadii.z};
+        };
+        for (const Triangle &triangle : surface.triangles) {
+            best = std::min(best, UnitTriangleDistance(toUnit(triangle.a), toUnit(triangle.b),
+                                                       toUnit(triangle.c), shape.radii));
+        }
+    }
+    return best;
 }
 
 // A trigger the target may be measured to: a checkpoint's map slot, or
@@ -345,7 +399,7 @@ public:
     bool IsComplete() const override { return reached_; }
 
     std::optional<EvaluationSample> Observe(
-            const std::optional<sandbox::PhysicsSandboxStateView> &,
+            const std::optional<sandbox::PhysicsSandboxStateView> &previous,
             const sandbox::PhysicsSandboxStateView &current) override {
         if (reached_) return std::nullopt;
         if (const auto reachMs = ReachTime(current)) {
@@ -365,25 +419,27 @@ public:
         for (const TargetSurface &target : geometry_->targets) {
             anyOpen |= !target.slot || !SlotPassed(current, *target.slot);
         }
-        // Straight distances first: the way around walls is never shorter,
-        // so only targets straight-nearer than the best way so far are
-        // measured around walls (and have their graph built).
-        thread_local std::vector<std::pair<double, std::size_t>> straight;
-        straight.clear();
-        for (std::size_t i = 0; i < geometry_->targets.size(); ++i) {
-            const TargetSurface &target = geometry_->targets[i];
-            if (anyOpen && target.slot && !settings_.checkpointSlot &&
-                SlotPassed(current, *target.slot)) {
-                continue;
+        // The nearest trigger, its straight distance from straightOf, around
+        // walls from the car's body at position.
+        const auto nearestFrom = [&](Vec position, Quat rotation, const auto &straightOf) {
+            // Straight distances first: the way around walls is never
+            // shorter, so only targets straight-nearer than the best way so
+            // far are measured around walls (and have their graph built).
+            thread_local std::vector<std::pair<double, std::size_t>> straight;
+            straight.clear();
+            for (std::size_t i = 0; i < geometry_->targets.size(); ++i) {
+                const TargetSurface &target = geometry_->targets[i];
+                if (anyOpen && target.slot && !settings_.checkpointSlot &&
+                    SlotPassed(current, *target.slot)) {
+                    continue;
+                }
+                straight.push_back({straightOf(target), i});
             }
-            straight.push_back({DistanceToSurface(geometry_->car, target.surface,
-                                                  position, rotation),
-                                i});
-        }
-        double distance = std::numeric_limits<double>::max();
-        if (settings_.reach == 0u) {
-            for (const auto &[length, index] : straight) distance = std::min(distance, length);
-        } else {
+            double distance = std::numeric_limits<double>::max();
+            if (settings_.reach == 0u) {
+                for (const auto &[length, index] : straight) distance = std::min(distance, length);
+                return distance;
+            }
             std::sort(straight.begin(), straight.end());
             const Vec body = position + Rotate(rotation, geometry_->car.bodyCenter);
             memories_.resize(geometry_->targets.size());
@@ -410,9 +466,33 @@ public:
                         std::min(span, std::max(0.0, reach - geometry_->car.bodyRadius));
                 distance = std::min(distance, std::max(length, around));
             }
+            return distance;
+        };
+        // Measured where the game looked for the car's contacts this tick
+        // (each substep's, before its bounce, with the wheels where the
+        // suspension and steering had them): at the tick's end, a touch can
+        // show that the game never saw. At the end when the simulation does
+        // not list them, or when the tick takes a checkpoint (which triggers
+        // count changed within it), as the GPU does.
+        const bool slotsKept = !previous || previous->passedCheckpointSlots == current.passedCheckpointSlots;
+        double distance = std::numeric_limits<double>::max();
+        if (!current.contactChecks.empty() && slotsKept) {
+            for (const sandbox::PhysicsSandboxContactCheck &check : current.contactChecks) {
+                distance = std::min(distance, nearestFrom(
+                        Of(check.position), {check.rotationX, check.rotationY, check.rotationZ, check.rotationW},
+                        [&](const TargetSurface &target) {
+                            return DistanceAtCheck(geometry_->car, target.surface, check);
+                        }));
+            }
+        } else {
+            distance = nearestFrom(position, rotation, [&](const TargetSurface &target) {
+                return DistanceToSurface(geometry_->car, target.surface, position, rotation);
+            });
         }
-        distance = std::max(0.0, distance);
+        // (no trigger face the car could meet from here: inside one)
+        if (distance == std::numeric_limits<double>::max()) return std::nullopt;
         const std::uint32_t before = EventsBeforeTarget(settings_, current);
+        // (below 0: overlapping without the game counting it, deeper better)
         const double score = kNotReached + before * kPerEvent + distance;
         // Only the best moment can be the candidate's sample.
         if (score >= best_) return std::nullopt;
@@ -420,10 +500,15 @@ public:
         const double time = static_cast<double>(current.timeMs);
         std::ostringstream description;
         description.precision(6);
-        description << (settings_.reach != 0u ? "Distance around walls to "
-                                              : "Distance to ")
-                    << TargetName(settings_) << ": "
-                    << distance << " m";
+        if (distance < 0.0) {
+            description << "Touches " << TargetName(settings_) << " without the game counting it ("
+                        << -distance * 1000.0 << " mm in)";
+        } else {
+            description << (settings_.reach != 0u ? "Distance around walls to "
+                                                  : "Distance to ")
+                        << TargetName(settings_) << ": "
+                        << distance << " m";
+        }
         if (before > 1u) {
             description << " (" << before - 1u << " checkpoints before it)";
         }

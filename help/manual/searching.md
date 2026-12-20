@@ -12,7 +12,7 @@ Each attempt applies every pass across its whole window (no segments) and is sco
 
 ## Tree search {#tree}
 
-The part of the run the passes change is cut into segments of equal length. Each attempt changes only some segments; the others stay as they are in the run the search starts from (the base, or the best so far with **Build on each new best** on), or get one shared random change (**Other segments**).
+The part of the run the passes change is cut into segments of equal length. Each attempt changes only some segments; the others stay as they are in the run the search starts from (the base, or the best so far with **Build on each new best** on), or get one shared random change (**Other segments**, under **More** with the settings needed less often).
 
 Attempts are made in **trees**: a tree is a group of attempts from the same starting run, each one (a **leaf**) a different choice of which segments change. Leaves that begin the same way share that beginning, which is simulated only once, so each attempt costs less. With **Leaves per tree** at 0, a tree tries every combination of changed and unchanged segments: 2 to the power of the number of segments.
 
@@ -66,7 +66,7 @@ A search follows its first improvements and can settle on a run that only looks 
 
 [[diagram:restarts]]
 
-**Autorestart** ends each search after a time, after a number of attempts, after a time without a better run, or once its best reaches a value (tick any of them: the first one reached counts), saves its result in History, and starts again from the base. Each restart gets new seeds when **Randomize pass seeds on Start** is on; off, a restart from the same base repeats the one before. Run it for a while and pick the best restart: many short searches are often better than one long one, as long as each is long enough to get past its first quick improvements.
+**Restarts from the base** (in the Search panel) ends each search after a time, after a number of attempts, after a time without a better run, or once its best reaches a value (switch on any of them: the first one reached counts), saves its result in History, and starts again from the base. Each restart gets new seeds when **Randomize pass seeds on Start** is on; off, a restart from the same base repeats the one before. Run it for a while and pick the best restart: many short searches are often better than one long one, as long as each is long enough to get past its first quick improvements.
 
 ## Preview {#preview}
 
@@ -90,6 +90,6 @@ The built-in setups:
 - **Start trick**: the most speed at 2.10 s, from steering inserted, changed and deleted in the first 2 seconds (steering in the first seconds can raise the speed).
 - **Finish time**: the earliest finish, building on each new best. It keeps your passes: set their window on the end of the run.
 - **Speed into a box**: the fastest entry into your box. Place the box first.
-- **Closer to a checkpoint**: the car as close as it gets to your checkpoint, measured around walls. Pick the checkpoint and the window first.
+- **Distance to a checkpoint**: the car as close as it gets to your checkpoint, measured around walls. Pick the checkpoint and the window first.
 - **Uberbug**: aims the car at your point with **Build on each new best** off, so every attempt stays close to your setup. Place the point first.
 - **Nose down (nosebug)**: the car's nose pointing down (pitch 85°), wherever it is and whichever way it faces. Set the window first.

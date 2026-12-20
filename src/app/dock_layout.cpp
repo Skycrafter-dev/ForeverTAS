@@ -74,16 +74,31 @@ QStringList StringsFromJson(const QJsonValue &value) {
     return strings;
 }
 
+// How a group shows its panels, kept only when not plain tabs.
+QString StyleFromJson(const QJsonObject &json) {
+    const QString style = json.value(QStringLiteral("style")).toString();
+    return style == QStringLiteral("side") || style == QStringLiteral("stacked") ? style : QString();
+}
+
+void StyleToJson(const QString &style, const QStringList &expanded, QJsonObject &json) {
+    if (style.isEmpty()) return;
+    json.insert(QStringLiteral("style"), style);
+    json.insert(QStringLiteral("expanded"), QJsonArray::fromStringList(expanded));
+}
+
 QJsonObject NodeToJson(const DockNode &node) {
     switch (node.kind) {
     case DockNode::Kind::Center:
         return {{QStringLiteral("type"), QStringLiteral("center")},
                 {QStringLiteral("id"), node.id}};
-    case DockNode::Kind::Tabs:
-        return {{QStringLiteral("type"), QStringLiteral("tabs")},
-                {QStringLiteral("id"), node.id},
-                {QStringLiteral("tabs"), QJsonArray::fromStringList(node.tabs)},
-                {QStringLiteral("current"), node.current}};
+    case DockNode::Kind::Tabs: {
+        QJsonObject json{{QStringLiteral("type"), QStringLiteral("tabs")},
+                         {QStringLiteral("id"), node.id},
+                         {QStringLiteral("tabs"), QJsonArray::fromStringList(node.tabs)},
+                         {QStringLiteral("current"), node.current}};
+        StyleToJson(node.style, node.expanded, json);
+        return json;
+    }
     case DockNode::Kind::Split:
         break;
     }
@@ -116,6 +131,8 @@ std::unique_ptr<DockNode> NodeFromJson(const QJsonObject &json, int depth) {
         node->kind = DockNode::Kind::Tabs;
         node->tabs = StringsFromJson(json.value(QStringLiteral("tabs")));
         node->current = json.value(QStringLiteral("current")).toString();
+        node->style = StyleFromJson(json);
+        node->expanded = StringsFromJson(json.value(QStringLiteral("expanded")));
         return node;
     }
     if (type != QStringLiteral("split")) {
@@ -284,6 +301,8 @@ std::optional<DockTree> DockTree::FromJson(const QJsonObject &json) {
                 object.value(QStringLiteral("rect")).toObject());
         group.collapsed =
                 object.value(QStringLiteral("collapsed")).toBool();
+        group.style = StyleFromJson(object);
+        group.expanded = StringsFromJson(object.value(QStringLiteral("expanded")));
         if (group.id.isEmpty() || group.tabs.isEmpty() ||
             !group.rect.isValid()) {
             continue;
@@ -310,12 +329,13 @@ std::optional<DockTree> DockTree::FromJson(const QJsonObject &json) {
 QJsonObject DockTree::toJson() const {
     QJsonArray floating;
     for (const DockFloatingGroup &group : floating_) {
-        floating.append(QJsonObject{
-                {QStringLiteral("id"), group.id},
-                {QStringLiteral("tabs"), QJsonArray::fromStringList(group.tabs)},
-                {QStringLiteral("current"), group.current},
-                {QStringLiteral("rect"), RectToJson(group.rect)},
-                {QStringLiteral("collapsed"), group.collapsed}});
+        QJsonObject json{{QStringLiteral("id"), group.id},
+                         {QStringLiteral("tabs"), QJsonArray::fromStringList(group.tabs)},
+                         {QStringLiteral("current"), group.current},
+                         {QStringLiteral("rect"), RectToJson(group.rect)},
+                         {QStringLiteral("collapsed"), group.collapsed}};
+        StyleToJson(group.style, group.expanded, json);
+        floating.append(json);
     }
     return {{QStringLiteral("version"), kLayoutVersion},
             {QStringLiteral("nextId"), nextId_},
@@ -379,6 +399,14 @@ const DockNode *DockTree::node(const QString &id) const {
     return findNode(id);
 }
 
+QStringList DockTree::floatingGroups() const {
+    QStringList ids;
+    for (const DockFloatingGroup &group : floating_) {
+        ids.append(group.id);
+    }
+    return ids;
+}
+
 const DockFloatingGroup *DockTree::floatingGroup(const QString &id) const {
     for (const DockFloatingGroup &group : floating_) {
         if (group.id == id) {
@@ -407,10 +435,10 @@ bool DockTree::isFloating(const QString &group) const {
 std::optional<DockGroup> DockTree::group(const QString &id) const {
     if (const DockNode *tabs = findNode(id);
         tabs != nullptr && tabs->kind == DockNode::Kind::Tabs) {
-        return DockGroup{tabs->id, tabs->tabs, tabs->current};
+        return DockGroup{tabs->id, tabs->tabs, tabs->current, tabs->style, tabs->expanded};
     }
     if (const DockFloatingGroup *floating = floatingGroup(id)) {
-        return DockGroup{floating->id, floating->tabs, floating->current};
+        return DockGroup{floating->id, floating->tabs, floating->current, floating->style, floating->expanded};
     }
     return std::nullopt;
 }
@@ -445,6 +473,7 @@ void DockTree::pruneEmpty(DockNode *tabs) {
 bool DockTree::removePanel(const QString &panel) {
     if (DockNode *tabs = findTabs(panel)) {
         tabs->tabs.removeAll(panel);
+        tabs->expanded.removeAll(panel);
         if (tabs->current == panel) {
             tabs->current = tabs->tabs.value(0);
         }
@@ -454,6 +483,7 @@ bool DockTree::removePanel(const QString &panel) {
     for (auto it = floating_.begin(); it != floating_.end(); ++it) {
         if (it->tabs.contains(panel)) {
             it->tabs.removeAll(panel);
+            it->expanded.removeAll(panel);
             if (it->current == panel) {
                 it->current = it->tabs.value(0);
             }
@@ -469,14 +499,14 @@ bool DockTree::removePanel(const QString &panel) {
 std::optional<DockGroup> DockTree::removeGroup(const QString &id) {
     if (DockNode *tabs = findNode(id);
         tabs != nullptr && tabs->kind == DockNode::Kind::Tabs) {
-        DockGroup taken{tabs->id, tabs->tabs, tabs->current};
+        DockGroup taken{tabs->id, tabs->tabs, tabs->current, tabs->style, tabs->expanded};
         tabs->tabs.clear();
         pruneEmpty(tabs);
         return taken;
     }
     for (auto it = floating_.begin(); it != floating_.end(); ++it) {
         if (it->id == id) {
-            DockGroup taken{it->id, it->tabs, it->current};
+            DockGroup taken{it->id, it->tabs, it->current, it->style, it->expanded};
             floating_.erase(it);
             return taken;
         }
@@ -497,12 +527,14 @@ bool DockTree::dock(const DockGroup &group, const QString &target,
             tabs != nullptr && tabs->kind == DockNode::Kind::Tabs) {
             tabs->tabs.append(group.tabs);
             tabs->current = current;
+            if (!tabs->expanded.contains(current)) tabs->expanded.append(current);
             return true;
         }
         for (DockFloatingGroup &floating : floating_) {
             if (floating.id == target) {
                 floating.tabs.append(group.tabs);
                 floating.current = current;
+                if (!floating.expanded.contains(current)) floating.expanded.append(current);
                 return true;
             }
         }
@@ -534,6 +566,8 @@ bool DockTree::dock(const DockGroup &group, const QString &target,
                        : newId();
     tabs->tabs = group.tabs;
     tabs->current = current;
+    tabs->style = group.style;
+    tabs->expanded = group.expanded;
 
     auto split = std::make_unique<DockNode>();
     split->kind = DockNode::Kind::Split;
@@ -560,6 +594,8 @@ QString DockTree::addFloating(const DockGroup &group, const QRectF &rect) {
     floating.current = group.tabs.contains(group.current)
                                ? group.current
                                : group.tabs.value(0);
+    floating.style = group.style;
+    floating.expanded = group.expanded;
     floating.rect = rect;
     floating_.push_back(floating);
     return floating.id;
@@ -659,6 +695,48 @@ void DockTree::followArea(const QRectF &from, const QRectF &to, const QRectF &fr
     }
 }
 
+// The group's style and open sections, docked or floating.
+static std::pair<QString *, QStringList *> StyleOf(DockNode *tabs, std::vector<DockFloatingGroup> &floating,
+                                                   const QString &group) {
+    if (tabs != nullptr && tabs->kind == DockNode::Kind::Tabs) return {&tabs->style, &tabs->expanded};
+    for (DockFloatingGroup &entry : floating) {
+        if (entry.id == group) return {&entry.style, &entry.expanded};
+    }
+    return {nullptr, nullptr};
+}
+
+bool DockTree::setStyle(const QString &group, const QString &style) {
+    const std::optional<DockGroup> found = this->group(group);
+    const auto [current, expanded] = StyleOf(findNode(group), floating_, group);
+    if (!found || current == nullptr) return false;
+    const QString value = style == QStringLiteral("side") || style == QStringLiteral("stacked") ? style : QString();
+    if (*current == value) return false;
+    *current = value;
+    if (value == QStringLiteral("stacked") && expanded->isEmpty() && !found->current.isEmpty()) {
+        expanded->append(found->current);
+    }
+    return true;
+}
+
+bool DockTree::setExpanded(const QString &group, const QString &panel, bool expanded) {
+    const std::optional<DockGroup> found = this->group(group);
+    const auto [style, open] = StyleOf(findNode(group), floating_, group);
+    if (!found || open == nullptr || !found->tabs.contains(panel) || open->contains(panel) == expanded) return false;
+    if (expanded) {
+        open->append(panel);
+    } else {
+        open->removeAll(panel);
+    }
+    return true;
+}
+
+bool DockTree::collapseSections(const QString &group) {
+    const auto [style, open] = StyleOf(findNode(group), floating_, group);
+    if (open == nullptr || open->isEmpty()) return false;
+    open->clear();
+    return true;
+}
+
 bool DockTree::setCollapsed(const QString &floatingGroup, bool collapsed) {
     for (DockFloatingGroup &floating : floating_) {
         if (floating.id == floatingGroup) {
@@ -741,6 +819,10 @@ DockGeometry DockTree::compute(const QRectF &area, double gap,
             group.current = group.tabs.contains(node->current)
                                     ? node->current
                                     : group.tabs.value(0);
+            group.style = node->style;
+            for (const QString &panel : node->expanded) {
+                if (group.tabs.contains(panel)) group.expanded.append(panel);
+            }
             out.groups.push_back(group);
             return;
         }
@@ -823,6 +905,10 @@ DockGeometry DockTree::compute(const QRectF &area, double gap,
                                                         : tabs.first();
         group.floating = true;
         group.collapsed = floating.collapsed;
+        group.style = floating.style;
+        for (const QString &panel : floating.expanded) {
+            if (tabs.contains(panel)) group.expanded.append(panel);
+        }
         out.groups.push_back(group);
     }
     return out;
@@ -1138,6 +1224,8 @@ QVariantList DockLayoutModel::groups() const {
                                 {QStringLiteral("current"), group.current},
                                 {QStringLiteral("floating"), group.floating},
                                 {QStringLiteral("collapsed"), group.collapsed},
+                                {QStringLiteral("style"), group.style.isEmpty() ? QStringLiteral("tabs") : group.style},
+                                {QStringLiteral("expanded"), group.expanded},
                                 {QStringLiteral("order"), order++}});
     }
     return list;
@@ -1162,6 +1250,37 @@ QVariantList DockLayoutModel::splitters() const {
 }
 
 QRectF DockLayoutModel::center() const { return geometry_.center; }
+
+QRectF DockLayoutModel::freeCenter() const {
+    // center minus every floating panel: each covered piece leaves up to four
+    // full-width or full-height pieces around the panel; the biggest one wins
+    std::vector<QRectF> free{geometry_.center};
+    for (const DockGeometry::Group &group : geometry_.groups) {
+        if (!group.floating) continue;
+        QRectF panel = group.rect;
+        if (group.collapsed) panel.setHeight(std::min(panel.height(), headerHeight_));
+        std::vector<QRectF> pieces;
+        for (const QRectF &piece : free) {
+            if (!piece.intersects(panel)) {
+                pieces.push_back(piece);
+                continue;
+            }
+            if (panel.left() > piece.left())
+                pieces.emplace_back(piece.left(), piece.top(), panel.left() - piece.left(), piece.height());
+            if (panel.right() < piece.right())
+                pieces.emplace_back(panel.right(), piece.top(), piece.right() - panel.right(), piece.height());
+            if (panel.top() > piece.top())
+                pieces.emplace_back(piece.left(), piece.top(), piece.width(), panel.top() - piece.top());
+            if (panel.bottom() < piece.bottom())
+                pieces.emplace_back(piece.left(), panel.bottom(), piece.width(), piece.bottom() - panel.bottom());
+        }
+        free.swap(pieces);
+    }
+    QRectF best;
+    for (const QRectF &piece : free)
+        if (piece.width() * piece.height() > best.width() * best.height()) best = piece;
+    return best;
+}
 
 bool DockLayoutModel::dragging() const { return drag_.has_value(); }
 
@@ -1431,6 +1550,87 @@ void DockLayoutModel::setCollapsed(const QString &group, bool collapsed) {
     }
 }
 
+void DockLayoutModel::setGroupStyle(const QString &group, const QString &style) {
+    followsDefault_ = false;   // (the user arranged it)
+    if (tree_.setStyle(group, style)) {
+        changed();
+    }
+}
+
+void DockLayoutModel::setSectionExpanded(const QString &group, const QString &panel, bool expanded) {
+    followsDefault_ = false;   // (the user arranged it)
+    if (tree_.setExpanded(group, panel, expanded)) {
+        changed();
+    }
+}
+
+void DockLayoutModel::collapseSections(const QString &group) {
+    followsDefault_ = false;   // (the user arranged it)
+    if (tree_.collapseSections(group)) {
+        changed();
+    }
+}
+
+void DockLayoutModel::movePanelTo(const QString &panel, const QString &group) {
+    followsDefault_ = false;   // (the user arranged it)
+    const QString from = tree_.groupOf(panel);
+    if (drag_ || from.isEmpty() || from == group || !tree_.group(group)) {
+        return;
+    }
+    rememberPlace(from, panel);
+    tree_.removePanel(panel);
+    tree_.dock(DockGroup{{}, {panel}, panel}, group, QStringLiteral("center"), 0.0);
+    changed();
+}
+
+void DockLayoutModel::splitPanel(const QString &panel) {
+    followsDefault_ = false;   // (the user arranged it)
+    const QString from = tree_.groupOf(panel);
+    const std::optional<DockGroup> source = tree_.group(from);
+    if (drag_ || !source || source->tabs.size() < 2) {
+        return;
+    }
+    rememberPlace(from, panel);
+    const DockFloatingGroup *const floating = tree_.floatingGroup(from);
+    const QRectF floatingRect = floating != nullptr ? floating->rect.translated(28, 28) : QRectF();
+    tree_.removePanel(panel);
+    const DockGroup alone{tree_.reserveId(), {panel}, panel};
+    if (floating != nullptr) {
+        tree_.addFloating(alone, ClampDockRect(floatingRect, area_));
+    } else {
+        // under the group it was in, sharing its height
+        tree_.dock(alone, from, QStringLiteral("bottom"), 0.5);
+    }
+    changed();
+}
+
+QVariantMap DockLayoutModel::sections(const QString &group, qreal height) const {
+    QVariantMap result;
+    for (const DockGeometry::Group &entry : geometry_.groups) {
+        if (entry.id != group) {
+            continue;
+        }
+        // the open sections share what the headers leave
+        const qsizetype count = entry.tabs.size();
+        const qsizetype open = entry.expanded.size();
+        const qreal headers = static_cast<qreal>(count) * kSectionHeight +
+                              static_cast<qreal>(std::max<qsizetype>(0, count - 1)) * kSectionGap;
+        const qreal share = open > 0 ? std::max<qreal>(0.0, height - headers - static_cast<qreal>(open) * kSectionGap) /
+                                               static_cast<qreal>(open)
+                                     : 0.0;
+        qreal y = 0.0;
+        for (const QString &panel : entry.tabs) {
+            const bool expanded = entry.expanded.contains(panel);
+            result.insert(panel, QVariantMap{{QStringLiteral("headerY"), y},
+                                             {QStringLiteral("contentY"), y + kSectionHeight + kSectionGap},
+                                             {QStringLiteral("contentHeight"), expanded ? share : 0.0},
+                                             {QStringLiteral("expanded"), expanded}});
+            y += kSectionHeight + kSectionGap + (expanded ? share + kSectionGap : 0.0);
+        }
+    }
+    return result;
+}
+
 QRectF DockLayoutModel::moveFloating(const QString &group,
                                      const QRectF &rect) {
     followsDefault_ = false;   // (the user arranged it)
@@ -1549,6 +1749,12 @@ void DockLayoutModel::toggleFloating(const QString &group) {
         tree_.dock(*taken, {}, QStringLiteral("right"), 0.25);
     }
     changed();
+}
+
+void DockLayoutModel::dockFloating() {
+    for (const QString &group : tree_.floatingGroups()) {
+        toggleFloating(group);
+    }
 }
 
 QString DockLayoutModel::beginDrag(const QString &group, const QString &panel,

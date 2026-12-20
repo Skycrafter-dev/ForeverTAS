@@ -1,4 +1,6 @@
 #include "viewer/video_export_controller.h"
+
+#include <filesystem>
 #include "app/app_settings.h"
 #include "diagnostics/diagnostics_log.h"
 
@@ -52,6 +54,16 @@ VideoExportController::VideoExportController(QObject *parent)
     progressTimer_.setInterval(100);
     connect(&progressTimer_, &QTimer::timeout, this,
             &VideoExportController::pollProgress);
+    stopGrace_.setSingleShot(true);
+    stopGrace_.setInterval(1200);
+    connect(&stopGrace_, &QTimer::timeout, this, [this] {
+        if (!stopping_ || !process_ || process_->state()==QProcess::NotRunning) return;
+        // Independent of the renderer's frame callbacks. Only our own export child.
+        canForceStop_ = true;
+        status_ = tr("The exporter has not stopped. You can force stop it.");
+        emit stateChanged();
+        if (process_) process_->terminate();
+    });
 }
 
 VideoExportController::~VideoExportController() {
@@ -171,7 +183,9 @@ bool VideoExportController::chooseOutput() {
 }
 
 bool VideoExportController::start() {
-    if (running_ || !available()) {
+    if (running_) return false;
+    if (!finishedPath_.isEmpty()) { finishedPath_.clear(); emit stateChanged(); }
+    if (!available()) {
         return false;
     }
     if (viewer_ == nullptr || !viewer_->loaded()) {
@@ -208,6 +222,7 @@ bool VideoExportController::launch(const QJsonObject &request) {
     if (running_) {
         return false;
     }
+    if (!finishedPath_.isEmpty()) { finishedPath_.clear(); emit stateChanged(); }
     exchange_ = std::make_unique<QTemporaryDir>();
     if (!exchange_->isValid()) {
         exchange_.reset();
@@ -215,10 +230,21 @@ bool VideoExportController::launch(const QJsonObject &request) {
         emit stateChanged();
         return false;
     }
+    const auto destination = request.value(QStringLiteral("output")).toString();
+    const auto parent = QFileInfo(destination).absoluteDir();
+    outputStage_ = std::make_unique<QTemporaryDir>(parent.filePath(QStringLiteral(".forevertas-export-XXXXXX")));
+    if (destination.isEmpty() || !outputStage_->isValid()) {
+        outputStage_.reset(); exchange_.reset();
+        status_ = tr("The video could not be made: no writable staging folder beside the destination.");
+        emit stateChanged(); return false;
+    }
+    stagedPath_ = QDir(outputStage_->path()).filePath(QStringLiteral("movie.mp4"));
+    auto stagedRequest = request;
+    stagedRequest.insert(QStringLiteral("output"), stagedPath_);
     QSaveFile requestFile(QDir(exchange_->path()).filePath(QStringLiteral("request.json")));
     if (!requestFile.open(QIODevice::WriteOnly) ||
-        requestFile.write(QJsonDocument(request).toJson(QJsonDocument::Compact)) < 0 || !requestFile.commit()) {
-        exchange_.reset();
+        requestFile.write(QJsonDocument(stagedRequest).toJson(QJsonDocument::Compact)) < 0 || !requestFile.commit()) {
+        outputStage_.reset(); exchange_.reset();
         status_ = tr("The video could not be made: the export request could not be written.");
         emit stateChanged();
         return false;
@@ -265,9 +291,14 @@ void VideoExportController::abort() {
         stopping_ = true;
         QFile stop(QDir(exchange_->path()).filePath(QStringLiteral("stop")));
         static_cast<void>(stop.open(QIODevice::WriteOnly));
+        stopGrace_.start();
         status_ = tr("Stopping…");
         emit stateChanged();
     }
+}
+
+void VideoExportController::forceStop() {
+    if (stopping_ && canForceStop_ && process_) process_->kill();
 }
 
 void VideoExportController::showFinished() const {
@@ -344,12 +375,12 @@ void VideoExportController::exporterFinished(int exitCode, QProcess::ExitStatus 
     process_ = nullptr;
     exchange_.reset();
     if (returned) {
-        finish(succeeded, error);
+        finish(succeeded && !stopping_, error);
         return;
     }
     // It stopped inside the module: after the last frame, the file may be whole.
     const bool allFrames = frameCount_ > 0 && framesDone_ == frameCount_;
-    if (allFrames && !stopping_ && Mp4Complete(runningPath_)) {
+    if (allFrames && !stopping_ && Mp4Complete(stagedPath_)) {
         diagnostics::Log("video export: %s is a complete MP4", qUtf8Printable(runningPath_));
         finish(true, {});
         return;
@@ -365,8 +396,28 @@ void VideoExportController::exporterFinished(int exitCode, QProcess::ExitStatus 
 }
 
 void VideoExportController::finish(bool succeeded, const QString &error) {
-    progressTimer_.stop();
-    running_ = false;
+    progressTimer_.stop(); stopGrace_.stop();
+    canForceStop_ = false; running_ = false;
+    QString failure = error;
+    if (succeeded) {
+        if (!Mp4Complete(stagedPath_)) {
+            succeeded = false;
+            failure = tr("The exporter did not produce a complete MP4.");
+        } else {
+            // Same filesystem, atomic replacement. Until this point even a stopped
+            // or crashed encoder cannot truncate the user's previous video.
+            std::error_code ec;
+            std::filesystem::rename(QFileInfo(stagedPath_).filesystemAbsoluteFilePath(),
+                                    QFileInfo(runningPath_).filesystemAbsoluteFilePath(), ec);
+            if (ec) {
+                succeeded = false;
+                outputStage_->setAutoRemove(false); // a finished video, not disposable partial output
+                failure = tr("Could not replace %1. The finished video is at %2.")
+                              .arg(QDir::toNativeSeparators(runningPath_),QDir::toNativeSeparators(stagedPath_));
+            }
+        }
+    }
+    outputStage_.reset(); stagedPath_.clear();
     if (succeeded) {
         progress_ = 1.0;
         finishedPath_ = runningPath_;
@@ -374,7 +425,7 @@ void VideoExportController::finish(bool succeeded, const QString &error) {
     } else if (stopping_) {
         status_ = tr("Stopped.");
     } else {
-        status_ = error.isEmpty() ? tr("The video could not be made.") : error;
+        status_ = failure.isEmpty() ? tr("The video could not be made.") : failure;
     }
     stopping_ = false;
     diagnostics::Log("video export: %s", qUtf8Printable(status_));

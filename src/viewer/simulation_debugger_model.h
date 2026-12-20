@@ -1,6 +1,8 @@
 #ifndef FOREVERTAS_VIEWER_SIMULATION_DEBUGGER_MODEL_H
 #define FOREVERTAS_VIEWER_SIMULATION_DEBUGGER_MODEL_H
 
+#include "viewer/debugger_stream_decoder.h"
+
 #include <QHash>
 #include <QObject>
 #include <QProcess>
@@ -10,6 +12,7 @@
 #include <QVariantList>
 #include <QVector>
 
+#include <optional>
 #include <vector>
 
 namespace forevertas::viewer {
@@ -254,6 +257,8 @@ class SimulationDebuggerModel final : public QObject {
                       const QString &printToken = {}, quint64 lineId = 0,
                       int sourceLine = 0);
     void sendNextCommand();
+    // Stops the running engine so LLDB takes commands again (Ctrl+C at a terminal; on Windows a break-in).
+    bool interruptDebugger();
     void readDebuggerOutput();
     void consumeDebuggerPrompts();
     void processCommandOutputAsync(const DebuggerCommand &command,
@@ -310,8 +315,13 @@ class SimulationDebuggerModel final : public QObject {
     quint64 watchGeneration_ = 0;
     QString runtimeLldbPath_;
     QString runtimeTerminalPath_;
+    // Windows: LLDB runs on pipes (DebuggerPipeSessionArguments); the debugged process, for an interrupt.
+    bool pipeSession_ = false;
+    std::optional<qint64> workerProcessId_;
     QString editError_;
+    DebuggerStreamDecoder debuggerStream_;
     QString debuggerBuffer_;
+    QString debuggerTail_;  // the last of everything LLDB printed, for an error message
     QString packsDirectory_;
     QString replayPath_;
     QString inputScriptPath_;

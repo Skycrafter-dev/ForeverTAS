@@ -55,11 +55,11 @@ chosen in History) with atomic input-script and metadata files for every saved c
 empty name gives `restart-000001.txt`. Stop saves the
 current cycle, and save failures stop the search with an error. **Sound on
 improvement** plays a short chime on each search's (and each cycle's) first
-improvement, or on every one; it uses SDL's audio. The History
-panel lists every restart of every TAS on the map, with its result, its gain
-on the base it searched from, its TAS, tab, search and restart (sortable,
-filtered on this TAS first); selecting a row previews its inputs, and Copy
-copies that script (TABS.md, "The History and TASes panels").
+improvement, or on every one; it uses SDL's audio. History lists one row per
+search on the map. Sort by best result to compare searches. Open a row to see
+its restarts and the gain over each base; select a restart to preview its
+inputs, or copy its script. **← Searches** returns to the search list. See
+[the History and TASes panels](TABS.md).
 
 Each iteration applies the configured modifier passes in order, preserves the
 script-derived input prefix before the mutation branch exactly, normalizes only
@@ -334,8 +334,8 @@ what fits any map; set the rest (a point, a box, a window) before starting:
 - Finish time: the earliest finish, each better run becoming the base. Keeps
   your passes.
 - Speed into a box: the fastest entry into your box (the trigger).
-- Closer to a checkpoint: the car closest to your checkpoint, measured around
-  walls.
+- Distance to a checkpoint: the car closest to your checkpoint, measured
+  around walls.
 - Uberbug: aims the car at your point with base improvement off, so the
   search keeps your setup.
 - Nose down (nosebug): the car's nose pointing down (pitch 85°), wherever it

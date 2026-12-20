@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import ForeverTAS.Viewer 1.0
 
 Button {
     id: control
@@ -25,11 +26,12 @@ Button {
         : (highlighted || checked) ? AppTheme.textOnAccent : AppTheme.text
 
     hoverEnabled: true
-    implicitHeight: 34
+    // (shorter in a compact panel)
+    implicitHeight: Density.compact ? 26 : 34
     leftPadding: 12
     rightPadding: 12
-    topPadding: 6
-    bottomPadding: 6
+    topPadding: Density.compact ? 2 : 6
+    bottomPadding: Density.compact ? 2 : 6
     icon.color: effectiveTextColor
 
     contentItem: Label {

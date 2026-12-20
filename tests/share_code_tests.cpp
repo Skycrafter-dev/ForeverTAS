@@ -312,7 +312,7 @@ void TestSettingsRoundTrips() {
           "settings preview has a line per part");
     if (parsed.settings.lines.size() == 5u) {
         Check(parsed.settings.lines[0].rfind("Search: ", 0u) == 0u &&
-                      parsed.settings.lines[2] == "Target: Volume entry time (Cuboid 3)" &&
+                      parsed.settings.lines[2] == "Target: Box or shape (Cuboid 3)" &&
                       parsed.settings.lines[4] == "Search end: 61.23 s",
               "settings preview text");
     }
@@ -506,7 +506,6 @@ void TestLimits() {
         detail::BitModel nameInTable;
         detail::StringModel spelled;
         std::array<detail::BitModel, 2> sameAsPrevious{};
-        detail::KnownStringModel stockAuthor;
         detail::UIntModel entryCount;
         const std::string name(4096u, 'a');
         const std::vector<std::string_view> authors = {"Nadeo", ""};

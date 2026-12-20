@@ -14,7 +14,7 @@ ColumnLayout {
     signal went()
     spacing: 2
 
-    TextField {
+    ThemedTextField {
         id: input
         objectName: "goToField"
         Layout.fillWidth: true

@@ -7,6 +7,11 @@ ColumnLayout {
     id: root
 
     required property var composition
+    readonly property alias addControl: addPassButton
+    readonly property alias removeControl: removePassButton
+    readonly property alias upControl: movePassUp
+    readonly property alias downControl: movePassDown
+    readonly property alias selector: passSelector
     readonly property bool layoutValid:
         passSelector.width >= width - 1 && passActions.width >= width - 1
 
@@ -135,6 +140,7 @@ ColumnLayout {
         }
 
         ThemeControls.ThemedIconButton {
+            id: movePassUp
             objectName: "modifierPassUp"
             icon.source: "qrc:/icons/arrow-up.svg"
             enabled: root.composition.activePassIndex > 0
@@ -146,6 +152,7 @@ ColumnLayout {
         }
 
         ThemeControls.ThemedIconButton {
+            id: movePassDown
             objectName: "modifierPassDown"
             icon.source: "qrc:/icons/arrow-down.svg"
             enabled: root.composition.activePassIndex >= 0
@@ -159,6 +166,7 @@ ColumnLayout {
         }
 
         ThemeControls.ThemedIconButton {
+            id: removePassButton
             objectName: "modifierPassRemove"
             icon.source: "qrc:/icons/trash-2.svg"
             enabled: root.composition.passCount > 0

@@ -12,6 +12,7 @@ namespace {
 using forevervalidator::experimental::PhysicsSandboxCudaConditionInstruction;
 using forevervalidator::experimental::PhysicsSandboxCudaConditionOpcode;
 using forevervalidator::experimental::PhysicsSandboxCudaConditionValue;
+using forevervalidator::experimental::PhysicsSandboxCudaConditionWindow;
 using forevervalidator::experimental::PhysicsSandboxInputAction;
 using forevervalidator::experimental::PhysicsSandboxInputValueKind;
 using forevervalidator::experimental::PhysicsSandboxSwitchState;
@@ -127,13 +128,24 @@ QJsonObject EncodeRequest(const SearchRequest &request) {
         object.insert("validationSeed", static_cast<double>(*request.validationSeed));
     }
     if (request.condition) {
-        QJsonArray instructions;
-        for (const PhysicsSandboxCudaConditionInstruction &instruction : request.condition->cuda.instructions) {
-            instructions.append(QJsonArray{static_cast<int>(instruction.opcode), static_cast<int>(instruction.value),
-                                           instruction.x, instruction.y, instruction.z});
+        const auto encode = [](const std::vector<PhysicsSandboxCudaConditionInstruction> &list) {
+            QJsonArray instructions;
+            for (const PhysicsSandboxCudaConditionInstruction &instruction : list) {
+                instructions.append(QJsonArray{static_cast<int>(instruction.opcode), static_cast<int>(instruction.value),
+                                               instruction.x, instruction.y, instruction.z});
+            }
+            return instructions;
+        };
+        QJsonArray windows;   // (always/once rules)
+        for (const PhysicsSandboxCudaConditionWindow &window : request.condition->cuda.windows) {
+            windows.append(QJsonObject{{"once", window.once},
+                                       {"fromMs", static_cast<double>(window.fromMs)},
+                                       {"toMs", static_cast<double>(window.toMs)},
+                                       {"instructions", encode(window.instructions)}});
         }
         object.insert("condition",
-                      QJsonObject{{"instructions", instructions},
+                      QJsonObject{{"instructions", encode(request.condition->cuda.instructions)},
+                                  {"windows", windows},
                                   {"lastImprovement", request.condition->cuda.lastImprovementTimeSeconds},
                                   {"lastRestart", request.condition->cuda.lastRestartTimeSeconds}});
     }
@@ -174,16 +186,28 @@ SearchRequest DecodeRequest(const QJsonObject &object, const std::string &packDi
     if (object.contains("condition")) {
         const QJsonObject condition = object.value("condition").toObject();
         ConditionProgram program;
-        for (const QJsonValue &value : condition.value("instructions").toArray()) {
-            const QJsonArray item = value.toArray();
-            if (item.size() != 5) throw std::runtime_error("remote: a condition instruction is malformed");
-            PhysicsSandboxCudaConditionInstruction instruction;
-            instruction.opcode = static_cast<PhysicsSandboxCudaConditionOpcode>(item.at(0).toInt());
-            instruction.value = static_cast<PhysicsSandboxCudaConditionValue>(item.at(1).toInt());
-            instruction.x = item.at(2).toDouble();
-            instruction.y = item.at(3).toDouble();
-            instruction.z = item.at(4).toDouble();
-            program.cuda.instructions.push_back(instruction);
+        const auto decode = [](const QJsonArray &list) {
+            std::vector<PhysicsSandboxCudaConditionInstruction> instructions;
+            for (const QJsonValue &value : list) {
+                const QJsonArray item = value.toArray();
+                if (item.size() != 5) throw std::runtime_error("remote: a condition instruction is malformed");
+                PhysicsSandboxCudaConditionInstruction instruction;
+                instruction.opcode = static_cast<PhysicsSandboxCudaConditionOpcode>(item.at(0).toInt());
+                instruction.value = static_cast<PhysicsSandboxCudaConditionValue>(item.at(1).toInt());
+                instruction.x = item.at(2).toDouble();
+                instruction.y = item.at(3).toDouble();
+                instruction.z = item.at(4).toDouble();
+                instructions.push_back(instruction);
+            }
+            return instructions;
+        };
+        program.cuda.instructions = decode(condition.value("instructions").toArray());
+        for (const QJsonValue &value : condition.value("windows").toArray()) {
+            const QJsonObject window = value.toObject();
+            program.cuda.windows.push_back({window.value("once").toBool(),
+                                            static_cast<std::int64_t>(window.value("fromMs").toDouble()),
+                                            static_cast<std::int64_t>(window.value("toMs").toDouble()),
+                                            decode(window.value("instructions").toArray())});
         }
         program.cuda.lastImprovementTimeSeconds = condition.value("lastImprovement").toDouble();
         program.cuda.lastRestartTimeSeconds = condition.value("lastRestart").toDouble();

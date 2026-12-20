@@ -4,17 +4,23 @@
 // History sessions written as a search writes them (session.json,
 // restart-N.json and the inputs), without searching: for the History
 // model's tests and the panels' screenshots.
+#include "app/file_writer.h"
 #include "app/search_session_store.h"
 
+#include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QString>
+#include <QThread>
 
 #include <cmath>
+#include <filesystem>
+#include <system_error>
 #include <vector>
 
 namespace forevertas::tests {
@@ -49,18 +55,39 @@ struct FixtureSession {
     std::vector<FixtureRestart> restarts;
 };
 
-inline void WriteJson(const QString &path, const QJsonObject &object) {
+inline void WriteFixtureFile(const QString &path, const QByteArray &contents) {
     QFile file(path);
-    if (file.open(QIODevice::WriteOnly)) file.write(QJsonDocument(object).toJson());
+    if (!file.open(QIODevice::WriteOnly) || file.write(contents) != contents.size() || !file.flush())
+        qFatal("Could not write History fixture %s: %s", qPrintable(path), qPrintable(file.errorString()));
+}
+
+inline void WriteJson(const QString &path, const QJsonObject &object) {
+    WriteFixtureFile(path, QJsonDocument(object).toJson());
 }
 
 // The session's folder.
 inline QString WriteSession(const FixtureSession &session, const QString &root = {}) {
     static int serial = 0;
     const QDateTime now = QDateTime::currentDateTimeUtc();
+    // The app saves TASes into the same map folder on its file thread: let those writes land first
+    // (on Windows, creating the folder while they did failed now and then). One folder per call and
+    // per process, and a failed attempt is retried before giving up.
+    app::FileWriter::Instance().flush();
     const QString directory = app::SearchSessionStore::MapDirectory(session.mapKey, session.mapName, root) +
-            QStringLiteral("/fixture-%1-%2").arg(now.toMSecsSinceEpoch()).arg(++serial);
-    QDir().mkpath(directory);
+            QStringLiteral("/fixture-%1-%2-%3")
+                    .arg(QCoreApplication::applicationPid())
+                    .arg(now.toMSecsSinceEpoch())
+                    .arg(++serial);
+    std::error_code error;
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        error.clear();
+        std::filesystem::create_directories(std::filesystem::path(directory.toStdWString()), error);
+        if (!error && QFileInfo(directory).isDir()) break;
+        QThread::msleep(50);
+    }
+    if (!QFileInfo(directory).isDir())
+        qFatal("Could not create the History fixture folder %s after 20 attempts over 1 s: %s",
+               qPrintable(QDir::toNativeSeparators(directory)), error.message().c_str());
     const bool finish = session.target == QLatin1String("finish");
     QJsonArray passes;
     for (const QString &pass : session.passes) passes.append(pass);
@@ -84,8 +111,7 @@ inline QString WriteSession(const FixtureSession &session, const QString &root =
     };
     for (const FixtureRestart &restart : session.restarts) {
         const QString stem = QStringLiteral("restart-%1").arg(restart.restart, 6, 10, QLatin1Char('0'));
-        QFile inputs(directory + '/' + stem + QStringLiteral(".txt"));
-        if (inputs.open(QIODevice::WriteOnly)) inputs.write(restart.inputs.toUtf8());
+        WriteFixtureFile(directory + '/' + stem + QStringLiteral(".txt"), restart.inputs.toUtf8());
         QJsonObject record{{"format", 1}, {"aborted", false}, {"restart", restart.restart},
                            {"attempts", restart.attempts}, {"attemptsExact", QString::number(restart.attempts)},
                            {"elapsedMs", restart.elapsedMs}, {"inputFile", stem + QStringLiteral(".txt")},

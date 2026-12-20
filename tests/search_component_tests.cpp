@@ -3514,7 +3514,7 @@ bool TestSettingLabels() {
     const std::string explained = problem ? ExplainSettingsProblem(
             kInputInsertionModifierId, settings, DefaultInputInsertionSettings(), *problem,
             [](const OptionSettings &candidate) { return ValidateInputInsertionSettings(candidate, 10u); }) : "";
-    if (explained != "\"Minimum steering insertions\" can't be \"3.5\": it takes a whole number, 0 or more") {
+    if (explained != "\"Steering added per attempt (lowest)\" can't be \"3.5\": it takes a whole number, 0 or more") {
         std::cerr << "a refused count was explained as: " << explained << '\n';
         okay = false;
     }

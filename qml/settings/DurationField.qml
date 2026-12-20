@@ -20,6 +20,7 @@ ColumnLayout {
     property alias maximum: editor.maximum
     property alias liveScrub: editor.liveScrub
     property alias helpId: editor.helpId
+    property alias leading: editor.leading
     readonly property var parsed: DurationDisplay.parse(value)
     readonly property string errorText: /^\d+$/.test(value) && parsed.valid
         ? "" : parsed.error || qsTr("Invalid millisecond value.")
@@ -32,6 +33,8 @@ ColumnLayout {
         value: DurationDisplay.format(root.value, DurationDisplay.unit)
         dragStep: 10
         minimum: 0
+        // Keep clock punctuation, comma/decimal fractions and optional ms/s units.
+        inputPattern: /^[0-9:.,\s]+(?:m?s)?$/i
         valueParser: function(text) {
             const parsed = DurationDisplay.parse(text)
             return parsed.valid ? Number(parsed.milliseconds) : NaN

@@ -1,10 +1,12 @@
 #include "app/edit_history.h"
+#include "app/tab_session.h"
 
 #include "app/app_preferences.h"
 #include "app/cuboid_target_model.h"
 #include "app/custom_volume_target_model.h"
 #include "app/pose_target_model.h"
 #include "app/search_controller.h"
+#include "searches/algorithm_registry.h"
 #include "viewer/race_viewer_controller.h"
 #include "viewer/whiteboard_model.h"
 
@@ -19,7 +21,13 @@ namespace {
 constexpr std::array kScalarNames{"replayPath", "baseInputScript", "searchDeviceIds", "cpuReference",
                                   "simulationHorizonMs",
                                   "conditionScript", "approximatePhysics", "approximateTolerance",
-                                  "randomizeSeedsOnStart"};
+                                  "randomizeSeedsOnStart",
+                                  // automatic restarts: the values first, then the switches (a restore never
+                                  // switches a limit on with a stale value)
+                                  "autoRestartDuration", "autoRestartAttempts", "autoRestartStall",
+                                  "autoRestartGoalColumn", "autoRestartGoal", "autoRestartFromFirstValid",
+                                  "autoRestartTimeEnabled", "autoRestartAttemptsEnabled", "autoRestartStallEnabled",
+                                  "autoRestartGoalEnabled"};
 constexpr std::array kPreferenceNames{"packsDirectory", "cpuWorkerCount", "cudaParallelSampleCount",
                                       "cudaCalibrationEnabled", "hipParallelSampleCount", "hipCalibrationEnabled",
                                       "drawTargetsThroughBlocks"};
@@ -30,6 +38,17 @@ constexpr std::array kPoseKeys{"id", "name", "x", "y", "z", "yawDegrees", "pitch
 
 // at most this many steps (and the one now)
 constexpr std::size_t kSteps = 501;
+const auto kPassWindowHistory = QStringLiteral("local.passWindowHistory");
+const auto kBuildOnBestHistory = QStringLiteral("local.buildOnBestHistory");
+
+QVariantMap BasicOptionRecord(const BasicBuildOnBestState &state) {
+    return {{QStringLiteral("enabled"), state.enabled}, {QStringLiteral("stored"), state.stored}};
+}
+
+BasicBuildOnBestState BasicOptionFromRecord(const QVariant &variant) {
+    const auto record = variant.toMap();
+    return {record.value(QStringLiteral("enabled")).toBool(), record.value(QStringLiteral("stored"))};
+}
 
 template<std::size_t Count>
 QVariantList PlainTargets(const QVariantList &targets, const std::array<const char *, Count> &keys) {
@@ -46,12 +65,33 @@ QVariantList PlainTargets(const QVariantList &targets, const std::array<const ch
 }  // namespace
 
 bool EditHistory::Snapshot::operator==(const Snapshot &other) const {
-    return scalars == other.scalars && algorithmId == other.algorithmId &&
+    auto a = scalars;
+    auto b = other.scalars;
+    a.remove(kPassWindowHistory);
+    b.remove(kPassWindowHistory);
+    a.remove(kBuildOnBestHistory);
+    b.remove(kBuildOnBestHistory);
+    return a == b && algorithmId == other.algorithmId &&
            algorithmSettings == other.algorithmSettings && evaluationId == other.evaluationId &&
-           evaluationSettings == other.evaluationSettings && passes == other.passes && cuboids == other.cuboids &&
+           evaluationSettings == other.evaluationSettings && storedOptions == other.storedOptions &&
+           passes == other.passes && cuboids == other.cuboids &&
            volumes == other.volumes && poses == other.poses && whiteboard == other.whiteboard &&
            telemetryScript == other.telemetryScript;
 }
+
+namespace {
+bool StoredOptionKey(const QString &key) {
+    return key.startsWith(QLatin1String("configuration/search/")) ||
+           key.startsWith(QLatin1String("configuration/evaluation/"));
+}
+QVariantMap StoredOptions(const SetupStore &setup) {
+    QVariantMap stored;
+    const auto values = setup.values();
+    for (auto it = values.cbegin(); it != values.cend(); ++it)
+        if (StoredOptionKey(it.key())) stored.insert(it.key(), it.value());
+    return stored;
+}
+}  // namespace
 
 EditHistory::EditHistory(QObject *parent) : QObject(parent) {
     settleTimer_.setSingleShot(true);
@@ -60,6 +100,40 @@ EditHistory::EditHistory(QObject *parent) : QObject(parent) {
 }
 
 QObject *EditHistory::controller() const { return controller_.data(); }
+
+void EditHistory::setTabSources(QObject *object) {
+    auto *tab=qobject_cast<TabSession*>(object);
+    auto *next=tab?tab->controller():nullptr;
+    auto *view=tab?tab->viewer():nullptr;
+    if(next==controller_ && view==viewer_)return;
+    if(controller_ && viewer_ && !restoring_ && !gestureDepth_){
+        flush();
+        auto *key=controller_.data();
+        auto [it,inserted]=parked_.try_emplace(key);
+        if(inserted)connect(key,&QObject::destroyed,this,[this,key]{parked_.erase(key);});
+        auto &slot=it->second;
+        slot.states=std::move(states_);slot.position=position_;
+        slot.viewer=viewer_;slot.mapKey=viewer_->whiteboard()->mapKey();
+    }
+    states_.clear();position_=0;pending_=false;gestureDepth_=0;settleTimer_.stop();
+    controller_=next;viewer_=view;connectSources(false);
+    if(next && view){
+        auto it=parked_.find(next);
+        if(it!=parked_.end()){
+            auto &slot=it->second;
+            if(slot.viewer==view && slot.mapKey==view->whiteboard()->mapKey() &&
+               slot.position>=0 && slot.position<int(slot.states.size()) &&
+               slot.states[std::size_t(slot.position)]==capture()){
+                states_=std::move(slot.states);position_=slot.position;
+            }
+            slot.states.clear();
+        }
+        // Never allow an inactive document changed by an external/native edit to
+        // inherit an old Undo receipt. A new baseline is safer than reverting it.
+        if(states_.empty())reset();
+    }
+    emit sourcesChanged();emit stateChanged();
+}
 
 void EditHistory::setController(QObject *controller) {
     auto *const search = qobject_cast<SearchController *>(controller);
@@ -79,7 +153,8 @@ void EditHistory::setViewer(QObject *viewer) {
     emit sourcesChanged();
 }
 
-void EditHistory::connectSources() {
+void EditHistory::connectSources(bool resetLater) {
+    const auto generation=++sourceGeneration_;
     for (const QMetaObject::Connection &connection : std::as_const(connections_)) disconnect(connection);
     connections_.clear();
     if (controller_ == nullptr || viewer_ == nullptr) return;
@@ -95,6 +170,7 @@ void EditHistory::connectSources() {
     note(search, &SearchController::approximatePhysicsChanged);
     note(search, &SearchController::approximateToleranceChanged);
     note(search, &SearchController::randomizeSeedsOnStartChanged);
+    note(search, &SearchController::autoRestartChanged);
     note(search, &SearchController::searchAlgorithmIdChanged);
     note(search, &SearchController::searchAlgorithmSettingsChanged);
     note(search, &SearchController::modifierPassesChanged);
@@ -127,7 +203,7 @@ void EditHistory::connectSources() {
     note(whiteboard, &viewer::WhiteboardModel::sizeChanged);
     // another map: its own history
     connections_.push_back(connect(whiteboard, &viewer::WhiteboardModel::mapKeyChanged, this, &EditHistory::reset));
-    QTimer::singleShot(0, this, &EditHistory::reset);
+    if(resetLater)QTimer::singleShot(0,this,[this,generation]{if(generation==sourceGeneration_)reset();});
 }
 
 QVariantList EditHistory::passes() const {
@@ -153,6 +229,7 @@ EditHistory::Snapshot EditHistory::capture() const {
     snapshot.algorithmSettings = controller_->property("searchAlgorithmSettings").toMap();
     snapshot.evaluationId = controller_->property("evaluationTargetId").toString();
     snapshot.evaluationSettings = controller_->property("evaluationTargetSettings").toMap();
+    if (const SetupStore *setup = controller_->setup()) snapshot.storedOptions = StoredOptions(*setup);
     snapshot.passes = passes();
     snapshot.cuboids = PlainTargets(controller_->cuboidTargets()->targets(), kCuboidKeys);
     snapshot.volumes = PlainTargets(controller_->customVolumeTargets()->targets(), kVolumeKeys);
@@ -211,17 +288,63 @@ void EditHistory::beginGesture() {
     emit stateChanged();
 }
 
-void EditHistory::endGesture() {
+void EditHistory::endGesture() { endGestureWithKind(false); }
+
+void EditHistory::endPassWindowGesture() { endGestureWithKind(true); }
+
+void EditHistory::endBasicBuildOnBestGesture(const BasicBuildOnBestState &before, const BasicBuildOnBestState &after) {
+    if (!controller_ || !controller_->tas() || controller_->localBasicBuildOnBest() != after) {
+        endGesture();
+        return;
+    }
+    const auto *const tas = controller_->tas();
+    endGestureWithKind(false, {{QStringLiteral("before"), BasicOptionRecord(before)},
+                               {QStringLiteral("after"), BasicOptionRecord(after)},
+                               {QStringLiteral("tas"), tas->id()},
+                               {QStringLiteral("base"), tas->baseRevision()},
+                               {QStringLiteral("scenario"), tas->scenarioPath()},
+                               {QStringLiteral("serial"), static_cast<qulonglong>(controller_->searchSerial())}});
+}
+
+void EditHistory::endGestureWithKind(bool passWindows, const QVariantMap &buildOnBest) {
     if (gestureDepth_ <= 0) return;
     --gestureDepth_;
     if (gestureDepth_ == 0) {
         settleTimer_.stop();
-        settle();
+        settleWithKind(passWindows, buildOnBest);
     }
     emit stateChanged();
 }
 
-void EditHistory::settle() {
+void EditHistory::settle() { settleWithKind(false); }
+
+void EditHistory::flush() {
+    if (gestureDepth_ > 0 || !pending_) return;
+    settleTimer_.stop();
+    settle();
+}
+
+void EditHistory::markVoiceStep(quint64 stepsBefore, const QString &tabId, const QString &caption) {
+    if (pending_ || restoring_ || gestureDepth_ || position_ <= 0 ||
+        position_ + 1 != static_cast<int>(states_.size()) || recordedSteps_ != stepsBefore + 1 ||
+        tabId.isEmpty() || caption.isEmpty()) return;
+    auto &entry = states_.back();
+    // A canceled/rolled-back program cannot claim an older step. A reviewed
+    // command keeps its more specific caption if the speech wrapper also sees it.
+    if (entry.stepSerial != recordedSteps_ || !entry.voiceTab.isEmpty()) return;
+    entry.voiceTab = tabId;
+    entry.voiceCaption = caption;
+}
+
+QString EditHistory::voiceStep(const QString &tabId, bool undo) const {
+    const int target = undo ? position_ : position_ + 1;
+    if (pending_ || restoring_ || gestureDepth_ || tabId.isEmpty() ||
+        target <= 0 || target >= static_cast<int>(states_.size())) return {};
+    const auto &entry = states_[static_cast<std::size_t>(target)];
+    return entry.voiceTab == tabId ? entry.voiceCaption : QString{};
+}
+
+void EditHistory::settleWithKind(bool passWindows, const QVariantMap &buildOnBest) {
     if (!pending_ || restoring_ || controller_ == nullptr || viewer_ == nullptr) return;
     pending_ = false;
     Snapshot next = capture();
@@ -231,6 +354,9 @@ void EditHistory::settle() {
         return;
     }
     states_.resize(static_cast<std::size_t>(position_) + 1);
+    if (passWindows) next.scalars.insert(kPassWindowHistory, true);
+    if (!buildOnBest.isEmpty()) next.scalars.insert(kBuildOnBestHistory, buildOnBest);
+    next.stepSerial = ++recordedSteps_;
     states_.push_back(std::move(next));
     if (states_.size() > kSteps) states_.erase(states_.begin());
     position_ = static_cast<int>(states_.size()) - 1;
@@ -238,10 +364,51 @@ void EditHistory::settle() {
     emit stateChanged();
 }
 
-void EditHistory::restore(const Snapshot &snapshot) {
+bool EditHistory::restore(const Snapshot &snapshot, bool passWindows) {
     restoring_ = true;
     emit stateChanged();
     SearchController &search = *controller_;
+    if (passWindows) {
+        Snapshot comparable = capture();
+        comparable.passes = snapshot.passes;
+        const bool restored = comparable == snapshot && search.restoreModifierPassWindows(snapshot.passes);
+        restoring_ = false;
+        emit stateChanged();
+        return restored;
+    }
+    // A pure flag edit must not recreate every pass (that would lose its
+    // chain and per-type remembered settings). Restore the flags in one swap.
+    const auto current = passes();
+    if (current != snapshot.passes && current.size() == snapshot.passes.size()) {
+        QList<bool> enabled;
+        bool flagsOnly = true;
+        for (qsizetype i = 0; i < current.size(); ++i) {
+            auto now = current.at(i).toMap();
+            auto before = snapshot.passes.at(i).toMap();
+            enabled.append(before.take(QStringLiteral("enabled")).toBool());
+            now.remove(QStringLiteral("enabled"));
+            if (now != before) { flagsOnly = false; break; }
+        }
+        if (flagsOnly) {
+            // Do not reapply unrelated scalar setters: e.g. writing the
+            // current default devices would freeze an automatic choice.
+            Snapshot comparable = capture();
+            comparable.passes = snapshot.passes;
+            if (comparable == snapshot && search.setModifierPassFlags(search.modifierPasses(), enabled)) {
+                restoring_ = false;
+                emit stateChanged();
+                return true;
+            }
+        }
+    }
+    // The stored settings of the strategies and targets that are not chosen; the chosen ones are set again below
+    // through the controller, which also refreshes what it shows.
+    if (SetupStore *setup = search.setup(); setup && StoredOptions(*setup) != snapshot.storedOptions) {
+        for (const auto &[key, value] : StoredOptions(*setup).asKeyValueRange())
+            if (!snapshot.storedOptions.contains(key)) setup->remove(key);
+        for (const auto &[key, value] : snapshot.storedOptions.asKeyValueRange())
+            if (setup->value(key) != value) setup->setValue(key, value);
+    }
     if (PlainTargets(search.cuboidTargets()->targets(), kCuboidKeys) != snapshot.cuboids) {
         search.cuboidTargets()->restoreTargets(snapshot.cuboids);
     }
@@ -261,7 +428,10 @@ void EditHistory::restore(const Snapshot &snapshot) {
     for (auto setting = snapshot.algorithmSettings.cbegin(); setting != snapshot.algorithmSettings.cend(); ++setting) {
         search.setSearchAlgorithmSetting(setting.key(), setting.value().toString());
     }
-    if (passes() != snapshot.passes) {
+    // Mixed edits can include both an input window and a condition/target.
+    // Restore only the changed timing keys when possible. Recreating these
+    // passes would discard their other, non-editable per-row metadata.
+    if (passes() != snapshot.passes && !search.restoreModifierPassWindows(snapshot.passes)) {
         for (int index = static_cast<int>(search.modifierPasses().size()) - 1; index >= 0; --index) {
             search.removeModifierPass(index);
         }
@@ -284,24 +454,90 @@ void EditHistory::restore(const Snapshot &snapshot) {
     viewer_->setProperty("telemetryScript", snapshot.telemetryScript);
     restoring_ = false;
     emit stateChanged();
+    return true;
+}
+
+bool EditHistory::restoreBasicBuildOnBest(Snapshot snapshot, const QVariantMap &record, bool undo) {
+    if (!controller_ || !viewer_ || gestureDepth_ || restoring_) return false;
+    const auto before = BasicOptionFromRecord(record.value(QStringLiteral("before")));
+    const auto after = BasicOptionFromRecord(record.value(QStringLiteral("after")));
+    const auto expected = undo ? after : before;
+    const auto wanted = undo ? before : after;
+    const QPointer<SearchController> search = controller_;
+    const QPointer<viewer::RaceViewerController> view = viewer_;
+    const auto revision = search->setup()->revision();
+    const auto historyPosition = position_;
+    const auto destination = historyPosition + (undo ? -1 : 1);
+    const auto steps = states_.size();
+    const auto sameTarget = [&] {
+        if (!search || controller_ != search || !view || viewer_ != view || view->manualDriving() ||
+            view->rewinding() || view->loading() || search->running() || search->stopping() ||
+            search->evaluatingBase() || search->extractingReplayInputs() ||
+            position_ != historyPosition || states_.size() != steps || gestureDepth_ ||
+            destination < 0 || static_cast<std::size_t>(destination) >= states_.size()) return false;
+        const auto *const tas = search->tas();
+        return tas && tas->id() == record.value(QStringLiteral("tas")).toString() &&
+               tas->baseRevision() == record.value(QStringLiteral("base")).toInt() &&
+               tas->scenarioPath() == record.value(QStringLiteral("scenario")).toString() &&
+               search->searchSerial() == record.value(QStringLiteral("serial")).toULongLong();
+    };
+    const auto stillOwns = [&] {
+        if (!sameTarget() || search->setup()->revision() != revision ||
+            search->localBasicBuildOnBest() != expected) return false;
+        auto comparable = capture();
+        if (comparable.algorithmId != QLatin1String(kBasicBruteForceSearchId)) return false;
+        comparable.algorithmSettings.insert(QStringLiteral("autoPromoteBest"),
+            wanted.enabled ? QStringLiteral("true") : QStringLiteral("false"));
+        // The switch's own stored key is what this step writes (or removes): compare everything else.
+        const auto storedKey = QStringLiteral("configuration/search/%1/autoPromoteBest")
+                                       .arg(QLatin1String(kBasicBruteForceSearchId));
+        comparable.storedOptions.remove(storedKey);
+        auto other = snapshot;
+        other.storedOptions.remove(storedKey);
+        return comparable == other;
+    };
+    if (!stillOwns()) return false;
+    restoring_ = true;
+    emit stateChanged(); // can synchronously hand control back to the human
+    const bool applied = stillOwns() && search->setLocalBasicBuildOnBest(revision, expected, wanted) &&
+                         sameTarget() && search->setup()->revision() == revision + 1 &&
+                         search->localBasicBuildOnBest() == wanted;
+    if (applied) position_ = destination;
+    restoring_ = false;
+    emit stateChanged();
+    return applied;
 }
 
 bool EditHistory::undo() {
+    if (restoring_) return false;
     settleTimer_.stop();
     settle();
     if (position_ <= 0) return false;
+    const auto buildOnBest = states_[static_cast<std::size_t>(position_)].scalars.value(kBuildOnBestHistory).toMap();
+    if (!buildOnBest.isEmpty())
+        return restoreBasicBuildOnBest(states_[static_cast<std::size_t>(position_ - 1)], buildOnBest, true);
+    const bool passWindows = states_[static_cast<std::size_t>(position_)].scalars.value(kPassWindowHistory).toBool();
     --position_;
-    restore(states_[static_cast<std::size_t>(position_)]);
-    return true;
+    if (restore(states_[static_cast<std::size_t>(position_)], passWindows)) return true;
+    ++position_;
+    emit stateChanged();
+    return false;
 }
 
 bool EditHistory::redo() {
+    if (restoring_) return false;
     settleTimer_.stop();
     settle();
     if (position_ + 1 >= static_cast<int>(states_.size())) return false;
+    const auto &next = states_[static_cast<std::size_t>(position_ + 1)];
+    const auto buildOnBest = next.scalars.value(kBuildOnBestHistory).toMap();
+    if (!buildOnBest.isEmpty()) return restoreBasicBuildOnBest(next, buildOnBest, false);
     ++position_;
-    restore(states_[static_cast<std::size_t>(position_)]);
-    return true;
+    const auto &wanted = states_[static_cast<std::size_t>(position_)];
+    if (restore(wanted, wanted.scalars.value(kPassWindowHistory).toBool())) return true;
+    --position_;
+    emit stateChanged();
+    return false;
 }
 
 }  // namespace forevertas::app

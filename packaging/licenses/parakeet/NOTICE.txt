@@ -1,0 +1,17 @@
+ForeverTAS local speech recognition
+
+Parakeet Ultra is a post-trained adaptation of NVIDIA Parakeet TDT 0.6B v3
+by Moondream. Model weights: Creative Commons Attribution 4.0 International.
+Official model: https://huggingface.co/moondream/parakeet-ultra
+Original: https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3
+CPU ONNX export and int8 quantization: mldecode
+https://huggingface.co/mldecode/parakeet-ultra-onnx-int8
+License: https://creativecommons.org/licenses/by/4.0/
+The quantization and format differ from the original weights. The authors
+do not endorse ForeverTAS. The weights download only with permission.
+
+sherpa-onnx v2.0.4: k2-fsa contributors, Apache License 2.0.
+https://github.com/k2-fsa/sherpa-onnx/releases/tag/v2.0.4
+ONNX Runtime 1.28.2: Microsoft Corporation, MIT.
+https://github.com/microsoft/onnxruntime
+See the accompanying license and third-party notice files.

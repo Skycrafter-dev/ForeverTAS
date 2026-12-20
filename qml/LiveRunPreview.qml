@@ -16,15 +16,25 @@ ModuleRunPreview {
         visible: !preview.ready || preview.emptyText.length > 0
         color: Qt.rgba(0, 0, 0, 0.35)
         radius: 6
-        Label {
+        Column {
             anchors.centerIn: parent
-            width: parent.width - 16
-            horizontalAlignment: Text.AlignHCenter
-            wrapMode: Text.WordWrap
-            text: preview.emptyText.length > 0 ? preview.emptyText
-                  : preview.status.length > 0 ? preview.status : qsTr("Loading the In-game view…")
-            color: AppTheme.textFaint
-            font.pixelSize: 11
+            width: Math.max(0, parent.width - 16)
+            spacing: 2
+            Label {
+                width: parent.width
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.WordWrap
+                text: preview.emptyText.length > 0 ? preview.emptyText
+                      : preview.status.length > 0 ? preview.status : qsTr("Loading the In-game view…")
+                color: AppTheme.textFaint
+                font.pixelSize: 11
+            }
+            ThemedButton {
+                visible: preview.canRetry && preview.emptyText.length === 0
+                anchors.horizontalCenter: parent.horizontalCenter
+                text: qsTr("Retry")
+                onClicked: preview.retry()
+            }
         }
     }
 }

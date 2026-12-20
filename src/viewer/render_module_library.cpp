@@ -1,8 +1,10 @@
 #include "viewer/render_module_library.h"
 #include "diagnostics/diagnostics_log.h"
 
+#include <QWindow>
 #include <QCoreApplication>
 #include <QDebug>
+#include <QDir>
 #include <QPointer>
 #include <QThread>
 #include <QLibrary>
@@ -128,7 +130,8 @@ struct ModuleVulkan {
     // gone would crash).
     QVulkanInstance *instance = nullptr;
     FtrmVulkanDevice device{};
-    bool ready = false;
+    // The preview worker rechecks this before using a queued request.
+    std::atomic<bool> ready{false};
     QString problem;
     QString driver;
     std::uint64_t memory = 0u;
@@ -291,6 +294,33 @@ bool RenderModuleVulkanReady() {
     return Vulkan().ready;
 }
 
+bool RenderModuleCanPresent() {
+    ModuleVulkan &vulkan = Vulkan();
+    if (!vulkan.ready) return false;
+    // (tests only: skip the check, as before it existed, to exercise the window's last-resort fallback)
+    if (qEnvironmentVariableIsSet("FOREVERTAS_TEST_ASSUME_PRESENT")) return true;
+    // A window that is never shown, made like the main window will be (same display, Vulkan surface): whether the
+    // module's device can present there is known before the main window chooses how it draws.
+    QWindow probe;
+    probe.setSurfaceType(QSurface::VulkanSurface);
+    probe.setVulkanInstance(vulkan.instance);
+    probe.resize(16, 16);
+    probe.create();
+    const bool ok = probe.handle() != nullptr &&
+                    vulkan.instance->supportsPresent(static_cast<VkPhysicalDevice>(vulkan.device.physicalDevice),
+                                                     vulkan.device.queueFamily, &probe);
+    probe.destroy();
+    if (!ok) {
+        // In-game is not offered (its frames are the window's textures); the window draws the default way.
+        vulkan.problem = Tr("In-game's graphics card (%1) cannot show its picture in this window.")
+                                 .arg(QString::fromUtf8(vulkan.device.name));
+        vulkan.ready = false;
+        diagnostics::Log("in-game: %s cannot present to the window: In-game is off, the window draws the default way",
+                         vulkan.device.name);
+    }
+    return ok;
+}
+
 QString RenderModuleVulkanProblem() {
     return Vulkan().problem;
 }
@@ -310,6 +340,14 @@ bool UseRenderModuleDevice(QQuickWindow *window) {
     // (the instance before its native window exists, which it is made for)
     window->setVulkanInstance(vulkan.instance);
     window->create();
+    // A window that does not draw with Vulkan (QT_QUICK_BACKEND=software set by the user) has no Vulkan surface to
+    // ask about: Qt's check would pass the driver a null surface (a crash at start).
+    if (window->surfaceType() != QSurface::VulkanSurface) {
+        vulkan.problem = Tr("In-game needs the window to draw with Vulkan; it draws another way on this computer.");
+        diagnostics::Log("in-game: the window does not draw with Vulkan (QT_QUICK_BACKEND=%s): In-game is off",
+                         qUtf8Printable(qEnvironmentVariable("QT_QUICK_BACKEND")));
+        return false;
+    }
     if (!vulkan.instance->supportsPresent(physical, vulkan.device.queueFamily, window)) {
         vulkan.problem = Tr("In-game's graphics card (%1) cannot show its picture in this window.")
                                  .arg(QString::fromUtf8(vulkan.device.name));
@@ -344,6 +382,17 @@ RenderModuleDeviceEvents &RenderModuleDeviceEvents::Instance() {
 QString RenderModuleCacheDirectory() {
     return QStandardPaths::writableLocation(QStandardPaths::CacheLocation) +
            QStringLiteral("/render-module");
+}
+
+QString GameFolderProblem(const QString &packsDirectory) {
+    QDir game(packsDirectory);
+    if (packsDirectory.isEmpty() || !game.cdUp() || game.exists(QStringLiteral("GameData"))) return {};
+    return QCoreApplication::translate(
+                   "GameFolder",
+                   "The Packs folder you picked (%1) isn't in the game's folder: there's no GameData folder beside "
+                   "it. In-game and Simplified need it. Pick the Packs folder inside the folder the game is "
+                   "installed in, with File > Set packs folder.")
+            .arg(QDir::toNativeSeparators(packsDirectory));
 }
 
 std::vector<FtrmControl> RenderModuleControls(

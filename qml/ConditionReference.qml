@@ -121,7 +121,7 @@ ColumnLayout {
         }
     }
 
-    TextField {
+    ThemedTextField {
         id: filter
         objectName: "conditionReferenceFilter"
         visible: Preferences.conditionReferenceShown

@@ -2,7 +2,7 @@
 
 ## The game {#packs}
 
-ForeverTAS works with TrackMania Nations Forever or TrackMania United Forever, installed on your computer: it reads the maps' blocks and the cars from the game's **Packs** folder. It looks for that folder by itself (Program Files, Steam, and Wine prefixes on Linux). If it doesn't find it, use **File > Set packs folder**: the `Packs` folder inside the game's install, for example `C:\Program Files (x86)\TmNationsForever\Packs`.
+ForeverTAS works with TrackMania Nations Forever or TrackMania United Forever, installed on your computer: it reads the maps' blocks and the cars from the game's **Packs** folder. It looks for that folder by itself (Program Files, Steam, and Wine prefixes on Linux). If it doesn't find it, use **File > Set packs folder**: the `Packs` folder inside the game's install, for example `C:\Program Files (x86)\TmNationsForever\Packs`. Pick the game's own: a copy of the Packs folder somewhere else (in Downloads, say) has no `GameData` folder beside it, and In-game and Simplified need that one (the race view then says so and draws the map as Neutral does).
 
 ## Open a run {#open}
 

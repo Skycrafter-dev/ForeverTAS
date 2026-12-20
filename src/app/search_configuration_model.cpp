@@ -232,6 +232,47 @@ bool SearchConfigurationModel::setSearchAlgorithmSetting(
     return true;
 }
 
+std::optional<BasicBuildOnBestState> SearchConfigurationModel::basicBuildOnBest() const {
+    if (searchAlgorithmId_ != QLatin1String(kBasicBruteForceSearchId)) return std::nullopt;
+    const auto *const registration = FindSearchAlgorithm(searchAlgorithmId_.toStdString());
+    if (!registration) return std::nullopt;
+    const auto factory = registration->defaultSettings.find("autoPromoteBest");
+    if (factory == registration->defaultSettings.end() || (factory->second != "true" && factory->second != "false"))
+        return std::nullopt;
+    const auto key = QStringLiteral("autoPromoteBest");
+    const auto literal = searchAlgorithmSettings_.value(key);
+    if (literal.typeId() != QMetaType::QString || (literal != "true" && literal != "false")) return std::nullopt;
+    const auto path = OptionSettingPath(QStringLiteral("search"), searchAlgorithmId_, key);
+    const auto stored = store_.value(path);
+    if (store_.contains(path)) {
+        if ((stored.typeId() != QMetaType::QString && stored.typeId() != QMetaType::Bool) ||
+            stored.toString() != literal.toString()) return std::nullopt;
+    } else if (literal.toString() != QString::fromStdString(factory->second)) return std::nullopt;
+    return BasicBuildOnBestState{literal.toString() == QLatin1String("true"), stored};
+}
+
+bool SearchConfigurationModel::setBasicBuildOnBest(const BasicBuildOnBestState &expected,
+                                                    const BasicBuildOnBestState &wanted) {
+    if (expected == wanted || basicBuildOnBest() != expected) return false;
+    const auto key = QStringLiteral("autoPromoteBest");
+    const auto literal = wanted.enabled ? QStringLiteral("true") : QStringLiteral("false");
+    if (wanted.stored.isValid()) {
+        if ((wanted.stored.typeId() != QMetaType::QString && wanted.stored.typeId() != QMetaType::Bool) ||
+            wanted.stored.toString() != literal) return false;
+    } else {
+        const auto *const registration = FindSearchAlgorithm(searchAlgorithmId_.toStdString());
+        if (!registration || registration->defaultSettings.at("autoPromoteBest") != literal.toStdString()) return false;
+    }
+    const auto path = OptionSettingPath(QStringLiteral("search"), searchAlgorithmId_, key);
+    auto next = store_.values();
+    if (wanted.stored.isValid()) next.insert(path, wanted.stored);
+    else next.remove(path);  // exact key only, including when restoring an absent override
+    const auto revision = store_.revision();
+    searchAlgorithmSettings_.insert(key, literal);
+    store_.replace(next);
+    return store_.revision() == revision + 1 && store_.values() == next && basicBuildOnBest() == wanted;
+}
+
 bool SearchConfigurationModel::setEvaluationTargetSetting(
         const QString &key,
         const QString &value,
@@ -335,6 +376,119 @@ bool SearchConfigurationModel::setModifierPassEnabled(int index, bool enabled) {
         return false;
     pass.insert(QStringLiteral("enabled"), enabled);
     modifierPasses_[index] = pass;
+    persistModifierPasses();
+    return true;
+}
+
+bool SearchConfigurationModel::setModifierPassFlags(const QVariantList &expected, const QList<bool> &enabled) {
+    if (expected != modifierPasses_ || enabled.size() != expected.size()) return false;
+    QVariantList next = expected;
+    bool changed = false;
+    for (qsizetype i = 0; i < next.size(); ++i) {
+        QVariantMap pass = expected.at(i).toMap();
+        if (pass.value(QStringLiteral("enabled"), true).toBool() == enabled.at(i)) continue;
+        pass.insert(QStringLiteral("enabled"), enabled.at(i));
+        next[i] = pass;
+        changed = true;
+    }
+    if (!changed) return false;
+    modifierPasses_.swap(next);
+    persistModifierPasses();  // one store change; no partially enabled configuration
+    return true;
+}
+
+std::optional<QVariantList> SearchConfigurationModel::setEnabledModifierWindows(
+        int startMs, int endMs, QString &problem, const std::optional<QList<int>> &onlyOrdinals) {
+    problem.clear();
+    auto fail = [&](QString why) -> std::optional<QVariantList> {
+        problem = std::move(why);
+        return std::nullopt;
+    };
+    if (startMs < 0 || endMs <= startMs)
+        return fail(QObject::tr("The pass window must end after it starts."));
+    if (modifierPasses_.size() > 1024)
+        return fail(QObject::tr("Too many passes for one command."));
+    QList<bool> selected(modifierPasses_.size(), !onlyOrdinals.has_value());
+    if (onlyOrdinals) {
+        int previous = 0;
+        for (const int ordinal : *onlyOrdinals) {
+            if (ordinal <= previous || ordinal > selected.size())
+                return fail(QObject::tr("The pass selection no longer matches the ordered setup."));
+            selected[ordinal - 1] = true;
+            previous = ordinal;
+        }
+    }
+    const auto start = QString::number(startMs);
+    const auto end = QString::number(endMs);
+    const auto mode = QStringLiteral("fixed");
+    const auto minKey = QStringLiteral("minTimeMs");
+    const auto maxKey = QStringLiteral("maxTimeMs");
+    const auto modeKey = QStringLiteral("maxTimeMode");
+    QVariantList next = modifierPasses_;
+    QVariantList changed;
+    for (qsizetype i = 0; i < next.size(); ++i) {
+        auto pass = next.at(i).toMap();
+        if (!selected.at(i) || !pass.value(QStringLiteral("enabled"), true).toBool()) continue;
+        auto settings = pass.value(QStringLiteral("settings")).toMap();
+        const auto id = pass.value(QStringLiteral("id")).toString();
+        const auto *const registered = FindModifier(id.toStdString());
+        if (!registered || !AcceptsOptionKey(registered->defaultSettings, minKey) ||
+            !AcceptsOptionKey(registered->defaultSettings, maxKey) ||
+            !settings.contains(minKey) || !settings.contains(maxKey))
+            return fail(QObject::tr("An enabled pass does not have a supported time window."));
+        if (settings.value(minKey).toString() == start && settings.value(maxKey).toString() == end &&
+            settings.value(modeKey).toString() == mode) continue;
+        // A linked window would also affect objects the user did not name.
+        if (modifierPassChain(static_cast<int>(i)).value(QStringLiteral("linked")).toBool())
+            return fail(QObject::tr("An enabled pass has a linked window. Unlink it before setting a separate end."));
+        settings.insert(minKey, start);
+        settings.insert(maxKey, end);
+        settings.insert(modeKey, mode);
+        pass.insert(QStringLiteral("settings"), settings);
+        next[i] = pass;
+        changed.append(QVariantMap{{QStringLiteral("number"), static_cast<int>(i + 1)}, {QStringLiteral("id"), id}});
+    }
+    if (changed.size() > 12)
+        return fail(QObject::tr("One voice window can change at most twelve passes."));
+    if (!changed.isEmpty()) {
+        modifierPasses_.swap(next);
+        persistModifierPasses();
+    }
+    return changed;
+}
+
+bool SearchConfigurationModel::restoreModifierWindows(const QVariantList &wanted) {
+    if (wanted.size() != modifierPasses_.size() || wanted.size() > 1024) return false;
+    const auto settingsKey = QStringLiteral("settings");
+    const auto idKey = QStringLiteral("id");
+    const auto enabledKey = QStringLiteral("enabled");
+    static const QStringList timing{QStringLiteral("minTimeMs"), QStringLiteral("maxTimeMs"),
+                                    QStringLiteral("maxTimeMode")};
+    QVariantList next = modifierPasses_;
+    bool changed = false;
+    for (qsizetype i = 0; i < next.size(); ++i) {
+        auto row = next.at(i).toMap();
+        const auto desired = wanted.at(i).toMap();
+        const bool enabled = row.value(enabledKey, true).toBool();
+        if (row.value(idKey) != desired.value(idKey) || enabled != desired.value(enabledKey).toBool())
+            return false;
+        const auto currentOptions = row.value(settingsKey).toMap();
+        const auto oldOptions = desired.value(settingsKey).toMap();
+        if (currentOptions == oldOptions) continue;
+        if (!enabled || modifierPassChain(static_cast<int>(i)).value(QStringLiteral("linked")).toBool()) return false;
+        auto scoped = currentOptions;
+        for (const auto &key : timing) {
+            if (oldOptions.contains(key)) scoped.insert(key, oldOptions.value(key));
+            else scoped.remove(key);
+        }
+        // Never restore other option fields, row identities or flags.
+        if (scoped != oldOptions) return false;
+        row.insert(settingsKey, scoped);
+        next[i] = row;
+        changed = true;
+    }
+    if (!changed) return false;
+    modifierPasses_.swap(next);
     persistModifierPasses();
     return true;
 }

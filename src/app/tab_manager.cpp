@@ -20,11 +20,13 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QFutureWatcher>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QQmlEngine>
 #include <QThread>
 #include <QUuid>
+#include <QtConcurrent/QtConcurrentRun>
 
 #include <algorithm>
 
@@ -80,6 +82,7 @@ OpenedFile ReadFile(const QString &packs, const QString &path) {
 }  // namespace
 
 TabManager::TabManager(TasLibrary &library, QObject *parent) : QAbstractListModel(parent), library_(library) {
+    connect(&library_, &TasLibrary::saveFailed, this, &TabManager::refused);
     shareCodes_ = new ShareCodes(*this, this);
     setups_ = new SetupLibrary(*this, this);
     attemptPreview_ = new AttemptPreview(this);
@@ -188,6 +191,11 @@ TabSession *TabManager::addTab(int position, const QString &id, const QVariantMa
         Tas *const scratch = scratchTas(id, draft);
         session = new TabSession(id, setup, scratch, this);
         scratch->setParent(session);
+        // The library reports changes to stored TASes. A draft can also learn
+        // its map key, asynchronously, without being saved or changing tabs.
+        connect(scratch, &Tas::mapChanged, session, [this, session, scratch] {
+            if (session->tas() == scratch && !scratch->stored()) refreshRow(session);
+        });
     } else {
         session = new TabSession(id, setup, tas, this);
     }
@@ -323,7 +331,7 @@ void TabManager::updateHistoryMap() {
     if (history_ == nullptr) return;
     const TabSession *const shown = current();
     const Tas *const tas = shown != nullptr ? shown->tas() : nullptr;
-    history_->setMapKey(tas != nullptr && tas->stored() ? tas->mapKey() : QString());
+    history_->setMapKey(tas != nullptr ? tas->mapKey() : QString());
 }
 
 int TabManager::newTab() {
@@ -383,17 +391,16 @@ void TabManager::closeTab(int index) {
     updateMapKeys();
     if (index < current_ || (wasCurrent && current_ >= count())) --current_;
     emit countChanged();
-    // its search stops; the tab goes once it has
     SearchController *const controller = session->controller();
     if (controller->running()) {
-        closing_.erase(std::remove_if(closing_.begin(), closing_.end(),
-                                      [](const QPointer<TabSession> &gone) { return gone.isNull(); }),
-                       closing_.end());
+        // A stopped search can still deliver its best. Do not start a new
+        // preview for a tab that no longer exists on screen. Keep the session
+        // alive until both its search and any existing preview have drained.
+        const bool startDrain = closing_.empty();
         closing_.push_back(session);
-        connect(controller, &SearchController::runningChanged, session, [session, controller] {
-            if (!controller->running()) session->deleteLater();
-        });
+        session->viewer()->requestShutdown();
         controller->stopSearch();
+        if (startDrain) QTimer::singleShot(0, this, &TabManager::retireClosedTabs);
     } else {
         session->deleteLater();
     }
@@ -415,6 +422,19 @@ void TabManager::closeTab(int index) {
     }
     emit searchingChanged();
     scheduleSave();
+}
+
+void TabManager::retireClosedTabs() {
+    // All close requests use a single short-lived timer. No polling in normal
+    // use, and never wait for a worker on the window thread.
+    closing_.erase(std::remove_if(closing_.begin(), closing_.end(),
+                                  [](const QPointer<TabSession> &s) { return s.isNull(); }),
+                   closing_.end());
+    for (const QPointer<TabSession> &s : closing_) {
+        if (!s->controller()->running() && s->controller()->shutdownReady() && s->viewer()->shutdownReady())
+            s->deleteLater();  // idempotent; keep the TAS guarded until destruction
+    }
+    if (!closing_.empty()) QTimer::singleShot(16, this, &TabManager::retireClosedTabs);
 }
 
 void TabManager::moveTab(int from, int to) {
@@ -533,6 +553,15 @@ QString TabManager::newTasFromHistory(const QString &sessionDirectory, qint64 re
     return tas->id();
 }
 
+TabSession *TabManager::openHistoryCopy(const TasLibrary::NewTas &checked) {
+    if (checked.kind != QLatin1String("history") || checked.mapKey.isEmpty() ||
+        checked.scenarioPath.isEmpty() || checked.baseScript.isEmpty()) return nullptr;
+    auto *const copy = library_.create(checked);
+    const int newIndex = showTas(copy, true);
+    auto *const opened = tabAt(newIndex);
+    return opened && opened->tas() == copy ? opened : nullptr;
+}
+
 QString TabManager::freeTasName(const QString &mapKey, const QString &name) {
     return library_.freeName(mapKey, name);
 }
@@ -550,6 +579,12 @@ bool TabManager::deleteTas(const QString &tasId) {
     for (const TabSession *session : tabs_) {
         if (session->tas() == tas && session->controller()->running()) {
             emit refused(QStringLiteral("A tab on this TAS is searching: stop it first."));
+            return false;
+        }
+    }
+    for (const QPointer<TabSession> &session : closing_) {
+        if (session && session->tas() == tas) {
+            emit refused(QStringLiteral("A tab on this TAS is still stopping: try again when it has closed."));
             return false;
         }
     }
@@ -589,44 +624,106 @@ QString TabManager::tasBaseAt(const QString &tasId, int revision) const {
     return library_.baseAt(findTas(tasId), revision);
 }
 
+bool TabManager::restoreTasRevision(const QString &tasId, int revision) {
+    Tas *const tas = findTas(tasId);
+    const QString inputs = library_.baseAt(tas, revision);
+    if (tas == nullptr || inputs.isEmpty() || revision == tas->baseRevision()) return false;
+    Tas::BaseChange change;
+    change.kind = QStringLiteral("restore");
+    change.source = {{QStringLiteral("revision"), revision}};
+    tas->setBase(inputs, change);
+    return true;
+}
+
 void TabManager::prepareOpen(const QString &path) {
-    const QString packs = AppPreferences::Instance().packsDirectory();
-    if (packs.isEmpty()) {
-        emit openFailed(path, QStringLiteral("Set the packs folder first (File > Set packs folder)."));
+    planFileOpen(path, [this,path](const QVariantMap &plan, const QString &reason) {
+        if (reason.isEmpty()) emit openReady(plan);
+        else emit openFailed(path, reason);
+    });
+}
+
+void TabManager::planFileOpen(const QString &path, FilePlanReady ready, bool offerExisting) {
+    // an input script is no replay: say what to do with it rather than a decoding error
+    if (const QString script = InputScriptFileMessage(path); !script.isEmpty()) {
+        QTimer::singleShot(0, this, [ready = std::move(ready), script] { ready({}, script); });
         return;
     }
-    QThread *const thread = QThread::create([this, packs, path] {
-        OpenedFile opened = ReadFile(packs, path);
-        QMetaObject::invokeMethod(this, [this, opened = std::move(opened)] {
-            if (!opened.error.isEmpty()) {
-                diagnostics::Log("open %s failed: %s", qUtf8Printable(opened.path), qUtf8Printable(opened.error));
-                emit openFailed(opened.path, opened.error);
-                return;
-            }
-            const QVariantList tases = tasChoices(opened.mapKey, opened.path, std::nullopt, opened.hasInputs);
-            const TabSession *const active = current();
-            emit openReady({{QStringLiteral("path"), opened.path},
-                            {QStringLiteral("mapKey"), opened.mapKey},
-                            {QStringLiteral("mapName"), opened.mapName},
-                            {QStringLiteral("name"), NameFromFile(opened.path)},
-                            {QStringLiteral("hasInputs"), opened.hasInputs},
-                            {QStringLiteral("inputs"), opened.inputs},
-                            {QStringLiteral("tases"), tases},
-                            {QStringLiteral("activeTabEmpty"),
-                             active == nullptr || active->tas() == nullptr || !active->tas()->stored()},
-                            {QStringLiteral("activeTabSearching"),
-                             active != nullptr && active->controller()->running()},
-                            {QStringLiteral("activeTasId"),
-                             active != nullptr && active->tas() != nullptr && active->tas()->stored()
-                                     ? active->tas()->id() : QString()}});
-        }, Qt::QueuedConnection);
+    const QString packs = AppPreferences::Instance().packsDirectory();
+    if (packs.isEmpty()) {
+        QTimer::singleShot(0,this,[ready=std::move(ready)] {
+            ready({},QStringLiteral("Set the packs folder first (File > Set packs folder)."));
+        });
+        return;
+    }
+    auto *const watcher=new QFutureWatcher<OpenedFile>(this);
+    connect(watcher,&QFutureWatcher<OpenedFile>::finished,this,[this,watcher,ready=std::move(ready),offerExisting] {
+        const auto opened=watcher->result();
+        watcher->deleteLater();
+        if (!opened.error.isEmpty()) {
+            diagnostics::Log("open %s failed: %s",qUtf8Printable(opened.path),qUtf8Printable(opened.error));
+            ready({},opened.error);
+            return;
+        }
+        QVariantMap plan{{QStringLiteral("path"),opened.path},
+                         {QStringLiteral("mapKey"),opened.mapKey},
+                         {QStringLiteral("mapName"),opened.mapName},
+                         {QStringLiteral("name"),NameFromFile(opened.path)},
+                         {QStringLiteral("hasInputs"),opened.hasInputs},
+                         {QStringLiteral("inputs"),opened.inputs}};
+        if (offerExisting) {
+            const TabSession *const active=current();
+            const bool stored=active && active->tas() && active->tas()->stored();
+            plan.insert(QStringLiteral("tases"),tasChoices(opened.mapKey,opened.path,std::nullopt,opened.hasInputs));
+            plan.insert(QStringLiteral("activeTabEmpty"),!stored);
+            plan.insert(QStringLiteral("activeTabSearching"),active && active->controller()->running());
+            plan.insert(QStringLiteral("activeTasId"),stored ? active->tas()->id() : QString());
+        }
+        ready(plan,{});
     });
-    connect(thread, &QThread::finished, thread, &QObject::deleteLater);
-    thread->start();
+    watcher->setFuture(QtConcurrent::run([packs,path] { return ReadFile(packs,path); }));
+}
+
+int TabManager::openPreparedNewTab(const QVariantMap &plan) {
+    if (plan.value(QStringLiteral("path")).toString().isEmpty() ||
+        plan.value(QStringLiteral("mapKey")).toString().isEmpty() ||
+        !plan.value(QStringLiteral("hasInputs")).toBool() ||
+        plan.value(QStringLiteral("inputs")).toString().isEmpty()) return -1;
+    return openPlan(plan,QStringLiteral("new"),true,current(),false);
 }
 
 int TabManager::openPrepared(const QVariantMap &plan, const QString &tasChoice, bool newTab) {
     return openPlan(plan, tasChoice, newTab, current());
+}
+
+bool TabManager::openAsRemembered(const QVariantMap &plan) {
+    const QString answer = AppPreferences::Instance().answer(QStringLiteral("openRun"));
+    if (!answer.contains(QLatin1Char('-'))) return false;
+    // (the open dialog's defaults when it has nothing to ask: this tab when
+    // empty, a new one while this one searches)
+    QString tas = QStringLiteral("new");
+    const QString suggested = plan.value(QStringLiteral("defaultTas")).toString();
+    if (answer.startsWith(QLatin1String("suggestedTas")) && !suggested.isEmpty()) {
+        for (const QVariant &entry : plan.value(QStringLiteral("tases")).toList()) {
+            const QVariantMap map = entry.toMap();
+            if (map.value(QStringLiteral("id")).toString() == suggested &&
+                map.value(QStringLiteral("sameStart"), true).toBool()) {
+                tas = suggested;
+            }
+        }
+    }
+    const bool newTab = !plan.value(QStringLiteral("activeTabEmpty")).toBool() &&
+            (answer.endsWith(QLatin1String("newTab")) || plan.value(QStringLiteral("activeTabSearching")).toBool());
+    openPrepared(plan, tas, newTab);
+    return true;
+}
+
+void TabManager::rememberOpenChoice(const QVariantMap &plan, const QString &tasChoice, bool newTab) {
+    const bool suggested = tasChoice != QLatin1String("new") &&
+            tasChoice == plan.value(QStringLiteral("defaultTas")).toString();
+    if (tasChoice != QLatin1String("new") && !suggested) return;
+    AppPreferences::Instance().setAnswer(
+            QStringLiteral("openRun"), QString::fromLatin1(suggested ? "suggestedTas" : "newTas") +
+                                               QString::fromLatin1(newTab ? "-newTab" : "-thisTab"));
 }
 
 int TabManager::openPreparedIn(int tabIndex, const QVariantMap &plan, const QString &tasChoice) {
@@ -640,14 +737,16 @@ int TabManager::openPreparedIn(int tabIndex, const QVariantMap &plan, const QStr
     return openPlan(plan, tasChoice, false, tab);
 }
 
-int TabManager::openPlan(const QVariantMap &plan, const QString &tasChoice, bool newTab, TabSession *into) {
+int TabManager::openPlan(const QVariantMap &plan, const QString &tasChoice, bool newTab, TabSession *into,
+                         bool reuseEmptyTab) {
     const QString path = plan.value(QStringLiteral("path")).toString();
     const QString mapKey = plan.value(QStringLiteral("mapKey")).toString();
     const bool hasInputs = plan.value(QStringLiteral("hasInputs")).toBool();
     const QString inputs = plan.value(QStringLiteral("inputs")).toString();
     TabSession *const active = into;
     // an empty tab takes what is opened
-    if (active != nullptr && (active->tas() == nullptr || !active->tas()->stored())) newTab = false;
+    if (reuseEmptyTab && active != nullptr && (active->tas() == nullptr || !active->tas()->stored()))
+        newTab = false;
     // a replay's, or a run code's (plan kind "code", its own source)
     const QString kind = plan.value(QStringLiteral("kind"), QStringLiteral("replay")).toString();
     const QVariantMap source = plan.contains(QStringLiteral("source"))
@@ -891,7 +990,10 @@ void TabManager::requestShutdown() {
         session->viewer()->requestShutdown();
     }
     for (const QPointer<TabSession> &session : closing_) {
-        if (session) session->controller()->requestShutdown();
+        if (session) {
+            session->controller()->requestShutdown();
+            session->viewer()->requestShutdown();
+        }
     }
     AppPreferences::Instance().requestShutdown();
 }
@@ -901,7 +1003,7 @@ bool TabManager::shutdownReady() const {
         if (!session->controller()->shutdownReady() || !session->viewer()->shutdownReady()) return false;
     }
     for (const QPointer<TabSession> &session : closing_) {
-        if (session && !session->controller()->shutdownReady()) return false;
+        if (session && (!session->controller()->shutdownReady() || !session->viewer()->shutdownReady())) return false;
     }
     return AppPreferences::Instance().shutdownReady();
 }
@@ -913,9 +1015,9 @@ QString TabManager::shutdownPending() const {
         if (!parts.isEmpty()) pending << session->name() + QStringLiteral(": ") + parts.join(QStringLiteral(", "));
     }
     for (const QPointer<TabSession> &session : closing_) {
-        if (session && !session->controller()->shutdownReady())
-            pending << session->name() + QStringLiteral(" (closed): ") +
-                               session->controller()->shutdownPending().join(QStringLiteral(", "));
+        if (!session) continue;
+        const QStringList parts = session->controller()->shutdownPending() + session->viewer()->shutdownPending();
+        if (!parts.isEmpty()) pending << session->name() + QStringLiteral(" (closed): ") + parts.join(QStringLiteral(", "));
     }
     if (!AppPreferences::Instance().shutdownReady()) pending << QStringLiteral("looking for the Packs folder");
     return pending.join(QStringLiteral("; "));

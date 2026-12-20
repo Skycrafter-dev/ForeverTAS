@@ -1,0 +1,25 @@
+// Frames of the history family (owner: cc-cover). Format: README.md.
+
+LEX("history", R"(history|history list|search history|saved results|saved result|saved runs|saved run|saved search runs|saved attempts|past results|past runs|previous results|previous runs|results i have saved|history entry|history entries|history row|history item|history result|history results|history run|history runs|history attempt|historical run|historical result)")
+LEX("selected", R"(selected|highlighted|chosen|picked|currently selected|that i selected|i selected|i have selected|i have highlighted|i highlighted|this selected|that saved run|this saved run|that history run|this history run)")
+LEX("comparison", R"(comparison car|comparison|comparison ghost|comparison replay|ghost|the ghost|reference car|reference ghost|reference replay|car i am comparing against)")
+LEX("compare", R"(compare|compared|comparing|against|versus|vs|stack up|stacks up|gap|gaps|difference|delta|how does|how do|diverges|diverge|first diverges)")
+LEX("new_tab", R"(its own tab|separate tab|a separate tab|own tab)")
+LEX("as_copy", R"(as a copy|a copy of|copy of|a copy)")
+LEX("share", R"(share|sharing|send out)")
+LEX("move", R"(stick|pop)")
+LEX("inputs", R"(inputs|input|input file|input script|tas inputs)")
+LEX("clipboard", R"(clipboard|the clipboard|my clipboard|on the clipboard|to the clipboard|on my clipboard)")
+LEX("base", R"(tas base|my base|the base|base)")
+LEX("replace", R"(replace|swap|substitute|become|becomes)")
+
+FRAME("history.list", "list saved results", "history show|list|available", "all result search current save playback summarize", "", "")
+FRAME("history.list", "list saved results", "history", "all playback summarize", "", "")
+FRAME("history.open_copy", "open the selected history result in a new tab", "selected history|result new_tab|tab", "open use show move make add fresh as_copy duplicate copy result history start set playback compare", "", "")
+FRAME("history.compare_first_pickup", "compare the selected history run with the comparison car at the first checkpoint", "selected|history comparison NAME", "compare show history selected result start do and between", "",
+      R"((?<name>\b(?:1st|first) (?:checkpoint|cp|check point|split|pickup|checkpoint pickup)\b|\b(?:checkpoint|cp|check point) (?:1|one)\b))")
+FRAME("history.use_setup", "use the setup of the selected history result", "selected|history setup use|start|set|grab", "history selected result search settings current save", "", "")
+FRAME("history.keep_selected", "make the selected history result the base", "selected|history base|run_base", "set use save make replace result history selected turn start current", "", "")
+FRAME("history.share_run", "share the selected history run", "selected|history share", "result start history selected show give copy make save code playback", "", "")
+FRAME("history.copy_inputs", "copy the selected history inputs", "selected|history inputs copy|clipboard|grab", "result start history selected set move show give make", "", "")
+FRAME("history.select", "select history result {1}", "history|result use|move", "history result first set", "I", "")

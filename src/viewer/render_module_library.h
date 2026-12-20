@@ -77,6 +77,9 @@ const RenderModuleLibrary &LoadedRenderModule();
 bool StartRenderModuleVulkan();
 // Whether that worked: In-game can draw here.
 bool RenderModuleVulkanReady();
+// Whether the module's device can present to a window on this display (checked with a hidden window before the main
+// window exists). If not, In-game is off with a reason and the window must not draw on that device.
+bool RenderModuleCanPresent();
 // Why In-game cannot draw on this computer (empty when it can).
 QString RenderModuleVulkanProblem();
 // The graphics card and driver the module's device is on ("" before it is
@@ -116,6 +119,11 @@ private:
 
 // Where the module keeps work worth reusing between runs.
 QString RenderModuleCacheDirectory();
+
+// In-game and Simplified read the game's GameData folder, beside its Packs
+// folder: what to do when the Packs folder picked has none beside it (a copy
+// of the packs on their own), or empty.
+QString GameFolderProblem(const QString &packsDirectory);
 
 // A run's controls as the module takes them.
 std::vector<FtrmControl> RenderModuleControls(

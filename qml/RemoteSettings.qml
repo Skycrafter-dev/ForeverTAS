@@ -161,7 +161,7 @@ ScrollView {
                     color: AppTheme.textMuted
                     font.pixelSize: 12
                 }
-                TextField {
+                ThemedTextField {
                     objectName: "inviteField_" + card.group.id
                     Layout.fillWidth: true
                     readOnly: true
@@ -278,7 +278,7 @@ ScrollView {
                     text: qsTr("CPU threads")
                     color: AppTheme.text
                 }
-                SpinBox {
+                ThemedSpinBox {
                     objectName: "lendCpuThreadsBox"
                     from: 0
                     to: root.remote === null ? 0 : root.remote.cpuThreads
@@ -356,7 +356,7 @@ ScrollView {
             RowLayout {
                 Layout.fillWidth: true
                 visible: remoteCommand.text.length > 0
-                TextField {
+                ThemedTextField {
                     id: remoteCommand
                     objectName: "remoteWorkerCommand"
                     Layout.fillWidth: true
@@ -433,7 +433,7 @@ ScrollView {
                     text: qsTr("Your name in groups")
                     color: AppTheme.text
                 }
-                TextField {
+                ThemedTextField {
                     objectName: "memberNameField"
                     Layout.fillWidth: true
                     selectByMouse: true
@@ -456,7 +456,7 @@ ScrollView {
             Heading { text: qsTr("New group") }
             RowLayout {
                 Layout.fillWidth: true
-                TextField {
+                ThemedTextField {
                     id: newGroupName
                     objectName: "newGroupNameField"
                     Layout.fillWidth: true
@@ -476,7 +476,7 @@ ScrollView {
             Heading { text: qsTr("Join a group") }
             RowLayout {
                 Layout.fillWidth: true
-                TextField {
+                ThemedTextField {
                     id: inviteToJoin
                     objectName: "joinInviteField"
                     Layout.fillWidth: true

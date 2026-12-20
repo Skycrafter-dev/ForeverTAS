@@ -4,11 +4,13 @@ The Results panel shows the search of the tab you're looking at: Start and Stop,
 
 ## History {#history}
 
-Every search makes one row per restart: a search without autorestart makes one row, added when it stops, and a running search shows a live row. Each row has its result, its gain on the base it searched from, the race time of its result (**At**), its TAS, tab, search and restart, and when it ran. Click a row to see its run in the race view; **Keep** makes it the base, **New TAS** starts a TAS from it.
+History lists the searches on this map, this TAS's first (**All TASes** shows every TAS's): one row per search, with when it ran, its target, its best result, how many restarts it made and how many of them gained on their base. A running search shows a green dot and its live best. Sort by best to compare searches, or type words in **Filter** to find one.
 
-Sort by result to compare restarts, filter by words, or show only the restarts that gained. **Only this search** (in the chosen row's details, or its right-click menu) shows only the restarts of that row's search.
+Click a search to see its restarts: a search without autorestart makes one, saved when it stops. Each has its result, its gain on the base it searched from, the race time of its result (**At**), the base revision it searched from, and when it ran. Click a restart to see its run in the race view; **Keep** makes it the base, **New TAS** starts a TAS from it. **Gains only** shows only the restarts that gained. **← Searches** (or Backspace) goes back to the list.
 
-To go back to a search, the chosen row's details and its right-click menu have two menus:
+History reads nothing until it's shown, and then only what it shows: the list of searches, then the restarts of the search you open.
+
+To take a search up again, a restart's details and its right-click menu have two menus:
 
 - **Setup it searched with:** **Use in this tab** puts that search's whole setup into this tab (passes, target and its place, conditions, search, search end, autorestart and physics, with that restart's pass seeds). **Save as a setup** adds it to your setups, **Copy settings code** copies it as a code.
 - **Base it searched from:** the base inputs that restart started from. **Show in the race view**, **Copy inputs**, or **Make it the base** of this tab's TAS.

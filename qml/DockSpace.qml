@@ -114,7 +114,18 @@ Item {
         gap: AppTheme.gap
         headerHeight: AppTheme.headerHeight
         headersKey: "dock/headersHidden"
-        onGeometryChanged: space.syncFrames()
+        // (at the start each panel and the saved layout change it once: the frames are made once, when it is ready)
+        onGeometryChanged: {
+            if (!space.ready) return
+            if (!space.updatingPanelMetadata) {
+                space.syncFrames() // selection, resizing and drag stay immediate
+                return
+            }
+            // A document switch changes several dock availabilities together.
+            // The model is already current; paint only the settled set of frames.
+            space.panelFramesPending = true
+            Qt.callLater(space.finishPanelFrames)
+        }
         onStateChanged: {
             if (space.ready)
                 saveTimer.restart()
@@ -157,6 +168,37 @@ Item {
         DockFrame {}
     }
 
+    // Expose the real native header and the same panel selection used
+    // by the header widget. Coordinates/list indexes are not stored.
+    function panelTabItem(panelId) {
+        const frame = frames[dockLayout.groupOf(panelId)]
+        return frame && !frame.retiring ? frame.tabItem(panelId) : null
+    }
+
+    function canUsePanel(panelId) {
+        const p = panel(panelId)
+        return ready && !hideAll && !dragFrame && !splitting && !maximizedPanel &&
+               p && p.available && isOpen(panelId)
+    }
+
+    function selectShownPanel(panelId) {
+        if (!canUsePanel(panelId))
+            return false
+        const group = dockLayout.groupOf(panelId)
+        if (!group)
+            return false
+        if (dockLayout.isCollapsed(group))
+            setCollapsed(group, false)
+        dockLayout.setCurrent(group, panelId)
+        return true
+    }
+
+    function showingPanel(panelId) {
+        const group = dockLayout.groupOf(panelId)
+        const frame = frames[group]
+        return !!frame && !frame.retiring && !frame.collapsed && frame.currentPanel === panelId
+    }
+
     function createFrame(id, rect) {
         const frame = frameComponent.createObject(space, {
             space: space, groupId: id,
@@ -166,7 +208,16 @@ Item {
         return frame
     }
 
+    property bool updatingPanelMetadata: false
+    property bool panelFramesPending: false
+
+    function finishPanelFrames() {
+        if (panelFramesPending)
+            syncFrames()
+    }
+
     function syncFrames() {
+        panelFramesPending = false
         const groups = dockLayout.groups
         const seen = {}
         for (const g of groups) {
@@ -175,10 +226,15 @@ Item {
             if (fresh)
                 frame = createFrame(g.id, Qt.rect(g.x, g.y, g.width, g.height))
             frame.retiring = false
-            frame.tabs = g.tabs
+            // (the same tabs again: a new list would rebuild the frame's tab rows)
+            const tabs = frame.tabs
+            if (tabs.length !== g.tabs.length || tabs.some((t, i) => t !== g.tabs[i]))
+                frame.tabs = g.tabs
             frame.currentPanel = g.current
             frame.floating = g.floating
             frame.collapsed = g.collapsed
+            frame.style = g.style
+            frame.expanded = g.expanded
             frame.z = g.floating ? 100 + g.order : 10
             if (fresh || !frame.dragging)
                 frame.place(g.x, g.y, g.width, g.height)
@@ -188,15 +244,36 @@ Item {
         // The dragged group is out of the layout but keeps its frame (which
         // holds the mouse grab), from the start of the drag on.
         const dragId = dockLayout.dragging ? dockLayout.dragGroup : ""
+        // A group leaves the layout for a while when its panels are all
+        // unavailable (Splits before the first checkpoint, every time a run
+        // plays past it) and comes back with the same id: its frame waits,
+        // hidden, to be shown again instead of a new frame each time. Only
+        // the frames of groups no panel belongs to any more are destroyed.
+        const owned = {}
+        for (const p of panels()) {
+            const id = dockLayout.groupOf(p.panelId)
+            if (id !== "")
+                owned[id] = true
+        }
         for (const id in frames) {
             if (seen[id] || id === dragId)
                 continue
-            retire(id)
+            if (owned[id])
+                park(id)
+            else
+                retire(id)
         }
         for (const p of panels()) {
             const id = dockLayout.groupOf(p.panelId)
             p.frame = seen[id] || (id !== "" && id === dragId) ? frames[id] || null : null
         }
+    }
+
+    // Hidden (it fades out and then takes no input) and kept for its group.
+    function park(id) {
+        const frame = frames[id]
+        if (frame)
+            frame.retiring = true
     }
 
     function retire(id) {
@@ -277,9 +354,15 @@ Item {
         dockLayout.defaultState = defaultLayout(area.width, area.height)
         for (const p of panels()) {
             const update = function() {
-                dockLayout.setPanel(p.panelId, p.available,
-                                    p.minimumContentWidth + 2 * p.padding,
-                                    p.minimumContentHeight + 2 * p.padding + AppTheme.headerHeight)
+                const previous = space.updatingPanelMetadata
+                space.updatingPanelMetadata = true
+                try {
+                    dockLayout.setPanel(p.panelId, p.available,
+                                        p.minimumContentWidth + 2 * p.padding,
+                                        p.minimumContentHeight + 2 * p.padding + AppTheme.headerHeight)
+                } finally {
+                    space.updatingPanelMetadata = previous
+                }
             }
             update()
             p.availableChanged.connect(update)
@@ -288,6 +371,7 @@ Item {
         }
         dockLayout.state = savedState
         ready = true
+        syncFrames()
     }
 
     // ---- where the dragged panel would land ---------------------------------

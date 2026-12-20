@@ -1,6 +1,7 @@
 #include "app/guided_run.h"
 
 #include "app/app_settings.h"
+#include "app/app_preferences.h"
 #include "searches/algorithm_registry.h"
 #include "share/share_code.h"
 #include "app/search_controller.h"
@@ -89,8 +90,8 @@ const Step kSteps[] = {
          Wait::None, ""},
         {"passes", "passesPanel", QT_TRANSLATE_NOOP("Guide", "What may change"),
          QT_TRANSLATE_NOOP("Guide", "Three passes change the steering of the **last 4 seconds** only (their window, 15 to "
-                                    "19 s): **Input insertion** adds steering, **Input changes** moves and "
-                                    "changes what's there, **Input deletion** removes some. Everything before 15 s stays as "
+                                    "19 s): **Added inputs** adds steering, **Input changes** moves and "
+                                    "changes what's there, **Removed inputs** removes some. Everything before 15 s stays as "
                                     "it is.\n\nEvery attempt draws new random changes from them."),
          Wait::None, ""},
         {"results", "startSearchButton", QT_TRANSLATE_NOOP("Guide", "Search"),
@@ -223,6 +224,8 @@ void GuidedRun::markOffered() {
 }
 
 void GuidedRun::attach(QObject *window, QObject *tabs, QObject *layout) {
+    const auto *const owner=qobject_cast<TabManager *>(tabs);
+    if (tabs_!=owner && (active_ || opening_)) close();
     window_ = qobject_cast<QQuickWindow *>(window);
     tabs_ = qobject_cast<TabManager *>(tabs);
     layout_ = layout;
@@ -234,66 +237,99 @@ TabSession *GuidedRun::sampleTab() const {
     return index < 0 ? nullptr : tabs_->tabAt(index);
 }
 
+bool GuidedRun::showingSample(const TabSession *tab) const {
+    return active_ && tab && sampleTab()==tab;
+}
+
 void GuidedRun::start() {
     markOffered();
-    // the window's tabs: set on it after it loads
-    if (tabs_ == nullptr && window_ != nullptr)
-        tabs_ = qobject_cast<TabManager *>(window_->property("tabs").value<QObject *>());
-    if (tabs_ == nullptr || opening_) return;
+    // The window's tabs may be set after the singleton loads.
+    if (!tabs_ && window_) tabs_=qobject_cast<TabManager *>(window_->property("tabs").value<QObject *>());
+    if (!tabs_ || opening_) return;
+    active_=true;
+    step_=0;
     problem_.clear();
-    // A12-Speed and its demo run ship with the game, beside its Packs folder
-    // (by name: a Packs folder linked from elsewhere has another parent on disk)
-    TabSession *const shown = tabs_->current();
-    const QString packs = shown != nullptr ? shown->controller()->packsDirectory() : QString();
-    const QString replay = QDir::cleanPath(QDir(packs).absoluteFilePath(
-            QStringLiteral("../GameData/Tracks/Campaigns/Nations/White/A12-Speed.Replay.gbx")));
-    if (packs.isEmpty()) {
-        problem_ = tr("Set the game's Packs folder first (File > Set packs folder), then start again.");
-    } else if (!QFileInfo::exists(replay)) {
-        problem_ = tr("A12-Speed isn't in this game's install (%1).").arg(replay);
-    }
-    active_ = true;
-    step_ = 0;
-    if (!problem_.isEmpty()) {
+    const auto started=openSample(false,{},[this](TabSession *tab,const QString &error) {
+        if (tab) return;
+        problem_=error;
         emit changed();
-        return;
+    });
+    if (!started.ticket) {
+        problem_=started.problem;
+        emit changed();
     }
-    opening_ = true;
+}
+
+GuidedRun::LocalOpen GuidedRun::startLocal(TabManager &tabs, SourceStillValid valid, Opened done) {
+    if (tabs_!=&tabs || !valid || !done) return {0,tr("Guided first run is unavailable in this window.")};
+    if (opening_ || active_) return {0,tr("Guided first run is already open or loading.")};
+    return openSample(true,std::move(valid),std::move(done));
+}
+
+void GuidedRun::cancelLocal(quint64 ticket) {
+    if (!ticket || !opening_ || openSerial_!=ticket) return;
+    ++openSerial_;
+    opening_=false;
     emit changed();
-    // the replay opened as a new TAS: its inputs are the base
-    auto *const ready = new QMetaObject::Connection;
-    auto *const failed = new QMetaObject::Connection;
-    const auto done = [ready, failed] {
-        QObject::disconnect(*ready);
-        QObject::disconnect(*failed);
-        delete ready;
-        delete failed;
-    };
-    *ready = connect(tabs_, &TabManager::openReady, this, [this, done](const QVariantMap &plan) {
-        done();
-        opening_ = false;
-        const int index = tabs_->openPrepared(plan, QStringLiteral("new"), true);
-        TabSession *const tab = tabs_->tabAt(index);
-        if (tab == nullptr) {
-            problem_ = tr("The sample didn't open.");
+}
+
+GuidedRun::LocalOpen GuidedRun::openSample(bool isolated, SourceStillValid valid, Opened done) {
+    const QString packs=AppPreferences::Instance().packsDirectory();
+    if (packs.isEmpty()) return {0,tr("Set the game's Packs folder first (File > Set packs folder).")};
+    // A12-Speed and its demo run are shipped by the installed game: the
+    // user cannot select an arbitrary file via this entry point.
+    const QString replay=QDir::cleanPath(QDir(packs).absoluteFilePath(
+            QStringLiteral("../GameData/Tracks/Campaigns/Nations/White/A12-Speed.Replay.gbx")));
+    if (!QFileInfo(replay).isFile())
+        return {0,tr("The installed game is missing the A12-Speed guide replay.")};
+    const QPointer<TabManager> owner=tabs_;
+    const auto ticket=++openSerial_;
+    opening_=true;
+    emit changed();
+    owner->planFileOpen(replay,[this,owner,ticket,isolated,packs,replay,valid=std::move(valid),done=std::move(done)]
+            (const QVariantMap &plan,const QString &error) {
+        if (!owner || tabs_!=owner || !opening_ || openSerial_!=ticket) return;
+        const bool current=AppPreferences::Instance().packsDirectory()==packs && (!valid || valid());
+        if (!owner || tabs_!=owner || !opening_ || openSerial_!=ticket) return;
+        opening_=false;
+        if (!current) {
             emit changed();
+            done(nullptr,tr("The source tab or game setup changed. No guide was opened."));
             return;
         }
-        sampleTabId_ = tab->id();
-        tab->controller()->applyShareSettings(FinishSetup());
-        // the whole run in the race view
+        if (!error.isEmpty() || plan.value(QStringLiteral("path")).toString()!=replay ||
+            plan.value(QStringLiteral("mapName")).toString().compare(QLatin1String("A12-Speed"),Qt::CaseInsensitive)!=0 ||
+            plan.value(QStringLiteral("mapKey")).toString().isEmpty() ||
+            !plan.value(QStringLiteral("hasInputs")).toBool() ||
+            plan.value(QStringLiteral("inputs")).toString().isEmpty()) {
+            emit changed();
+            done(nullptr,tr("The installed A12-Speed demo and its inputs could not be loaded."));
+            return;
+        }
+        const int index = isolated ? owner->openPreparedNewTab(plan)
+                                   : owner->openPrepared(plan,QStringLiteral("new"),true);
+        TabSession *const tab=owner->tabAt(index);
+        if (!tab || !tab->tas() || tab->tas()->baseScript()!=plan.value(QStringLiteral("inputs")).toString()) {
+            emit changed();
+            done(nullptr,tr("The guide tab could not be verified."));
+            return;
+        }
+        sampleTabId_=tab->id();
+        if (!tab->controller()->applyShareSettings(FinishSetup())) {
+            emit changed();
+            done(nullptr,tr("The guide tab opened, but its built-in setup did not load."));
+            return;
+        }
         tab->controller()->setPreviewExtentMs(QStringLiteral("20000"));
-        diagnostics::Log("guided run: A12-Speed opened in tab %s", qUtf8Printable(tab->name()));
+        diagnostics::Log("guided run: A12-Speed opened in tab %s",qUtf8Printable(tab->name()));
+        if (isolated) markOffered();
+        active_=true;
+        problem_.clear();
         watchTab();
         enter(0);
-    });
-    *failed = connect(tabs_, &TabManager::openFailed, this, [this, done](const QString &, const QString &reason) {
-        done();
-        opening_ = false;
-        problem_ = tr("The sample didn't open: %1").arg(reason);
-        emit changed();
-    });
-    tabs_->prepareOpen(replay);
+        done(tab,{});
+    },false);
+    return {ticket,{}};
 }
 
 void GuidedRun::watchTab() {
@@ -413,6 +449,8 @@ void GuidedRun::back() {
 }
 
 void GuidedRun::close() {
+    ++openSerial_;
+    opening_ = false;
     active_ = false;
     follow_.stop();
     for (const QMetaObject::Connection &connection : std::as_const(connections_)) disconnect(connection);

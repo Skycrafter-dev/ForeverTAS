@@ -10,6 +10,7 @@
 #include <QVariantMap>
 #include <QVector3D>
 
+#include <optional>
 #include <vector>
 
 namespace forevertas::app {
@@ -32,6 +33,11 @@ class PoseTargetModel final : public QObject {
     Q_PROPERTY(QVariantMap editedTarget READ editedTarget NOTIFY editedTargetChanged)
     Q_PROPERTY(bool editingEnabled READ editingEnabled NOTIFY
                        editingEnabledChanged)
+    // The car's collision shapes at rest (the viewer's carEllipsoids: each
+    // its position, rotation, radii and wheel, 0-3 or -1), for a wheel kept
+    // on a point.
+    Q_PROPERTY(QVariantList carShapes READ carShapes WRITE setCarShapes NOTIFY carShapesChanged)
+    Q_PROPERTY(bool wheelsKnown READ wheelsKnown NOTIFY carShapesChanged)
 
 public:
     explicit PoseTargetModel(
@@ -80,6 +86,15 @@ public:
     Q_INVOKABLE bool rotateSelected(const QString &axis,
                                     double degrees);
     Q_INVOKABLE bool restoreTargets(const QVariantList &snapshot);
+    // A wheel (0 front left, 1 front right, 2 back left, 3 back right; -1
+    // none) kept on a point: where its lowest point is now, and from then
+    // on the angles turn the car about it. The point can be typed.
+    Q_INVOKABLE bool keepWheelOnPoint(int wheel);
+    Q_INVOKABLE bool setWheelPointComponent(int index, const QString &axis, const QString &value);
+
+    QVariantList carShapes() const { return carShapes_; }
+    void setCarShapes(const QVariantList &shapes);
+    bool wheelsKnown() const;
     void setEditingEnabled(bool enabled);
 
 signals:
@@ -87,6 +102,7 @@ signals:
     void selectedTargetChanged();
     void editedTargetChanged();
     void editingEnabledChanged();
+    void carShapesChanged();
 
 private:
     struct Target {
@@ -96,7 +112,15 @@ private:
         float yawDegrees = 0.0F;
         float pitchDegrees = 0.0F;
         float rollDegrees = 0.0F;
+        // a wheel kept on a point (-1: none): the position follows the angles
+        int wheel = -1;
+        QVector3D wheelPoint;
     };
+    // The wheel's lowest point (straight down) from the car's position, at
+    // that rotation; nothing without its shape.
+    std::optional<QVector3D> WheelOffset(int wheel, const QQuaternion &rotation) const;
+    // The car placed for its kept wheel to touch its point.
+    void placeOnWheel(Target &target) const;
 
     static QVariantMap ToVariantMap(const Target &target, bool selected);
     static bool ParseFinite(const QString &value, double *result);
@@ -114,6 +138,7 @@ private:
     int selectedIndex_ = 0;
     int editedIndex_ = 0;
     bool editingEnabled_ = true;
+    QVariantList carShapes_;
 };
 
 }  // namespace forevertas::app

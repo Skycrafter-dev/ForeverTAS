@@ -54,7 +54,7 @@ std::vector<BuiltInSetup> Make() {
         setups.push_back(std::move(setup));
     }
     {
-        BuiltInSetup setup{"checkpoint-distance", "Closer to a checkpoint",
+        BuiltInSetup setup{"checkpoint-distance", "Distance to a checkpoint",
                            "The car closest to your checkpoint, measured around walls. Pick the checkpoint and the "
                            "window first.",
                            {}};

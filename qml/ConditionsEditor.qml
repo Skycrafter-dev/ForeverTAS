@@ -1,85 +1,165 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import ForeverTAS.Viewer 1.0
+import "settings" as Settings
 
 // The Conditions: the rules typed one per line, and the list of the names
 // they can read (Ctrl+Space completes the word typed). The Target panel's,
-// and the Setups window's for a setup.
+// and the Setups window's for a setup. Saved conditions show above as chips
+// (each a block of the rules, from `#: Name` to `#:`): a click shows its
+// inputs, × takes it out; "Saved condition" adds one, "Save as a condition"
+// keeps the rules for every map.
 ColumnLayout {
     id: root
 
     required property var controller
     // nothing can be changed (another edit going on)
     property bool locked: false
+    property string pendingVoiceLine: ""
+    property alias voiceConditionEditor: rules.editor
+    readonly property string displayedVoice: {
+        const existing = root.controller.conditionScript
+        if (!pendingVoiceLine || existing.split("\n").includes(pendingVoiceLine)) return existing
+        return existing && !existing.endsWith("\n") ? existing + "\n" + pendingVoiceLine : existing + pendingVoiceLine
+    }
 
     Layout.fillWidth: true
     spacing: 10
 
-    ScrollView {
-        id: conditionScriptScroll
-        objectName: "conditionScriptScrollView"
-        Layout.fillWidth: true
-        Layout.preferredHeight: conditionScriptEdge.boxHeight
-        Layout.bottomMargin: -parent.spacing
-        clip: true
-        ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
-        ScrollBar.vertical.policy: ScrollBar.AsNeeded
+    readonly property string script: root.controller.conditionScript
+    readonly property var blocks: ScriptBank.blocks(script)
+    property string openBlock: ""
+    property int openBlockIndex: -1
+    readonly property string blockOrder: JSON.stringify(blocks.map(row => row.name))
+    onBlockOrderChanged: {openBlockIndex=-1;openBlock=""}
+    readonly property var openItem: ScriptBank.conditions.find(row => row.name.toLowerCase() === openBlock.toLowerCase()) ?? ({})
+    property bool libraryOpen: false
+    function addCondition(item) {
+        if (controller.running || locked) return
+        controller.conditionScript = ScriptBank.withBlock(script, item.name, item.script)
+    }
 
-        // long lines wrap: the panel is narrow
-        TextArea {
-            id: conditionScriptArea
-            objectName: "conditionScriptTextArea"
-            width: conditionScriptScroll.availableWidth
-            text: root.controller.conditionScript
-            enabled: !root.controller.running && !root.locked
-            selectByMouse: true
-            wrapMode: TextEdit.WrapAtWordBoundaryOrAnywhere
-            textFormat: TextEdit.PlainText
-            font.family: "monospace"
-            font.pixelSize: 12
-            color: enabled ? AppTheme.text
-                           : AppTheme.disabledText
-            placeholderText: enabled ? qsTr("No conditions") : ""
-            Keys.onPressed: event => {
-                if (event.key === Qt.Key_Space && (event.modifiers & Qt.ControlModifier)) {
-                    conditionReference.complete()
-                    event.accepted = true
+    Flow {
+        objectName: "savedConditions"
+        Layout.fillWidth: true
+        spacing: 4
+
+        Repeater {
+            model: root.blocks
+            delegate: ThemedButton {
+                id: usedChip
+                required property var modelData
+                required property int index
+                objectName: "savedCondition_" + modelData.name
+                implicitHeight: 28
+                leftPadding: 10
+                rightPadding: 6
+                topPadding: 2
+                bottomPadding: 2
+                font.pixelSize: 12
+                highlighted: root.openBlockIndex === index && root.openBlock === modelData.name
+                enabled: !root.locked
+                text: modelData.name
+                onClicked: {
+                    if(root.openBlockIndex===index){root.openBlockIndex=-1;root.openBlock=""}
+                    else {root.openBlock=modelData.name;root.openBlockIndex=index}
+                }
+                contentItem: RowLayout {
+                    spacing: 6
+                    Label {
+                        text: parent.parent.text
+                        font: parent.parent.font
+                        color: parent.parent.highlighted ? AppTheme.textOnAccent : AppTheme.text
+                    }
+                    ThemedIconButton {
+                        objectName: "removeSavedCondition"
+                        Layout.preferredWidth: 18; Layout.preferredHeight: 18
+                        leftPadding: 2; rightPadding: 2; topPadding: 2; bottomPadding: 2
+                        enabled: !root.controller.running && !root.locked
+                        icon.source: "qrc:/icons/x.svg"
+                        icon.width: 12; icon.height: 12
+                        icon.color: usedChip.highlighted ? AppTheme.textOnAccent : AppTheme.textMuted
+                        background: Item {}
+                        Accessible.name: qsTr("Remove %1 from these rules").arg(usedChip.modelData.name)
+                        ToolTip.visible: hovered; ToolTip.text: Accessible.name
+                        onClicked: root.controller.conditionScript = ScriptBank.withoutBlock(
+                                       root.script, usedChip.modelData.fromLine, usedChip.modelData.toLine)
+                    }
                 }
             }
-            onTextChanged: {
-                if (root.controller.conditionScript !== text)
-                    root.controller.conditionScript = text
-            }
-            background: Rectangle {
-                color: enabled ? AppTheme.surface
-                               : AppTheme.disabledSurface
-                border.width: 1
-                border.color: conditionScriptArea.activeFocus
-                              ? AppTheme.focus
-                              : AppTheme.border
-                radius: 6
-            }
+        }
+        ThemedButton {
+            id: addSaved
+            objectName: "addSavedConditionButton"
+            implicitHeight: 28
+            font.pixelSize: 12
+            text: root.libraryOpen ? qsTr("Hide saved conditions") : qsTr("Saved conditions…")
+            ToolTip.visible: hovered; ToolTip.text: qsTr("Add, edit or delete a saved condition")
+            enabled: !root.controller.running && !root.locked && ScriptBank.conditions.length > 0
+            Accessible.checkable: true
+            Accessible.checked: root.libraryOpen
+            onClicked: root.libraryOpen = !root.libraryOpen
+        }
+        ThemedButton {
+            objectName: "saveConditionButton"
+            implicitHeight: 28
+            font.pixelSize: 12
+            text: qsTr("Save as a condition…")
+            enabled: !root.controller.running && !root.locked && root.script.trim().length > 0
+            onClicked: saveDialog.openFor("condition", root.script, "")
         }
     }
-    BoxEdge {
-        id: conditionScriptEdge
-        objectName: "conditionScriptEdge"
-        name: "conditions"
-        usualHeight: 110
-        box: conditionScriptScroll
-    }
-    Label {
-        objectName: "emptyConditionsStatus"
-        visible: !conditionScriptArea.enabled
-                 && conditionScriptArea.text.trim().length === 0
-        text: qsTr("No conditions")
-        color: AppTheme.textMuted
-    }
-    ConditionReference {
-        id: conditionReference
-        objectName: "conditionReference"
+    SavedConditionLibrary {
         Layout.fillWidth: true
+        visible: root.libraryOpen && ScriptBank.conditions.length > 0
         controller: root.controller
-        editor: conditionScriptArea
+        appliedBlocks: root.blocks
+        locked: root.locked
+        onAddRequested: item => root.addCondition(item)
+        onEditRequested: item => saveDialog.editCondition(item)
+    }
+    Settings.SaveScriptDialog {
+        id: saveDialog
+        referenceController: root.controller
+        // Never allow a pending edit to cross to a different document.
+        onAboutToShow: closeIfLocked()
+        function closeIfLocked() {
+            if (root.controller.running || root.locked) close()
+        }
+    }
+    Connections {
+        target: root.controller
+        ignoreUnknownSignals: true
+        function onRunningChanged() { saveDialog.closeIfLocked() }
+    }
+    onLockedChanged: if (locked && saveDialog.visible) saveDialog.close()
+    onControllerChanged: if (saveDialog && saveDialog.visible) saveDialog.close()
+    // the open saved condition's inputs (its block's let lines)
+    Repeater {
+        model: root.blocks
+        delegate: Settings.ScriptInputs {
+            required property var modelData
+            required property int index
+            visible: index === root.openBlockIndex && modelData.name === root.openBlock
+            script: root.script
+            inputs: visible ? (root.openItem.inputs ?? []) : []
+            fromLine: modelData.fromLine
+            toLine: modelData.toLine
+            running: root.controller.running || root.locked
+            onScriptEdited: script => root.controller.conditionScript = script
+        }
+    }
+
+    ConditionRuleEditor {
+        id: rules
+        controller: root.controller
+        value: root.displayedVoice
+        writable: !root.controller.running && !root.locked
+        pendingVoice: root.pendingVoiceLine.length > 0
+        onEdited: value => {
+            if (!root.pendingVoiceLine && root.controller.conditionScript !== value)
+                root.controller.conditionScript = value
+        }
     }
 }

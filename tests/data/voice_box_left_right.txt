@@ -1,0 +1,61 @@
+Box 13 ahead and 2 left, 10 by 7, falling, and open a new tab then hide all panels
+Box 5 ahead and 5 left, size 7 by 7, car z above minus 2, set strategy to tree search
+Box at 4 left, 3 by 7, car is not sliding and speed above 72 kmh, then start search
+Box center 1 ahead, 6 left, 2 by 2, car is not going down, and use 2 cpu workers
+Box target 1 ahead and 1 right, 6 by 2, car y at least minus 0.5, close history panel
+Box target 4 left, 9 by 3, car speed less than 101 kmh or gear 1, rename this tab to replay check
+Box target 8 left, timeframe 0.25 until 1, car y lower than minus 3.2, open a new tab
+Box target, 2 by 1.5 by 0.8, put it 6 meters left of the car, timeframe 8 to 11.2, uh gear four
+Box target, 24 by 12 by 4, center 17 left and 14 back; window 300 to 305; car x greater than minus 50 and gear 9.
+Box target, 3 meters ahead, 2 meters left—no, right; 4 by 7 by 9, window 25 to 26, climbing and gear 7.
+Box target, center 2 left; size 2.5 by 2.5; window 5 to 5.5; z equal 12 or gear not 1.
+Box target, center 4 behind, 1 left, 2 by 8, y greater than minus 19, use 6 cpu workers
+Box target, center 5m right, size 2 by 9, timeframe 1.25 to 2.5, and not sliding.
+Box target, dimensions 3 by 11, center 6 down and 8 left; timeframe 44 to 48 seconds, sliding and speed at least 160 km/h.
+Box target, like, 3 metres ahead and two metres right, 7 by 5 by 3; timeframe 1 to 6.2 seconds. Set strategy to tree search.
+Box target, set center 5 down and 8.5 right, dimensions 10 by 10, window 111 to 115, velocity z at least minus 9.
+Box target, size 12 by 5, put it 8 m left, timeframe 4.8 to 14, car y not equal to 0, and show the results panel.
+Box target, window 2.25 to 7, car x above minus 13; oh and size 3 by 8, put center 4 m left
+Box target... 9 m ahead and 2 m right, size 4 by 3 by 2, window 2.2 to 5.6; condition x at most minus 3, and the car is climbing.
+Box target... size 10 by 5, put the center 4.25 meters to the right, timeframe 0.95 to 4.05 seconds, velocity x not equal to zero
+Box target; center 7 left and 4 down; size 13 by 9; timeframe 88 to 90; gear 4 or sliding.
+Box, size 5 by 5, center 3.25 right and 8.5 ahead, timeframe 24 to 27, car velocity z at least 12.
+Make a box target 2.5 left of the car, uh, 11 by 3.5; set timeframe from 0.8 sec to 2.4 sec. Car y higher than minus 18.25.
+Make box 10 left, 1 by 3, timeframe 27 to 29, not speed above 200 kmh, turn on build on best
+Open a new tab, well, box target 11 metres behind, 3 right, size 6 by 4 by 2; timeframe 4.4 to 9 seconds.
+Please put the timeframe at 4.2 to 5 seconds... box target, set the box two metres right, no, three metres left of the car, size 6.5 by 3, and after checkpoint two.
+Please, box target 2 m left, no, 3 m left of car, four by 2.5 by 1.25, timeframe 6.05 to 12 seconds, car y less than minus 8.5
+Right, box target. 7 by 2.5 by 6; center 1.25 left, 3.5 down. Timeframe 30.5 to 33; velocity x equals minus 4.
+Set a box target, 40 meters ahead, 10 left, dimensions 30 by 20; window 200 to 205, speed under 300 km/h or y equals minus 12.
+Set a box target, center 15 ahead, no wait 14 ahead, 4 right; 12 by 7; window 40 to 43; require car x not equal 0.
+Set a box target, size 19 by 7; center 3.3 right and 25 ahead; timeframe 150 to 155; x not less than minus 20, and not sliding.
+Set a box target, timeframe 6 to 8, 3 meters ahead and 2 left, 4 by 9 by 2; after checkpoint 5 and car is rising.
+Set a box target—9 ahead, 2 left, 3 by 4; timeframe 9.9 to 11; car y at most 32 and speed above 100 km/h.
+Set a box, like, 9 by 4 by 3, 5 m right of the car, timeframe 3 to 8, car gear four, oh and sliding
+Set a box, no wait, box target, 3 by 2, 4 m behind and one right, car not sliding, hide all panels
+Set a box, um, 2.75 ahead and 6 left, 7 by 3, window 11 to 12.5 seconds, and car y higher than 84.2.
+Set a box, um, size 7 by 2.5, 3 left and 1 up of the car, timeframe 3 to 4.2, and car y higher than 92.
+Set box center 7 ahead, 1 right, dimensions 5 by 8, timeframe 42.2 to 43.1, car gear 2, start search
+Set box target, 2.2 left, 11 back, 7 by 3; timeframe 42 to 45; car z more than minus 15 and after checkpoint one.
+Set box target, 7.5 right and 6.25 ahead, size 9 by 9; timeframe 74 to 78, y greater than minus 100 or not falling.
+Set box target, center 19 ahead, no, 17 ahead and 5 right, 9 by 2; timeframe 70 to 72; not after checkpoint 4.
+Set box target; position 3 ahead, 7 left and 2 up; box dimensions 6 by 5; timeframe 31 to 32.5; gear 3, oh and sliding.
+Set box target—4.5 ahead, 7.25 left, 14 by 3; window 10.5 to 12; y less than minus 8 and falling.
+Set box—box target, 1.5 left of car, 5 by 3; actually 5 by 3 by 1.8. Timeframe 9 to 10.5, gear four and not sliding.
+Set target box 5 left and 9 ahead, make dimensions 15 by 8, no 15 by 6, window 0 to 4.5; start search after that.
+Set target to box, size 18 by 3.5, center 22 left, 12 back; timeframe 6.5 to 7.25; car velocity x is less than 1.
+Set the box target, 5 meters right, 14 by 3, timeframe 4 to 7.7 and the car must be falling, also after checkpoint 8
+Set the box target, dimensions 9 by 3 by 2, uh place it 4.5 metres left of the car, wait, right; timeframe 6.3 to 7.7, and car velocity z less than minus 0.4 metres per second.
+Set the box, 2 m up and 1 m left, dimensions 4 by 2, timeframe 4.25 to 9.5 seconds, velocity x not equal to 0 and gear 5
+Set timeframe 0.8 s to 6.4 s, ... box target, 8 by 3, 2 meters right of the car; falling, and open a new tab—sorry, duplicate this tab.
+Timeframe 2.05 to 2.95, box target, set a box—uh—4 to the right, 5 ahead; 6 by 3 by 1.4; velocity x not equal to 0.
+Timeframe 2.6 seconds till 7.8, set box target 5 m right and 11 ahead of the car, 9 by 2, velocity z less than minus 0.4
+Uh box target, 11 ahead and 2.5 left, set its size 9 by 3 by 2, timeframe 1.2 to 4.4, and x above minus thirteen.
+Uh box target, 3 by 12 by 6 at 11 m right, timeframe 7 to 13.2, not sliding, and list saved results.
+Uh set the target as a box, 2 left, no 2 right, 2.5 down, 5 by 3 by 4, car y equals 0, start search
+Uh target box 2 left, 4 ahead, size 7 by 5, car is after checkpoint 7, rename tab to checkpoint run
+Window 0.03 to 0.8, box 3 right and 5 ahead, 6 by 7, car gear 0, start search
+Window 0.25 to 1.05, uh, box target set it 3 ahead and 2 left—no, right, 2 right; size 4 by 2.5. After checkpoint 1.
+Window 4.4 to 4.95, box target 5 right, 3 by 9, speed below 70 kmh, use 2 cpu workers
+Window 5.05 to 5.9, box center 2 ahead and 7 right, 5 by 6, car z at least 11, rename this tab to test b
+You know, set target box. 13 ahead, 2.5 left, 6 by 3 by 4. Window 18 to 19.8; speed below 31 meters per second.

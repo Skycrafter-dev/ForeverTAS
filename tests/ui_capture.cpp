@@ -73,6 +73,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <functional>
+#include <cmath>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -137,7 +138,8 @@ int main(int argc, char **argv) {
     forevertas::viewer::RegisterRaceViewerQmlTypes();
     // The log: next to the screenshots.
     forevertas::app::StartDiagnostics();
-    const bool inGame = forevertas::viewer::LoadedRenderModule().loaded && forevertas::viewer::StartRenderModuleVulkan();
+    const bool inGame = !qEnvironmentVariableIsSet("FT_CAPTURE_FLAT_ONLY") &&
+            forevertas::viewer::LoadedRenderModule().loaded && forevertas::viewer::StartRenderModuleVulkan();
     if (inGame) QQuickWindow::setGraphicsApi(QSGRendererInterface::Vulkan);
     forevertas::app::DiagnosticsLogs logs;
     forevertas::app::remote::RemoteSearch remote;
@@ -653,6 +655,64 @@ int main(int argc, char **argv) {
         } else if (state == "play" || state == "pause") {
             QMetaObject::invokeMethod(&viewer, state == "play" ? "play" : "pause");
             continue;
+        } else if (state == "c03-water-restarts") {
+            // Centre of a real 16-metre C03 water triangle. Controlled above/below poses enter
+            // the normal auto-restart history and actual Simplified instanced draw.
+            auto *view = window->findChild<QQuickItem *>(QStringLiteral("raceViewport"));
+            auto *raster = window->findChild<QQuickItem *>(QStringLiteral("rasterMapView"));
+            if (!view || !raster) { ++failures; continue; }
+            window->setProperty("renderMode", "simplified");
+            view->setProperty("freeCamera", true);
+            view->setProperty("orbitYaw", 0.0);
+            float cx=107.3137f, cz=251.3137f, pitch=-90.0f;
+            const auto marker=qEnvironmentVariable("FT_WATER_QA_XZ").split(QLatin1Char(','));
+            if(marker.size()==2) {cx=marker[0].toFloat();cz=marker[1].toFloat();}
+            if(qEnvironmentVariableIsSet("FT_WATER_QA_PITCH"))
+                pitch=std::clamp(qEnvironmentVariable("FT_WATER_QA_PITCH").toFloat(),-90.0f,-30.0f);
+            view->setProperty("orbitPitch",pitch);
+            const float eyeZ=cz+23.0f/std::tan(-pitch*0.01745329252f);
+            view->setProperty("freeCameraPosition",QVariant::fromValue(QVector3D(cx,31,eyeZ)));
+            QList<QObject *> water;
+            if (!WaitUntil([&]{
+                water.clear();
+                for (auto *m : window->findChildren<QObject *>(QStringLiteral("flatMapModel")))
+                    if (m->property("modelData").toMap().value(QStringLiteral("translucent")).toBool()) water << m;
+                return !water.isEmpty();
+            }, 20000)) { std::cerr << "No C03 translucent map model loaded\n"; ++failures;continue; }
+            const auto render = [&](const QString &file, float y) {
+                Wait(250);
+                QVector3D p;
+                if (!QMetaObject::invokeMethod(raster,"mapFrom3DScene",Q_RETURN_ARG(QVector3D,p),
+                                              Q_ARG(QVector3D,QVector3D(cx,y,cz)))) return false;
+                const auto centre = raster->mapToScene(QPointF(p.x(),p.y()));
+                auto image = window->grabWindow();
+                const auto dpr = image.devicePixelRatio();
+                const QRect region(qRound(centre.x()*dpr)-64,qRound(centre.y()*dpr)-64,128,128);
+                return image.rect().contains(region) && image.copy(region).save(directory+"/"+file+".png");
+            };
+            for (const auto y : {11.0f,5.3f,7.3f}) for (const bool latest : {true,false}) {
+                const auto id = QString("%1-%2").arg(y>8 ? "above" : y<6 ? "below" : "crossing", latest ? "latest" : "earlier");
+                for (auto *m : water) m->setProperty("visible",true);
+                viewer.clearPreviewTrajectories();
+                if(!render(id+"-on-empty",y)) ++failures;
+                const auto add = [&](float offset,int r) {
+                    std::vector<forevertas::SearchTimelineFrame> frames(2);
+                    for (int j=0;j<2;++j) {
+                        auto &f=frames[j];f.timeMs=j*10;f.positionX=cx+offset;f.positionY=y;f.positionZ=cz;f.rotationW=1;
+                    }
+                    viewer.addSearchImprovement(QString::fromLocal8Bit(argv[1]),QString::fromLocal8Bit(argv[2]),frames,
+                                                QStringLiteral("optimized-cpu"),71,r+1,r);
+                };
+                if(latest) {add(30,0);add(0,1);} else {add(0,1);add(30,2);}
+                viewer.setTimeMs(0);
+                if(viewer.improvementCarCount()!=2 || !render(id+"-on-car",y)) ++failures;
+                for (auto *m : water) m->setProperty("visible",false);
+                if(!render(id+"-off-car",y)) ++failures;
+                viewer.clearPreviewTrajectories();
+                for (auto *m : water) m->setProperty("visible",false); // stateChanged reruns native visibility bindings
+                if(!render(id+"-off-empty",y)) ++failures;
+            }
+            continue;
         } else if (state.startsWith("render:")) {
             window->setProperty("renderMode", state.mid(7));
         } else if (state == "scrub") {
@@ -892,7 +952,7 @@ int main(int argc, char **argv) {
                                                      {{QStringLiteral("session"), keptSession},
                                                       {QStringLiteral("restart"), 2}});
             WaitUntil([&] { return tabs.current()->viewer()->loaded(); }, 30000);
-            std::cout << "history-data: " << tabs.count() << " tabs, " << tabs.history()->totalCount() << " rows\n";
+            std::cout << "history-data: " << tabs.count() << " tabs, " << tabs.history()->searchCount() << " searches\n";
         } else if (state.startsWith("hover:") || state.startsWith("click:") || state.startsWith("key:")) {
             const QStringList parts = state.split(':');
             QQuickItem *target = nullptr;

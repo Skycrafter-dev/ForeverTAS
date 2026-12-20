@@ -15,6 +15,7 @@ namespace {
 
 constexpr char kCuboidTargetsKey[] = "targets/cuboids";
 constexpr int kPersistenceVersion = 1;
+constexpr int kPersistDelayMs = 150;
 constexpr qsizetype kMaximumPersistedTargets = 512;
 constexpr float kMinimumSize = 0.001F;
 
@@ -54,9 +55,11 @@ CuboidTargetModel::CuboidTargetModel(SetupStore &store, const QVariantMap &legac
     // another tab on the map changed the list
     connect(&store_, &TriggerListStore::changedElsewhere, this, [this] { reload(legacySettings_); });
     persistenceTimer_.setSingleShot(true);
-    persistenceTimer_.setInterval(150);
-    connect(&persistenceTimer_, &QTimer::timeout,
-            this, &CuboidTargetModel::persist);
+    connect(&persistenceTimer_, &QTimer::timeout, this, [this] {
+        const qint64 left = persistenceDeadline_.remainingTime();
+        if (left > 0) persistenceTimer_.start(static_cast<int>(left));
+        else persist();
+    });
     load(legacySettings);
 }
 
@@ -604,7 +607,10 @@ void CuboidTargetModel::persist() {
 }
 
 void CuboidTargetModel::schedulePersist() {
-    persistenceTimer_.start();
+    // Restarting a native Windows timer on every mouse move is expensive.
+    // Move the deadline instead, preserving the delay after the final edit.
+    persistenceDeadline_.setRemainingTime(kPersistDelayMs, Qt::PreciseTimer);
+    if (!persistenceTimer_.isActive()) persistenceTimer_.start(kPersistDelayMs);
 }
 
 void CuboidTargetModel::notifyTargetChanged(int index) {

@@ -25,6 +25,22 @@ void RaceGeometry::setMesh(QByteArray vertexData,
     update();
 }
 
+void RaceGeometry::setIndexedLines(QByteArray vertexData,
+                                   QByteArray indexData,
+                                   const QVector3D &boundsMin,
+                                   const QVector3D &boundsMax) {
+    clear();
+    setPrimitiveType(PrimitiveType::Lines);
+    setStride(static_cast<int>(7u * sizeof(float)));
+    setVertexData(vertexData);
+    setIndexData(indexData);
+    setBounds(boundsMin, boundsMax);
+    addAttribute(Attribute::IndexSemantic, 0, Attribute::U32Type);
+    addAttribute(Attribute::PositionSemantic, 0, Attribute::F32Type);
+    addAttribute(Attribute::ColorSemantic, static_cast<int>(3u * sizeof(float)), Attribute::F32Type);
+    update();
+}
+
 void RaceGeometry::setIndexedMesh(
         QByteArray vertexData,
         QByteArray indexData,

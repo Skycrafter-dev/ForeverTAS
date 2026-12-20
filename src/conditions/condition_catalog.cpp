@@ -79,6 +79,21 @@ const std::vector<ConditionSymbol> &ConditionSymbols() {
             add(p + ".groundcontact", {}, "boolean", "0 or 1", "Wheel ground contact", static_cast<Value>(static_cast<unsigned int>(Value::WheelGroundContact0) + offset));
             add(p + ".is_sliding", {p + ".is"}, "boolean", "0 or 1", "Wheel sliding flag", static_cast<Value>(static_cast<unsigned int>(Value::WheelSliding0) + offset));
             add(p + ".surface", {}, "integer", "engine enum", "Wheel contact surface ID", static_cast<Value>(static_cast<unsigned int>(Value::WheelSurface0) + offset));
+            add(p + ".geometry", {}, "geometry", "m", "Wheel collision shape: distance(" + p + ".geometry, (x, y, z)) measures to its surface (below 0 inside)", static_cast<Value>(static_cast<unsigned int>(Value::WheelShape0) + offset));
+        }
+        // car.prev. for the car's and wheels' other values (the body's are above)
+        const std::size_t current = result.size();
+        for (std::size_t i = 0; i < current; ++i) {
+            ConditionSymbol symbol = result[i];
+            if (symbol.name.rfind("car.", 0) != 0 || symbol.name.rfind("car.prev.", 0) == 0 ||
+                symbol.type == "vector" || symbol.type == "geometry" ||
+                symbol.value < Value::FreeWheeling)
+                continue;
+            symbol.name = "car.prev." + symbol.name.substr(4);
+            for (std::string &alias : symbol.aliases) alias = "car.prev." + alias.substr(4);
+            symbol.description = "Previous tick: " + symbol.description;
+            symbol.previous = true;
+            result.push_back(std::move(symbol));
         }
         telemetry("camera.position", "vector", "m", "The race view's camera position");
         const std::array<std::string, 3> cameraAxes{"x", "y", "z"};
@@ -102,7 +117,7 @@ const std::vector<ConditionFunction> &ConditionFunctions() {
     static const std::vector<ConditionFunction> functions{
         {"kmh", {}, "scalar", "km/h", "Convert m/s to km/h", "kmh(car.speed)"},
         {"deg", {}, "scalar", "degrees", "Convert radians to degrees", "deg(car.yaw)"},
-        {"distance", {}, "scalar", "input vector units", "Euclidean distance between two vectors, or from a point to one of the map's triggers in metres (see Triggers)", "distance(car.position, (0,0,0))"},
+        {"distance", {}, "scalar", "input vector units", "Euclidean distance between two vectors, from a point to one of the map's triggers in metres (see Triggers), or from a wheel's collision shape to a point (below 0 inside it)", "distance(car.position, (0,0,0))"},
         {"inside", {}, "boolean", "holds or not", "The car's position is in that box or shape of the map (see Triggers)", "inside(box1)", false, false, true},
         {"abs", {}, "scalar", "its argument's", "Absolute value", "abs(car.vel.x)"},
         {"sqrt", {}, "scalar", "", "Square root (a negative gives no value)", "sqrt(car.vel.x * car.vel.x + car.vel.z * car.vel.z)"},

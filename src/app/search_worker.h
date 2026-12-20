@@ -3,6 +3,8 @@
 
 #include "app/autorestart_options.h"
 #include "app/search_completion.h"
+#include "app/local_search_plan.h"
+#include "app/local_search_watch_spec.h"
 #include "app/search_session_store.h"
 #include "app/tas.h"
 #include "searches/search_runner.h"
@@ -59,6 +61,7 @@ public:
                  std::vector<SearchDevice> devices = {});
 
     // Whose search it is (saved with its session).
+    void watchLocalSearch(LocalSearchWatchSpec watch) { watch_ = std::move(watch); }
     void setTags(SearchTags tags) { tags_ = std::move(tags); }
     // The TAS's base: each restart after the first searches from its
     // latest revision (docs/TABS.md); baseRevision and baseScript: the
@@ -78,6 +81,8 @@ public slots:
 signals:
     void stageChanged(const QString &status, bool indeterminate);
     void progressChanged(double value, const QString &status);
+    void localWatchBaseline(const QVariantMap &report);
+    void localWatchTriggered(const QVariantMap &report);
     void metricsChanged(const QString &iterationCountText,
                         const QString &throughputText,
                         const QString &elapsedText);
@@ -111,6 +116,7 @@ private:
     std::shared_ptr<std::atomic_bool> cancellationRequested_;
     std::shared_ptr<std::atomic<SearchIterationPhase>> iterationPhase_;
     AutoRestartPolicy restartPolicy_;
+    std::optional<LocalSearchWatchSpec> watch_;
     // several GPUs on the search (two or more), or none: the request's backend
     std::vector<SearchDevice> devices_;
     SearchTags tags_;

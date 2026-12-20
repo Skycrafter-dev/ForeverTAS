@@ -1,6 +1,8 @@
 #include "app/update_controller.h"
+#include "app/verified_download.h"
 
 #include "app/compute_archive.h"
+#include "app/module_staging.h"
 #include "app/compute_modules.h"
 #include "app/network_ready.h"
 #include "app/update_manual_check.h"
@@ -56,75 +58,29 @@ QNetworkRequest Request(const QUrl &url, int timeoutMs) {
     return request;
 }
 
+// Disk-only stage: the caller has already checked the complete download.
+QString StageVerifiedModuleFiles(const ComputeModuleRelease &module, const QString &root, const QString &archive) {
+    const QString folder = QDir(root).filePath(module.id);
+    const QString staging = folder + QStringLiteral(".new");
+    QDir(staging).removeRecursively();
+    QString error;
+    if (ExtractComputeArchive(archive, staging, &error)) {
+        QDir(folder).removeRecursively();
+        if (!QDir().rename(staging, folder)) {
+            error = QObject::tr("cannot install it in %1").arg(folder);
+        } else {
+            // Runtime activation and UI notification occur on the controller's thread.
+            QSaveFile active(QDir(root).filePath(QStringLiteral("active-") + module.backend));
+            const auto id = module.id.toUtf8();
+            if (!active.open(QIODevice::WriteOnly) || active.write(id) != id.size() || !active.commit())
+                error = QObject::tr("cannot write %1").arg(active.fileName());
+        }
+    }
+    if (!error.isEmpty()) QDir(staging).removeRecursively();
+    return error;
+}
+
 } // namespace
-
-// A file downloaded to a path and checked against its SHA-256 before it is
-// kept; done() gets an empty error on success.
-class VerifiedDownload {
-public:
-    VerifiedDownload(QNetworkAccessManager &network, const QUrl &url, const QString &path,
-                     QByteArray sha256, std::function<void(int)> progress,
-                     std::function<void(const QString &error)> done)
-        : m_file(path), m_sha256(std::move(sha256)), m_done(std::move(done)) {
-        if (!QDir().mkpath(QFileInfo(path).absolutePath()) ||
-            !m_file.open(QIODevice::WriteOnly)) {
-            m_failed = QObject::tr("cannot write %1").arg(path);
-            return;
-        }
-        m_reply = network.get(Request(url, 60000));
-        QObject::connect(m_reply, &QIODevice::readyRead, m_reply, [this]() { Take(m_reply); });
-        QObject::connect(m_reply, &QNetworkReply::downloadProgress, m_reply,
-                         [progress](qint64 received, qint64 total) {
-                             if (total > 0) progress(static_cast<int>(100 * received / total));
-                         });
-        QObject::connect(m_reply, &QNetworkReply::finished, m_reply, [this]() { Finish(); });
-    }
-    ~VerifiedDownload() {
-        if (m_reply) {
-            m_reply->disconnect();
-            m_reply->abort();
-            m_reply->deleteLater();
-        }
-    }
-    // a failure before the download could start (reported by the owner)
-    QString startError() const { return m_failed; }
-    void abort() {
-        if (m_reply) m_reply->abort();
-    }
-
-private:
-    void Take(QNetworkReply *reply) {
-        const QByteArray data = reply->readAll();
-        if (m_failed.isEmpty() && m_file.write(data) != data.size()) {
-            m_failed = QObject::tr("the download could not be saved");
-            reply->abort();
-            return;
-        }
-        m_hash.addData(data);
-    }
-    void Finish() {
-        QNetworkReply *const reply = std::exchange(m_reply, nullptr);
-        if (successfulResponse(reply)) Take(reply);
-        QString error = m_failed;
-        if (error.isEmpty() && !successfulResponse(reply)) {
-            error = reply->error() == QNetworkReply::OperationCanceledError
-                    ? QObject::tr("cancelled") : reply->errorString();
-        }
-        reply->deleteLater();
-        if (error.isEmpty() && m_hash.result() != m_sha256) error = QObject::tr("the checksum did not match");
-        if (error.isEmpty() && !m_file.commit()) error = QObject::tr("the download could not be saved");
-        if (!error.isEmpty()) m_file.cancelWriting();
-        const auto done = m_done;   // may delete this
-        done(error);
-    }
-
-    QSaveFile m_file;
-    QByteArray m_sha256;
-    std::function<void(const QString &)> m_done;
-    QNetworkReply *m_reply = nullptr;
-    QCryptographicHash m_hash{QCryptographicHash::Sha256};
-    QString m_failed;
-};
 
 UpdateController::UpdateController(QObject *parent)
     : QObject(parent) {
@@ -321,50 +277,34 @@ void UpdateController::installModule(const ComputeModuleRelease &module) {
                 setComputeStatus(tr("Installing %1 for this graphics card... %2%").arg(name).arg(percent));
             },
             [this, module, name, root, archive](const QString &failure) {
-                QString error = failure;
-                const QString folder = QDir(root).filePath(module.id);
-                const QString staging = folder + QStringLiteral(".new");
-                if (error.isEmpty()) {
-                    QDir(staging).removeRecursively();
-                    if (ExtractComputeArchive(archive, staging, &error)) {
-                        QDir(folder).removeRecursively();
-                        if (!QDir().rename(staging, folder)) {
-                            error = tr("cannot install it in %1").arg(folder);
-                        } else {
-                            // its backend's module to load from now on (the others go when
-                            // they can: Windows keeps a loaded one's files)
-                            QSaveFile active(QDir(root).filePath(QStringLiteral("active-") + module.backend));
-                            if (!active.open(QIODevice::WriteOnly) || active.write(module.id.toUtf8()) < 0 ||
-                                !active.commit()) {
-                                error = tr("cannot write %1").arg(active.fileName());
-                            }
-                        }
+                RunModuleStaging(this, failure, [module, root, archive] {
+                    return StageVerifiedModuleFiles(module, root, archive);
+                }, [this, module, name, archive](const QString &error) {
+                    QFile::remove(archive);
+                    QMetaObject::invokeMethod(
+                            this,
+                            [this]() {
+                                m_moduleDownload.reset();
+                                installNextModule();
+                            },
+                            Qt::QueuedConnection);
+                    if (!error.isEmpty()) {
+                        diagnostics::Log("GPU module: %s could not be installed: %s", qUtf8Printable(module.id),
+                                         qUtf8Printable(error));
+                        setComputeStatus(tr("%1 could not be installed: %2").arg(name, error));
+                        return;
                     }
-                }
-                QFile::remove(archive);
-                QMetaObject::invokeMethod(
-                        this,
-                        [this]() {
-                            m_moduleDownload.reset();
-                            installNextModule();
-                        },
-                        Qt::QueuedConnection);
-                if (!error.isEmpty()) {
-                    diagnostics::Log("GPU module: %s could not be installed: %s", qUtf8Printable(module.id),
-                                     qUtf8Printable(error));
-                    setComputeStatus(tr("%1 could not be installed: %2").arg(name, error));
-                    return;
-                }
-                ComputeModules &modules = ComputeModules::Instance();
-                const PhysicsBackend backend = module.backend == QStringLiteral("cuda") ? PhysicsBackend::Cuda
-                                                                                      : PhysicsBackend::Hip;
-                const bool another = !modules.InstalledId(backend).isEmpty();
-                modules.Reload();
-                // a loaded module cannot be swapped: the new one is used next time
-                setComputeStatus(another ? tr("%1 for this graphics card is installed. Restart ForeverTAS to use it.")
-                                                   .arg(name)
-                                         : QString());
-                emit computeModulesChanged();
+                    ComputeModules &modules = ComputeModules::Instance();
+                    const PhysicsBackend backend = module.backend == QStringLiteral("cuda") ? PhysicsBackend::Cuda
+                                                                                          : PhysicsBackend::Hip;
+                    const bool another = !modules.InstalledId(backend).isEmpty();
+                    modules.Reload();
+                    // a loaded module cannot be swapped: the new one is used next time
+                    setComputeStatus(another ? tr("%1 for this graphics card is installed. Restart ForeverTAS to use it.")
+                                                       .arg(name)
+                                             : QString());
+                    emit computeModulesChanged();
+                });
             });
     if (!m_moduleDownload->startError().isEmpty()) {
         setComputeStatus(tr("%1 could not be installed: %2").arg(name, m_moduleDownload->startError()));

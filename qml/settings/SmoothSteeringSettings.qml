@@ -17,7 +17,9 @@ ColumnLayout {
     Layout.fillWidth: true
     spacing: 6
 
+    property alias voiceTimeWindow: voiceWindow
     TimeWindowSettings {
+        id: voiceWindow
         chainController: root.chainController
         chainKey: root.windowChainKey
         viewer: root.viewer
@@ -27,15 +29,7 @@ ColumnLayout {
         helpId: "pass.window"
     }
     SettingTextField {
-        label: qsTr("Seed")
-        helpId: "smooth-steering.seed"
-        value: root.settings["seed"] ?? ""
-        running: root.running
-        minimum: 0
-        onEdited: value => root.updateSetting("seed", value)
-    }
-    SettingTextField {
-        label: qsTr("Deformation count")
+        label: qsTr("Bends per attempt")
         helpId: "smooth-steering.deformationCount"
         value: root.settings["deformationCount"] ?? ""
         running: root.running
@@ -43,7 +37,7 @@ ColumnLayout {
         onEdited: value => root.updateSetting("deformationCount", value)
     }
     DurationField {
-        label: qsTr("Radius")
+        label: qsTr("Each reaches either side")
         helpId: "smooth-steering.radiusMs"
         value: root.settings["radiusMs"] ?? ""
         running: root.running
@@ -51,28 +45,27 @@ ColumnLayout {
         minimum: 0
         onEdited: value => root.updateSetting("radiusMs", value)
     }
-    SettingTextField {
-        label: qsTr("Amplitude minimum")
+    RangeRow {
+        label: qsTr("Strength")
         helpId: "smooth-steering.amplitudeMin"
-        value: SteeringDisplay.displayValue(root.settings["amplitudeMin"] ?? "", SteeringDisplay.unit)
+        lowValue: SteeringDisplay.displayValue(root.settings["amplitudeMin"] ?? "", SteeringDisplay.unit)
+        highValue: SteeringDisplay.displayValue(root.settings["amplitudeMax"] ?? "", SteeringDisplay.unit)
         running: root.running
         integer: SteeringDisplay.nativeUnits
         decimals: SteeringDisplay.nativeUnits ? 0 : 3
         dragStep: SteeringDisplay.nativeUnits ? 1 : 0.01
         minimum: SteeringDisplay.nativeUnits ? -65536 : -1
         maximum: SteeringDisplay.nativeUnits ? 65536 : 1
-        onEdited: value => root.updateSetting("amplitudeMin", SteeringDisplay.storedValue(value, SteeringDisplay.unit))
+        onLowEdited: value => root.updateSetting("amplitudeMin", SteeringDisplay.storedValue(value, SteeringDisplay.unit))
+        onHighEdited: value => root.updateSetting("amplitudeMax", SteeringDisplay.storedValue(value, SteeringDisplay.unit))
     }
+
     SettingTextField {
-        label: qsTr("Amplitude maximum")
-        helpId: "smooth-steering.amplitudeMax"
-        value: SteeringDisplay.displayValue(root.settings["amplitudeMax"] ?? "", SteeringDisplay.unit)
+        label: qsTr("Seed")
+        helpId: "smooth-steering.seed"
+        value: root.settings["seed"] ?? ""
         running: root.running
-        integer: SteeringDisplay.nativeUnits
-        decimals: SteeringDisplay.nativeUnits ? 0 : 3
-        dragStep: SteeringDisplay.nativeUnits ? 1 : 0.01
-        minimum: SteeringDisplay.nativeUnits ? -65536 : -1
-        maximum: SteeringDisplay.nativeUnits ? 65536 : 1
-        onEdited: value => root.updateSetting("amplitudeMax", SteeringDisplay.storedValue(value, SteeringDisplay.unit))
+        minimum: 0
+        onEdited: value => root.updateSetting("seed", value)
     }
 }

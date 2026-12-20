@@ -2,9 +2,22 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import ".." as ThemeControls
+import ForeverTAS.Viewer 1.0
 
+// A time window as two bars over the run: the whole run (a click or drag
+// moves the window, its length kept) and, under it, the window with some
+// room each side, where its ends are dragged. Its times are typed above
+// (each with a clock: the time shown); the ⋯ menu sets it to the full run,
+// from now to the end, or until the search's end.
 ColumnLayout {
     id: root
+
+    // Only the draft is overlaid; the stored setting remains unchanged until commit.
+    readonly property alias voiceMinimum: startField
+    readonly property alias voiceMaximum: endField
+    readonly property alias voiceEndMode: menuButton
+    property bool voicePending: false
+    readonly property string displayedTitle: voicePending ? qsTr("%1 · pending").arg(title) : title
 
     property var settings: ({})
     property var updateSetting
@@ -12,8 +25,10 @@ ColumnLayout {
     property var viewer
     property string minimumKey: "minTimeMs"
     property string maximumKey: "maxTimeMs"
-    property string minimumLabel: qsTr("Minimum time")
-    property string maximumLabel: qsTr("Maximum time")
+    property string title: qsTr("Time window")
+    property string minimumLabel: qsTr("Window start")
+    property string maximumLabel: qsTr("Window end")
+    property color color: ThemeControls.AppTheme.accent
     // Window chains: which window this is ("pass:0", "target") and the
     // controller holding the chains; no chain button without them.
     property var chainController: null
@@ -21,104 +36,173 @@ ColumnLayout {
     // Its explanation in the Help panel: a pass's window, or the target's.
     property string helpId: "evaluation.window"
 
-    Layout.fillWidth: true
-    spacing: 6
+    readonly property bool toSearchEnd: (settings.maxTimeMode ?? "fixed") === "horizon"
+    readonly property bool hasRun: !!viewer && viewer.loaded
+    readonly property string nowMs: viewer ? String(viewer.currentTick * viewer.tickDurationMs) : ""
+    readonly property string runEndMs: viewer
+        ? String(Math.floor(viewer.durationMs / viewer.tickDurationMs) * viewer.tickDurationMs) : ""
 
+    // the title above the times when both don't fit on one line
+    readonly property bool narrow: width < rowTitle.implicitWidth + 2 * 92 + chainButton.implicitWidth
+                                           + dash.implicitWidth + menuButton.Layout.preferredWidth + 5 * timesRow.spacing
+
+    Layout.fillWidth: true
+    spacing: 4
+
+    Label {
+        visible: root.narrow
+        text: root.displayedTitle
+        color: ThemeControls.AppTheme.textMuted
+        font.pixelSize: 11
+    }
     RowLayout {
+        id: timesRow
         Layout.fillWidth: true
-        visible: root.chainKey.length > 0 && !!root.chainController
+        spacing: 4
+
         Label {
-            text: qsTr("Time window")
+            id: rowTitle
+            visible: !root.narrow
+            Layout.fillWidth: true
+            Layout.minimumWidth: implicitWidth
+            text: root.displayedTitle
+            color: ThemeControls.AppTheme.textMuted
+            font.pixelSize: 11
+            elide: Text.ElideRight
+        }
+        WindowChainButton {
+            id: chainButton
+            controller: root.chainController
+            chainKey: root.chainKey
+            label: root.title
+            running: root.running
+        }
+        WindowTimeField {
+            id: startField
+            nowValue: root.viewer ? root.nowMs : ""
+            nowEnabled: root.hasRun
+            fieldObjectName: "minimumTimeField"
+            label: root.minimumLabel
+            value: root.settings[root.minimumKey] ?? ""
+            running: root.running
+            onEdited: value => root.updateSetting(root.minimumKey, value)
+        }
+        Label {
+            id: dash
+            text: "–"
+            color: ThemeControls.AppTheme.textFaint
+        }
+        WindowTimeField {
+            id: endField
+            nowValue: root.viewer ? root.nowMs : ""
+            nowEnabled: root.hasRun
+            fieldObjectName: "maximumTimeField"
+            visible: !root.toSearchEnd
+            label: root.maximumLabel
+            value: root.settings[root.maximumKey] ?? ""
+            running: root.running
+            onEdited: value => root.updateSetting(root.maximumKey, value)
+        }
+        Label {
+            visible: root.toSearchEnd
+            text: qsTr("search end")
             color: ThemeControls.AppTheme.textMuted
             font.pixelSize: 11
         }
-        Item { Layout.fillWidth: true }
-        WindowChainButton {
-            controller: root.chainController
-            chainKey: root.chainKey
-            label: qsTr("Time window")
-            running: root.running
+        Item {
+            visible: root.narrow
+            Layout.fillWidth: true
+        }
+        ThemeControls.ThemedIconButton {
+            id: menuButton
+            objectName: "timeWindowMenuButton"
+            Layout.preferredWidth: 26
+            Layout.preferredHeight: 24
+            icon.source: "qrc:/icons/ellipsis.svg"
+            icon.width: 14
+            icon.height: 14
+            enabled: !root.running
+            Accessible.name: qsTr("Window choices")
+            ToolTip.visible: hovered
+            ToolTip.text: Accessible.name
+            onClicked: windowMenu.popup(menuButton, 0, menuButton.height)
+
+            ThemeControls.GlassMenu {
+                id: windowMenu
+
+                ThemeControls.ThemedMenuItem {
+                    objectName: "timeWindowFullRunButton"
+                    text: qsTr("Full run")
+                    enabled: root.hasRun
+                    onTriggered: {
+                        root.updateSetting("maxTimeMode", "fixed")
+                        root.updateSetting(root.minimumKey, "0")
+                        root.updateSetting(root.maximumKey, root.runEndMs)
+                    }
+                }
+                ThemeControls.ThemedMenuItem {
+                    objectName: "timeWindowPlayheadToEndButton"
+                    text: qsTr("Now to end")
+                    enabled: root.hasRun
+                    onTriggered: {
+                        root.updateSetting("maxTimeMode", "fixed")
+                        root.updateSetting(root.minimumKey, root.nowMs)
+                        root.updateSetting(root.maximumKey, root.runEndMs)
+                    }
+                }
+                ThemeControls.ThemedMenuItem {
+                    objectName: "timeWindowEndMode"
+                    text: qsTr("Until the search's end")
+                    showMark: true
+                    marked: root.toSearchEnd
+                    onTriggered: root.updateSetting("maxTimeMode", root.toSearchEnd ? "fixed" : "horizon")
+                }
+            }
         }
     }
 
-    SettingCombo {
-        comboObjectName: "timeWindowEndMode"
-        label: qsTr("End")
-
-        helpId: "time-window.maxTimeMode"
-        options: [ { label: qsTr("At time"), value: "fixed" },
-                   { label: qsTr("Until search end"), value: "horizon" } ]
-        value: root.settings.maxTimeMode ?? "fixed"
-        running: root.running
-        onSelected: value => root.updateSetting("maxTimeMode", value)
-    }
-
-    DurationField {
-        fieldObjectName: "minimumTimeField"
-        label: root.minimumLabel
-        value: root.settings[root.minimumKey] ?? ""
-        running: root.running
-        dragStep: 10
-        minimum: 0
-        captureVisible: root.viewer !== null && root.viewer !== undefined
-        captureEnabled: !!root.viewer && root.viewer.loaded
-        captureValue: root.viewer
-                      ? String(root.viewer.currentTick
-                               * root.viewer.tickDurationMs) : ""
-        captureToolTip: qsTr("Set start to now (10 ms tick)")
-        onEdited: value => root.updateSetting(root.minimumKey, value)
-    }
-
-    DurationField {
-        fieldObjectName: "maximumTimeField"
-        visible: (root.settings.maxTimeMode ?? "fixed") === "fixed"
-        label: root.maximumLabel
-        value: root.settings[root.maximumKey] ?? ""
-        running: root.running
-        dragStep: 10
-        minimum: 0
-        captureVisible: root.viewer !== null && root.viewer !== undefined
-        captureEnabled: !!root.viewer && root.viewer.loaded
-        captureValue: root.viewer
-                      ? String(root.viewer.currentTick
-                               * root.viewer.tickDurationMs) : ""
-        captureToolTip: qsTr("Set end to now (10 ms tick)")
-        onEdited: value => root.updateSetting(root.maximumKey, value)
-    }
-
-    RowLayout {
-        visible: root.viewer !== null && root.viewer !== undefined
+    WindowTrack {
+        objectName: "timeWindowWholeRun"
         Layout.fillWidth: true
-        Item { Layout.fillWidth: true }
-        ThemeControls.ThemedButton {
-            objectName: "timeWindowFullRunButton"
-            text: qsTr("Full run")
-            enabled: !root.running && !!root.viewer && root.viewer.loaded
-            onClicked: {
-                root.updateSetting("maxTimeMode", "fixed")
-                root.updateSetting(root.minimumKey, "0")
-                root.updateSetting(root.maximumKey,
-                                   String(Math.floor(
-                                       root.viewer.durationMs
-                                       / root.viewer.tickDurationMs)
-                                       * root.viewer.tickDurationMs))
-            }
-        }
-        ThemeControls.ThemedButton {
-            objectName: "timeWindowPlayheadToEndButton"
-            text: qsTr("Now to end")
-            enabled: !root.running && !!root.viewer && root.viewer.loaded
-            onClicked: {
-                root.updateSetting("maxTimeMode", "fixed")
-                root.updateSetting(root.minimumKey,
-                                   String(root.viewer.currentTick
-                                          * root.viewer.tickDurationMs))
-                root.updateSetting(root.maximumKey,
-                                   String(Math.floor(
-                                       root.viewer.durationMs
-                                       / root.viewer.tickDurationMs)
-                                       * root.viewer.tickDurationMs))
-            }
-        }
+        Layout.preferredHeight: 12
+        visible: root.hasRun
+        enabled: !root.running
+        viewer: root.viewer ?? null
+        fromMs: Number(startField.parsedMs)
+        toMs: Number(endField.parsedMs)
+        toEnd: root.toSearchEnd
+        color: root.color
+        onEdited: (fromMs, toMs) => root.setWindow(fromMs, toMs)
+    }
+
+    WindowTrack {
+        objectName: "timeWindowZoomed"
+        Layout.fillWidth: true
+        Layout.preferredHeight: Density.compact ? 32 : 40
+        visible: root.hasRun
+        enabled: !root.running
+        zoomed: true
+        viewer: root.viewer ?? null
+        fromMs: Number(startField.parsedMs)
+        toMs: Number(endField.parsedMs)
+        toEnd: root.toSearchEnd
+        color: root.color
+        onEdited: (fromMs, toMs) => root.setWindow(fromMs, toMs)
+    }
+
+    Label {
+        Layout.fillWidth: true
+        visible: text.length > 0
+        text: startField.errorText || endField.errorText
+        color: ThemeControls.AppTheme.error
+        wrapMode: Text.WordWrap
+        font.pixelSize: 11
+    }
+
+    function setWindow(fromMs, toMs) {
+        if (String(fromMs) !== String(root.settings[root.minimumKey] ?? ""))
+            root.updateSetting(root.minimumKey, String(fromMs))
+        if (!root.toSearchEnd && String(toMs) !== String(root.settings[root.maximumKey] ?? ""))
+            root.updateSetting(root.maximumKey, String(toMs))
     }
 }

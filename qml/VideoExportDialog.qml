@@ -124,9 +124,7 @@ GlassDialog {
                 valueRole: "value"
                 currentIndex: indexOfValue(exporter.format)
                 onActivated: exporter.format = currentValue
-                ToolTip.visible: hovered
-                ToolTip.delay: 400
-                ToolTip.text: qsTr("AV1 files are about 40% smaller for the same picture and play in browsers, Discord on a computer, VLC and Windows 11. Some phones and older PCs can't play them: pick H.264 for those.")
+                helpTip: qsTr("AV1 files are about 40% smaller for the same picture and play in browsers, Discord on a computer, VLC and Windows 11. Some phones and older PCs can't play them: pick H.264 for those.")
             }
         }
 
@@ -176,12 +174,15 @@ GlassDialog {
             }
             ThemedButton {
                 objectName: "videoExportStart"
-                text: exporter.running ? qsTr("Stop") : qsTr("Export")
-                enabled: exporter.running
-                         || (root.viewer && root.viewer.loaded
+                text: exporter.canForceStop ? qsTr("Force stop") : exporter.stopping ? qsTr("Stopping…")
+                      : exporter.running ? qsTr("Stop") : qsTr("Export")
+                enabled: (exporter.running && (!exporter.stopping || exporter.canForceStop))
+                         || (!exporter.running && root.viewer && root.viewer.loaded
                              && root.viewer.runCount > 0)
                 onClicked: {
-                    if (exporter.running)
+                    if (exporter.canForceStop)
+                        exporter.forceStop()
+                    else if (exporter.running)
                         exporter.abort()
                     else if (exporter.outputPath.length > 0
                              || exporter.chooseOutput())

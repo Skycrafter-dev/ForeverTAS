@@ -214,6 +214,15 @@ Explanation Explain(const QString &details) {
                 QStringLiteral("The replay or map file could not be read."),
                 QStringLiteral("Check that the file still exists and plays in the game. If it does, keep the file and report the problem with the details.")};
     }
+    if (details.contains(QLatin1String("every pass starts after the base run finishes"))) {
+        const QRegularExpressionMatch at = QRegularExpression(QStringLiteral("finishes \\(at (\\d+) ms\\)")).match(details);
+        const QString when = at.hasMatch() ? QString::number(at.captured(1).toDouble() / 1000.0, 'f', 2) : QString();
+        return {QStringLiteral("after-finish"),
+                when.isEmpty() ? QStringLiteral("Every pass starts after the base run finishes.")
+                               : QStringLiteral("Every pass starts after the base run finishes (at %1).").arg(when),
+                when.isEmpty() ? QStringLiteral("Nothing they change can make it finish sooner. Move a pass's start before the finish (Passes).")
+                               : QStringLiteral("Nothing they change can make it finish sooner. Move a pass's start before %1 (Passes).").arg(when)};
+    }
     if (details.contains(QLatin1String("has nothing to change"))) {
         return {QStringLiteral("nothing-to-change"),
                 QStringLiteral("The passes have nothing to change."),

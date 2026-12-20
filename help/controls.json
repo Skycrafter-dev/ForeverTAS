@@ -29,8 +29,8 @@
  },
  "addBoxTriggerButton": {
   "manual": "targets#triggers",
-  "text": "Adds a box at the car, at the time shown on the timeline.",
-  "title": "Add box"
+  "text": "Adds a box where the car is at the time shown.",
+  "title": "Add a box"
  },
  "addDebuggerWatch": {
   "same": "debuggerWatchPath"
@@ -47,8 +47,13 @@
  },
  "addPoseTriggerButton": {
   "manual": "targets#triggers",
-  "text": "Adds a car pose where the car is at the time shown on the timeline. It isn't turned yet: **Rotation from** Car turns it like the car.",
-  "title": "Add car pose"
+  "text": "Adds a car pose where the car is at the time shown.",
+  "title": "Add a car pose"
+ },
+ "addSavedConditionButton": {
+  "manual": "targets#conditions",
+  "text": "Adds a saved condition to the rules, as a block from #: Name to #:.",
+  "title": "Saved condition"
  },
  "addShapeTargetButton": {
   "manual": "targets#volumes",
@@ -57,8 +62,23 @@
  },
  "addShapeTriggerButton": {
   "manual": "targets#triggers",
-  "text": "Adds a shape at the car, at the time shown on the timeline. Draw its outline with **Draw polygon**.",
-  "title": "Add shape"
+  "text": "Adds a shape (a polygon on a plane, with a depth) where the car is at the time shown; draw its outline in the race view.",
+  "title": "Add a shape"
+ },
+ "angleDial_pitch": {
+  "manual": "targets#pose",
+  "text": "The pose's pitch: the car seen from the side. Drag round it (Shift: steps of 15°) or scroll over it; the number under it is typed or dragged sideways.",
+  "title": "Pitch"
+ },
+ "angleDial_roll": {
+  "manual": "targets#pose",
+  "text": "The pose's roll: the car seen from the front. Drag round it (Shift: steps of 15°) or scroll over it; the number under it is typed or dragged sideways.",
+  "title": "Roll"
+ },
+ "angleDial_yaw": {
+  "manual": "targets#pose",
+  "text": "The pose's yaw: the car seen from above. Drag round it (Shift: steps of 15°) or scroll over it; the number under it is typed or dragged sideways.",
+  "title": "Yaw"
  },
  "any.seed": {
   "manual": "passes#seeds",
@@ -272,7 +292,7 @@
  },
  "checkpoint-time": {
   "manual": "targets#checkpoints",
-  "text": "When the car reaches a checkpoint (or the finish) you pick: the search makes it earlier. Use the numbers below to say which one; **Evaluate base** shows the numbers your base run reaches. If the base doesn't reach it yet, use Closer to a checkpoint first.\n\nIt watches the whole run, from the start to the search end.",
+  "text": "When the car reaches a checkpoint (or the finish) you pick: the search makes it earlier. Use the numbers below to say which one; **Evaluate base** shows the numbers your base run reaches. If the base doesn't reach it yet, use Distance first.\n\nIt watches the whole run, from the start to the search end.",
   "title": "Checkpoint time"
  },
  "checkpoint-time.checkpointIndex": {
@@ -282,18 +302,13 @@
  },
  "checkpoint-time.checkpointSlot": {
   "manual": "targets#checkpoints",
-  "text": "One particular checkpoint on the map, whenever the car takes it: each checkpoint's fixed number, from 0 (the race view shows them with Checkpoint numbers on). **-1** allows any. For maps where the order can change.\n\nUsually the checkpoint number and the lap are enough. All the numbers you set must match the same checkpoint, or the target is never reached. **Evaluate base** shows the checkpoint number, map slot and event index your base inputs reach.",
-  "title": "Map slot (-1 = any)"
+  "text": "One particular checkpoint on the map, whenever the car takes it: each checkpoint's fixed number, from 0 (the race view shows them with Checkpoint numbers on). **Any** (the default) allows any; **One** asks for this slot. For maps where the order can change.\n\nUsually the checkpoint number and the lap are enough. All the numbers you set must match the same checkpoint, or the target is never reached. **Evaluate base** shows the checkpoint number, map slot and event index your base inputs reach.",
+  "title": "Map slot"
  },
  "checkpoint-time.eventIndex": {
   "manual": "targets#checkpoints",
-  "text": "Counts every checkpoint and finish the car takes since the start, across all laps, from 1. **0** allows any. Picks one pass of a checkpoint taken more than once.\n\nUsually the checkpoint number and the lap are enough. All the numbers you set must match the same checkpoint, or the target is never reached. **Evaluate base** shows the checkpoint number, map slot and event index your base inputs reach.",
-  "title": "Event index (0 = any)"
- },
- "checkpoint-time.eventType": {
-  "manual": "targets#checkpoints",
-  "text": "A checkpoint, or the finish.",
-  "title": "Event"
+  "text": "Counts every checkpoint and finish the car takes since the start, across all laps, from 1. **Any** (the default) allows any pass; **Number** asks for that one. Picks one pass of a checkpoint taken more than once.\n\nUsually the checkpoint number and the lap are enough. All the numbers you set must match the same checkpoint, or the target is never reached. **Evaluate base** shows the checkpoint number, map slot and event index your base inputs reach.",
+  "title": "Passage"
  },
  "checkpoint-time.lap": {
   "manual": "targets#checkpoints",
@@ -305,6 +320,9 @@
   "text": "Writes each checkpoint's map slot over it in the race view: its fixed number on the map, from 0, the one the checkpoint targets use.",
   "title": "Checkpoint numbers"
  },
+ "checkpointSplitEmpty": {
+  "same": "splitsPanel"
+ },
  "checkpointSplitHeader": {
   "same": "splitsPanel"
  },
@@ -313,6 +331,16 @@
  },
  "checkpointTimeEvaluationSettings": {
   "same": "checkpoint-time"
+ },
+ "checkpointTimeEventTypeField": {
+  "manual": "targets#checkpoints",
+  "text": "The shown run's checkpoints and the finish, each with the time the run reaches it: click one to aim for it. For a checkpoint the run doesn't reach yet, type its number below (and its lap, on maps with laps).",
+  "title": "Which checkpoint"
+ },
+ "checkpointTimeMore": {
+  "manual": "targets#checkpoints",
+  "text": "The map slot and which passage, needed only on maps where checkpoints repeat or their order can change. The closed line names the ones set.",
+  "title": "More"
  },
  "chooseResultsFolderButton": {
   "manual": "results#files",
@@ -344,6 +372,10 @@
   "text": "Closes the shown tab; its TAS stays.",
   "title": "Close tab"
  },
+ "closeTabRemember": {
+  "text": "Closing a tab that is searching closes it from now on, without asking (its search stops; its results stay in History). Preferences > Questions brings the question back.",
+  "title": "Don't ask again"
+ },
  "codePanel": {
   "manual": "physics#debugger",
   "text": "Step through the physics engine's reference source on the selected run, tick by tick or line by line, watch variables and edit lines live. For digging into how the game computes something; searches never use it.",
@@ -366,7 +398,7 @@
  },
  "conditionReference": {
   "manual": "targets#conditions",
-  "text": "Everything a condition (or a Scripted target) can read: the car, its wheels, the race, the previous tick, functions. Click a group to open it, a name to insert it.\n\nIt follows the word you're typing.\n\nClick its header to fold it to that one row; Ctrl+Space shows it again.",
+  "text": "Everything a condition (or a Custom target) can read: the car, its wheels, the race, the previous tick, functions. Click a group to open it, a name to insert it.\n\nIt follows the word you're typing.\n\nClick its header to fold it to that one row; Ctrl+Space shows it again.",
   "title": "Properties and functions"
  },
  "conditionReferenceAllButton": {
@@ -390,7 +422,7 @@
  },
  "conditionScriptTextArea": {
   "manual": "targets#conditions",
-  "text": "Rules for the ticks that count, one per line, for example `kmh(car.speed) > 300` (speeds are in m/s; `kmh()` converts), `car.cps >= 3` (checkpoints taken) or `input.brake = 0` (not braking). They work tick by tick: a tick where a rule fails doesn't count for the target. A run with no tick where they all hold has no score.\n\nCombine with `and` (`&&`) and `or` (`||`) on one line; `and` goes before `or`, brackets group. `#` and `//` start comments. The list of properties beside it shows everything you can use; Ctrl+Space completes the word you're typing.\n\nThe map's boxes, shapes and car poses (Triggers panel) work too: `inside(box1)` holds while the car is in Box 1, `distance(car.position, pose1) < 5` keeps it within 5 m of Pose 1.",
+  "text": "Rules for the ticks that count, one per line, for example `kmh(car.speed) > 300` (speeds are in m/s; `kmh()` converts), `car.cps >= 3` (checkpoints taken) or `input.brake = 0` (not braking). They work tick by tick: a tick where a rule fails doesn't count for the target. A run with no tick where they all hold has no score.\n\nCombine with `and` (`&&`) and `or` (`||`) on one line; `and` goes before `or`, brackets group. `#` and `//` start comments, `/* ... */` one over several lines. The list of properties beside it shows everything you can use; Ctrl+Space completes the word you're typing.\n\nA line starting `always 2-4.5:` must hold on every tick of that stretch of the race, one starting `once 3-5:` on at least one of them; a run that breaks one has no score.\n\nThe map's boxes, shapes and car poses (Triggers panel) work too: `inside(box1)` holds while the car is in Box 1, `distance(car.position, pose1) < 5` keeps it within 5 m of Pose 1.",
   "title": "Conditions"
  },
  "conditionsSection": {
@@ -534,6 +566,11 @@
   "text": "The plane the shape is drawn on (and extruded from): the ground (XZ) for most triggers, or an upright plane for walls and gates.",
   "title": "Drawing plane"
  },
+ "customVolumePoints": {
+  "manual": "targets#triggers",
+  "text": "The shape's outline point by point (u and v on its plane): change or remove one.",
+  "title": "Points"
+ },
  "debuggerSourceLineStepButton": {
   "manual": "physics#debugger",
   "text": "Step over: runs the current source line, calls included, and stops at the next line.",
@@ -579,15 +616,25 @@
   "text": "Removes this source line.",
   "title": "Delete line"
  },
+ "deleteSavedTarget": {
+  "manual": "targets#scripted",
+  "text": "Shown on a saved target's tile under the pointer: deletes it from every map, after asking. If the search uses it now, its script stays, as a Custom target.",
+  "title": "Delete a saved target"
+ },
  "deleteTasButton": {
   "manual": "tabs",
   "text": "Deletes the TAS after asking: its tabs close, its History rows stay with the map. Not while one of its tabs searches.",
   "title": "Delete (Del)"
  },
+ "deletionMore": {
+  "manual": "passes#seeds",
+  "text": "The pass's seed: the same seed makes the same random changes. The closed line says when it was changed from the default.",
+  "title": "More"
+ },
  "distance-target": {
   "manual": "targets#distance",
   "text": "How close the car gets to a checkpoint's (or the finish's) trigger. Runs that reach the trigger beat every run that doesn't, and among them the earliest wins; runs that don't reach it are ranked by how close they got. Measured in a straight line, or around the walls near the trigger.\n\nSo the search can work its way to a trigger the base run misses.",
-  "title": "Closer to a checkpoint"
+  "title": "Distance"
  },
  "distance-target.checkpointIndex": {
   "manual": "targets#distance",
@@ -596,18 +643,13 @@
  },
  "distance-target.checkpointSlot": {
   "manual": "targets#distance",
-  "text": "One particular checkpoint on the map, whenever the car takes it: each checkpoint's fixed number, from 0. **-1** allows any.\n\nThe race view shows each checkpoint's map slot while this target is chosen. **Evaluate base** shows the checkpoint number, map slot and event index your base inputs reach.",
-  "title": "Map slot (-1 = any)"
+  "text": "One particular checkpoint on the map, whenever the car takes it: each checkpoint's fixed number, from 0. **Any** (the default) allows any; **One** asks for this slot.\n\nThe race view shows each checkpoint's map slot while this target is chosen. **Evaluate base** shows the checkpoint number, map slot and event index your base inputs reach.",
+  "title": "Map slot"
  },
  "distance-target.eventIndex": {
   "manual": "targets#distance",
-  "text": "Counts every checkpoint and finish the car takes since the start, across all laps, from 1. **0** allows any.\n\nThe race view shows each checkpoint's map slot while this target is chosen. **Evaluate base** shows the checkpoint number, map slot and event index your base inputs reach.",
-  "title": "Event index (0 = any)"
- },
- "distance-target.eventType": {
-  "manual": "targets#distance",
-  "text": "A checkpoint, or the finish.",
-  "title": "Event"
+  "text": "Counts every checkpoint and finish the car takes since the start, across all laps, from 1. **Any** (the default) allows any pass; **Number** asks for that one.\n\nThe race view shows each checkpoint's map slot while this target is chosen. **Evaluate base** shows the checkpoint number, map slot and event index your base inputs reach.",
+  "title": "Passage"
  },
  "distance-target.lap": {
   "manual": "targets#distance",
@@ -624,6 +666,12 @@
   "text": "Straight line: the gap between the car and the trigger, through walls. Around walls: the shortest way to the trigger that goes around the walls near it, ignoring gravity.",
   "title": "Measure"
  },
+ "distanceEventTypeField": {
+  "same": "checkpointTimeEventTypeField"
+ },
+ "distanceMore": {
+  "same": "checkpointTimeMore"
+ },
  "distanceTargetEvaluationSettings": {
   "same": "distance-target"
  },
@@ -632,10 +680,20 @@
   "text": "Hides the panel. The View menu brings it back.",
   "title": "Close"
  },
+ "dockCloseSectionsButton": {
+  "manual": "panels",
+  "text": "Closes every section of this stacked group, leaving only their headers.",
+  "title": "Close every section"
+ },
  "dockCollapseButton": {
   "manual": "panels",
   "text": "Folds the panel to its header, or unfolds it.",
   "title": "Fold"
+ },
+ "dockCompactButton": {
+  "manual": "panels",
+  "text": "A denser design for this panel, at the same text size: shorter buttons and fields, less space between them, section frames, titles and explanations gone (the Help panel still has them). Click again for the normal design. Each panel keeps its own.",
+  "title": "Compact"
  },
  "dockFloatButton": {
   "manual": "panels",
@@ -650,10 +708,48 @@
  "dockHeaderToggle": {
   "same": "dockHeaderDragArea"
  },
+ "dockPanelClose": {
+  "same": "dockCloseButton"
+ },
+ "dockPanelMenuButton": {
+  "manual": "panels",
+  "text": "Moves this panel into another group, into a group of its own beside this one, or closes it: what dragging does, in one click.",
+  "title": "Move or close"
+ },
+ "dockPanelOwnGroup": {
+  "same": "dockPanelMenuButton"
+ },
+ "dockSection": {
+  "manual": "panels",
+  "text": "Click to open or close this section; several can be open at once and share the group's height. Drag it out to move the panel, as a tab in a header.",
+  "title": "Section"
+ },
+ "dockSectionMenuButton": {
+  "same": "dockPanelMenuButton"
+ },
+ "dockSideTab": {
+  "manual": "panels",
+  "text": "Click to show this panel; drag it out to move it, as a tab in a header.",
+  "title": "Side tab"
+ },
  "dockSplitHandle": {
   "manual": "panels",
   "text": "Drag to share the room between the panels on each side.",
   "title": "Resize"
+ },
+ "dockStyleButton": {
+  "manual": "panels",
+  "text": "How this group shows its panels: **Tabs** across its header, **Side tabs** down its left side, or **Stacked sections** one under the other, each opening and closing on a click. Each group keeps its own.",
+  "title": "Group layout"
+ },
+ "dockStyleSide": {
+  "same": "dockStyleButton"
+ },
+ "dockStyleStacked": {
+  "same": "dockStyleButton"
+ },
+ "dockStyleTabs": {
+  "same": "dockStyleButton"
  },
  "drawCustomVolumeButton": {
   "manual": "targets#volumes",
@@ -688,6 +784,16 @@
  "ecoModeNote": {
   "same": "ecoModeCheckBox"
  },
+ "editSavedTargetScriptButton": {
+  "manual": "targets#scripted",
+  "text": "Shows or hides the saved target's script. Its inputs change the script's let lines.",
+  "title": "Its script"
+ },
+ "editTargetTriggerButton": {
+  "manual": "targets#triggers",
+  "text": "Edits the box, shape or pose the target uses right here, as in the Triggers panel: its place, size, outline or angles, and its handles in the race view. It follows the one chosen in the list.",
+  "title": "Edit"
+ },
  "editTelemetryButton": {
   "manual": "viewer#telemetry",
   "text": "Opens the telemetry's text: write what each line shows, with fields from the list.",
@@ -709,6 +815,11 @@
  "escalationAutoPromoteBestSwitch": {
   "same": "adaptive-escalation.autoPromoteBest"
  },
+ "escalationMore": {
+  "manual": "searching#escalation",
+  "text": "How often several threads or graphics cards share the best. The closed line says when it was changed from the default.",
+  "title": "More"
+ },
  "escalationSummary": {
   "manual": "searching#escalation",
   "text": "These settings in one sentence: how many segments, when it widens, how threads share.",
@@ -721,7 +832,7 @@
  },
  "evaluation.window": {
   "manual": "targets#window",
-  "text": "The part of the run the target looks at: it judges the run only between these two times (for example the highest speed between 1.80 s and 2.20 s).\n\n**Until search end** ends it where the search ends. **Full run** and **Now to end** set it in one click.",
+  "text": "The part of the run the target looks at: it judges the run only between these two times (for example the highest speed between 1.80 s and 2.20 s).\n\nThe thin bar is the whole run: click beside the window to move it there, or drag it; its length stays. The bar under it shows the window up close, with its times: drag an end to set it, or drag the window. After grabbing an end, ← and → move it a tick (with Shift, ten).\n\nThe times above can be typed, and the clock in each sets it to the time shown. **⋯** sets the window to the full run, from the time shown to the end, or until the search's end.",
   "title": "Time window"
  },
  "evaluationOverlayShapes": {
@@ -746,52 +857,57 @@
  "existing-event-perturbation.maxCount": {
   "manual": "passes#perturbation",
   "text": "Each attempt changes at most this many of the run's inputs. Small numbers make small, careful changes.",
-  "title": "Most changed inputs"
+  "title": "Changed per attempt"
  },
  "existing-event-perturbation.maxTimeShiftMs": {
   "manual": "passes#perturbation",
   "text": "Each picked input moves earlier or later by up to this many milliseconds, in whole ticks (10 ms). An input that would leave the window stops at its edge.\n\n**0** keeps every input at its time: only values change.",
-  "title": "Maximum timing shift (ms)"
+  "title": "Moved by up to"
  },
  "existing-event-perturbation.minCount": {
   "manual": "passes#perturbation",
   "text": "Each attempt changes a random number of the run's inputs, from this many up to the maximum (never more than the window has).",
-  "title": "Fewest changed inputs"
+  "title": "Changed per attempt"
  },
  "existing-event-perturbation.steerAbsoluteMax": {
   "manual": "passes#perturbation",
   "text": "With **Set to**, the highest value a picked steering input can get.",
-  "title": "Highest steering value"
+  "title": "Highest value"
  },
  "existing-event-perturbation.steerAbsoluteMin": {
   "manual": "passes#perturbation",
   "text": "With **Set to**, the lowest value a picked steering input can get.",
-  "title": "Lowest steering value"
+  "title": "Lowest value"
  },
  "existing-event-perturbation.steerDeltaMax": {
   "manual": "passes#perturbation",
   "text": "With **Change by**, the largest amount added to a picked steering input (negative is to the left).",
-  "title": "Largest steering change"
+  "title": "Change by"
  },
  "existing-event-perturbation.steerDeltaMin": {
   "manual": "passes#perturbation",
   "text": "With **Change by**, the smallest amount added to a picked steering input (negative is to the left).",
-  "title": "Smallest steering change"
+  "title": "Change by"
  },
  "existing-event-perturbation.steerMode": {
   "manual": "passes#perturbation",
   "text": "How a picked steering input gets its new value.\n\n- **Change by**: a random amount between the smallest and largest change is added to it. Small, local changes.\n- **Set to**: it gets any value between the lowest and highest value.",
-  "title": "Steering change"
+  "title": "Steering"
  },
  "existing-event-perturbation.toggleAccelerate": {
   "manual": "passes#perturbation",
   "text": "Lets this pass pick the run's acceleration presses and releases as well: a picked one is flipped (a press becomes a release) and moved in time. Acceleration then stays as flipped until the run's next acceleration input.",
-  "title": "Change acceleration inputs too"
+  "title": "Also flips accelerate"
  },
  "existing-event-perturbation.toggleBrake": {
   "manual": "passes#perturbation",
   "text": "Lets this pass pick the run's brake presses and releases as well: a picked one is flipped and moved in time. The brake then stays as flipped until the run's next brake input.",
-  "title": "Change brake inputs too"
+  "title": "Also flips brake"
+ },
+ "existing-event-perturbationMore": {
+  "manual": "passes#seeds",
+  "text": "The pass's seed: the same seed makes the same random changes. The closed line says when it was changed from the default.",
+  "title": "More"
  },
  "existingEventPerturbationSettings": {
   "same": "existing-event-perturbation"
@@ -803,8 +919,8 @@
  },
  "extendSearchHorizonButton": {
   "manual": "searching#end",
-  "text": "Raises the search end so it covers every window and the target's time. It never lowers it.",
-  "title": "Extend search end"
+  "text": "Shown beside the search end when a window or the target's time goes past it: raises the search end to cover them. It never lowers it.",
+  "title": "Extend"
  },
  "extractInputsMenuItem": {
   "manual": "inputs#scripts",
@@ -855,7 +971,7 @@
  },
  "freeCameraButton": {
   "manual": "viewer#camera",
-  "text": "Fly anywhere: drag to look, the wheel zooms, and the camera stays where you leave it while the race plays.",
+  "text": "Fly anywhere (key 7): drag to look; W A S D or the arrows move, E and C straight up and down, Page Up and Page Down up and down as the camera looks. The wheel changes its field of view (70° at first, as the game's free camera). The camera stays where you leave it while the race plays.",
   "title": "Free camera"
  },
  "fullScreenMenuItem": {
@@ -918,6 +1034,11 @@
  },
  "gateEntryTextArea": {
   "same": "gate-entry.gates"
+ },
+ "gearRevsPanel": {
+  "manual": "viewer",
+  "text": "The shown run's gear (R in reverse) and its revs: a bar up to the engine's top, and in rpm (View > Gear and revs).",
+  "title": "Gear and revs"
  },
  "ghostLabels": {
   "same": "raceViewport"
@@ -989,13 +1110,18 @@
  },
  "historyAllRestarts": {
   "manual": "results#history",
-  "text": "History reads the newest 256 restarts of each search at first; this reads every one.",
+  "text": "History reads a search's newest 256 restarts at first; this reads every one.",
   "title": "Show all"
  },
  "historyAllTases": {
   "manual": "results#history",
-  "text": "Shows the rows of every TAS on this map (in TAS together, the others' too).",
+  "text": "Shows the searches of every TAS on this map (in TAS together, the others' too).",
   "title": "All TASes"
+ },
+ "historyBackButton": {
+  "manual": "results#history",
+  "text": "Back to the list of searches (Backspace).",
+  "title": "← Searches"
  },
  "historyBaseButton": {
   "manual": "results#history",
@@ -1030,8 +1156,8 @@
  },
  "historyCount": {
   "manual": "results#history",
-  "text": "How many rows are shown with the current choice (This TAS or All TASes) and filter.",
-  "title": "Rows"
+  "text": "How many searches are shown with the current choice (This TAS or All TASes) and filter.",
+  "title": "Searches"
  },
  "historyDetails": {
   "manual": "results#history",
@@ -1052,12 +1178,12 @@
  },
  "historyFilter": {
   "manual": "results#history",
-  "text": "Keeps the rows with every word typed: TAS, tab, target, settings, passes, owner.",
+  "text": "Keeps the searches with every word typed: TAS, tab, target, search, passes, owner.",
   "title": "Filter (Ctrl+F)"
  },
  "historyGainsOnly": {
   "manual": "results#history",
-  "text": "Only the restarts that beat the base they searched from.",
+  "text": "Only the restarts of this search that beat the base they searched from.",
   "title": "Gains only"
  },
  "historyHeader": {
@@ -1096,35 +1222,28 @@
  "historyMenuNewTas": {
   "same": "historyNewTasButton"
  },
- "historyMenuOnlySearch": {
-  "manual": "results#history",
-  "text": "Shows only this search's restarts (again shows every search).",
-  "title": "Show only this search"
- },
  "historyNewTasButton": {
   "manual": "tabs",
   "text": "A new TAS from this row's inputs, in a new tab that opens in the background: History stays as it is. **Show it** shows the new tab.",
   "title": "New TAS"
  },
- "historyOnlySearchButton": {
-  "manual": "results#history",
-  "text": "Shows only the restarts of this row's search; click again to show every search.",
-  "title": "Only this search"
- },
  "historyOtherTas": {
   "manual": "results#history",
-  "text": "Showing another TAS's rows (chosen in the TASes panel). Click to go back to this TAS.",
+  "text": "Showing another TAS's searches (chosen in the TASes panel). Click to go back to this TAS.",
   "title": "Another TAS"
  },
  "historyPanel": {
   "manual": "results#history",
-  "text": "Every restart of every search on this map, saved or still running: one row each, this TAS's first. Click a row to see its run in the race view; under the table, what it is and what searched.\n\nClick a column header to sort by it. Point at a row for its card.",
+  "text": "The searches on this map, this TAS's first: one row each, with when it ran, its target, its best result, its restarts and how many gained on their base. Click a search to see its restarts: click one to see its run in the race view; under the table, what it is and what searched. **← Searches** goes back.\n\nClick a column header to sort by it. Point at a restart for its card.",
   "title": "History"
  },
  "historyPreviewCard": {
   "manual": "results#history",
   "text": "The row's result and gain, whose it is, its run seen from above (over the base as it is now, in white), where it came from, what searched, and whether it was kept.",
   "title": "Row"
+ },
+ "historyRowsEmptyText": {
+  "same": "historyTable"
  },
  "historyRunCodeButton": {
   "manual": "sharing#codes",
@@ -1134,10 +1253,13 @@
  "historySaveSetup": {
   "same": "historySetupButton"
  },
- "historySearchFilter": {
+ "historySearchTable": {
+  "same": "historyPanel"
+ },
+ "historySearchTitle": {
   "manual": "results#history",
-  "text": "Only this search's restarts are shown. Click to show every search.",
-  "title": "One search"
+  "text": "The search shown: its number among its TAS's searches, its target and when it started (its TAS when it isn't this tab's, its owner when it's someone else's).",
+  "title": "Search"
  },
  "historySetupButton": {
   "manual": "results#history",
@@ -1146,7 +1268,7 @@
  },
  "historyShowAll": {
   "manual": "results#history",
-  "text": "This TAS has no rows yet; shows the other TASes' rows on this map.",
+  "text": "This TAS has no search yet; shows the other TASes' searches on this map.",
   "title": "Show all TASes"
  },
  "historyShowMadeTas": {
@@ -1156,11 +1278,13 @@
   "same": "historyBaseButton"
  },
  "historyTable": {
-  "same": "historyPanel"
+  "manual": "results#history",
+  "text": "The search's restarts, saved or still running: one row each with its result, its gain on the base it searched from, the race time of its result (**At**), its base revision, attempts, time and when it was saved. Click a row to see its run in the race view.\n\nClick a column header to sort by it. Point at a row for its card.",
+  "title": "Restarts"
  },
  "historyThisTas": {
   "manual": "results#history",
-  "text": "Shows only the rows of this tab's TAS.",
+  "text": "Shows only the searches of this tab's TAS.",
   "title": "This TAS"
  },
  "historyUseSearchBase": {
@@ -1172,127 +1296,127 @@
  "input-deletion": {
   "manual": "passes#deletion",
   "text": "Removes random inputs inside the window. For each kind switched on, an attempt removes from none up to the maximum of them.\n\nRemoving a steering input keeps the steering from before it; removing a release keeps the key pressed until the next input. So one deleted line can change the run a lot.",
-  "title": "Input deletion"
+  "title": "Removed inputs"
  },
  "input-deletion.accelerateEnabled": {
   "manual": "passes#deletion",
   "text": "Lets this pass remove acceleration inputs.",
-  "title": "Delete acceleration inputs"
+  "title": "Accelerate"
  },
  "input-deletion.accelerateMaxCount": {
   "manual": "passes#deletion",
   "text": "Each attempt removes a random number of acceleration inputs, from none up to this.",
-  "title": "Most acceleration deletions"
+  "title": "Removed per attempt, up to"
  },
  "input-deletion.brakeEnabled": {
   "manual": "passes#deletion",
   "text": "Lets this pass remove brake inputs.",
-  "title": "Delete brake inputs"
+  "title": "Brake"
  },
  "input-deletion.brakeMaxCount": {
   "manual": "passes#deletion",
   "text": "Each attempt removes a random number of brake inputs, from none up to this.",
-  "title": "Most brake deletions"
+  "title": "Removed per attempt, up to"
  },
  "input-deletion.steerEnabled": {
   "manual": "passes#deletion",
   "text": "Lets this pass remove steering inputs.",
-  "title": "Delete steering inputs"
+  "title": "Steering"
  },
  "input-deletion.steerMaxCount": {
   "manual": "passes#deletion",
   "text": "Each attempt removes a random number of steering inputs, from none up to this.",
-  "title": "Most steering deletions"
+  "title": "Removed per attempt, up to"
  },
  "input-insertion": {
   "manual": "passes#insertion",
   "text": "Adds new inputs at random times inside the window: a steering value, or a flip of acceleration or brake (pressed becomes released, or the reverse). Each inserted input lasts a random time up to its maximum hold, then the run goes back to what it had.\n\nGood for finding inputs the run doesn't have yet: a small steer at the right moment, a short release of acceleration, a brake tap.",
-  "title": "Input insertion"
+  "title": "Added inputs"
  },
  "input-insertion.accelerateEnabled": {
   "manual": "passes#insertion",
   "text": "Lets this pass insert acceleration inputs. Switch off the kinds you don't want it to touch.",
-  "title": "Insert acceleration inputs"
+  "title": "Accelerate"
  },
  "input-insertion.accelerateMaxCount": {
   "manual": "passes#insertion",
   "text": "Each attempt inserts at most this many acceleration inputs. Few (1 or 2) makes small changes that are easy to build on; many makes big jumps that rarely all help at once.",
-  "title": "Most acceleration insertions"
+  "title": "Added per attempt"
  },
  "input-insertion.accelerateMaxHoldMs": {
   "manual": "passes#insertion",
   "text": "An inserted acceleration flip lasts a random time from 0 up to this, then acceleration goes back to what the run had at that time. When the time drawn is 0 (one chance in this many ticks, plus one), or this is **0**, it lasts until the run's next acceleration input.",
-  "title": "Maximum accelerate hold (ms)"
+  "title": "Held up to"
  },
  "input-insertion.accelerateMinCount": {
   "manual": "passes#insertion",
   "text": "Each attempt inserts a random number of acceleration inputs, from this many up to the maximum. Raise it to force every attempt to change something.",
-  "title": "Fewest acceleration insertions"
+  "title": "Added per attempt"
  },
  "input-insertion.brakeEnabled": {
   "manual": "passes#insertion",
   "text": "Lets this pass insert brake inputs. Switch off the kinds you don't want it to touch.",
-  "title": "Insert brake inputs"
+  "title": "Brake"
  },
  "input-insertion.brakeMaxCount": {
   "manual": "passes#insertion",
   "text": "Each attempt inserts at most this many brake inputs. Few (1 or 2) makes small changes that are easy to build on; many makes big jumps that rarely all help at once.",
-  "title": "Most brake insertions"
+  "title": "Added per attempt"
  },
  "input-insertion.brakeMaxHoldMs": {
   "manual": "passes#insertion",
   "text": "An inserted brake flip lasts a random time from 0 up to this, then the brake goes back to what the run had at that time. When the time drawn is 0 (one chance in this many ticks, plus one), or this is **0**, it lasts until the run's next brake input.",
-  "title": "Maximum brake hold (ms)"
+  "title": "Held up to"
  },
  "input-insertion.brakeMinCount": {
   "manual": "passes#insertion",
   "text": "Each attempt inserts a random number of brake inputs, from this many up to the maximum. Raise it to force every attempt to change something.",
-  "title": "Fewest brake insertions"
+  "title": "Added per attempt"
  },
  "input-insertion.steerAbsoluteMax": {
   "manual": "passes#insertion",
   "text": "With **Set to**, the highest steering value an insertion can have, from full left to full right.",
-  "title": "Highest steering value"
+  "title": "Highest value"
  },
  "input-insertion.steerAbsoluteMin": {
   "manual": "passes#insertion",
   "text": "With **Set to**, the lowest steering value an insertion can have, from full left to full right.",
-  "title": "Lowest steering value"
+  "title": "Lowest value"
  },
  "input-insertion.steerEnabled": {
   "manual": "passes#insertion",
   "text": "Lets this pass insert steering inputs. Switch off the kinds you don't want it to touch.",
-  "title": "Insert steering inputs"
+  "title": "Steering"
  },
  "input-insertion.steerMaxCount": {
   "manual": "passes#insertion",
   "text": "Each attempt inserts at most this many steering inputs. Few (1 or 2) makes small changes that are easy to build on; many makes big jumps that rarely all help at once.",
-  "title": "Most steering insertions"
+  "title": "Added per attempt"
  },
  "input-insertion.steerMaxHoldMs": {
   "manual": "passes#insertion",
   "text": "An inserted steering value lasts a random time from 0 up to this (never past the window's end); then the steering goes back to what the original run has at the end of the hold. The run's own steering inputs during the hold are replaced.\n\nWhen the time drawn is 0 (one chance in this many ticks, plus one: 1 in 21 for 200 ms), or this is **0**, the value stays until the run's next steering input.",
-  "title": "Maximum steering hold (ms)"
+  "title": "Held up to"
  },
  "input-insertion.steerMinCount": {
   "manual": "passes#insertion",
   "text": "Each attempt inserts a random number of steering inputs, from this many up to the maximum. Raise it to force every attempt to change something.",
-  "title": "Fewest steering insertions"
+  "title": "Added per attempt"
  },
  "input-insertion.steerMode": {
   "manual": "passes#insertion",
   "text": "How an inserted steering value is chosen.\n\n- **Change by**: the steering the run has at that moment, plus a random amount between the smallest and largest change. Nudges what is already there.\n- **Set to**: any value between the lowest and highest value, whatever the run had. Tries new directions.\n\nValues never go past full lock.",
-  "title": "Steering value mode"
+  "title": "Value"
  },
  "input-insertion.steerOffsetMax": {
   "manual": "passes#insertion",
   "text": "With **Change by**, the largest amount added to the steering already there. Negative steers more to the left, positive more to the right.",
-  "title": "Largest steering change"
+  "title": "Change by"
  },
  "input-insertion.steerOffsetMin": {
   "manual": "passes#insertion",
   "text": "With **Change by**, the smallest amount added to the steering already there. Negative steers more to the left, positive more to the right.",
-  "title": "Smallest steering change"
+  "title": "Change by"
  },
  "inputDeletionSettings": {
   "same": "input-deletion"
@@ -1310,6 +1434,11 @@
   "manual": "physics#debugger",
   "text": "Adds a source line after this one.",
   "title": "Insert line"
+ },
+ "insertionMore": {
+  "manual": "passes#seeds",
+  "text": "The pass's seed: the same seed makes the same random changes. The closed line says when it was changed from the default.",
+  "title": "More"
  },
  "installUpdateButton": {
   "text": "Downloads the new version and restarts into it.",
@@ -1420,6 +1549,16 @@
   "text": "How ForeverTAS works and how to TAS with it, chapter by chapter, with diagrams you can play and step through.",
   "title": "Manual"
  },
+ "mapDrawNotice": {
+  "manual": "graphics",
+  "text": "In-game or Simplified can't draw this map, and why: often a Packs folder copied out of the game's folder, without the GameData folder beside it (File > Set packs folder: pick the one inside the game's folder). Meanwhile the race view draws the map as Neutral does; the reason stays under Render in Graphics.",
+  "title": "Why the map isn't drawn as picked"
+ },
+ "maximumTimeFieldNow": {
+  "manual": "targets#window",
+  "text": "Ends the window at the time shown on the timeline; its start stays.",
+  "title": "End at the time shown"
+ },
  "mcpClientConfig": {
   "manual": "mcp",
   "text": "What to put in your assistant's MCP settings. **Copy** copies it.",
@@ -1444,6 +1583,11 @@
   "manual": "sharing#remote",
   "text": "The name your groups show for you, and on their list of who lent most (your credit: how much you lent, speed × time).",
   "title": "Your name in groups"
+ },
+ "minimumTimeFieldNow": {
+  "manual": "targets#window",
+  "text": "Starts the window at the time shown on the timeline; its end stays.",
+  "title": "Start at the time shown"
  },
  "modifierPassActions": {
   "same": "modifierPassControls"
@@ -1488,7 +1632,7 @@
  },
  "moduleRenderStatus": {
   "manual": "graphics#render",
-  "text": "What the In-game view is doing, or why it can't draw.",
+  "text": "What the In-game view is doing, or why In-game or Simplified can't draw.",
   "title": "In-game view"
  },
  "moduleRenderView": {
@@ -1584,6 +1728,11 @@
   "text": "Opens the run in the TAS and tab chosen above.",
   "title": "Open"
  },
+ "openRunRemember": {
+  "manual": "tabs",
+  "text": "Opens maps and replays this way from now on, without asking (a new TAS, or the TAS it comes from; in a new tab or this one). Preferences > Questions changes it or brings the question back.",
+  "title": "Remember my choice"
+ },
  "openTasButton": {
   "manual": "tabs",
   "text": "Shows this TAS: in this tab, a new one, or its tab if one shows it.",
@@ -1625,6 +1774,11 @@
   "text": "Takes this panel out of the layout into its own floating box, or docks it back. Panels in tabs with it go along.",
   "title": "Floating"
  },
+ "panelGapsMenuItem": {
+  "manual": "panels",
+  "text": "Space around and between the panels, with rounded corners: they float over the race view as glass sheets. Turned off, the docked panels sit edge to edge, square and without shadows, as in most programs. Floating panels keep their own place.",
+  "title": "Space around panels"
+ },
  "panelHeaderMenuItem": {
   "manual": "panels",
   "text": "Shows or hides this panel's header (its tabs and buttons), for a cleaner look. Hidden, its content takes the header's place. A click on the panel's top edge does the same.",
@@ -1634,6 +1788,11 @@
   "manual": "panels",
   "text": "Shows or closes this panel. Closed, it keeps its place: shown again, it comes back where it was.",
   "title": "Shown"
+ },
+ "panelsLockedMenuItem": {
+  "manual": "panels",
+  "text": "Panels stay where they are, floating ones too: their headers no longer drag them elsewhere and the Float and Dock buttons go. Turning it on moves nothing. Tabs still change order, and the borders between panels still resize them. Click again to move them freely.",
+  "title": "Keep panels in place"
  },
  "pass.enabled": {
   "manual": "passes",
@@ -1647,7 +1806,7 @@
  },
  "pass.window": {
   "manual": "passes#window",
-  "text": "The part of the run this pass may change. Inputs before the start and after the end stay exactly as they are.\n\nKeep it as tight as you can: a search finds improvements faster when it only changes the part of the run that matters (a start, a jump, a corner). **Full run** opens it to everything; **Now to end** starts it at the time shown on the timeline.",
+  "text": "The part of the run this pass may change. Inputs before the start and after the end stay exactly as they are.\n\nKeep it as tight as you can: a search finds improvements faster when it only changes the part of the run that matters (a start, a jump, a corner).\n\nThe thin bar is the whole run: click beside the window to move it there, or drag it; its length stays. The bar under it shows the window up close, with its times: drag an end to set it, or drag the window. After grabbing an end, ← and → move it a tick (with Shift, ten).\n\nThe times above can be typed, and the clock in each sets it to the time shown. **⋯** sets the window to the full run, from the time shown to the end, or until the search's end.",
   "title": "Time window"
  },
  "passesPanel": {
@@ -1750,10 +1909,15 @@
   "text": "How the score balances position against orientation: 0 % looks only at where the car is, 100 % only at how it's turned.\n\nThe score is (1 − weight) × the distance in metres + weight × the angle in radians, each already weighted per axis by **Axis weights** (the chart). At 50 %, 1 m off counts the same as 1 radian (57°) off.",
   "title": "Rotation weight"
  },
+ "poseMore": {
+  "manual": "targets#pose",
+  "text": "How much each axis of the pose counts (x, y, z and the three angles). The closed line says when they were changed from the defaults.",
+  "title": "More"
+ },
  "poseTargetCarSetsTimeCheckBox": {
   "manual": "targets#pose",
   "text": "With this on, the Car buttons also set the target's time window to the car's time, so the pose is looked for where the car was.",
-  "title": "Car also sets the time window"
+  "title": "The car buttons also set the time window"
  },
  "poseTargetEvaluationSettings": {
   "same": "pose-target"
@@ -1788,6 +1952,11 @@
   "text": "Turns the pose like the car at the time shown on the timeline.",
   "title": "Rotation from the car"
  },
+ "poseTargetRotationReset": {
+  "manual": "targets#pose",
+  "text": "Levels the pose: yaw, pitch and roll back to 0.",
+  "title": "Level"
+ },
  "poseTargetRotationSettings": {
   "manual": "targets#pose",
   "text": "How the pose is turned: yaw (heading), pitch (nose up or down) and roll, in degrees.",
@@ -1798,10 +1967,25 @@
   "text": "The car poses of this map; the one chosen is the target. Each keeps its own position, rotation and weights.",
   "title": "Pose"
  },
+ "poseTargetToGroundButton": {
+  "manual": "targets#triggers",
+  "text": "Lowers the pose (or raises it out of the ground) until the car rests on what is under it, a wheel touching it: x, z and the rotation stay. Then move it along x and z by hand.",
+  "title": "Down to the ground"
+ },
  "poseWeightsChart": {
   "manual": "targets#pose",
   "text": "How much each axis counts: position X, Y, Z on the upper half, rotation yaw, pitch, roll on the lower half. Drag a point outward to make that axis count more, inward to make it count less (at the centre, not at all). **Rotation weight** then balances the position against the rotation.\n\nDrag anywhere else on the chart to push every weight towards that side at once: up favours position, down favours rotation.",
   "title": "Axis weights"
+ },
+ "poseWheelOnPointStrip": {
+  "manual": "targets#triggers",
+  "text": "An aid for editing the pose by hand; the target never uses it. Click a wheel of the little car (nose up) to lock it where its lowest point is now: from then on, turning the pose (yaw, pitch, roll) turns the car about that point, its position following, so the wheel stays on it. Type the point to put the wheel on an exact spot, such as a corner where many triangles meet. Click the locked wheel again to unlock it.",
+  "title": "Lock wheel"
+ },
+ "poseWheelPointSettings": {
+  "manual": "targets#triggers",
+  "text": "Where the locked wheel's lowest point sits. Changing it moves the car with it.",
+  "title": "Wheel point"
  },
  "precise-finish-time": {
   "manual": "targets#finish",
@@ -1814,6 +1998,10 @@
  "preferences.improvementSound": {
   "text": "Plays a short chime when a search finds a better run: on its first improvement (and each restart's first), or on every one.",
   "title": "Sound on improvement"
+ },
+ "preferences.questions": {
+  "text": "What ForeverTAS does instead of asking this question. Ask each time brings it back.",
+  "title": "Remembered answer"
  },
  "preferencesMenuItem": {
   "manual": "setup",
@@ -1835,9 +2023,6 @@
   "text": "Shows the base inputs' run in the race view again.",
   "title": "Show base"
  },
- "previewEndLabel": {
-  "same": "search.previewExtent"
- },
  "previewExtentSettings": {
   "same": "search.previewExtent"
  },
@@ -1849,6 +2034,10 @@
   "text": "The log of the session that ended badly: send it with a bug report.",
   "title": "Open log folder"
  },
+ "questionsSection": {
+  "text": "What ForeverTAS does instead of asking, for the questions you ticked Remember my choice or Don't ask again on. Ask each time brings a question back.",
+  "title": "Questions"
+ },
  "quitMenuItem": {
   "text": "Closes ForeverTAS. Running searches stop and are saved first; tabs reopen as they were next time.",
   "title": "Quit"
@@ -1858,6 +2047,11 @@
  },
  "raceLayer": {
   "same": "raceViewport"
+ },
+ "raceOverview": {
+  "manual": "viewer",
+  "text": "The whole run at once, with the stretch the timeline shows framed. Hover to see the time a click goes to, click to jump there (exact: whole ticks a pixel); hold and move away from the strip to go finer, down to single ticks.",
+  "title": "Whole run"
  },
  "racePanel": {
   "manual": "viewer",
@@ -1884,6 +2078,11 @@
   "manual": "passes#random",
   "text": "Gives every steering input already inside the window a new random value, anywhere from full left to full right (never the value it had). It adds none: where the run has few steering inputs, put Input insertion or Smooth steering before it.\n\nIt ignores what the run did there: a way to explore when you don't know what the steering should be.",
   "title": "Random steering"
+ },
+ "random-steeringMore": {
+  "manual": "passes#seeds",
+  "text": "The pass's seed: the same seed makes the same random changes. The closed line says when it was changed from the default.",
+  "title": "More"
  },
  "randomSteeringMutationSettings": {
   "same": "random-steering"
@@ -1964,8 +2163,12 @@
  },
  "renderModeSelector": {
   "manual": "graphics#render",
-  "text": "How the map is drawn. **In-game** draws it like the game (on a graphics card with Vulkan 1.2). **Simplified** draws each part in its texture's colour, without lighting, light enough for any computer. **Neutral** draws it in plain grey.",
+  "text": "How the map is drawn. **In-game** draws it like the game (on a graphics card with Vulkan 1.2). **Simplified** draws each part in its texture's colour, without lighting, light enough for any computer. **Neutral** draws it in plain grey. **Wireframe** draws the edges of the collision triangles, coloured by how many triangles meet at their ends.",
   "title": "Render"
+ },
+ "replaceBaseRemember": {
+  "text": "Extracting a replay's inputs replaces the base inputs from now on, without asking. Preferences > Questions brings the question back.",
+  "title": "Don't ask again"
  },
  "replayInputFailure": {
   "same": "replayInputStatusSection"
@@ -2053,10 +2256,35 @@
   "text": "The run the timeline, the camera and playback follow: **Inputs** (the base), **Best** (the search's best), a History row or a driven run. Every run stays on the map as its own car.",
   "title": "Run shown"
  },
+ "saveConditionButton": {
+  "manual": "targets#conditions",
+  "text": "Keeps the rules as a saved condition for every map, and chooses which of their named values (let NAME = VALUE) show as inputs.",
+  "title": "Save as a condition"
+ },
+ "saveScriptDialog": {
+  "manual": "targets#scripted",
+  "text": "Its name, and for each named value (let NAME = VALUE): kept in the script only, or shown as a field or as a slider (between two values), with a unit.",
+  "title": "Save"
+ },
  "saveSetupToTasMenuItem": {
   "manual": "tabs",
   "text": "Makes this tab's passes, target and search the TAS's own: new tabs on it start with them.",
   "title": "Save setup to TAS"
+ },
+ "saveTargetButton": {
+  "manual": "targets#scripted",
+  "text": "Keeps this script for every map, as a target tile of its own, and chooses which of its named values (let NAME = VALUE) show as inputs.",
+  "title": "Save as a target"
+ },
+ "savedConditions": {
+  "manual": "targets#conditions",
+  "text": "The saved conditions in the rules: a click shows one's inputs, × takes it out.",
+  "title": "Saved conditions"
+ },
+ "savedTargetTile": {
+  "manual": "targets#scripted",
+  "text": "A custom target you saved (Save as a target…): picking it shows its inputs. It is the Custom target with your script.",
+  "title": "Saved target"
  },
  "savestateCountLabel": {
   "same": "controlsSection"
@@ -2064,14 +2292,14 @@
  "scripted-target": {
   "manual": "targets#scripted",
   "text": "A target you write: what to make as small, as large, or as close to a value as possible, from the same properties the Conditions use. Each line takes its best value over the window's ticks.",
-  "title": "Scripted"
+  "title": "Custom"
  },
  "scriptedTargetEvaluationSettings": {
   "same": "scripted-target"
  },
  "scriptedTargetTextArea": {
   "manual": "targets#scripted",
-  "text": "One goal per line:\n\n- `min EXPRESSION`: as small as possible\n- `max EXPRESSION`: as large as possible\n- `target VALUE EXPRESSION`: as close to the value as possible\n\nEach line is worked out on every tick of the window where the Conditions hold, and keeps its best value. Results show one column per line; Results and History sort by the first.\n\nWith several lines, a run beats the best only if it is at least as good on every line and better on one; a run better on one line but worse on another doesn't replace it. Every extra line makes improvements rarer. `#` and `//` start comments.",
+  "text": "One goal per line:\n\n- `min EXPRESSION`: as small as possible\n- `max EXPRESSION`: as large as possible\n- `target VALUE EXPRESSION`: as close to the value as possible\n\nEach line is worked out on every tick of the window where the Conditions hold, and keeps its best value. Results show one column per line; Results and History sort by the first.\n\nWith several lines, a run beats the best only if it is at least as good on every line and better on one; a run better on one line but worse on another doesn't replace it. Every extra line makes improvements rarer. `#` and `//` start comments, `/* ... */` one over several lines.",
   "title": "Target script"
  },
  "scriptedTelemetry": {
@@ -2115,6 +2343,11 @@
   "text": "How far the race view simulates your inputs, best runs and History rows to show them. It never limits a search.\n\n**After the last input** (the default): that long after the base's last input, so the preview follows the base as it grows. **At this time**: to a time of the race.\n\nA long preview shows more of a run, but takes longer to build on long maps.",
   "title": "Preview extent"
  },
+ "searchAdvancedFold": {
+  "manual": "passes#seeds",
+  "text": "Settings you rarely change, folded so they aren't changed by accident: whether each Start gives the passes new seeds. Its line names what isn't at its default.",
+  "title": "Advanced"
+ },
  "searchAlgorithmCombo": {
   "manual": "searching#strategies",
   "text": "How attempts are made and built on. Point at the search chosen here to see what it does.",
@@ -2130,6 +2363,11 @@
  },
  "searchDevicesTitle": {
   "same": "search.devices"
+ },
+ "searchEndBar": {
+  "manual": "searching#end",
+  "text": "The run, with the part searched up to the handle (where searched runs end), and the preview's part after it, fainter. Drag the handle, or click where it goes; the exact time is under it.",
+  "title": "Search end"
  },
  "searchFailure": {
   "manual": "results",
@@ -2329,22 +2567,27 @@
  "smooth-steering.amplitudeMax": {
   "manual": "passes#smooth",
   "text": "The largest amount a bump turns the steering at its centre (negative is to the left). Steering never goes past full lock.",
-  "title": "Amount maximum"
+  "title": "Strength"
  },
  "smooth-steering.amplitudeMin": {
   "manual": "passes#smooth",
   "text": "The smallest amount a bump turns the steering at its centre (negative is to the left). Steering never goes past full lock.",
-  "title": "Amount minimum"
+  "title": "Strength"
  },
  "smooth-steering.deformationCount": {
   "manual": "passes#smooth",
-  "text": "How many bumps each attempt adds.",
-  "title": "Bumps per attempt"
+  "text": "How many bends (bumps in the steering) each attempt adds.",
+  "title": "Bends per attempt"
  },
  "smooth-steering.radiusMs": {
   "manual": "passes#smooth",
-  "text": "How far a bump reaches on each side of its centre, in milliseconds; it fades to nothing at this distance. Wider bumps make gentler, longer changes. **0** changes a single tick.",
-  "title": "Radius (ms)"
+  "text": "How far a bend reaches on each side of its centre, in milliseconds; it fades to nothing at this distance. Wider bumps make gentler, longer changes. **0** changes a single tick.",
+  "title": "Each reaches either side"
+ },
+ "smooth-steeringMore": {
+  "manual": "passes#seeds",
+  "text": "The pass's seed: the same seed makes the same random changes. The closed line says when it was changed from the default.",
+  "title": "More"
  },
  "smoothSteeringSettings": {
   "same": "smooth-steering"
@@ -2362,10 +2605,20 @@
   "text": "How fast the race plays now. Click to go back to real time.",
   "title": "Race speed"
  },
+ "speedometerPanel": {
+  "manual": "viewer",
+  "text": "The shown run's speed in big figures, in km/h (View > Speedometer). Put it anywhere, like any panel.",
+  "title": "Speedometer"
+ },
  "splitsPanel": {
   "manual": "viewer",
   "text": "The selected run's time at each checkpoint and at the finish, as far as the run goes.",
   "title": "Splits"
+ },
+ "stadiumSphereCheckBox": {
+  "manual": "graphics#render",
+  "text": "Stadium maps are closed in by a huge sphere, kilometres away, that the physics counts among the map's triangles. Wireframe draws it only with this on.",
+  "title": "The sphere around the stadium"
  },
  "startSearchButton": {
   "manual": "searching",
@@ -2512,7 +2765,7 @@
  },
  "tasLineage": {
   "manual": "tabs",
-  "text": "Every change of this TAS's base, newest first: where it came from (a replay, a kept result, an edit, a branch) and from which tab. Click one to see that revision in the race view.",
+  "text": "Every change of this TAS's base, newest first. Click one to see its inputs in the race view; Make it the base (on the row under the pointer) makes them the base again, as a new revision: the later ones stay in the lineage.",
   "title": "Its history"
  },
  "tasList": {
@@ -2604,14 +2857,9 @@
   "text": "The first moment inside the window when all your Conditions are true, made as early (or as late) as possible. The Conditions are the target: with `car.cps >= 2` and `kmh(car.speed) > 250` it finds the earliest time the car has two checkpoints at over 250 km/h.",
   "title": "Time"
  },
- "time-window.maxTimeMode": {
-  "manual": "targets#window",
-  "text": "**At time**: the window ends at the time below. **Until search end**: it ends where the search ends.",
-  "title": "End"
- },
  "time.goal": {
   "manual": "targets#time",
-  "text": "**As early as possible** or **as late as possible**: which way the search pushes the first moment the Conditions are met.",
+  "text": "**Earliest** or **Latest**: which way the search pushes the first moment the Conditions are met.",
   "title": "Goal"
  },
  "timeEvaluationSettings": {
@@ -2622,15 +2870,35 @@
   "text": "The Time target is made of your Conditions: add at least one in the Target panel, under Conditions (for example `car.cps >= 2`), or the search can't start.",
   "title": "No conditions yet"
  },
+ "timeWindowEndMode": {
+  "manual": "targets#window",
+  "text": "The window ends where the search ends instead of at a time, and follows it when the search's end changes. Choose it again to end the window at a time.",
+  "title": "Until the search's end"
+ },
  "timeWindowFullRunButton": {
   "manual": "targets#window",
-  "text": "Opens the window to the whole run: from the start to the search end.",
+  "text": "Opens the window to the whole run: from its start to its end.",
   "title": "Full run"
+ },
+ "timeWindowMenuButton": {
+  "manual": "targets#window",
+  "text": "Sets the window in one click: the full run, from the time shown to the end, or until the search's end. (The clock in each time sets that end to the time shown.)",
+  "title": "Window choices"
  },
  "timeWindowPlayheadToEndButton": {
   "manual": "targets#window",
-  "text": "Starts the window at the time shown on the timeline and ends it at the search end.",
+  "text": "Starts the window at the time shown on the timeline and ends it at the end of the run.",
   "title": "Now to end"
+ },
+ "timeWindowWholeRun": {
+  "manual": "targets#window",
+  "text": "The whole run, with the window on it, its checkpoints and the time shown. Click beside the window to move it there, or drag it. Its length always stays, so on a long run this thin bar never resizes the window by accident.",
+  "title": "Whole run"
+ },
+ "timeWindowZoomed": {
+  "manual": "targets#window",
+  "text": "The window up close, with a little of the run each side and its times underneath. Drag an end to set it, or drag the window to move it; the bar holds still while you drag. After grabbing an end, ← and → move it a tick, Shift+← and Shift+→ ten ticks.",
+  "title": "Window up close"
  },
  "timelinePanel": {
   "same": "raceTimeline"
@@ -2764,8 +3032,8 @@
  },
  "tree.branchedSegmentCount": {
   "manual": "searching#tree",
-  "text": "How many segments one attempt changes; **Other segments** decides what the rest do.\n\n**0** changes every segment the passes touch, like Basic bruteforce.",
-  "title": "Segments changed per attempt"
+  "text": "How many segments one attempt changes; **Other segments** decides what the rest do.\n\n**All** changes every segment the passes touch, like Basic bruteforce.",
+  "title": "Changed per attempt"
  },
  "tree.flatWorkerCount": {
   "manual": "searching#tree",
@@ -2789,12 +3057,12 @@
  },
  "tree.unbranchedSegments": {
   "manual": "searching#tree",
-  "text": "What the segments an attempt doesn't change do.\n\n- **Keep the current best**: they stay as in the run the search starts from (the base, or with **Build on each new best** on, the best so far).\n- **Redraw once per tree**: they get one new random change that the whole tree shares.",
+  "text": "What the segments an attempt doesn't change do.\n\n- **Keep the best**: they stay as in the run the search starts from (the base, or with **Build on each new best** on, the best so far).\n- **Redraw per tree**: they get one new random change that the whole tree shares.",
   "title": "Other segments"
  },
  "tree.varyBranchedSegmentCount": {
   "manual": "searching#tree",
-  "text": "Each tree changes a random number of segments, from one up to **Segments changed per attempt**, instead of always that many.",
+  "text": "Each tree changes a random number of segments, from one up to **Segments changed, up to**, instead of always that many.",
   "title": "Change a random number of segments"
  },
  "treeAdvancedOptions": {
@@ -2809,6 +3077,11 @@
  },
  "treeAutoPromoteBestSwitch": {
   "same": "tree.autoPromoteBest"
+ },
+ "treeMore": {
+  "manual": "searching#tree",
+  "text": "Tree search settings needed less often: other segments, sharing the best, leaves per tree, a random number of changed segments, and CPU workers. The closed line names the ones changed from their defaults.",
+  "title": "More"
  },
  "treeSearchSettings": {
   "same": "tree-search"
@@ -2828,7 +3101,7 @@
  },
  "triggersPanel": {
   "manual": "targets#triggers",
-  "text": "The map's boxes, shapes and car poses. The Boxes and shapes and Car pose targets use them, and conditions can name them. Every tab on this map has the same ones.\n\nClick a row to edit that trigger. A frame marks the box, the shape and the pose picked for the targets, one of each.",
+  "text": "The map's boxes, shapes and car poses. The Box or shape and Car pose targets use them, and conditions can name them. Every tab on this map has the same ones.\n\nClick a row to edit that trigger. A frame marks the box, the shape and the pose picked for the targets, one of each.",
   "title": "Triggers"
  },
  "undoKeepButton": {
@@ -2853,8 +3126,8 @@
  },
  "useTriggerButton": {
   "manual": "targets#triggers",
-  "text": "Picks this trigger for its target (a box or shape for Boxes and shapes, a pose for Car pose) and moves the camera to it.",
-  "title": "Use"
+  "text": "Picks this trigger for its target (a box or shape for Box or shape, a pose for Car pose) and moves the camera to it. Lit, with the trigger's glyph: the target uses it.",
+  "title": "Use for the target"
  },
  "velocity": {
   "manual": "targets#velocity",
@@ -2863,8 +3136,8 @@
  },
  "velocity.alignmentEnabled": {
   "manual": "targets#velocity",
-  "text": "Only counts moments when the car goes roughly in the direction below, at least as aligned as the percentage set. Stops the search from finding speed in the wrong direction.",
-  "title": "Require direction alignment"
+  "text": "Only counts moments when the car goes roughly in the direction (at least as closely as set below). Stops the search from finding speed in the wrong direction. Under **More**: its line there names it when it's on.",
+  "title": "Only when heading that way"
  },
  "velocity.directionMode": {
   "manual": "targets#velocity",
@@ -2874,25 +3147,30 @@
  "velocity.minAlignmentPercent": {
   "manual": "targets#velocity",
   "text": "How closely the car must go along the direction: 100 % is exactly along it, 0 % is at right angles, negative is backwards. It's the cosine of the angle: 87 % is 30° off, 71 % is 45°, 50 % is 60°. Moments below this don't count.",
-  "title": "Minimum alignment"
+  "title": "How closely"
  },
  "velocity.mode": {
   "manual": "targets#velocity",
-  "text": "- **Total speed**: the car's speed, whatever way it goes.\n- **Projected direction**: only the part of the speed along the direction below. Going sideways counts for nothing.",
-  "title": "Speed measured"
+  "text": "- **Total speed**: the car's speed, whatever way it goes.\n- **Along a direction**: only the part of the speed along the direction. Going sideways counts for nothing.",
+  "title": "Measure"
  },
  "velocityCopyHeadingButton": {
   "manual": "targets#velocity",
   "text": "Sets the direction to the way the car's nose points at the time shown on the timeline (which can differ from where it travels, when it slides).",
-  "title": "Car heading"
+  "title": "The car's heading"
  },
  "velocityCopyTravelButton": {
   "manual": "targets#velocity",
   "text": "Sets the direction to the way the car is moving at the time shown on the timeline.",
-  "title": "Car travel"
+  "title": "The car's travel"
  },
  "velocityEvaluationSettings": {
   "same": "velocity"
+ },
+ "velocityMore": {
+  "manual": "targets#velocity",
+  "text": "Settings needed less often: **Only when heading that way** and how closely. The closed line names the ones changed from their defaults.",
+  "title": "More"
  },
  "velocityPointPickButton": {
   "manual": "targets#velocity",

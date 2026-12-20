@@ -64,6 +64,33 @@ void HelpCatalog::setHeld(bool held) {
 
 QVariantMap HelpCatalog::entry(const QString &id) const { return entries_.value(id); }
 
+QVariantMap HelpCatalog::lookup(const QString &query) const {
+    // Resolve only exact names and unique title matches. If several
+    // controls share a label, defer to manual section search, never act.
+    if (query.size() < 2) return {};
+    QString bestId;
+    QVariantMap best;
+    bool ambiguous = false;
+    int score = 0;
+    for (auto item = entries_.cbegin(); item != entries_.cend(); ++item) {
+        const auto title = item.value().value(QStringLiteral("title")).toString();
+        int weight = 0;
+        if (item.key().compare(query, Qt::CaseInsensitive) == 0) weight = 3;
+        else if (title.compare(query, Qt::CaseInsensitive) == 0) weight = 2;
+        else if (query.size() >= 4 && title.contains(query, Qt::CaseInsensitive)) weight = 1;
+        if (!weight || weight < score) continue;
+        if (weight == score && best != item.value()) { ambiguous = true; continue; }
+        if (weight > score) ambiguous = false;
+        else if (item.key() >= bestId) continue;
+        score = weight;
+        bestId = item.key();
+        best = item.value();
+    }
+    if (ambiguous || best.isEmpty()) return {};
+    best.insert(QStringLiteral("id"), bestId);
+    return best;
+}
+
 void HelpCatalog::show(const QString &id) {
     if (!entries_.contains(id) || id == topic_) return;
     topic_ = id;

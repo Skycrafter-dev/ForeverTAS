@@ -118,6 +118,15 @@ GlassDialog {
             font.pixelSize: 11
             wrapMode: Text.WordWrap
         }
+        // (a new TAS, or the one it comes from: another TAS can't be the rule)
+        ThemedCheckBox {
+            id: rememberChoice
+            objectName: "openRunRemember"
+            Layout.topMargin: 4
+            text: qsTr("Remember my choice (Preferences > Questions changes it)")
+            enabled: dialog.tasChoice === "new" || dialog.tasChoice === (dialog.plan.defaultTas ?? "")
+            checked: false
+        }
     }
 
     // (a Dialog accepts and rejects through its footer's button box by itself: once per click)
@@ -136,5 +145,10 @@ GlassDialog {
         background: Item {}
     }
 
-    onAccepted: tabs.openPrepared(plan, tasChoice, inNewTab)
+    onAboutToShow: rememberChoice.checked = false
+    onAccepted: {
+        if (rememberChoice.checked && rememberChoice.enabled)
+            tabs.rememberOpenChoice(plan, tasChoice, inNewTab)
+        tabs.openPrepared(plan, tasChoice, inNewTab)
+    }
 }

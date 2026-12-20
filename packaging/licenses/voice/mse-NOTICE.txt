@@ -1,0 +1,13 @@
+mse 1.0.2 - speech recognition engine for ForeverTAS voice control
+Copyright (c) Mikael Joignant-Mendiboure. Part of ForeverTAS.
+
+The engine runs the Moonshine Small streaming English model (small-streaming-en/quantized_26_11_02),
+which is downloaded on first use and is licensed separately under the MIT licence by its authors
+(see the model licence shipped with the voice model notices). The engine contains no Moonshine or
+ONNX Runtime code.
+
+Linux build (libmse.so): compiled with clang 21; statically includes the GCC runtime libraries
+(libstdc++, libgcc) under the GCC Runtime Library Exception.
+Windows build (mse.dll): compiled with clang 21 for x86_64-w64-mingw32; statically includes the
+MinGW-w64 runtime (licence in licenses/mingw-w64-runtime.txt) and the GCC runtime libraries under
+the GCC Runtime Library Exception.

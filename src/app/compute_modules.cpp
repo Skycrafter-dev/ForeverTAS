@@ -13,6 +13,7 @@
 #include <QLibrary>
 #include <QStandardPaths>
 
+#include <algorithm>
 #include <stdexcept>
 
 #if defined(_WIN32)
@@ -29,6 +30,58 @@ struct ComputeModules::Loaded {
 };
 
 namespace {
+
+#if defined(Q_OS_LINUX)
+// A GPU search on an AMD card runs each batch as one GPU job of seconds; on a card that also draws (the screen, this
+// window), drawing waits for it, and the driver resets what waited too long (In-game's device, the window's). On a
+// computer with a screen, the search leaves an eighth of each AMD card's compute units to drawing: ROCm's
+// HSA_CU_MASK, read once when the HIP runtime starts (a mask the user set is kept).
+void HoldBackComputeUnitsForDrawing() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    if (qEnvironmentVariableIsSet("HSA_CU_MASK")) {
+        diagnostics::Log("GPU: HSA_CU_MASK=%s, as set", qgetenv("HSA_CU_MASK").constData());
+        return;
+    }
+    // (with only some cards visible, the mask's card numbers would not be theirs)
+    if (qEnvironmentVariableIsSet("ROCR_VISIBLE_DEVICES") || qEnvironmentVariableIsSet("HIP_VISIBLE_DEVICES")) return;
+    bool screen = false;
+    const QDir drm(QStringLiteral("/sys/class/drm"));
+    for (const QString &connector : drm.entryList({QStringLiteral("card*-*")}, QDir::Dirs | QDir::System)) {
+        QFile status(drm.filePath(connector + QStringLiteral("/status")));
+        if (status.open(QIODevice::ReadOnly) && status.readAll().trimmed() == "connected") screen = true;
+    }
+    if (!screen) return;
+    // the cards in ROCm's order: the topology's nodes with compute units
+    const QDir nodes(QStringLiteral("/sys/class/kfd/kfd/topology/nodes"));
+    QStringList names = nodes.entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+    std::sort(names.begin(), names.end(), [](const QString &a, const QString &b) { return a.toInt() < b.toInt(); });
+    QStringList masks;
+    int card = 0;
+    for (const QString &name : names) {
+        QFile file(nodes.filePath(name + QStringLiteral("/properties")));
+        if (!file.open(QIODevice::ReadOnly)) continue;
+        int simds = 0, simdsPerUnit = 0;
+        for (const QByteArray &line : file.readAll().split('\n')) {
+            const QList<QByteArray> words = line.split(' ');
+            if (words.size() != 2) continue;
+            if (words[0] == "simd_count") simds = words[1].toInt();
+            else if (words[0] == "simd_per_cu") simdsPerUnit = words[1].toInt();
+        }
+        if (simds <= 0) continue;   // (a processor)
+        const int units = simdsPerUnit > 0 ? simds / simdsPerUnit : 0;
+        // (pairs: RDNA cards give compute units two by two)
+        const int kept = std::max(2, (units / 8 + 1) / 2 * 2);
+        if (units > kept) masks << QStringLiteral("%1:0-%2").arg(card).arg(units - kept - 1);
+        ++card;
+    }
+    if (masks.isEmpty()) return;
+    const QByteArray mask = masks.join(QLatin1Char(';')).toLatin1();
+    qputenv("HSA_CU_MASK", mask);
+    diagnostics::Log("GPU: searches leave part of each AMD card to drawing (HSA_CU_MASK=%s)", mask.constData());
+}
+#endif
 
 QStringList SearchDirectories() {
     QStringList directories;
@@ -47,6 +100,9 @@ ComputeModules &ComputeModules::Instance() {
 }
 
 ComputeModules::ComputeModules() {
+#if defined(Q_OS_LINUX)
+    if (compute::LocalHas(PhysicsBackend::Hip)) HoldBackComputeUnitsForDrawing();
+#endif
     Reload();
 }
 
@@ -93,12 +149,27 @@ void ComputeModules::Reload() {
             loaded->id = id;
             loaded->library.setFileName(folder + QLatin1Char('/') +
                                         manifest.value(QStringLiteral("file")).toString());
+#if defined(Q_OS_LINUX)
+            if (backend == QStringLiteral("hip")) HoldBackComputeUnitsForDrawing();
+#endif
 #if defined(_WIN32)
+            // AMD's graphics driver installs the HIP runtime made for it, which runs every card the driver runs; the
+            // module's own copy (HIP SDK 7) leaves out the RX 5000s and 6000s. The driver's goes first (the module
+            // links to the amdhip64_7.dll already loaded); the module's own when the driver has none or it won't do.
+            HMODULE driverHip = backend == QStringLiteral("hip")
+                    ? LoadLibraryExW(L"amdhip64_7.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)
+                    : nullptr;
             // its runtime DLLs (cudart, the HIP runtime) sit next to it
             SetDllDirectoryW(reinterpret_cast<const wchar_t *>(QDir::toNativeSeparators(folder).utf16()));
 #endif
-            const bool opened = loaded->library.load();
+            bool opened = loaded->library.load();
 #if defined(_WIN32)
+            if (!opened && driverHip != nullptr) {
+                diagnostics::Log("GPU module %s could not use the graphics driver's HIP runtime: %s",
+                                 qUtf8Printable(id), qUtf8Printable(loaded->library.errorString()));
+                FreeLibrary(driverHip);
+                opened = loaded->library.load();
+            }
             SetDllDirectoryW(nullptr);
 #endif
             const auto entry = opened ? reinterpret_cast<compute::ModuleEntry>(

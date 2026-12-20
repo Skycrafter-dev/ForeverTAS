@@ -268,7 +268,10 @@ void TestSettingsCodes(const QString &root) {
     std::printf("     damaged: %s\n", qPrintable(refused.last().first().toString()));
     const QString binary = root + QStringLiteral("/picture.png");
     QFile picture(binary);
-    picture.open(QIODevice::WriteOnly);
+    if (!picture.open(QIODevice::WriteOnly)) {
+        Check(false, "create the image drop fixture");
+        return;
+    }
     picture.write(QByteArray("\x89PNG\r\n\x1a\n\0\0\0\rIHDR", 16));
     picture.close();
     Read(codes, codes.readFile(QUrl::fromLocalFile(binary)));
@@ -276,13 +279,30 @@ void TestSettingsCodes(const QString &root) {
           "a dropped file that is not text is refused");
     const QString message = root + QStringLiteral("/message.txt");
     QFile text(message);
-    text.open(QIODevice::WriteOnly);
+    if (!text.open(QIODevice::WriteOnly)) {
+        Check(false, "create the message drop fixture");
+        return;
+    }
     text.write(("```\n" + code + "\n```\n").toUtf8());
     text.close();
     Check(Read(codes, codes.readFile(QUrl::fromLocalFile(message))) &&
                   codes.pending().value(QStringLiteral("source")) == QStringLiteral("message.txt"),
           "a dropped message.txt holding a code is read");
     codes.cancelPaste();
+    // a dropped input script is named as one, not refused as a broken code
+    const QString inputs = root + QStringLiteral("/my inputs.txt");
+    QFile script(inputs);
+    if (!script.open(QIODevice::WriteOnly)) {
+        Check(false, "create the input script drop fixture");
+        return;
+    }
+    script.write("0.00 press up\n1.20 steer -65536\n2.00 rel up\n");
+    script.close();
+    const auto refusedBefore = refused.size();
+    Check(!codes.readFile(QUrl::fromLocalFile(inputs)) && refused.size() == refusedBefore + 1 &&
+                  refused.last().first().toString().contains(QStringLiteral("is an input script")) &&
+                  refused.last().first().toString().contains(QStringLiteral("Base input script")),
+          "a dropped input script is not said to be a broken code");
 
     // a paste is read off the UI thread; canceling it drops what it reads
     pasted.clear();
@@ -349,12 +369,20 @@ QString BaseEvaluation(SearchController *controller) {
 qint64 PreviewEnd(viewer::RaceViewerController &viewer, const QString &packs, const QString &path,
                   std::optional<std::uint32_t> seed, const QString &script, int limitMs, QVector3D *position) {
     viewer.setValidationSeed(seed);
+    viewer.setPreviewAfterInputsMs(-1);
     viewer.setSimulationHorizonMs(limitMs);
     viewer.setPreviewInputScript(script);
     viewer.loadMap(packs, path);
-    WaitFor([&] { return viewer.loaded() && !viewer.loading() &&
-                         viewer.hasTrajectoryForRun(QStringLiteral("preview")); }, 40000);
-    viewer.setSelectedRunId(QStringLiteral("preview"));
+    // Long inputs stream partial trajectories. The preview exists well
+    // before its final frame, even when loading the map has completed.
+    const bool complete = WaitFor([&] {
+        if (!viewer.loaded() || viewer.loading() ||
+            !viewer.hasTrajectoryForRun(QStringLiteral("preview"))) return false;
+        viewer.setSelectedRunId(QStringLiteral("preview"));
+        return viewer.durationMs() >= viewer.simulationHorizonMs() || viewer.selectedRunFinishTime() >= 0.0;
+    }, 40000);
+    Check(complete, "the viewer simulated the input preview to its finish or horizon");
+    if (!complete) return -1;
     *position = viewer.selectedRunPositionAt(static_cast<double>(viewer.durationMs()));
     return viewer.durationMs();
 }
@@ -595,7 +623,10 @@ void TestLapRaceVariant(const QString &packs, const QString &replay) {
     const QString variantPath = folder.path() + QStringLiteral("/variant.Challenge.Gbx");
     const forevervalidator::AssetBytes written = fvx::WriteChallengeGbx(variant);
     QFile file(variantPath);
-    file.open(QIODevice::WriteOnly);
+    if (!file.open(QIODevice::WriteOnly)) {
+        Check(false, "write the lap race variant");
+        return;
+    }
     file.write(reinterpret_cast<const char *>(written.data()), static_cast<qint64>(written.size()));
     file.close();
 

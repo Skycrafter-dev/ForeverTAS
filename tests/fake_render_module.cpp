@@ -48,6 +48,12 @@ FAKE_EXPORT int ftrm_prepare(FtrmModule *, const char *, int, char *, int) { ret
 FAKE_EXPORT int ftrm_upload(FtrmModule *, char *, int) { return 1; }
 FAKE_EXPORT void ftrm_set_controls(FtrmModule *, const FtrmControl *, int) {}
 FAKE_EXPORT int ftrm_render(FtrmModule *, const FtrmFrame *, unsigned, int, int, char *, int) { return 1; }
+// A readback entry point exists, but no Vulkan device was initialized.
+FAKE_EXPORT int ftrm_draw_pixels(FtrmModule *, const FtrmFrame *, int, int, unsigned char *, int,
+                                 char *error, int errorSize) {
+    Report(error, errorSize, "the fake module has no device");
+    return 0;
+}
 FAKE_EXPORT void ftrm_release(FtrmModule *) {}
 FAKE_EXPORT void ftrm_destroy(FtrmModule *module) { delete module; }
 FAKE_EXPORT int ftrm_car_state(FtrmModule *, FtrmCarState *) { return 0; }
@@ -85,6 +91,13 @@ FAKE_EXPORT int ftrm_export_video(const FtrmVideoSettings *settings, FtrmVideoPr
     if (file == nullptr) {
         Report(error, errorSize, "the video file could not be created");
         return 0;
+    }
+    if (ending == "initializing") {
+        // Only this disposable helper is delayed; no GPU or encoder is involved.
+        if (const char *ready = std::getenv("FTRM_TEST_READY")) {
+            if (auto *marker = std::fopen(ready,"wb")) std::fclose(marker);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5500));
     }
     const int count = 30;
     Box(file, "ftyp", 16);

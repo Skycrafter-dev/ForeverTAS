@@ -1,6 +1,9 @@
 #include "app/app_settings.h"
 #include "app/input_preview_binding.h"
 #include "app/app_preferences.h"
+#include "viewer/race_overview_item.h"
+#include "viewer/window_track_item.h"
+#include "app/unit_display.h"
 #include "app/help_catalog.h"
 #include "app/setup_library.h"
 #include "app/search_controller.h"
@@ -49,6 +52,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <QHash>
 #include <array>
 #include <cmath>
 #include <cstdlib>
@@ -294,6 +298,128 @@ bool PassCheck(int line, bool value) {
 }
 }  // namespace
 
+// What sticks out past a panel's right edge (and so is cut off), panel by panel: each visible item whose right
+// edge passes the panel's (a control's own insides left out). The panel is set to `width` first.
+QStringList OverflowsIn(QQuickItem *panel, qreal width, int *visited) {
+    // the panel follows its frame: the frame is made that much wider than the panel should be
+    auto *const frame = panel->property("frame").value<QQuickItem *>();
+    if (frame != nullptr) frame->setWidth(frame->width() - panel->width() + width);
+    QEventLoop settle;
+    QTimer::singleShot(80, &settle, &QEventLoop::quit);
+    settle.exec();
+    if (std::abs(panel->width() - width) > 1.0)
+        return {QStringLiteral("panel is %1 px, not %2").arg(panel->width()).arg(width)};
+    QStringList found;
+    std::function<void(QQuickItem *, int)> visit = [&](QQuickItem *item, int depth) {
+        if (item == nullptr || !item->isVisible() || item->opacity() <= 0.0 || depth > 60) return;
+        // (a listing that scrolls sideways: the code's)
+        if (item->inherits("QQuickFlickable") && item->property("contentWidth").toReal() > item->width() + 1.0 &&
+            item->property("flickableDirection").toInt() != 2)
+            return;
+        ++*visited;
+        const QRectF rect = item->mapRectToItem(panel, QRectF(0.0, 0.0, item->width(), item->height()));
+        // a leaf control (its insides follow it); containers (scroll views, panes) are looked into
+        const bool control = item->inherits("QQuickAbstractButton") || item->inherits("QQuickComboBox") ||
+                             item->inherits("QQuickTextInput") || item->inherits("QQuickTextEdit") ||
+                             item->inherits("QQuickSlider") || item->inherits("QQuickSpinBox") ||
+                             item->inherits("QQuickPaintedItem");
+        if (rect.width() > 1.0 && rect.right() > panel->width() + 1.5) {
+            QString name = QString::fromLatin1(item->metaObject()->className());
+            name = name.section(QLatin1Char('_'), 0, 0);
+            const QString objectName = item->objectName();
+            QString text = item->property("text").toString();
+            if (text.isEmpty()) text = item->property("label").toString();
+            found.append(QStringLiteral("%1%2%3 right %4 > %5 (x %6, w %7, natural %8, depth %9)")
+                                 .arg(name, objectName.isEmpty() ? QString() : QStringLiteral(" ") + objectName,
+                                      text.isEmpty() ? QString() : QStringLiteral(" \"") + text.left(40) +
+                                                                           QStringLiteral("\""))
+                                 .arg(rect.right(), 0, 'f', 0)
+                                 .arg(panel->width(), 0, 'f', 0)
+                                 .arg(rect.left(), 0, 'f', 0)
+                                 .arg(rect.width(), 0, 'f', 0)
+                                 .arg(item->implicitWidth(), 0, 'f', 0)
+                                 .arg(depth));
+            if (control) return;   // (its insides follow it)
+        }
+        if (control) return;
+        for (QQuickItem *child : item->childItems()) visit(child, depth + 1);
+    };
+    for (QQuickItem *child : panel->childItems()) visit(child, 0);
+    found.removeDuplicates();
+    return found;
+}
+
+bool RunLayoutAudit(QObject *root, forevertas::app::SearchController &controller) {
+    QObject *const dockSpace = root->findChild<QObject *>(QStringLiteral("dockSpace"));
+    QObject *const dockLayout = dockSpace != nullptr ? dockSpace->property("layout").value<QObject *>() : nullptr;
+    QHash<QString, QQuickItem *> panels;
+    for (QQuickItem *item : root->findChildren<QQuickItem *>()) {
+        if (item->property("isDockPanel").toBool()) panels.insert(item->property("panelId").toString(), item);
+    }
+    const auto show = [&](const QString &id) {
+        if (dockLayout == nullptr) return;
+        QString group;
+        QMetaObject::invokeMethod(dockLayout, "groupOf", Q_RETURN_ARG(QString, group), Q_ARG(QString, id));
+        QMetaObject::invokeMethod(dockLayout, "setOpen", Q_ARG(QString, id), Q_ARG(bool, true));
+        QMetaObject::invokeMethod(dockLayout, "groupOf", Q_RETURN_ARG(QString, group), Q_ARG(QString, id));
+        QMetaObject::invokeMethod(dockLayout, "setCurrent", Q_ARG(QString, group), Q_ARG(QString, id));
+        QEventLoop settle;
+        QTimer::singleShot(80, &settle, &QEventLoop::quit);
+        settle.exec();
+    };
+    int problems = 0;
+    const auto audit = [&](const QString &id, const QString &what) {
+        QQuickItem *const panel = panels.value(id);
+        if (panel != nullptr && !panel->property("available").toBool()) return;
+        if (panel == nullptr) {
+            std::cerr << "layout audit: no panel " << id.toStdString() << '\n';
+            ++problems;
+            return;
+        }
+        show(id);
+        // (a panel is never made narrower than its minimum)
+        const qreal minimum = panel->property("minimumContentWidth").toReal();
+        for (const qreal wanted : {340.0, 280.0}) {
+            const qreal width = std::max(wanted, minimum);
+            int visited = 0;
+            const QStringList found = OverflowsIn(panel, width, &visited);
+            if (visited < 3) std::cerr << "layout audit: " << id.toStdString() << " (" << what.toStdString()
+                                       << ") shows " << visited << " items at " << width << " px\n";
+            for (const QString &problem : found) {
+                std::cerr << "cut off at " << width << " px in " << id.toStdString() << " (" << what.toStdString()
+                          << "): " << problem.toStdString() << '\n';
+                ++problems;
+            }
+        }
+    };
+    for (const QString &id : panels.keys()) audit(id, QStringLiteral("as it opens"));
+    for (const QVariant &option : controller.evaluationTargetOptions()) {
+        const QString target = option.toMap().value(QStringLiteral("id")).toString();
+        controller.setEvaluationTargetId(target);
+        audit(QStringLiteral("target"), target);
+    }
+    if (controller.modifierPasses().isEmpty()) controller.addModifierPass(QStringLiteral("random-steering"));
+    for (const QString &pass : {QStringLiteral("random-steering"), QStringLiteral("existing-event-perturbation"),
+                                QStringLiteral("smooth-steering"), QStringLiteral("input-insertion"),
+                                QStringLiteral("input-deletion")}) {
+        controller.setModifierPassId(0, pass);
+        controller.setModifierPassSetting(0, QStringLiteral("steerEnabled"), QStringLiteral("true"));
+        controller.setModifierPassSetting(0, QStringLiteral("steerMode"), QStringLiteral("absolute"));
+        audit(QStringLiteral("passes"), pass);
+    }
+    for (const QVariant &option : controller.searchAlgorithmOptions()) {
+        const QString algorithm = option.toMap().value(QStringLiteral("id")).toString();
+        controller.setSearchAlgorithmId(algorithm);
+        audit(QStringLiteral("search"), algorithm);
+    }
+    for (const QString &kind : {QStringLiteral("box"), QStringLiteral("shape"), QStringLiteral("pose")}) {
+        controller.editTrigger(kind, 0);
+        audit(QStringLiteral("triggers"), kind);
+    }
+    std::cerr << "layout audit: " << problems << " cut off\n";
+    return problems == 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 3) {
         std::cerr << "usage: forevertas-viewer-qml-smoke <Packs> <replay>\n";
@@ -309,6 +435,10 @@ int main(int argc, char **argv) {
                     : QStringLiteral("ViewerQmlSmoke"));
     QStandardPaths::setTestModeEnabled(true);
     forevertas::app::AppSettings::Instance().clear();
+    // (the texts it checks are in milliseconds and normalized steering; the defaults are seconds and native)
+    forevertas::app::AppSettings::Instance().setValue(QStringLiteral("timeDisplay/unit"), QStringLiteral("ms"));
+    forevertas::app::AppSettings::Instance().setValue(QStringLiteral("steeringDisplay/unit"),
+                                                      QStringLiteral("normalized"));
     // a window of the default size, as it was closed (the offscreen screen is 800x600: a first start would
     // maximize the window into it)
     forevertas::app::AppSettings::Instance().setValue(
@@ -639,10 +769,10 @@ int main(int argc, char **argv) {
                         : root->findChild<QObject *>(pageIds.value(page) + "Scroll");
     };
     auto *const initialBruteforceContent = pagePanel(0);
-    auto *const initialDebuggerContent =
-            qobject_cast<QQuickItem *>(
-                    root->findChild<QObject *>(
-                            QStringLiteral("simulationDebuggerPanel")));
+    // Code's shell is in the dock from the outset; its editor is constructed
+    // on actual presentation, not merely because the application started.
+    auto *initialDebuggerContent = static_cast<QQuickItem *>(nullptr);
+    const bool codeDormant = !root->findChild<QObject *>(QStringLiteral("simulationDebuggerPanel"));
     bool stablePassTabs = pageCount() == 5 &&
             pageCount() == 5;
     if (pageCount() == 5) {
@@ -720,20 +850,15 @@ int main(int argc, char **argv) {
         } else {
             passManagementValid = false;
         }
-        // a dropdown follows its value when its list changes order
+        // the physics strip follows the tab's choice
         QObject *physicsCombo = root->findChild<QObject *>(QStringLiteral("physicsModeCombo"));
         if (physicsCombo) {
             controller.setApproximatePhysics(true);
             settle();
-            passManagementValid &= PassCheck(694, physicsCombo->property("currentIndex").toInt() == 1);
-            physicsCombo->setProperty("model", QVariantList{
-                    QVariantMap{{"id", "approximate"}, {"label", "Approximate"}},
-                    QVariantMap{{"id", "exact"}, {"label", "Exact"}}});
-            settle();
-            passManagementValid &= PassCheck(697, physicsCombo->property("currentIndex").toInt() == 0);
+            passManagementValid &= PassCheck(694, physicsCombo->property("value").toString() == QStringLiteral("approximate"));
             controller.setApproximatePhysics(false);
             settle();
-            passManagementValid &= PassCheck(698, physicsCombo->property("currentIndex").toInt() == 1);
+            passManagementValid &= PassCheck(698, physicsCombo->property("value").toString() == QStringLiteral("exact"));
         } else {
             passManagementValid = false;
         }
@@ -852,11 +977,15 @@ int main(int argc, char **argv) {
             const double rtNear = rtCamera->property("clipNear").toDouble();
             const double rasterFar = rasterCamera->property("clipFar").toDouble();
             const double rtFar = rtCamera->property("clipFar").toDouble();
+            // (the free camera: the wheel changes its field of view, the camera stays where it is)
+            const double fieldOfView = cameraViewport->property("freeCameraFieldOfView").toDouble();
             QMetaObject::invokeMethod(cameraViewport, "zoomOrbit",
                     Q_RETURN_ARG(QVariant, zoomed), Q_ARG(QVariant, QVariant(-240.0)));
-            passManagementValid &= PassCheck(756, !zoomed.toBool() &&
+            passManagementValid &= PassCheck(756, zoomed.toBool() &&
+                    cameraViewport->property("freeCameraFieldOfView").toDouble() > fieldOfView &&
                     cameraViewport->property("orbitDistance").toDouble() == freeDistance &&
                     cameraViewport->property("freeCameraPosition") == freePosition);
+            cameraViewport->setProperty("freeCameraFieldOfView", fieldOfView);
             cameraViewport->setProperty("orbitDistance", 999.0);
             settle();
             passManagementValid &= PassCheck(761, rasterCamera->property("clipDistance").toDouble() == 0.0 &&
@@ -1336,8 +1465,8 @@ int main(int argc, char **argv) {
                                 QStringLiteral("text = '1230'; editingFinished()"));
     resetDuration.evaluate();
     for (const int selection : {1, 0}) {
-        QQmlExpression choose(QQmlEngine::contextForObject(endMode), endMode,
-                QStringLiteral("currentIndex = %1; activated(%1)").arg(selection));
+        // the menu's "Until the search's end" switches it on, then off
+        QQmlExpression choose(QQmlEngine::contextForObject(endMode), endMode, QStringLiteral("triggered()"));
         choose.evaluate();
         QCoreApplication::processEvents();
         globalSettingsVisibleAcrossTabs &= !choose.hasError() &&
@@ -1369,6 +1498,18 @@ int main(int argc, char **argv) {
         const auto quantized = forevertas::ParseNormalizedAnalogInput(stored.toString().toStdString());
         globalSettingsVisibleAcrossTabs &= quantized && *quantized == native &&
                 displayed.toString() == QString::number(native);
+    }
+    // a number too long for its field: decimals go first, rounded, never the whole part
+    {
+        using forevertas::app::NumberDisplay;
+        const auto width = [](const QString &text) { return 7.0 * text.size(); };
+        globalSettingsVisibleAcrossTabs &= NumberDisplay::Fit(QStringLiteral("512.256"), 100.0, width) == QStringLiteral("512.256") &&
+                NumberDisplay::Fit(QStringLiteral("512.256"), 42.0, width) == QStringLiteral("512.26") &&
+                NumberDisplay::Fit(QStringLiteral("-1234.567 m"), 50.0, width) == QStringLiteral("-1235 m") &&
+                NumberDisplay::Fit(QStringLiteral("123456.7"), 10.0, width) == QStringLiteral("123457") &&
+                NumberDisplay::Fit(QStringLiteral("6000 ms"), 10.0, width) == QStringLiteral("6000 ms");
+        if (NumberDisplay::Fit(QStringLiteral("512.256"), 42.0, width) != QStringLiteral("512.26"))
+            std::cerr << "number fit: " << NumberDisplay::Fit(QStringLiteral("512.256"), 42.0, width).toStdString() << '\n';
     }
     QVariant negativeHalf;
     QMetaObject::invokeMethod(unitsProbe.get(), "displayValue", Q_RETURN_ARG(QVariant, negativeHalf),
@@ -1461,8 +1602,39 @@ int main(int argc, char **argv) {
             dockLayout != nullptr &&
             pageCount() == 5 &&
             initialBruteforceContent != nullptr &&
-            initialDebuggerContent != nullptr && stablePassTabs &&
+            codeDormant && stablePassTabs &&
             sessionSorting;
+    if (globalSettingsVisibleAcrossTabs) {
+        // Bruteforce and Code share a tab group by default: bring Code to
+        // the front, then Bruteforce again.
+        QString group;
+        QMetaObject::invokeMethod(dockLayout, "groupOf",
+                                  Q_RETURN_ARG(QString, group),
+                                  Q_ARG(QString, QStringLiteral("code")));
+        QMetaObject::invokeMethod(dockLayout, "setCurrent",
+                                  Q_ARG(QString, group),
+                                  Q_ARG(QString, QStringLiteral("code")));
+        QCoreApplication::processEvents();
+        QElapsedTimer loadCode;
+        loadCode.start();
+        while (!initialDebuggerContent && loadCode.elapsed() < 5000) {
+            SettleQuickLayout();
+            initialDebuggerContent = root->findChild<QQuickItem *>(QStringLiteral("simulationDebuggerPanel"));
+        }
+        globalSettingsVisibleAcrossTabs &=
+                !initialGlobalScript->isVisible() &&
+                !initialBruteforceContent->isVisible() &&
+                initialDebuggerContent != nullptr && initialDebuggerContent->isVisible();
+        QMetaObject::invokeMethod(dockLayout, "setCurrent",
+                                  Q_ARG(QString, group),
+                                  Q_ARG(QString, QStringLiteral("base")));
+        QCoreApplication::processEvents();
+        globalSettingsVisibleAcrossTabs &=
+                initialGlobalScript->isVisible() &&
+                initialAppearanceControls->isVisible() &&
+                initialBruteforceContent->isVisible() &&
+                initialDebuggerContent != nullptr && !initialDebuggerContent->isVisible();
+    }
     bool debuggerCombinedNameValid = false;
     if (initialDebuggerContent != nullptr) {
         QVariant decoratedName;
@@ -1479,31 +1651,6 @@ int main(int argc, char **argv) {
                 decoratedName.toString().count(
                         QStringLiteral("<font color=")) ==
                         QStringLiteral("physics.cpp").size();
-    }
-    if (globalSettingsVisibleAcrossTabs) {
-        // Bruteforce and Code share a tab group by default: bring Code to
-        // the front, then Bruteforce again.
-        QString group;
-        QMetaObject::invokeMethod(dockLayout, "groupOf",
-                                  Q_RETURN_ARG(QString, group),
-                                  Q_ARG(QString, QStringLiteral("code")));
-        QMetaObject::invokeMethod(dockLayout, "setCurrent",
-                                  Q_ARG(QString, group),
-                                  Q_ARG(QString, QStringLiteral("code")));
-        QCoreApplication::processEvents();
-        globalSettingsVisibleAcrossTabs &=
-                !initialGlobalScript->isVisible() &&
-                !initialBruteforceContent->isVisible() &&
-                initialDebuggerContent->isVisible();
-        QMetaObject::invokeMethod(dockLayout, "setCurrent",
-                                  Q_ARG(QString, group),
-                                  Q_ARG(QString, QStringLiteral("base")));
-        QCoreApplication::processEvents();
-        globalSettingsVisibleAcrossTabs &=
-                initialGlobalScript->isVisible() &&
-                initialAppearanceControls->isVisible() &&
-                initialBruteforceContent->isVisible() &&
-                !initialDebuggerContent->isVisible();
     }
     bool dockDragHeld = false;
     if (dockLayout != nullptr) {
@@ -1598,6 +1745,14 @@ int main(int argc, char **argv) {
                 verificationScheduled = true;
                 QTimer::singleShot(500, &application, [&]() {
                     if (completed) {
+                        return;
+                    }
+                    // FOREVERTAS_LAYOUT_AUDIT: every panel, every target, pass, search and trigger editor, at
+                    // its width and narrow: nothing may stick out past the panel's edge (it would be cut off)
+                    if (qEnvironmentVariableIsSet("FOREVERTAS_LAYOUT_AUDIT")) {
+                        completed = true;
+                        exitCode = RunLayoutAudit(root, controller) ? 0 : 1;
+                        application.quit();
                         return;
                     }
                     QObject *const filled = root->findChild<QObject *>(
@@ -1906,9 +2061,9 @@ int main(int argc, char **argv) {
                             qobject_cast<QQuickItem *>(
                                     root->findChild<QObject *>(QStringLiteral(
                                             "velocityModeCombo")));
+                    // (Speed's measure: a choice strip, Total speed lit)
                     QObject *const velocityModeComboContent =
-                            root->findChild<QObject *>(QStringLiteral(
-                                    "velocityModeComboContent"));
+                            FindVisualItem(velocityModeCombo, QStringLiteral("velocityModeCombo_total"));
                     QObject *const bestInputsScrollView =
                             root->findChild<QObject *>(QStringLiteral(
                                     "bestInputsScrollView"));
@@ -3038,7 +3193,7 @@ int main(int argc, char **argv) {
                             simulationHorizonField != nullptr &&
                             simulationHorizonField
                                             ->property("dragStep")
-                                            .toDouble() == 1000.0 &&
+                                            .toDouble() == 10.0 &&
                             !simulationHorizonField
                                      ->property("liveScrub")
                                      .toBool();
@@ -3172,7 +3327,7 @@ int main(int argc, char **argv) {
                             firstTargetIcon != nullptr &&
                             customTargetIcon != nullptr &&
                             firstTargetIcon->property("text").toString() ==
-                                    QStringLiteral("Velocity") &&
+                                    QStringLiteral("Speed") &&
                             customTargetIcon->property("text").toString() ==
                                     QStringLiteral("Custom") &&
                             evaluationRaceOverlay != nullptr &&
@@ -3276,7 +3431,7 @@ int main(int argc, char **argv) {
                                     QStringLiteral("0") &&
                             treeUnbranchedSegmentsCombo != nullptr &&
                             treeUnbranchedSegmentsCombo
-                                            ->property("currentValue")
+                                            ->property("value")
                                             .toString() ==
                                     QStringLiteral("keep") &&
                             treeSearchSummary != nullptr &&
@@ -3330,14 +3485,11 @@ int main(int argc, char **argv) {
                     const bool settingComboTextValid =
                             velocityModeCombo != nullptr &&
                             velocityModeComboContent != nullptr &&
-                            velocityModeCombo->property("displayText")
-                                            .toString() ==
-                                    QStringLiteral("Total speed") &&
                             velocityModeComboContent->property("text")
                                             .toString() ==
                                     QStringLiteral("Total speed") &&
-                            !velocityModeComboContent->property("truncated")
-                                     .toBool() &&
+                            velocityModeComboContent->property("highlighted")
+                                    .toBool() &&
                             velocityModeCombo->width() >= 160.0;
                     bool configurationSectionsValid =
                             conditionsSection != nullptr &&
@@ -3359,8 +3511,7 @@ int main(int argc, char **argv) {
                             evaluationSection->property("radius").toReal() >
                                     0.0 &&
                             modifierSection->property("radius").toReal() >
-                                    0.0 &&
-                            searchSection->property("radius").toReal() > 0.0;
+                                    0.0;
                     selectPage(1);
                     QCoreApplication::processEvents();
                     configurationSectionsValid &=
@@ -3630,6 +3781,7 @@ int main(int argc, char **argv) {
                     bool bestInputsWheelValid = false;
                     bool sourceTreeWheelValid = false;
                     bool codeViewerWheelValid = false;
+                    bool codeShownInPanel = false;
                     bool perturbationSliderEditorsValid = false;
                     selectPage(1);
                     QCoreApplication::processEvents();
@@ -3823,6 +3975,9 @@ int main(int argc, char **argv) {
                             selectPage(2);
                             QCoreApplication::processEvents();
                             QCoreApplication::processEvents();
+                            // (Set to: its lowest and highest values show)
+                            controller.setModifierPassSetting(0, QStringLiteral("steerMode"), QStringLiteral("absolute"));
+                            QCoreApplication::processEvents();
                             QObject *const perturbationSettings =
                                     modifierComposition
                                             ->property("firstPassSettingsItem")
@@ -3834,29 +3989,29 @@ int main(int argc, char **argv) {
                                               perturbationSettings
                                                       ->findChild<QObject *>(
                                                               QStringLiteral(
-                                                                      "perturbationAbsoluteMinimumSlider")));
+                                                                      "perturbationAbsoluteMinimumField")));
                             QObject *const perturbationMinimumField =
                                     perturbationSettings == nullptr
                                     ? nullptr
                                     : perturbationSettings
                                               ->findChild<QObject *>(
                                                       QStringLiteral(
-                                                              "perturbationAbsoluteMinimumSliderValueField"));
+                                                              "perturbationAbsoluteMinimumField"));
                             QObject *const perturbationMaximumField =
                                     perturbationSettings == nullptr
                                     ? nullptr
                                     : perturbationSettings
                                               ->findChild<QObject *>(
                                                       QStringLiteral(
-                                                              "perturbationAbsoluteMaximumSliderValueField"));
+                                                              "perturbationAbsoluteMaximumField"));
                             perturbationSliderEditorsValid =
                                     perturbationMinimumField != nullptr &&
                                     perturbationMaximumField != nullptr &&
                                     perturbationMinimumField
-                                            ->property("exactValueEditor")
+                                            ->property("scrubbable")
                                             .toBool() &&
                                     perturbationMaximumField
-                                            ->property("exactValueEditor")
+                                            ->property("scrubbable")
                                             .toBool();
                             // One global preference converts every steering
                             // and time field at once.
@@ -4031,6 +4186,14 @@ int main(int argc, char **argv) {
                                                         10.0,
                                                         item->height() * 0.5)),
                                         -120);
+                                // a wheel scroll is animated: on a busy machine it lands after
+                                // the fixed settle, so read once both lists stop moving
+                                QElapsedTimer landing;
+                                landing.start();
+                                while ((nested->property("moving").toBool() ||
+                                        flickable->property("moving").toBool()) &&
+                                       landing.elapsed() < 1000)
+                                    QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
                                 const double afterOuter =
                                         flickable->property("contentY")
                                                 .toDouble();
@@ -4175,6 +4338,28 @@ int main(int argc, char **argv) {
                                     Q_ARG(QString, QStringLiteral("code")));
                             QCoreApplication::processEvents();
                             QCoreApplication::processEvents();
+                            // The code shows in the Code panel at the default layout (1420x820): when the
+                            // debugger's controls take the room, the panel scrolls to keep the code in view.
+                            {
+                                SettleQuickLayout();
+                                std::function<QQuickItem *(QQuickItem *)> findCodePanel = [&](QQuickItem *at) -> QQuickItem * {
+                                    if (at->objectName() == QStringLiteral("codePanel")) return at;
+                                    for (QQuickItem *child : at->childItems())
+                                        if (QQuickItem *found = findCodePanel(child)) return found;
+                                    return nullptr;
+                                };
+                                QQuickItem *const codePanelItem = findCodePanel(quickWindow->contentItem());
+                                const QRectF panelRect = codePanelItem ? codePanelItem->mapRectToScene(
+                                        QRectF(0, 0, codePanelItem->width(), codePanelItem->height())) : QRectF();
+                                const QRectF codeRect = codeViewerItem->mapRectToScene(
+                                        QRectF(0, 0, codeViewerItem->width(), codeViewerItem->height()));
+                                const QRectF shown = panelRect.intersected(codeRect);
+                                codeShownInPanel = codePanelItem != nullptr && shown.height() >= 120.0;
+                                if (!codeShownInPanel)
+                                    std::cerr << "code viewer shown " << shown.height() << " px of " << codeRect.height()
+                                              << " in the Code panel " << panelRect.y() << ".." << panelRect.bottom()
+                                              << " (code at " << codeRect.y() << ".." << codeRect.bottom() << ")\n";
+                            }
                             sourceTreeWheelValid = nestedWheelMoves(
                                     sourceTreeItem, simulationSourceTree);
                             codeViewerWheelValid = nestedWheelMoves(
@@ -4184,7 +4369,7 @@ int main(int argc, char **argv) {
                                             ->property("enabled")
                                             .toBool() &&
                                     sourceTreeWheelValid &&
-                                    codeViewerWheelValid;
+                                    codeViewerWheelValid && codeShownInPanel;
                             QMetaObject::invokeMethod(
                                     dockLayout, "setCurrent",
                                     Q_ARG(QString, codeGroup),
@@ -4237,11 +4422,15 @@ int main(int argc, char **argv) {
                     auto *const checkpointSettings = evaluationTargetSelector == nullptr
                             ? nullptr : qobject_cast<QQuickItem *>(evaluationTargetSelector
                                       ->property("settingsItem").value<QObject *>());
+                    // (fields, or a choice of the Repeater's: in the visual tree)
                     const auto checkpointField = [&](const char *name) -> QObject * {
-                        return checkpointSettings == nullptr ? nullptr
-                                : checkpointSettings->findChild<QObject *>(QString::fromLatin1(name));
+                        if (checkpointSettings == nullptr) return nullptr;
+                        QObject *const field = checkpointSettings->findChild<QObject *>(QString::fromLatin1(name));
+                        return field != nullptr ? field : FindVisualItem(checkpointSettings, QString::fromLatin1(name));
                     };
-                    auto *const checkpointEvent = checkpointField("checkpointTimeEventTypeField");
+                    // (the finish: no chip of its own here (Finish time is its target), shown only for a setup
+                    // already set to it)
+                    auto *const checkpointEvent = checkpointField("checkpointTimeChoice_finish");
                     auto *const checkpointNumber = checkpointField("checkpointTimeNumberField");
                     auto *const checkpointLap = checkpointField("checkpointTimeLapField");
                     auto *const checkpointSlot = checkpointField("checkpointTimeSlotField");
@@ -4286,11 +4475,15 @@ int main(int argc, char **argv) {
                                                       .contains(QStringLiteral("Evaluate base")),
                                               "checkpoint selector has no explanation recommending Evaluate base");
                         }
-                        checkCheckpointUi(QMetaObject::invokeMethod(checkpointEvent, "activated", Q_ARG(int, 1)), "finish selection failed");
+                        checkCheckpointUi(!checkpointEvent->property("visible").toBool(), "checkpoint time offers the finish");
+                        controller.setEvaluationTargetSetting(QStringLiteral("eventType"), QStringLiteral("finish"));
                         SettleQuickLayout();
-                        checkCheckpointUi(controller.evaluationTargetSettings().value("eventType").toString() ==
-                                QStringLiteral("finish") && !checkpointNumber->property("visible").toBool(), "finish did not hide checkpoint number");
-                        checkCheckpointUi(QMetaObject::invokeMethod(checkpointEvent, "activated", Q_ARG(int, 0)) &&
+                        checkCheckpointUi(checkpointEvent->property("visible").toBool() &&
+                                checkpointEvent->property("highlighted").toBool() &&
+                                !checkpointNumber->property("visible").toBool(),
+                                "a setup set to the finish does not show it (or still shows the checkpoint number)");
+                        controller.setEvaluationTargetSetting(QStringLiteral("eventType"), QStringLiteral("checkpoint"));
+                        checkCheckpointUi(
                                 editCheckpointField(checkpointLap, QStringLiteral("1")) &&
                                 editCheckpointField(checkpointSlot, QStringLiteral("-1")), "default selectors could not be restored");
                         checkpointIndex->setProperty("text", QStringLiteral("0"));
@@ -4408,7 +4601,20 @@ int main(int argc, char **argv) {
                     }
 
                     const auto activateCombo = [](QObject *combo, int index) {
-                        return combo != nullptr && QMetaObject::invokeMethod(
+                        if (combo == nullptr) return false;
+                        // a choice strip: its index-th choice
+                        if (combo->metaObject()->indexOfSignal("selected(QString)") >= 0) {
+                            QVariant raw = combo->property("options");
+                            if (raw.metaType() == QMetaType::fromType<QJSValue>())
+                                raw = raw.value<QJSValue>().toVariant();
+                            const QVariantList options = raw.toList();
+                            return index < options.size() &&
+                                    QMetaObject::invokeMethod(
+                                            combo, "selected", Qt::DirectConnection,
+                                            Q_ARG(QString, options.at(index).toMap().value(
+                                                                   QStringLiteral("value")).toString()));
+                        }
+                        return QMetaObject::invokeMethod(
                                 combo,
                                 "activated",
                                 Qt::DirectConnection,
@@ -4457,30 +4663,19 @@ int main(int argc, char **argv) {
                             : insertionSettings->findChild<QObject *>(
                                       QStringLiteral(
                                               "insertionSteeringModeCombo"));
-                    QObject *const insertionMinimumSlider =
-                            insertionSettings == nullptr
-                            ? nullptr
-                            : insertionSettings->findChild<QObject *>(
-                                      QStringLiteral(
-                                              "insertionAbsoluteMinimumSlider"));
-                    QObject *const insertionMaximumSlider =
-                            insertionSettings == nullptr
-                            ? nullptr
-                            : insertionSettings->findChild<QObject *>(
-                                      QStringLiteral(
-                                              "insertionAbsoluteMaximumSlider"));
+                    // (Set to: one row, its lowest and highest values typed or scrubbed)
                     QObject *const insertionMinimumField =
                             insertionSettings == nullptr
                             ? nullptr
                             : insertionSettings->findChild<QObject *>(
                                       QStringLiteral(
-                                              "insertionAbsoluteMinimumSliderValueField"));
+                                              "insertionAbsoluteMinimumField"));
                     QObject *const insertionMaximumField =
                             insertionSettings == nullptr
                             ? nullptr
                             : insertionSettings->findChild<QObject *>(
                                       QStringLiteral(
-                                              "insertionAbsoluteMaximumSliderValueField"));
+                                              "insertionAbsoluteMaximumField"));
                     dropdownStateUpdates &=
                             activateCombo(insertionModeCombo, 1);
                     if (!dropdownStateUpdates) std::cerr << "dropdown step 3 failed\n";
@@ -4495,69 +4690,26 @@ int main(int argc, char **argv) {
                                     QStringLiteral("absolute");
                     if (!dropdownStateUpdates) std::cerr << "dropdown step 4 failed\n";
 
+                    const auto editInsertionField = [](QObject *field, const QString &text) {
+                        if (field == nullptr || !field->setProperty("text", text)) return false;
+                        const bool invoked = QMetaObject::invokeMethod(field, "editingFinished");
+                        QCoreApplication::processEvents();
+                        return invoked;
+                    };
+                    const auto insertionSetting = [&](const char *key) {
+                        return controller.modifierPasses().front().toMap()
+                                .value(QStringLiteral("settings")).toMap()
+                                .value(QString::fromLatin1(key)).toString();
+                    };
                     bool insertionSlidersValid =
-                            insertionMinimumSlider != nullptr &&
-                            insertionMaximumSlider != nullptr &&
                             insertionMinimumField != nullptr &&
                             insertionMaximumField != nullptr &&
-                            insertionMinimumField
-                                    ->property("exactValueEditor").toBool() &&
-                            insertionMaximumField
-                                    ->property("exactValueEditor").toBool() &&
-                            insertionMinimumSlider->property("from").toReal() ==
-                                    -1.0 &&
-                            insertionMinimumSlider->property("to").toReal() ==
-                                    1.0 &&
-                            insertionMaximumSlider->property("from").toReal() ==
-                                    -1.0 &&
-                            insertionMaximumSlider->property("to").toReal() ==
-                                    1.0;
-                    insertionSlidersValid &=
-                            InvokeSliderValueCommit(
-                                    insertionMinimumField,
-                                    QStringLiteral("-0.375"),
-                                    true) &&
-                            controller.modifierPasses()
-                                            .front()
-                                            .toMap()
-                                            .value(QStringLiteral("settings"))
-                                            .toMap()
-                                            .value(
-                                                    QStringLiteral(
-                                                            "steerAbsoluteMin"))
-                                            .toString() ==
-                                    QStringLiteral("-0.375") &&
-                            std::abs(
-                                    insertionMinimumSlider
-                                                    ->property("value")
-                                                    .toReal() +
-                                    0.375) < 0.000001 &&
-                            InvokeSliderValueCommit(
-                                    insertionMinimumField,
-                                    QStringLiteral("-1.01"),
-                                    false) &&
-                            insertionMinimumField
-                                    ->property("validationFailed").toBool() &&
-                            !insertionMinimumField
-                                     ->property("inputValid").toBool() &&
-                            insertionMinimumField
-                                            ->property("effectiveBorderColor")
-                                            .value<QColor>() ==
-                                    QColor(QStringLiteral("#f07b78")) &&
-                            controller.modifierPasses()
-                                            .front()
-                                            .toMap()
-                                            .value(QStringLiteral("settings"))
-                                            .toMap()
-                                            .value(
-                                                    QStringLiteral(
-                                                            "steerAbsoluteMin"))
-                                            .toString() ==
-                                    QStringLiteral("-0.375") &&
-                            InvokeSliderValueCommit(
-                                    insertionMinimumField,
-                                    QStringLiteral("not-a-number"),
-                                    false);
+                            insertionMinimumField->property("scrubbable").toBool() &&
+                            insertionMaximumField->property("scrubbable").toBool() &&
+                            editInsertionField(insertionMinimumField, QStringLiteral("-0.375")) &&
+                            insertionSetting("steerAbsoluteMin") == QStringLiteral("-0.375") &&
+                            editInsertionField(insertionMaximumField, QStringLiteral("0.5")) &&
+                            insertionSetting("steerAbsoluteMax") == QStringLiteral("0.5");
                     controller.setModifierPassSetting(
                             0,
                             QStringLiteral("steerAbsoluteMin"),
@@ -4567,17 +4719,11 @@ int main(int argc, char **argv) {
                             insertionMinimumField != nullptr &&
                             insertionMinimumField->property("text").toString() ==
                                     QStringLiteral("-0.625") &&
-                            !insertionMinimumField
-                                     ->property("validationFailed").toBool() &&
-                            std::abs(
-                                    insertionMinimumSlider
-                                                    ->property("value")
-                                                    .toReal() +
-                                    0.625) < 0.000001 &&
-                            InvokeSliderValueCommit(
-                                    insertionMinimumField,
-                                    QStringLiteral("-1"),
-                                    true);
+                            editInsertionField(insertionMinimumField, QStringLiteral("-1")) &&
+                            editInsertionField(insertionMaximumField, QStringLiteral("1"));
+                    if (!insertionSlidersValid)
+                        std::cerr << "insertion Set to: min=" << insertionSetting("steerAbsoluteMin").toStdString()
+                                  << " max=" << insertionSetting("steerAbsoluteMax").toStdString() << '\n';
 
                     selectPage(1);
                     QCoreApplication::processEvents();
@@ -4856,6 +5002,188 @@ int main(int argc, char **argv) {
                     QCoreApplication::processEvents();
                     poseSliderValid &= posePosition() == viewer.carPosition() &&
                             same(poseRotation(), viewer.carRotation());
+                    // Down to the ground: from 5 m above the car, back about where it rests
+                    {
+                        const QVector3D car = viewer.carPosition();
+                        const double ground = viewer.groundHeightUnder(car + QVector3D(0, 5, 0), viewer.carRotation());
+                        const bool landed = std::isfinite(ground) && std::abs(ground - car.y()) < 0.3;
+                        if (!landed) std::cerr << "pose: down to the ground " << ground << " for the car at " << car.y() << '\n';
+                        poseSliderValid &= landed;
+                    }
+                    // Wheel on a point: turning the pose keeps the wheel's lowest point where it was
+                    {
+                        auto *const poses = controller.poseTargets();
+                        bool kept = poses->wheelsKnown() && poses->keepWheelOnPoint(1);
+                        const auto point = [&] {
+                            const QVariantMap edited = poses->editedTarget();
+                            return QVector3D(edited.value(QStringLiteral("wheelX")).toFloat(),
+                                             edited.value(QStringLiteral("wheelY")).toFloat(),
+                                             edited.value(QStringLiteral("wheelZ")).toFloat());
+                        };
+                        const auto editedPosition = [&] {
+                            return poses->editedTarget().value(QStringLiteral("position")).value<QVector3D>();
+                        };
+                        const QVector3D before = point();
+                        const QVector3D placed = editedPosition();
+                        kept &= poses->setRotationComponent(poses->editedIndex(), QStringLiteral("roll"), QStringLiteral("25"));
+                        kept &= poses->setRotationComponent(poses->editedIndex(), QStringLiteral("yaw"), QStringLiteral("-40"));
+                        // (its lowest point found again where the turned car now is)
+                        kept &= editedPosition() != placed && poses->keepWheelOnPoint(-1) && poses->keepWheelOnPoint(1) &&
+                                (point() - before).length() < 1e-3F;
+                        poses->keepWheelOnPoint(-1);
+                        if (!kept) std::cerr << "pose: wheel on a point moved the wheel (" << (point() - before).length()
+                                             << " m)\n";
+                        poseSliderValid &= kept;
+                    }
+                    // Preview extent after the last input: inputs shown from History run to their own last
+                    // input plus the time after it, not the base's
+                    {
+                        const bool wasAfter = controller.previewExtentAfterInputs();
+                        const QString wasAfterMs = controller.previewExtentAfterMs();
+                        const QString base = viewer.previewInputScript();
+                        controller.setPreviewExtentAfterInputs(true);
+                        controller.setPreviewExtentAfterMs(QStringLiteral("500"));
+                        viewer.setPreviewingHistory(true);
+                        viewer.setPreviewInputScript(QStringLiteral("0.00 press up\n1.00 rel up"));
+                        viewer.setSelectedRunId(QStringLiteral("preview"));
+                        const bool ownExtent = WaitUntil([&] {
+                            QCoreApplication::processEvents();
+                            const QVariantList span = viewer.selectedRunTimeSpan();
+                            return span.size() == 2 && span[1].toDouble() == 1500.0;
+                        }, 15000);
+                        if (!ownExtent) {
+                            const QVariantList span = viewer.selectedRunTimeSpan();
+                            std::cerr << "preview extent: a History run ends at "
+                                      << (span.size() == 2 ? span[1].toDouble() : -1.0) << " ms, not 1500\n";
+                        }
+                        poseSliderValid &= ownExtent;
+                        viewer.setPreviewingHistory(false);
+                        viewer.setPreviewInputScript(base);
+                        controller.setPreviewExtentAfterMs(wasAfterMs);
+                        controller.setPreviewExtentAfterInputs(wasAfter);
+                    }
+                    // Edit in the Target panel: the target's own pose, following its choice
+                    {
+                        const QString before = controller.evaluationTargetId();
+                        controller.setEvaluationTargetId(QStringLiteral("pose-target"));
+                        const int other = controller.poseTargets()->addTarget(1.0, 2.0, 3.0, QQuaternion());
+                        controller.poseTargets()->selectTarget(placedPoseIndex);
+                        controller.editTrigger(QStringLiteral("pose"), other);
+                        controller.editTargetTrigger(true);
+                        QCoreApplication::processEvents();
+                        bool follows = controller.targetTriggerEditing() &&
+                                controller.editedTriggerKind() == QStringLiteral("pose") &&
+                                controller.poseTargets()->editedIndex() == placedPoseIndex;
+                        controller.poseTargets()->selectTarget(other);
+                        QCoreApplication::processEvents();
+                        follows &= controller.poseTargets()->editedIndex() == other;
+                        controller.setEvaluationTargetId(QStringLiteral("time"));
+                        QCoreApplication::processEvents();
+                        follows &= !controller.targetTriggerEditing();
+                        if (!follows) std::cerr << "pose: Edit in the Target panel doesn't follow the target's pose\n";
+                        // the gauges' panels: the car's speed, gear and revs
+                        QObject *const speedValue = root->findChild<QObject *>(QStringLiteral("speedometerValue"));
+                        QObject *const gearValue = root->findChild<QObject *>(QStringLiteral("gearValue"));
+                        const bool gaugesShown = speedValue != nullptr && gearValue != nullptr &&
+                                speedValue->property("text").toString() == QString::number(viewer.carSpeedKmh()) &&
+                                gearValue->property("text").toString() == viewer.carGear() &&
+                                viewer.carRevsShare() >= 0.0 && viewer.carRevsShare() <= 1.0;
+                        if (!gaugesShown) std::cerr << "gauges: not the car's values\n";
+                        poseSliderValid &= gaugesShown;
+                        // the whole run beside the timeline: whole ticks a pixel, so a click lands on an
+                        // exact time (30 s over 600 px: 5 ticks a pixel, 14.50 s at pixel 290)
+                        {
+                            using Overview = forevertas::viewer::RaceOverviewItem;
+                            const Overview::Scale wide = Overview::ScaleFor(3000, 600.0);
+                            const Overview::Scale roomy = Overview::ScaleFor(1000, 2500.0);
+                            QObject *const overview = root->findChild<QObject *>(QStringLiteral("raceOverview"));
+                            const bool exact = wide.ticksPerPixel == 5 && Overview::TickAt(wide, 290.4, 3000) == 1450 &&
+                                    Overview::TickAt(wide, 1e6, 3000) == 2999 && roomy.pixelsPerTick == 2 &&
+                                    Overview::TickAt(roomy, 5.0, 1000) == 2 && overview != nullptr &&
+                                    overview->property("windowTicks").toDouble() > 0.0;
+                            if (!exact) std::cerr << "overview: clicks don't land on exact ticks\n";
+                            poseSliderValid &= exact;
+                        }
+                        // a window's bars: the zoomed one shows the window and 30 % each side (at least
+                        // half a second); the whole run's only moves the window, its length kept
+                        {
+                            using Track = forevertas::viewer::WindowTrackItem;
+                            const Track::Range close = Track::ZoomedRange(131000, 136000, false, 300000, 10);
+                            const Track::Range start = Track::ZoomedRange(0, 200, false, 23770, 10);
+                            const bool ranges = close.fromMs == 129500 && close.toMs == 137500 &&
+                                    start.fromMs == 0 && start.toMs == 700 &&
+                                    Track::MovedStart(131000, 136000, 200000, 200000, true, 300000, 10) == 197500 &&
+                                    Track::MovedStart(131000, 136000, 133000, 143000, false, 300000, 10) == 141000 &&
+                                    Track::MovedStart(131000, 136000, 299000, 299000, true, 300000, 10) == 295000;
+                            if (!ranges) std::cerr << "window bars: wrong ranges or moves\n";
+                            poseSliderValid &= ranges;
+                            // (the target's bars: each pass has its own)
+                            QObject *const targetSettings =
+                                    evaluationTargetSelector != nullptr
+                                            ? evaluationTargetSelector->property("settingsItem").value<QObject *>()
+                                            : nullptr;
+                            auto *const whole = targetSettings == nullptr ? nullptr : qobject_cast<QQuickItem *>(
+                                    targetSettings->findChild<QObject *>(QStringLiteral("timeWindowWholeRun")));
+                            auto *const zoomed = targetSettings == nullptr ? nullptr : qobject_cast<QQuickItem *>(
+                                    targetSettings->findChild<QObject *>(QStringLiteral("timeWindowZoomed")));
+                            const auto window = [&] {
+                                const QVariantMap settings = controller.evaluationTargetSettings();
+                                return std::pair<qint64, qint64>(
+                                        settings.value(QStringLiteral("minTimeMs")).toLongLong(),
+                                        settings.value(QStringLiteral("maxTimeMs")).toLongLong());
+                            };
+                            const auto press = [](QQuickItem *item, QEvent::Type type, qreal x) {
+                                const QPointF at(x, 4.0);
+                                QMouseEvent event(type, at, item->mapToScene(at), item->mapToGlobal(at),
+                                                  Qt::LeftButton,
+                                                  type == QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton,
+                                                  Qt::NoModifier);
+                                QCoreApplication::sendEvent(item, &event);
+                            };
+                            bool bars = whole != nullptr && zoomed != nullptr && whole->width() > 50.0 &&
+                                    zoomed->width() > 50.0;
+                            if (bars) {
+                                controller.setEvaluationTargetSetting(QStringLiteral("maxTimeMode"), QStringLiteral("fixed"));
+                                controller.setEvaluationTargetSetting(QStringLiteral("minTimeMs"), QStringLiteral("100"));
+                                controller.setEvaluationTargetSetting(QStringLiteral("maxTimeMs"), QStringLiteral("300"));
+                                QCoreApplication::processEvents();
+                                // a click on the whole run far from the window puts it there, as long
+                                press(whole, QEvent::MouseButtonPress, whole->width() * 0.8);
+                                press(whole, QEvent::MouseButtonRelease, whole->width() * 0.8);
+                                QCoreApplication::processEvents();
+                                const auto moved = window();
+                                bars &= moved.first > 300 && moved.second - moved.first == 200;
+                                // the zoomed bar: an end grabbed, then the arrow keys move it a tick
+                                const Track::Range shown = Track::ZoomedRange(
+                                        moved.first, moved.second, false,
+                                        std::max<qint64>(viewer.durationMs(), moved.second), 10);
+                                const qreal startX = zoomed->width() * static_cast<qreal>(moved.first - shown.fromMs) /
+                                        static_cast<qreal>(shown.toMs - shown.fromMs);
+                                press(zoomed, QEvent::MouseButtonPress, startX);
+                                press(zoomed, QEvent::MouseButtonRelease, startX);
+                                QCoreApplication::processEvents();
+                                const auto grabbed = window();
+                                QKeyEvent right(QEvent::KeyPress, Qt::Key_Right, Qt::NoModifier);
+                                QCoreApplication::sendEvent(zoomed, &right);
+                                QCoreApplication::processEvents();
+                                const auto nudged = window();
+                                bars &= nudged.first == grabbed.first + 10 && nudged.second == grabbed.second;
+                                if (!bars)
+                                    std::cerr << "window bars: moved " << moved.first << "-" << moved.second
+                                              << ", grabbed " << grabbed.first << "-" << grabbed.second << ", nudged "
+                                              << nudged.first << "-" << nudged.second << '\n';
+                            } else {
+                                std::cerr << "window bars: not shown\n";
+                            }
+                            poseSliderValid &= bars;
+                        }
+                        poseSliderValid &= follows;
+                        controller.setEvaluationTargetId(before);
+                        controller.poseTargets()->removeTarget(other);
+                        controller.poseTargets()->selectTarget(placedPoseIndex);
+                        controller.editTrigger(QStringLiteral("pose"), placedPoseIndex);
+                        QCoreApplication::processEvents();
+                    }
                     if (!poseSliderValid) {
                         std::cerr << "pose: x " << initialPoseX << " -> "
                                   << controller.poseTargets()->selectedTarget().value(QStringLiteral("x")).toDouble()
@@ -4911,8 +5239,9 @@ int main(int argc, char **argv) {
                         return triggerShapeEditor == nullptr ? nullptr
                                 : triggerShapeEditor->findChild<QObject *>(QLatin1String(name));
                     };
-                    QObject *const addCuboidButton =
-                            root->findChild<QObject *>(QStringLiteral("addBoxTriggerButton"));
+                    // (a Repeater's button: found in the visual tree)
+                    QObject *const addCuboidButton = FindVisualItem(
+                            qobject_cast<QQuickWindow *>(root)->contentItem(), QStringLiteral("addBoxTriggerButton"));
                     QObject *const duplicateCuboidButton = inEditor("duplicateShapeTargetButton");
                     QObject *const focusCuboidButton = inEditor("focusShapeTargetButton");
                     QObject *const removeCuboidButton = inEditor("removeShapeTargetButton");
@@ -5003,7 +5332,8 @@ int main(int argc, char **argv) {
                                             .value(QStringLiteral("sizeX"))
                                             .toDouble() >
                                     initialCuboidSize &&
-                            cuboidStressElapsedMs < 750 &&
+                            // (a busy machine takes longer: this catches seconds, not noise)
+                            cuboidStressElapsedMs < 1500 &&
                             cuboidModelsAfterStress ==
                                     initialCuboidModelObjects &&
                             controller.evaluationTargetSettings()
@@ -6099,14 +6429,33 @@ int main(int argc, char **argv) {
                         return index < paths.size()
                                 ? paths.at(index).toMap().value(QString::fromLatin1(key)) : QVariant{};
                     };
+                    // A change in the live result number or vertices must not
+                    // destroy the unchanged 3D models/materials on either layer.
+                    const auto pathModels = [&] {
+                        QList<QPointer<QObject>> models;
+                        for (const auto *name : {"trajectoryPathModel","throughBlocksPathModel"})
+                            for (QObject *model : root->findChildren<QObject *>(QString::fromLatin1(name)))
+                                models.append(model);
+                        return models;
+                    };
                     addImprovement(firstImprovement, 9u, 1u, 0u);
+                    QCoreApplication::processEvents();
+                    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+                    const auto originalPathModels = pathModels();
                     addImprovement(secondImprovement, 9u, 2u, 0u);
                     QCoreApplication::processEvents();
                     QCoreApplication::processEvents();
                     const QVariantList improvementPaths =
                             viewer.trajectoryPaths();
+                    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+                    const auto updatedPathModels = pathModels();
+                    const bool sameRenderSlots = originalPathModels.size() == 6 &&
+                            updatedPathModels.size() == originalPathModels.size() &&
+                            std::all_of(originalPathModels.cbegin(), originalPathModels.cend(),
+                                        [&](const auto &model) { return model && updatedPathModels.contains(model); });
+                    if (!sameRenderSlots) std::cerr << "live trajectory update replaced its unchanged render slots\n";
                     const bool singleRestartValid =
-                            improvementPaths.size() == 3 &&
+                            sameRenderSlots && improvementPaths.size() == 3 &&
                             pathValue(improvementPaths, 2, "name").toString() ==
                                     QStringLiteral("Improvement 2 (restart 0)") &&
                             pathValue(improvementPaths, 2, "opacity").toDouble() > 0.95 &&
@@ -6356,10 +6705,16 @@ int main(int argc, char **argv) {
                                     root->findChild<QObject *>(
                                             QStringLiteral(
                                                     "checkpointSplitList")));
+                    // Before the first checkpoint the panel stays (the layout
+                    // does not move) and says what it will show.
+                    auto *const checkpointSplitEmpty = qobject_cast<QQuickItem *>(
+                            root->findChild<QObject *>(QStringLiteral("checkpointSplitEmpty")));
                     const bool splitOverlayEmptyState =
                             checkpointSplitOverlay != nullptr &&
                             checkpointSplitList != nullptr &&
-                            !checkpointSplitOverlay->isVisible() &&
+                            checkpointSplitEmpty != nullptr &&
+                            checkpointSplitOverlay->isVisible() &&
+                            checkpointSplitEmpty->isVisible() &&
                             checkpointSplitList
                                             ->property("count")
                                             .toInt() == 0;

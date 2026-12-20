@@ -1,4 +1,5 @@
 #include "conditions/condition_program.h"
+#include "diagnostics/diagnostics_log.h"
 #include "mutations/input_event_utils.h"
 #include "mutations/input_event_formatter.h"
 #include "mutations/replay_input_script.h"
@@ -95,8 +96,10 @@ SearchResult Run(const char *packs,
                  const std::string &conditionScript = {},
                  std::uint64_t *winnerResolutionCount = nullptr,
                  const std::vector<forevertas::ParsedInputCommand>
-                         *baseInputCommands = nullptr) {
+                         *baseInputCommands = nullptr,
+                 bool approximate = false) {
     SearchRequest request{packs, replay};
+    request.approximatePhysics = approximate;
     request.baseInputCommands = baseInputCommands != nullptr
             ? *baseInputCommands
             : ReplayInputCommands(packs, replay);
@@ -1209,6 +1212,148 @@ bool CheckLocalVelocityConditionParity(const char *packs, const char *replay) {
     return okay;
 }
 
+// A wheel's geometry: its shape where the body and its suspension have it
+// (the body's own origin, which the suspension moves it from), as a custom
+// target and in a condition, the same on every backend.
+bool CheckWheelGeometryParity(const char *packs, const char *replay) {
+    OptionConfiguration random = DefaultModifier(forevertas::kRandomSteeringModifierId);
+    random.settings["minTimeMs"] = "0";
+    random.settings["maxTimeMs"] = "900";
+    const forevertas::InputScriptParseResult braking = forevertas::ParseInputScript(
+            forevertas::ExtractReplayInputScript(packs, replay) + "\n1.00 press down\n");
+    if (!braking) throw std::runtime_error(*braking.error);
+    OptionConfiguration custom = DefaultEvaluator(forevertas::kScriptedTargetEvaluationId);
+    custom.settings["minTimeMs"] = "500";
+    custom.settings["maxTimeMs"] = "1500";
+    bool okay = true;
+    for (const auto &[script, condition] :
+         {std::pair<std::string, std::string>{"min distance(car.wheels.frontleft.geometry, car.position)", ""},
+          {"max car.speed", "distance(car.position, car.wheels.backright.geometry) > 0.5"}}) {
+        OptionConfiguration wheel = custom;
+        wheel.settings["script"] = script;
+        const auto measured = [&](forevertas::PhysicsBackend backend) {
+            return Run(packs, replay, backend, backend == forevertas::PhysicsBackend::Cuda ? 32u : 1u, 32u, {random},
+                       wheel, false, nullptr, false, std::nullopt, nullptr, false, false, 1510u, condition, nullptr,
+                       &braking.commands);
+        };
+        const SearchResult wheelReference = measured(forevertas::PhysicsBackend::Reference);
+        const SearchResult wheelOptimized = measured(forevertas::PhysicsBackend::OptimizedCpu);
+        const SearchResult wheelCuda = measured(forevertas::PhysicsBackend::Cuda);
+        std::cout << "wheel geometry \"" << script << "\" \"" << condition << "\": " << wheelReference.bestScore
+                  << " (" << wheelReference.bestEvaluationDescription << ")\n";
+        okay &= SameAuthoritativeResult(wheelReference, wheelOptimized, "wheel geometry optimized CPU: " + script) &&
+                SameAuthoritativeResult(wheelReference, wheelCuda, "wheel geometry CUDA: " + script);
+        // the approximate engine places a wheel from its suspension: close, not the same
+        for (const auto backend : {forevertas::PhysicsBackend::OptimizedCpu, forevertas::PhysicsBackend::Cuda}) {
+            const SearchResult approximate =
+                    Run(packs, replay, backend, backend == forevertas::PhysicsBackend::Cuda ? 32u : 1u, 32u, {random},
+                        wheel, false, nullptr, false, std::nullopt, nullptr, false, false, 1510u, condition, nullptr,
+                        &braking.commands, true);
+            std::cout << "  approximate " << (backend == forevertas::PhysicsBackend::Cuda ? "CUDA" : "CPU") << ": "
+                      << approximate.bestScore << " (" << approximate.bestEvaluationDescription << ")\n";
+            if (!(std::abs(approximate.bestScore - wheelReference.bestScore) < 0.05)) {
+                std::cerr << "wheel geometry approximate: " << approximate.bestScore << ", exact "
+                          << wheelReference.bestScore << '\n';
+                okay = false;
+            }
+        }
+    }
+    return okay;
+}
+
+// car.prev. of the car's own values (revs, gear, wheels): read as the
+// previous tick left them, the same best on every backend. CASE: one of
+// the three only (each under a minute).
+bool CheckPreviousValuesParity(const char *packs, const char *replay, std::optional<std::size_t> only) {
+    OptionConfiguration random = DefaultModifier(forevertas::kRandomSteeringModifierId);
+    random.settings["minTimeMs"] = "0";
+    random.settings["maxTimeMs"] = "900";
+    OptionConfiguration custom = DefaultEvaluator(forevertas::kScriptedTargetEvaluationId);
+    custom.settings["minTimeMs"] = "300";
+    custom.settings["maxTimeMs"] = "3000";
+    bool okay = true;
+    const std::pair<std::string, std::string> cases[] = {
+            {"max car.rpm - car.prev.rpm", ""},
+            {"max car.speed", "car.prev.gear < car.gear"},
+            {"min car.turning_rate", "car.prev.wheels.frontleft.groundcontact + car.prev.wheels.backright.is_sliding + "
+                                     "car.prev.sliding + car.prev.cps >= 1 and car.prev.wheels.backleft.surface >= 0"}};
+    for (std::size_t index = 0; index < std::size(cases); ++index) {
+        if (only && *only != index) continue;
+        const auto &[script, condition] = cases[index];
+        OptionConfiguration previous = custom;
+        previous.settings["script"] = script;
+        const auto run = [&](forevertas::PhysicsBackend backend, bool approximate) {
+            return Run(packs, replay, backend, backend == forevertas::PhysicsBackend::Cuda ? 32u : 1u, 32u, {random},
+                       previous, false, nullptr, false, std::nullopt, nullptr, false, false, 3010u, condition, nullptr,
+                       nullptr, approximate);
+        };
+        const SearchResult reference = run(forevertas::PhysicsBackend::Reference, false);
+        const SearchResult optimized = run(forevertas::PhysicsBackend::OptimizedCpu, false);
+        const SearchResult cuda = run(forevertas::PhysicsBackend::Cuda, false);
+        std::cout << "previous values \"" << script << "\" \"" << condition << "\": " << reference.bestScore << " ("
+                  << reference.bestEvaluationDescription << ")\n";
+        okay &= SameAuthoritativeResult(reference, optimized, "previous values optimized CPU: " + script) &&
+                SameAuthoritativeResult(reference, cuda, "previous values CUDA: " + script);
+        // the approximate engine (its CPU search and its GPU judge): close, not the same
+        for (const auto backend : {forevertas::PhysicsBackend::OptimizedCpu, forevertas::PhysicsBackend::Cuda}) {
+            const SearchResult approximate = run(backend, true);
+            std::cout << "  approximate " << (backend == forevertas::PhysicsBackend::Cuda ? "CUDA" : "CPU") << ": "
+                      << approximate.bestScore << " (" << approximate.bestEvaluationDescription << ")\n";
+            if (!(std::abs(approximate.bestScore - reference.bestScore) <=
+                  0.05 * std::max(1.0, std::abs(reference.bestScore)))) {
+                std::cerr << "previous values approximate: " << approximate.bestScore << ", exact "
+                          << reference.bestScore << '\n';
+                okay = false;
+            }
+        }
+    }
+    return okay;
+}
+
+// The conditions' windowed rules (always/once): a velocity search whose
+// attempts only count when they steer hard right once in a window and keep
+// their sideways speed low all through another, the same best on every
+// backend.
+bool CheckConditionWindowsParity(const char *packs, const char *replay) {
+    if (std::getenv("FTAS_LOG") != nullptr) forevertas::diagnostics::UseLogFile(stderr);
+    OptionConfiguration velocity = DefaultEvaluator(forevertas::kVelocityEvaluationId);
+    velocity.settings["minTimeMs"] = "1000";
+    velocity.settings["maxTimeMs"] = "1000";
+    OptionConfiguration random = DefaultModifier(forevertas::kRandomSteeringModifierId);
+    random.settings["minTimeMs"] = "0";
+    random.settings["maxTimeMs"] = "900";
+    bool okay = true;
+    for (const std::string condition : {"once 0.2-0.8: input.steer > 30000", "always 0.1-1.2: abs(car.localvel.x) < 4",
+                                        "kmh(car.speed) > 10\nonce 0.3-0.6: input.steer < -20000\nalways 0.95-1.5: car.y > 0"}) {
+        const auto run = [&](forevertas::PhysicsBackend backend) {
+            return Run(packs, replay, backend, backend == forevertas::PhysicsBackend::Cuda ? 32u : 1u, 32u, {random},
+                       velocity, false, nullptr, false, std::nullopt, nullptr, false, false, 1600u, condition);
+        };
+        const SearchResult reference = run(forevertas::PhysicsBackend::Reference);
+        const SearchResult optimized = run(forevertas::PhysicsBackend::OptimizedCpu);
+        const SearchResult cuda = run(forevertas::PhysicsBackend::Cuda);
+        std::cout << "windowed condition \"" << condition << "\": best " << reference.bestScore << " ("
+                  << reference.bestEvaluationDescription << ")\n";
+        okay &= SameAuthoritativeResult(reference, optimized, "windowed condition optimized CPU: " + condition) &&
+                SameAuthoritativeResult(reference, cuda, "windowed condition CUDA: " + condition);
+        // the approximate engine (its CPU search and its GPU judge): close, not the same
+        for (const auto backend : {forevertas::PhysicsBackend::OptimizedCpu, forevertas::PhysicsBackend::Cuda}) {
+            const SearchResult approximate =
+                    Run(packs, replay, backend, backend == forevertas::PhysicsBackend::Cuda ? 32u : 1u, 32u, {random},
+                        velocity, false, nullptr, false, std::nullopt, nullptr, false, false, 1600u, condition, nullptr,
+                        nullptr, true);
+            std::cout << "  approximate " << (backend == forevertas::PhysicsBackend::Cuda ? "CUDA" : "CPU") << ": "
+                      << approximate.bestScore << " (" << approximate.bestEvaluationDescription << ")\n";
+            if (!(std::abs(approximate.bestScore - reference.bestScore) < 0.5)) {
+                std::cerr << "windowed condition approximate: " << approximate.bestScore << ", exact "
+                          << reference.bestScore << '\n';
+                okay = false;
+            }
+        }
+    }
+    return okay;
+}
+
 SearchResult RunFixedScript(const char *packs,
                             const char *scenario,
                             const std::string &script,
@@ -1852,6 +1997,34 @@ int main(int argc, char **argv) {
                                        argc == 5 ? std::optional<std::size_t>(std::stoul(argv[4]))
                                                  : std::nullopt)
                     ? 0 : 1;
+        } catch (const std::exception &error) {
+            std::cerr << error.what() << '\n';
+            return 1;
+        }
+    }
+    if (argc == 4 && std::string(argv[1]) == "--condition-windows") {
+        try {
+            return CheckConditionWindowsParity(argv[2], argv[3]) ? 0 : 1;
+        } catch (const std::exception &error) {
+            std::cerr << error.what() << '\n';
+            return 1;
+        }
+    }
+    // --previous-values PACKS REPLAY [CASE]
+    if ((argc == 4 || argc == 5) && std::string(argv[1]) == "--previous-values") {
+        try {
+            return CheckPreviousValuesParity(argv[2], argv[3],
+                                             argc == 5 ? std::optional<std::size_t>(std::stoul(argv[4]))
+                                                       : std::nullopt)
+                    ? 0 : 1;
+        } catch (const std::exception &error) {
+            std::cerr << error.what() << '\n';
+            return 1;
+        }
+    }
+    if (argc == 4 && std::string(argv[1]) == "--wheel-geometry") {
+        try {
+            return CheckWheelGeometryParity(argv[2], argv[3]) ? 0 : 1;
         } catch (const std::exception &error) {
             std::cerr << error.what() << '\n';
             return 1;

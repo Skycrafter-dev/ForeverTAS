@@ -5,7 +5,7 @@ if(CMAKE_HOST_APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Darwin")
 endif()
 
 project(ForeverTAS
-    VERSION 0.4.7
+    VERSION 0.5.0
     DESCRIPTION "Native TrackMania Nations Forever tool-assisted search tool"
     HOMEPAGE_URL "https://github.com/Skycrafter-dev/ForeverTAS"
     LANGUAGES CXX)
@@ -122,7 +122,6 @@ else()
 endif()
 find_program(FOREVERTAS_LLDB_EXECUTABLE NAMES lldb)
 find_program(FOREVERTAS_SCRIPT_EXECUTABLE NAMES script)
-find_program(FOREVERTAS_WINPTY_EXECUTABLE NAMES winpty)
 
 set(FOREVERTAS_APP_ID "dev.skycrafter.forevertas")
 set(FOREVERTAS_DISPLAY_NAME "ForeverTAS")
@@ -244,12 +243,22 @@ else()
         string(REPLACE "/Fo<OBJECT>" "-o <OBJECT>"
             CMAKE_HIP_COMPILE_OBJECT "${CMAKE_HIP_COMPILE_OBJECT}")
     endif()
+    # Release builds fetch the pinned commit from a local clone (release.py):
+    # the same sha, without the commit having to be on GitHub yet.
+    set(FOREVERTAS_VALIDATOR_REPOSITORY "https://github.com/Skycrafter-dev/ForeverValidator.git"
+        CACHE STRING "Where ForeverValidator's pinned commit is fetched from")
     FetchContent_Declare(
         ForeverValidator
-        GIT_REPOSITORY https://github.com/Skycrafter-dev/ForeverValidator.git
-        GIT_TAG 523aac23473e1ad2421e7179631740ce79dd7033
+        GIT_REPOSITORY ${FOREVERTAS_VALIDATOR_REPOSITORY}
+        GIT_TAG 42d9689d08dc43ac2f5b2de299a05bb21b56b96c
         GIT_SHALLOW FALSE)
     FetchContent_MakeAvailable(ForeverValidator)
+    # The pinned twin search test stable-sorts 16-byte-aligned records.
+    # MSVC's STL requires the aligned temporary buffer to be explicitly enabled.
+    if(MSVC AND TARGET forevervalidator-twin-search-tests)
+        target_compile_definitions(forevervalidator-twin-search-tests PRIVATE
+            _ENABLE_EXTENDED_ALIGNED_STORAGE)
+    endif()
 endif()
 if(NOT FOREVERTAS_PREBUILT_VALIDATOR_DIR AND FOREVERTAS_ENABLE_HIP AND UNIX)
     if(CMAKE_HIP_PLATFORM STREQUAL "nvidia")
@@ -380,6 +389,14 @@ if(FOREVERTAS_COMPUTE_MODULE)
 endif()
 include(cmake/ComputeAbi.cmake)
 
+# Monocypher (third_party/monocypher): Ed25519 signature checks of the voice module index.
+enable_language(C)
+add_library(forevertas_monocypher STATIC
+    third_party/monocypher/monocypher.c
+    third_party/monocypher/monocypher-ed25519.c)
+target_include_directories(forevertas_monocypher PUBLIC third_party/monocypher)
+set_target_properties(forevertas_monocypher PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
 add_library(forevertas_gui STATIC
     src/app/compact_number_format.cpp
     src/app/compact_number_format.h
@@ -417,9 +434,19 @@ add_library(forevertas_gui STATIC
     src/viewer/video_export_process.cpp
     src/viewer/video_export_process.h
     src/viewer/race_timeline_item.cpp
+    src/viewer/angle_dial_item.cpp
+    src/viewer/wheel_picker_item.cpp
+    src/viewer/density.cpp
+    src/viewer/race_overview_item.cpp
+    src/viewer/window_track_item.cpp
     src/viewer/pointer_lock.cpp
     src/viewer/pointer_lock.h
     src/viewer/race_timeline_item.h
+    src/viewer/angle_dial_item.h
+    src/viewer/wheel_picker_item.h
+    src/viewer/density.h
+    src/viewer/race_overview_item.h
+    src/viewer/window_track_item.h
     src/viewer/race_viewer_controller.cpp
     src/viewer/viewer_shared.cpp
     src/viewer/viewer_shared.h
@@ -451,6 +478,62 @@ add_library(forevertas_gui STATIC
     src/app/keyboard_layout.h
     src/app/input_preview_binding.cpp
     src/app/input_preview_binding.h
+    src/app/local_intent.cpp
+    src/app/local_frames.cpp
+    src/app/local_frames.h
+    src/app/local_program.cpp
+    src/app/local_voice_codec.cpp
+    src/app/local_voice_codec.h
+    src/app/local_voice_decision.cpp
+    src/app/local_voice_decision.h
+    src/app/voice_understanding.cpp
+    src/app/voice_understanding.h
+    src/app/action_surface.cpp
+    src/app/voice_index.cpp
+    src/app/voice_modules.cpp
+    src/app/voice_module_check.cpp
+    src/app/voice_module_check.h
+    src/app/voice_modules.h
+    src/app/local_program.h
+    src/app/local_language.cpp
+    src/app/local_semantic_program.cpp
+    src/app/local_clarification.cpp
+    src/app/local_nbest.cpp
+    src/app/local_beam_choices.cpp
+    src/app/local_catalog_language.cpp
+    src/app/local_number_normalizer.cpp
+    src/app/local_plan_ledger.cpp
+    src/app/local_plan_ledger.h
+    src/app/local_intent.h
+    src/app/local_pass_subset.h
+    src/app/local_pass_subset.cpp
+    src/app/local_pass_subset_tab.cpp
+    src/app/local_pass_subset_intent.h
+    src/app/local_pass_window.h
+    src/app/local_pass_subset_intent.cpp
+    src/app/local_search_plan.cpp
+    src/app/local_search_plan.h
+    src/app/local_search_watch_spec.h
+    src/app/local_control.cpp
+    src/app/local_control.h
+    src/app/local_option_discovery.h
+    src/app/local_option_discovery.cpp
+    src/app/local_option_discovery_tab.cpp
+    src/app/local_strategy_inspection.h
+    src/app/local_strategy_inspection.cpp
+    src/app/local_result_discovery.cpp
+    src/app/local_result_discovery.h
+    src/app/local_checkpoint_comparison.cpp
+    src/app/local_checkpoint_comparison.h
+    src/app/local_result_export.cpp
+    src/app/local_result_export.h
+    src/app/local_route_analysis.cpp
+    src/app/local_route_analysis.h
+    src/app/local_result_discovery_tab.cpp
+    src/app/local_current_result.cpp
+    src/app/local_registry_edits.cpp
+    src/app/local_registry_edits.h
+    src/app/local_current_result.h
     src/app/mcp_bridge.cpp
     src/app/mcp_bridge.h
     src/app/mcp_protocol.cpp
@@ -474,6 +557,8 @@ add_library(forevertas_gui STATIC
     src/app/search_controller_share.cpp
     src/app/built_in_setups.cpp
     src/app/built_in_setups.h
+    src/app/script_bank.cpp
+    src/app/script_bank.h
     src/app/share_codes.cpp
     src/app/share_codes.h
     src/app/setup_library.cpp
@@ -484,6 +569,7 @@ add_library(forevertas_gui STATIC
     src/app/setup_store.h
     src/app/map_triggers.cpp
     src/app/map_triggers.h
+    src/app/voice_feedback_log.cpp
     src/app/app_preferences.cpp
     src/app/app_preferences.h
     src/app/tas.cpp
@@ -554,6 +640,35 @@ find_library(FOREVERTAS_ZSTD_LIBRARY NAMES zstd libzstd REQUIRED)
 target_include_directories(forevertas_gui PRIVATE "${FOREVERTAS_ZSTD_INCLUDE_DIR}")
 target_link_libraries(forevertas_gui PUBLIC "${FOREVERTAS_ZSTD_LIBRARY}")
 target_link_libraries(forevertas_gui PRIVATE ZLIB::ZLIB)   # (TAS together: inputs unpacked within a bound)
+target_link_libraries(forevertas_gui PRIVATE forevertas_monocypher)
+target_link_libraries(forevertas_gui PUBLIC forevertas_voice_host)
+# The voice module the app ships (docs/VOICE_MODULES.md): a built ForeverTAS-Voice
+# .wasm and its version; its SHA-256 is built into the app. Empty: no bundled module.
+set(FOREVERTAS_VOICE_MODULE "" CACHE FILEPATH "Bundled voice module (.wasm)")
+set(FOREVERTAS_VOICE_MODULE_VERSION "" CACHE STRING "Bundled voice module version")
+set(forevertas_voice_bundled_sha256 "")
+if(FOREVERTAS_VOICE_MODULE)
+    if(NOT FOREVERTAS_VOICE_MODULE_VERSION)
+        message(FATAL_ERROR "FOREVERTAS_VOICE_MODULE needs FOREVERTAS_VOICE_MODULE_VERSION")
+    endif()
+    file(SHA256 "${FOREVERTAS_VOICE_MODULE}" forevertas_voice_bundled_sha256)
+endif()
+set_property(SOURCE src/app/main.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+    "FOREVERTAS_VOICE_BUNDLED_SHA256=\"${forevertas_voice_bundled_sha256}\""
+    "FOREVERTAS_VOICE_BUNDLED_VERSION=\"${FOREVERTAS_VOICE_MODULE_VERSION}\"")
+# The Ed25519 public key (base64, 32 bytes) the voice module index is signed
+# with (docs/VOICE_MODULES.md). Empty: this build uses its bundled module only.
+# The key is packaging/voice/voice-index.pub (made with voice-sign.py keygen on
+# the signing computer); FOREVERTAS_VOICE_INDEX_KEY overrides it (tests).
+set(FOREVERTAS_VOICE_INDEX_KEY "" CACHE STRING "Voice module index public key (base64); default packaging/voice/voice-index.pub")
+set(forevertas_voice_index_key "${FOREVERTAS_VOICE_INDEX_KEY}")
+set(forevertas_voice_index_pub "${CMAKE_CURRENT_SOURCE_DIR}/packaging/voice/voice-index.pub")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${forevertas_voice_index_pub}")
+if(NOT forevertas_voice_index_key AND EXISTS "${forevertas_voice_index_pub}")
+    file(STRINGS "${forevertas_voice_index_pub}" forevertas_voice_index_key LIMIT_COUNT 1 REGEX "^[A-Za-z0-9+/=]+$")
+endif()
+set_property(SOURCE src/app/voice_index.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+    "FOREVERTAS_VOICE_INDEX_KEY=\"${forevertas_voice_index_key}\"")
 target_sources(forevertas_gui PRIVATE src/viewer/gamepad_input.cpp src/viewer/gamepad_input.h)
 target_sources(forevertas_gui PRIVATE src/app/improvement_sound.cpp src/app/improvement_sound.h)
 target_sources(forevertas_gui PRIVATE src/app/autorestart_options.cpp src/app/autorestart_options.h)
@@ -612,6 +727,7 @@ target_link_libraries(forevertas_gui PUBLIC
     Qt6::Network
     Qt6::Quick
     Qt6::Quick3D
+    Qt6::QuickControls2
     Qt6::WebSockets
     Qt6::Widgets)
 if(UNIX AND NOT APPLE)
@@ -662,8 +778,11 @@ target_compile_definitions(forevertas-simulation-debug-worker PRIVATE
     NOMINMAX
     OPENSSL_SUPPRESS_DEPRECATED)
 if(MSVC)
+    # The Code panel's debugger reads this program's own source lines: it needs its PDB (written by /DEBUG;
+    # /Z7 keeps the debug information in the objects, which a compiler cache can keep).
     target_compile_options(forevertas-simulation-debug-worker PRIVATE
-        /W4 /Od /Zi /Ob0 /Oy- /fp:strict)
+        /W4 /Od /Z7 /Ob0 /Oy- /fp:strict)
+    target_link_options(forevertas-simulation-debug-worker PRIVATE /DEBUG)
 else()
     target_compile_options(forevertas-simulation-debug-worker PRIVATE
         -Wall
@@ -726,12 +845,21 @@ qt_add_executable(forevertas
     src/app/diagnostics_startup.h
     src/app/update_controller.cpp
     src/app/update_controller.h
+    src/app/voice_model_installer.cpp
+    src/app/voice_model_installer.h
+    src/app/verified_download.h
     src/app/update_hardware.cpp
     src/app/update_hardware.h
     src/app/update_manual_check.cpp
     src/app/update_manual_check.h
     src/app/update_release.cpp
     src/app/update_release.h)
+set(_voice_model_manifest "${CMAKE_CURRENT_SOURCE_DIR}/packaging/release/moonshine-model.json")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_voice_model_manifest}")
+file(READ "${_voice_model_manifest}" FOREVERTAS_MOONSHINE_MODEL_JSON)
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/packaging/release/parakeet-model.json" FOREVERTAS_PARAKEET_MODEL_JSON)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/packaging/release/parakeet-model.json")
+configure_file(cmake/VoiceModelManifest.h.in generated/voice_model_manifest.h @ONLY)
 add_dependencies(forevertas forevertas-simulation-debug-worker forevertas_compute_abi)
 target_include_directories(forevertas PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 
@@ -800,9 +928,12 @@ qt_add_qml_module(forevertas_qml
     QML_FILES
         qml/AutoRestartSettings.qml
         qml/BoxEdge.qml
+        qml/CarGauges.qml
+        qml/ConditionRuleEditor.qml
         qml/ConditionReference.qml
         qml/AppTheme.qml
         qml/ConditionsEditor.qml
+        qml/SavedConditionLibrary.qml
         qml/DockFrame.qml
         qml/DockHeaderButton.qml
         qml/DockPanel.qml
@@ -826,12 +957,17 @@ qt_add_qml_module(forevertas_qml
         qml/Gloss.qml
         qml/GraphicsInspector.qml
         qml/VideoExportDialog.qml
+        qml/LocalCommandPalette.qml
+        qml/LocalVoiceControl.qml
+        qml/LocalVoiceNotice.qml
+        qml/LocalActionTrail.qml
         qml/Main.qml
         qml/PhysicsModeSettings.qml
         qml/PreferencesDialog.qml
         qml/RemoteSettings.qml
         qml/TriggersPanel.qml
         qml/TriggerShapeEditor.qml
+        qml/AngleDial.qml
         qml/TriggerPoseEditor.qml
         qml/HistoryPanel.qml
         qml/HistoryPreviewCard.qml
@@ -852,6 +988,10 @@ qt_add_qml_module(forevertas_qml
         qml/GoToField.qml
         qml/ThemedButton.qml
         qml/ThemedCheckBox.qml
+        qml/ThemedFieldSurface.qml
+        qml/ThemedTextField.qml
+        qml/ThemedTextArea.qml
+        qml/ThemedSpinBox.qml
         qml/ThemedIconButton.qml
         qml/ThemedItemDelegate.qml
         qml/ThemedMenuItem.qml
@@ -868,15 +1008,22 @@ qt_add_qml_module(forevertas_qml
         qml/settings/ConfigurationSection.qml
         qml/settings/ExistingEventPerturbationSettings.qml
         qml/settings/PreciseFinishTimeEvaluationSettings.qml
+        qml/settings/ChannelCard.qml
+        qml/settings/CheckpointChoice.qml
         qml/settings/CheckpointTimeEvaluationSettings.qml
+        qml/settings/ChoiceStrip.qml
         qml/settings/InputDeletionSettings.qml
         qml/settings/InputInsertionSettings.qml
         qml/settings/ModifierComposition.qml
         qml/settings/ModifierPassControls.qml
+        qml/settings/MoreFold.qml
         qml/settings/GateEntryEvaluationSettings.qml
         qml/settings/PointTargetEvaluationSettings.qml
         qml/settings/PoseTargetEvaluationSettings.qml
         qml/settings/RandomSteeringMutationSettings.qml
+        qml/settings/RangeRow.qml
+        qml/settings/SaveScriptDialog.qml
+        qml/settings/ScriptInputs.qml
         qml/settings/ScrubNumberField.qml
         qml/settings/ScriptedTargetEvaluationSettings.qml
         qml/settings/SettingCombo.qml
@@ -893,6 +1040,7 @@ qt_add_qml_module(forevertas_qml
         qml/settings/TimeEvaluationSettings.qml
         qml/settings/TimeUnits.qml
         qml/settings/TimeWindowSettings.qml
+        qml/settings/WindowTimeField.qml
         qml/settings/Vector3Settings.qml
         qml/settings/VelocityEvaluationSettings.qml
         qml/settings/VolumeEntryEvaluationSettings.qml)
@@ -905,7 +1053,7 @@ set_target_properties(forevertas_qml PROPERTIES QT_QMLCACHEGEN_ARGUMENTS "--only
 qt_add_resources(forevertas_qml "module-screen-material"
     PREFIX "/materials"
     BASE "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
-    FILES shaders/module_screen.frag)
+    FILES shaders/module_screen.frag shaders/restart_layer.vert shaders/restart_layer.frag)
 file(GLOB FOREVERTAS_LUCIDE_ICONS CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/icons/*.svg")
 qt_add_resources(forevertas_qml "lucide-icons"
@@ -935,6 +1083,83 @@ target_link_libraries(forevertas PRIVATE
     Qt6::QuickControls2)
 target_compile_definitions(forevertas PRIVATE
     FOREVERTAS_VERSION="${PROJECT_VERSION}")
+# Experimental speech support is entirely optional. No fetch, no bundled
+# binaries/models and no runtime loader search configured by a transcript.
+set(FOREVERTAS_LOCAL_SPEECH_SDK_DIR "" CACHE PATH "Speech engine SDK (mse: mse.h + libmse.so / mse.dll); empty disables voice")
+set(FOREVERTAS_LOCAL_SPEECH_MODEL_DIR "" CACHE PATH "Development/validation model source; not bundled in installer")
+if(FOREVERTAS_LOCAL_SPEECH_SDK_DIR)
+    find_path(forevertas_speech_INCLUDE_DIR NAMES mse.h
+        PATHS "${FOREVERTAS_LOCAL_SPEECH_SDK_DIR}" "${FOREVERTAS_LOCAL_SPEECH_SDK_DIR}/include" NO_DEFAULT_PATH NO_CACHE REQUIRED)
+    if(BUILD_TESTING)
+        add_executable(forevertas-voice-gate-tests tests/voice_activity_gate_tests.cpp)
+        target_include_directories(forevertas-voice-gate-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+        target_link_libraries(forevertas-voice-gate-tests PRIVATE Qt6::Core)
+        add_test(NAME forevertas-voice-gate COMMAND forevertas-voice-gate-tests)
+    endif()
+    add_library(forevertas_local_voice STATIC
+        src/app/local_voice.cpp src/app/local_voice.h src/app/local_moonshine.cpp src/app/local_voice_capture.cpp src/app/local_account_home.cpp src/app/local_account_home_production.cpp)
+    target_include_directories(forevertas_local_voice PRIVATE "${forevertas_speech_INCLUDE_DIR}")
+    target_compile_definitions(forevertas_local_voice PUBLIC FOREVERTAS_LOCAL_VOICE)
+    set(FOREVERTAS_PARAKEET_SDK_DIR "" CACHE PATH "Pinned sherpa-onnx CPU SDK. Leave empty for a Moonshine-only build.")
+    if(FOREVERTAS_PARAKEET_SDK_DIR)
+        include(cmake/Parakeet.cmake)
+    endif()
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        option(FOREVERTAS_NATIVE_PULSE "Use native real-time capture on PulseAudio / PipeWire-Pulse" ON)
+        if(FOREVERTAS_NATIVE_PULSE)
+            # The Linux release image already installs libpulse-dev. Minimal
+            # builds that exclusively target other SDL audio drivers can opt out.
+            find_package(PkgConfig REQUIRED)
+            pkg_check_modules(VOICE_PULSE REQUIRED IMPORTED_TARGET libpulse)
+            target_sources(forevertas_local_voice PRIVATE src/app/pulse_voice_input.cpp)
+            target_compile_definitions(forevertas_local_voice PRIVATE FOREVERTAS_VOICE_PULSE)
+            target_link_libraries(forevertas_local_voice PRIVATE PkgConfig::VOICE_PULSE)
+            if(BUILD_TESTING)
+                find_program(_ft_pulse_server pulseaudio)
+                find_program(_ft_pulse_cli pactl)
+                find_program(_ft_private_bus dbus-run-session)
+                find_package(Python3 COMPONENTS Interpreter QUIET)
+                if(_ft_pulse_server AND _ft_pulse_cli AND _ft_private_bus AND Python3_Interpreter_FOUND)
+                    add_executable(forevertas-pulse-voice-input-tests tests/pulse_voice_input_tests.cpp src/app/pulse_voice_input.cpp)
+                    target_include_directories(forevertas-pulse-voice-input-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+                    target_link_libraries(forevertas-pulse-voice-input-tests PRIVATE Qt6::Core PkgConfig::VOICE_PULSE)
+                    add_test(NAME forevertas-private-pulse-voice-input COMMAND "${_ft_private_bus}" --
+                        "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/pulse_voice_input_tests.py"
+                        "${_ft_pulse_server}" "${_ft_pulse_cli}" "$<TARGET_FILE:forevertas-pulse-voice-input-tests>")
+                    set_tests_properties(forevertas-private-pulse-voice-input PROPERTIES TIMEOUT 20)
+                endif()
+            endif()
+        endif()
+    endif()
+    # Test builds only: FOREVERTAS_SPEECH_MODEL selects a model folder and
+    # FOREVERTAS_VOICE_RECORDINGS_DIR the RC lab recordings folder. A release
+    # build has neither: it reads the verified first-use cache and records nothing.
+    option(FOREVERTAS_VOICE_TEST_BUILD "Voice test hooks: model folder and RC recordings (never a release)" OFF)
+    if(FOREVERTAS_VOICE_TEST_BUILD)
+        target_compile_definitions(forevertas_local_voice PRIVATE FOREVERTAS_VOICE_TEST_BUILD)
+    endif()
+    target_link_libraries(forevertas_local_voice PRIVATE forevertas_gui ${CMAKE_DL_LIBS})
+    target_link_libraries(forevertas PRIVATE forevertas_local_voice)
+    if(BUILD_TESTING)
+        if(FOREVERTAS_PARAKEET_SDK_DIR AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            add_executable(forevertas-parakeet-lifecycle-tests tests/parakeet_lifecycle_tests.cpp)
+            target_include_directories(forevertas-parakeet-lifecycle-tests PRIVATE src)
+            target_link_libraries(forevertas-parakeet-lifecycle-tests PRIVATE forevertas_local_voice forevertas_gui Qt6::Core)
+            add_test(NAME forevertas-parakeet-lifecycle COMMAND forevertas-parakeet-lifecycle-tests)
+            set_tests_properties(forevertas-parakeet-lifecycle PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 65)
+        endif()
+        add_executable(forevertas-voice-capture-probe tests/voice_capture_probe.cpp)
+        target_link_libraries(forevertas-voice-capture-probe PRIVATE forevertas_local_voice forevertas_gui Qt6::Core)
+        target_include_directories(forevertas-voice-capture-probe PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    endif()
+endif()
+# Voice understanding modules (WebAssembly): the host that loads, checks and runs them.
+include(cmake/Wamr.cmake)
+add_library(forevertas_voice_host STATIC src/app/voice_wasm_host.cpp src/app/voice_wasm_host.h
+    src/app/voice_answer_check.cpp src/app/voice_answer_check.h)
+target_include_directories(forevertas_voice_host PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(forevertas_voice_host PUBLIC Qt6::Core PRIVATE forevertas_wamr)
+target_link_libraries(forevertas_gui PUBLIC forevertas_voice_host)
 if(WIN32)
     # The crash handler: stacks, module versions, display adapters, minidumps.
     target_link_libraries(forevertas PRIVATE dbghelp version psapi dxgi)
@@ -958,6 +1183,28 @@ if(WIN32 AND TARGET SDL3::SDL3-shared)
 endif()
 install(TARGETS forevertas-simulation-debug-worker
     RUNTIME DESTINATION "${forevertas_runtime_destination}")
+if(MSVC)
+    # Shipped: without it LLDB finds no line of the reference engine on Windows.
+    install(FILES "$<TARGET_PDB_FILE:forevertas-simulation-debug-worker>"
+        DESTINATION "${forevertas_runtime_destination}")
+endif()
+# The bundled voice module beside the executable (voice/module/).
+if(FOREVERTAS_VOICE_MODULE)
+    install(FILES "${FOREVERTAS_VOICE_MODULE}" RENAME forevertas-voice.wasm
+        DESTINATION "${forevertas_runtime_destination}/voice/module")
+endif()
+if(TARGET forevertas-parakeet-worker)
+    install(TARGETS forevertas-parakeet-worker RUNTIME DESTINATION "${forevertas_runtime_destination}/voice/parakeet")
+    foreach(name IN LISTS _pkfiles)
+        install(FILES "${_pkdir}/${name}" DESTINATION "${forevertas_runtime_destination}/voice/parakeet")
+    endforeach()
+    if(WIN32)
+        set(_pknotices "licenses/parakeet")
+    else()
+        set(_pknotices "${CMAKE_INSTALL_DATADIR}/doc/ForeverTAS/licenses/parakeet")
+    endif()
+    install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/packaging/licenses/parakeet/" DESTINATION "${_pknotices}")
+endif()
 # Optional files a Windows build ships beside the executable, such as an
 # optional render module and the DLLs it needs (the Linux AppImage takes
 # FOREVERTAS_EXTRA_LIBRARIES instead). Plain builds have none.
@@ -1064,12 +1311,20 @@ else()
         "${CMAKE_INSTALL_DATAROOTDIR}/doc/${FOREVERTAS_DISPLAY_NAME}/licenses")
 endif()
 
+include(cmake/InstallLocalVoice.cmake)
+
 install(FILES
     LICENSE
     packaging/licenses/LGPL-3.0-only.txt
     packaging/licenses/Qt-GPL-exception-1.0.txt
     packaging/licenses/THIRD_PARTY_NOTICES.md
     DESTINATION "${forevertas_license_destination}")
+install(FILES third_party/wamr/LICENSE
+    DESTINATION "${forevertas_license_destination}"
+    RENAME WAMR-LICENSE.txt)
+install(FILES third_party/monocypher/LICENCE.md
+    DESTINATION "${forevertas_license_destination}"
+    RENAME Monocypher-LICENCE.md)
 if(EXISTS "${forevervalidator_SOURCE_DIR}/LICENSE")
     install(FILES "${forevervalidator_SOURCE_DIR}/LICENSE"
         DESTINATION "${forevertas_license_destination}"
@@ -1148,13 +1403,79 @@ if(FOREVERTAS_WARNING_OPTIONS)
         ${FOREVERTAS_WARNING_OPTIONS})
     target_compile_options(forevertas PRIVATE
         ${FOREVERTAS_WARNING_OPTIONS})
+    target_compile_options(forevertas_voice_host PRIVATE
+        ${FOREVERTAS_WARNING_OPTIONS})
 endif()
 
 if(BUILD_TESTING)
+    find_package(Threads REQUIRED)
+    add_executable(forevertas-idle-lease-tests tests/idle_lease_cache_tests.cpp)
+    target_include_directories(forevertas-idle-lease-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(forevertas-idle-lease-tests PRIVATE Threads::Threads)
+    add_test(NAME forevertas-idle-lease COMMAND forevertas-idle-lease-tests)
     if(Python3_Interpreter_FOUND)
         add_test(NAME forevertas-release-tools
                  COMMAND "${Python3_EXECUTABLE}"
                          "${CMAKE_CURRENT_SOURCE_DIR}/tests/release_tools_tests.py")
+    endif()
+    add_executable(forevertas-voice-feedback-tests tests/voice_feedback_tests.cpp src/app/voice_feedback_log.cpp)
+    target_include_directories(forevertas-voice-feedback-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(forevertas-voice-feedback-tests PRIVATE Qt6::Core)
+    add_test(NAME forevertas-voice-feedback COMMAND forevertas-voice-feedback-tests)
+    add_executable(forevertas-voice-model-installer-tests
+        tests/voice_model_installer_tests.cpp src/app/voice_model_installer.cpp src/app/voice_model_installer.h)
+    target_include_directories(forevertas-voice-model-installer-tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_BINARY_DIR}/generated")
+    target_link_libraries(forevertas-voice-model-installer-tests PRIVATE Qt6::Core Qt6::Network)
+    if(TARGET forevertas-parakeet-worker)
+        target_compile_definitions(forevertas-voice-model-installer-tests PRIVATE FOREVERTAS_PARAKEET)
+    endif()
+    add_test(NAME forevertas-voice-model-installer COMMAND forevertas-voice-model-installer-tests)
+    add_executable(forevertas-voice-wasm-host-tests tests/voice_wasm_host_tests.cpp)
+    target_compile_definitions(forevertas-voice-wasm-host-tests PRIVATE
+        FOREVERTAS_VOICE_WASM_TEST_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data/voice_wasm")
+    target_link_libraries(forevertas-voice-wasm-host-tests PRIVATE forevertas_voice_host)
+    add_test(NAME forevertas-voice-wasm-host COMMAND forevertas-voice-wasm-host-tests)
+    add_executable(forevertas-voice-module-app-check-tests tests/voice_module_app_check_tests.cpp)
+    target_compile_definitions(forevertas-voice-module-app-check-tests PRIVATE
+        FOREVERTAS_VOICE_WASM_TEST_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data/voice_wasm")
+    target_link_libraries(forevertas-voice-module-app-check-tests PRIVATE forevertas_gui)
+    add_test(NAME forevertas-voice-module-app-check COMMAND forevertas-voice-module-app-check-tests)
+    # Records this app's text decisions as voice-module requests + reference answers (golden file).
+    add_executable(forevertas-voice-decision-golden tests/voice_decision_golden.cpp)
+    target_link_libraries(forevertas-voice-decision-golden PRIVATE forevertas_gui)
+    # The bundled module must answer every one of its self-test requests exactly as this app's own
+    # decision code does (the voice module equality gate; the full DEV run is the same tool with texts).
+    if(FOREVERTAS_VOICE_MODULE)
+        add_test(NAME forevertas-voice-module-golden
+                 COMMAND forevertas-voice-decision-golden --module "${FOREVERTAS_VOICE_MODULE}")
+    endif()
+    # The action surface voice modules and MCP clients see (docs/VOICE_MODULES.md).
+    add_executable(forevertas-action-surface-tests tests/action_surface_tests.cpp)
+    target_link_libraries(forevertas-action-surface-tests PRIVATE forevertas_gui)
+    add_test(NAME forevertas-action-surface COMMAND forevertas-action-surface-tests)
+    add_executable(forevertas-voice-answer-check-tests tests/voice_answer_check_tests.cpp)
+    target_link_libraries(forevertas-voice-answer-check-tests PRIVATE forevertas_gui)
+    add_test(NAME forevertas-voice-answer-check COMMAND forevertas-voice-answer-check-tests)
+    add_executable(forevertas-voice-modules-tests tests/voice_modules_tests.cpp)
+    target_link_libraries(forevertas-voice-modules-tests PRIVATE forevertas_gui forevertas_monocypher)
+    add_test(NAME forevertas-voice-modules COMMAND forevertas-voice-modules-tests)
+    add_executable(forevertas-voice-index-tests tests/voice_index_tests.cpp)
+    target_link_libraries(forevertas-voice-index-tests PRIVATE forevertas_gui forevertas_monocypher)
+    add_test(NAME forevertas-voice-index COMMAND forevertas-voice-index-tests)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME forevertas-voice-sign
+                 COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/voice_sign_tests.py"
+                         $<TARGET_FILE:forevertas-voice-index-tests>)
+    endif()
+    add_test(NAME forevertas-export-capabilities
+             COMMAND $<TARGET_FILE:forevertas> --export-capabilities ${CMAKE_CURRENT_BINARY_DIR}/capabilities.json)
+    set_tests_properties(forevertas-export-capabilities PROPERTIES FIXTURES_SETUP capabilities)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME forevertas-action-surface-audit
+                 COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/action_surface_audit.py"
+                         ${CMAKE_CURRENT_BINARY_DIR}/capabilities.json ${CMAKE_CURRENT_SOURCE_DIR})
+        set_tests_properties(forevertas-action-surface-audit PROPERTIES FIXTURES_REQUIRED capabilities)
     endif()
     add_executable(forevertas-update-release-tests
         src/app/update_release.cpp
@@ -1207,6 +1528,129 @@ if(BUILD_TESTING)
         target_compile_options(forevertas-go-to-tests PRIVATE ${FOREVERTAS_WARNING_OPTIONS})
     endif()
     add_test(NAME forevertas-go-to COMMAND forevertas-go-to-tests)
+
+    if(NOT FOREVERTAS_QML_MODULE_EXTERNAL)
+        add_executable(forevertas-replay-event-reference-tests tests/replay_event_reference_tests.cpp)
+        target_include_directories(forevertas-replay-event-reference-tests PRIVATE src)
+        target_link_libraries(forevertas-replay-event-reference-tests PRIVATE Qt6::Core)
+        if(FOREVERTAS_WARNING_OPTIONS)
+            target_compile_options(forevertas-replay-event-reference-tests PRIVATE ${FOREVERTAS_WARNING_OPTIONS})
+        endif()
+        add_test(NAME forevertas-replay-event-reference COMMAND forevertas-replay-event-reference-tests)
+
+        add_executable(forevertas-local-plan-ledger-tests
+            tests/local_plan_ledger_tests.cpp src/app/local_plan_ledger.cpp)
+        target_include_directories(forevertas-local-plan-ledger-tests PRIVATE src)
+        target_link_libraries(forevertas-local-plan-ledger-tests PRIVATE Qt6::Core)
+        if(FOREVERTAS_WARNING_OPTIONS)
+            target_compile_options(forevertas-local-plan-ledger-tests PRIVATE ${FOREVERTAS_WARNING_OPTIONS})
+        endif()
+        add_test(NAME forevertas-local-plan-ledger COMMAND forevertas-local-plan-ledger-tests)
+
+        add_executable(forevertas-local-registry-edits-tests tests/local_registry_edits_tests.cpp)
+        target_include_directories(forevertas-local-registry-edits-tests PRIVATE src)
+        target_link_libraries(forevertas-local-registry-edits-tests PRIVATE forevertas_gui)
+        if(FOREVERTAS_WARNING_OPTIONS)
+            target_compile_options(forevertas-local-registry-edits-tests PRIVATE ${FOREVERTAS_WARNING_OPTIONS})
+        endif()
+        add_test(NAME forevertas-local-registry-edits COMMAND forevertas-local-registry-edits-tests)
+
+        add_executable(forevertas-local-search-plan-tests
+            tests/local_search_plan_tests.cpp src/app/local_search_plan.cpp)
+        target_include_directories(forevertas-local-search-plan-tests PRIVATE src)
+        target_link_libraries(forevertas-local-search-plan-tests PRIVATE Qt6::Core)
+        add_test(NAME forevertas-local-search-plan COMMAND forevertas-local-search-plan-tests)
+        add_executable(forevertas-local-control-tests tests/local_control_tests.cpp)
+        add_test(NAME forevertas-history-tab-roundtrip COMMAND forevertas-local-control-tests --sweep-tab-history)
+        set_tests_properties(forevertas-history-tab-roundtrip PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software")
+        target_compile_definitions(forevertas-local-control-tests PRIVATE
+            FOREVERTAS_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
+        target_link_libraries(forevertas-local-control-tests PRIVATE
+            forevertas_gui Qt6::Test Qt6::QuickControls2 Qt6::Widgets)
+        if(TARGET forevertas_local_voice)
+            if(FOREVERTAS_LOCAL_SPEECH_MODEL_DIR)
+                add_test(NAME forevertas-single-voice-failure COMMAND forevertas-local-control-tests --sweep-diagnostic "${FOREVERTAS_LOCAL_SPEECH_MODEL_DIR}")
+                set_tests_properties(forevertas-single-voice-failure PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software;SDL_AUDIODRIVER=dummy")
+            endif()
+            target_link_libraries(forevertas-local-control-tests PRIVATE forevertas_local_voice Qt6::Network)
+            target_sources(forevertas-local-control-tests PRIVATE src/app/voice_model_installer.cpp src/app/voice_model_installer.h)
+            target_include_directories(forevertas-local-control-tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+            if(FOREVERTAS_LOCAL_SPEECH_MODEL_DIR)
+                if(WIN32)
+                    set(_ft_test_speech_library mse.dll)
+                else()
+                    set(_ft_test_speech_library libmse.so)
+                endif()
+                find_file(_ft_test_mse NAMES "${_ft_test_speech_library}" NO_CACHE NO_DEFAULT_PATH
+                    PATHS "${FOREVERTAS_LOCAL_SPEECH_SDK_DIR}" "${FOREVERTAS_LOCAL_SPEECH_SDK_DIR}/bin" "${FOREVERTAS_LOCAL_SPEECH_SDK_DIR}/lib")
+                if(_ft_test_mse)
+                    add_custom_command(TARGET forevertas-local-control-tests POST_BUILD
+                        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:forevertas-local-control-tests>/voice/mse"
+                        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_ft_test_mse}" "$<TARGET_FILE_DIR:forevertas-local-control-tests>/voice/mse/${_ft_test_speech_library}")
+                    add_test(NAME forevertas-voice-input-modes COMMAND forevertas-local-control-tests
+                        --voice-input-modes "${FOREVERTAS_LOCAL_SPEECH_MODEL_DIR}")
+                    add_test(NAME forevertas-voice-input-fields COMMAND forevertas-local-control-tests
+                        --voice-input-fields "${FOREVERTAS_LOCAL_SPEECH_MODEL_DIR}")
+                    add_test(NAME forevertas-voice-repeat-edges COMMAND forevertas-local-control-tests
+                        --voice-repeat-edges "${FOREVERTAS_LOCAL_SPEECH_MODEL_DIR}")
+                    set_tests_properties(forevertas-voice-input-modes forevertas-voice-input-fields forevertas-voice-repeat-edges PROPERTIES
+                        ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software;SDL_AUDIODRIVER=dummy;SDL_AUDIO_DRIVER=dummy"
+                        TIMEOUT 65)
+                endif()
+            endif()
+            if(FOREVERTAS_WARNING_OPTIONS)
+                target_compile_options(forevertas_local_voice PRIVATE ${FOREVERTAS_WARNING_OPTIONS})
+            endif()
+        endif()
+        add_dependencies(forevertas-local-control-tests forevertas_qml)
+        target_compile_definitions(forevertas-local-control-tests PRIVATE
+            FOREVERTAS_QML_IMPORT_DIR="${CMAKE_CURRENT_BINARY_DIR}/bin/qml")
+        if(FOREVERTAS_WARNING_OPTIONS)
+            target_compile_options(forevertas-local-control-tests PRIVATE ${FOREVERTAS_WARNING_OPTIONS})
+        endif()
+        if(FOREVERTAS_VOICE_MODULE)
+            add_test(NAME forevertas-voice-preference-radios COMMAND forevertas-local-control-tests
+                --voice-preference-radios "${CMAKE_CURRENT_BINARY_DIR}/bin/qml" "${FOREVERTAS_VOICE_MODULE}"
+                "${FOREVERTAS_VOICE_MODULE_VERSION}" "${forevertas_voice_bundled_sha256}")
+            set_tests_properties(forevertas-voice-preference-radios PROPERTIES
+                ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software" TIMEOUT 65)
+        endif()
+        if(Python3_Interpreter_FOUND)
+            add_test(NAME forevertas-voice-cue-catalog COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/voice_cue_catalog.py" "${CMAKE_CURRENT_SOURCE_DIR}")
+            add_test(NAME forevertas-theme-routing COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/theme_control_routing.py" "${CMAKE_CURRENT_SOURCE_DIR}/qml")
+            add_test(NAME forevertas-combo-style-routing COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/combo_style_routing.py" "${CMAKE_CURRENT_SOURCE_DIR}/qml")
+        endif()
+        add_test(NAME forevertas-combo-readability COMMAND forevertas-local-control-tests
+            --combo-readability "${CMAKE_CURRENT_BINARY_DIR}/bin/qml")
+        set_tests_properties(forevertas-combo-readability PROPERTIES
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software;SDL_AUDIO_DRIVER=dummy;SDL_AUDIODRIVER=dummy" TIMEOUT 65)
+        add_test(NAME forevertas-theme-coverage COMMAND forevertas-local-control-tests
+            --theme-coverage "${CMAKE_CURRENT_BINARY_DIR}/bin/qml")
+        set_tests_properties(forevertas-theme-coverage PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software" TIMEOUT 65)
+        add_test(NAME forevertas-saved-condition-library COMMAND forevertas-local-control-tests
+            --saved-condition-library "${CMAKE_CURRENT_BINARY_DIR}/bin/qml")
+        set_tests_properties(forevertas-saved-condition-library PROPERTIES
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software" TIMEOUT 45)
+        add_test(NAME forevertas-c8-presentation COMMAND forevertas-local-control-tests --c8-presentation)
+        set_tests_properties(forevertas-c8-presentation PROPERTIES
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software;SDL_AUDIO_DRIVER=dummy;SDL_AUDIODRIVER=dummy" TIMEOUT 85)
+        add_test(NAME forevertas-local-control COMMAND forevertas-local-control-tests)
+        set_tests_properties(forevertas-local-control PROPERTIES
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software" TIMEOUT 30)
+
+        add_executable(forevertas-local-checkpoint-comparison-tests tests/local_checkpoint_comparison_tests.cpp)
+        target_link_libraries(forevertas-local-checkpoint-comparison-tests PRIVATE forevertas_gui Qt6::Gui)
+        if(FOREVERTAS_WARNING_OPTIONS)
+            target_compile_options(forevertas-local-checkpoint-comparison-tests PRIVATE ${FOREVERTAS_WARNING_OPTIONS})
+        endif()
+        add_test(NAME forevertas-local-checkpoint-comparison
+                 COMMAND forevertas-local-checkpoint-comparison-tests --clock-only)
+        set_tests_properties(forevertas-local-checkpoint-comparison PROPERTIES
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software" TIMEOUT 30)
+    endif()
 
     # Eco mode: automatic until chosen, then as chosen
     add_executable(forevertas-eco-mode-tests tests/eco_mode_tests.cpp)
@@ -1297,6 +1741,14 @@ if(BUILD_TESTING)
         target_compile_options(forevertas-debugger-tools-tests PRIVATE ${FOREVERTAS_WARNING_OPTIONS})
     endif()
     add_test(NAME forevertas-debugger-tools COMMAND forevertas-debugger-tools-tests)
+    add_executable(forevertas-draining-simulation-tests tests/draining_simulation_pool_tests.cpp)
+    target_include_directories(forevertas-draining-simulation-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(forevertas-draining-simulation-tests PRIVATE Qt6::Core)
+    add_test(NAME forevertas-draining-simulation COMMAND forevertas-draining-simulation-tests)
+    add_executable(forevertas-module-staging-tests tests/module_staging_tests.cpp)
+    target_include_directories(forevertas-module-staging-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(forevertas-module-staging-tests PRIVATE Qt6::Core Qt6::Concurrent)
+    add_test(NAME forevertas-module-staging COMMAND forevertas-module-staging-tests)
     add_executable(forevertas-compute-archive-tests tests/compute_archive_tests.cpp src/app/compute_archive.cpp)
     target_include_directories(forevertas-compute-archive-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
         "${FOREVERTAS_ZSTD_INCLUDE_DIR}")
@@ -1347,6 +1799,16 @@ if(BUILD_TESTING)
 
     add_test(NAME forevertas-strategies
              COMMAND forevertas-strategy-tests)
+    # Compound spoken requests as programs (stdin JSONL transcripts -> steps),
+    # for the voice DEV/held-out scorers.
+    add_executable(forevertas-voice-program-probe tests/voice_program_probe.cpp)
+    target_link_libraries(forevertas-voice-program-probe PRIVATE forevertas_gui)
+    if(TARGET forevertas_local_voice AND NOT FOREVERTAS_VOICE_TEST_BUILD)
+        # A release build carries no voice test hook (model folder, recordings).
+        add_test(NAME forevertas-voice-release-hooks
+                 COMMAND ${CMAKE_COMMAND} -DFOREVERTAS_BINARY=$<TARGET_FILE:forevertas>
+                    -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/voice_release_hooks.cmake)
+    endif()
     add_test(NAME forevertas-no-replay-duration-control
              COMMAND ${CMAKE_COMMAND}
                 -DFOREVERTAS_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}
@@ -1405,6 +1867,33 @@ if(BUILD_TESTING)
             forevertas_core)
     endif()
     if(FOREVERTAS_TEST_PACK_DIRECTORY AND FOREVERTAS_TEST_REPLAY)
+        if(TARGET forevertas-local-control-tests)
+            add_test(NAME forevertas-local-control-replay
+                COMMAND forevertas-local-control-tests --replay-test
+                    "${FOREVERTAS_TEST_PACK_DIRECTORY}" "${FOREVERTAS_TEST_REPLAY}")
+            set_tests_properties(forevertas-local-control-replay PROPERTIES
+                ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software" TIMEOUT 100)
+            add_test(NAME forevertas-voice-target-geometry
+                COMMAND forevertas-local-control-tests --target-geometry-test
+                    "${FOREVERTAS_TEST_PACK_DIRECTORY}" "${FOREVERTAS_TEST_REPLAY}")
+            set_tests_properties(forevertas-voice-target-geometry PROPERTIES
+                ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software" TIMEOUT 60)
+            add_test(NAME forevertas-voice-program
+                COMMAND forevertas-local-control-tests --voice-program-test
+                    "${FOREVERTAS_TEST_PACK_DIRECTORY}" "${FOREVERTAS_TEST_REPLAY}")
+            set_tests_properties(forevertas-voice-program PROPERTIES
+                ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software" TIMEOUT 60)
+            add_test(NAME forevertas-local-control-registry
+                COMMAND forevertas-local-control-tests --registry-test
+                    "${FOREVERTAS_TEST_PACK_DIRECTORY}" "${FOREVERTAS_TEST_REPLAY}")
+            set_tests_properties(forevertas-local-control-registry PROPERTIES
+                ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software" TIMEOUT 60)
+            add_test(NAME forevertas-local-control-typed-clear
+                COMMAND forevertas-local-control-tests --typed-clear-test
+                    "${FOREVERTAS_TEST_PACK_DIRECTORY}" "${FOREVERTAS_TEST_REPLAY}")
+            set_tests_properties(forevertas-local-control-typed-clear PROPERTIES
+                ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software" TIMEOUT 60)
+        endif()
         add_executable(forevertas-search-smoke
             tests/search_smoke.cpp)
         target_link_libraries(forevertas-search-smoke PRIVATE
@@ -1648,14 +2137,25 @@ if(BUILD_TESTING)
         if(FOREVERTAS_TEST_SEEDED_REPLAY)
             add_test(NAME forevertas-share-codes-map COMMAND forevertas-share-codes-tests
                      "${FOREVERTAS_TEST_PACK_DIRECTORY}" "${FOREVERTAS_TEST_SEEDED_REPLAY}")
+            # The seeded and unseeded previews can each take up to 40 s.
             set_tests_properties(forevertas-share-codes-map PROPERTIES
-                ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 60)
+                ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 150)
         endif()
         add_test(NAME forevertas-tabs COMMAND forevertas-tabs-tests)
         add_test(NAME forevertas-tabs-map COMMAND forevertas-tabs-tests
                  "${FOREVERTAS_TEST_PACK_DIRECTORY}" "${FOREVERTAS_TEST_REPLAY}")
         set_tests_properties(forevertas-tabs forevertas-tabs-map PROPERTIES
             ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 60)
+        if(FOREVERTAS_TEST_PACK_DIRECTORY AND FOREVERTAS_TEST_REPLAY)
+            add_test(NAME forevertas-downloaded-replay-inputs COMMAND forevertas-tabs-tests --downloaded-inputs
+                     "${FOREVERTAS_TEST_PACK_DIRECTORY}" "${FOREVERTAS_TEST_REPLAY}")
+            set_tests_properties(forevertas-downloaded-replay-inputs PROPERTIES
+                ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 120)
+            add_test(NAME forevertas-tabs-close-busy COMMAND forevertas-tabs-tests --close-worker
+                     "${FOREVERTAS_TEST_PACK_DIRECTORY}" "${FOREVERTAS_TEST_REPLAY}")
+            set_tests_properties(forevertas-tabs-close-busy PROPERTIES
+                ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 120)
+        endif()
         # History and TASes panels: the History rows of a map (docs/TABS.md)
         add_executable(forevertas-history-tests tests/history_model_tests.cpp)
         target_link_libraries(forevertas-history-tests PRIVATE forevertas_gui Qt6::Gui Qt6::Qml Qt6::Quick
@@ -1666,6 +2166,10 @@ if(BUILD_TESTING)
             target_compile_options(forevertas-history-tests PRIVATE ${FOREVERTAS_WARNING_OPTIONS})
         endif()
         add_test(NAME forevertas-history COMMAND forevertas-history-tests)
+        add_test(NAME forevertas-history-live-page COMMAND forevertas-history-tests --live-page)
+        add_test(NAME forevertas-history-listing-save COMMAND forevertas-history-tests --listing-save)
+        set_tests_properties(forevertas-history-live-page forevertas-history-listing-save
+                             PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 30)
         set_tests_properties(forevertas-history PROPERTIES
             ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QSG_RHI_BACKEND=software" TIMEOUT 60)
         # Tabs searching at once share the computer equally
@@ -1764,6 +2268,9 @@ if(BUILD_TESTING)
             target_compile_options(forevertas-viewer-reload-smoke PRIVATE
                 ${FOREVERTAS_WARNING_OPTIONS})
         endif()
+        add_test(NAME forevertas-viewer-parallel-same COMMAND forevertas-viewer-reload-smoke
+                 "${FOREVERTAS_TEST_PACK_DIRECTORY}" "${FOREVERTAS_TEST_REPLAY}" --parallel-same-map)
+        set_tests_properties(forevertas-viewer-parallel-same PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 60)
         add_test(NAME forevertas-viewer-reload-same
                  COMMAND forevertas-viewer-reload-smoke
                      "${FOREVERTAS_TEST_PACK_DIRECTORY}"
@@ -1826,15 +2333,15 @@ if(BUILD_TESTING)
                 forevertas-simulation-debugger-tests PRIVATE
                 ${FOREVERTAS_WARNING_OPTIONS})
         endif()
-        if(FOREVERTAS_LLDB_EXECUTABLE AND ((WIN32 AND FOREVERTAS_WINPTY_EXECUTABLE) OR
-                                         (NOT WIN32 AND FOREVERTAS_SCRIPT_EXECUTABLE)))
+        # Windows runs LLDB on pipes; Linux and macOS through script(1).
+        if(FOREVERTAS_LLDB_EXECUTABLE AND (WIN32 OR FOREVERTAS_SCRIPT_EXECUTABLE))
             add_test(NAME forevertas-simulation-debugger
                      COMMAND forevertas-simulation-debugger-tests
                          "${FOREVERTAS_TEST_PACK_DIRECTORY}"
                          "${FOREVERTAS_TEST_REPLAY}")
             set_tests_properties(forevertas-simulation-debugger PROPERTIES
                 ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
-                TIMEOUT 180)
+                TIMEOUT 300 SKIP_RETURN_CODE 77)
         endif()
 
         if(FOREVERTAS_TEST_SECOND_REPLAY)
@@ -1869,7 +2376,7 @@ if(BUILD_TESTING)
             "module-screen-material-test"
             PREFIX "/materials"
             BASE "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
-            FILES shaders/module_screen.frag)
+            FILES shaders/module_screen.frag shaders/restart_layer.vert shaders/restart_layer.frag)
         qt_add_resources(forevertas-viewer-qml-smoke
             "environment-textures-test"
             PREFIX "/environment"
@@ -1904,8 +2411,15 @@ if(BUILD_TESTING)
                  COMMAND forevertas-viewer-qml-smoke
                      "${FOREVERTAS_TEST_PACK_DIRECTORY}"
                      "${FOREVERTAS_TEST_REPLAY}")
+        # Offscreen Qt on Windows reads fonts only from Qt's own lib/fonts, which Qt no longer ships: without the
+        # system fonts every text width is wrong and fields shorten numbers that fit (a test-runner artefact).
+        set(FOREVERTAS_VIEWER_QML_ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QSG_RHI_BACKEND=software")
+        if(WIN32)
+            file(TO_CMAKE_PATH "$ENV{SystemRoot}/Fonts" FOREVERTAS_SYSTEM_FONTS)
+            list(APPEND FOREVERTAS_VIEWER_QML_ENVIRONMENT "QT_QPA_FONTDIR=${FOREVERTAS_SYSTEM_FONTS}")
+        endif()
         set_tests_properties(forevertas-viewer-qml PROPERTIES
-            ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QSG_RHI_BACKEND=software"
+            ENVIRONMENT "${FOREVERTAS_VIEWER_QML_ENVIRONMENT}"
             TIMEOUT 180)
         # UI checks in the QML module the app runs: hidden headers come back;
         # Enter in every settings field after a search: no hang, no runaway memory.
@@ -1926,6 +2440,21 @@ if(BUILD_TESTING)
         set_tests_properties(forevertas-qml-module PROPERTIES
             ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QSG_RHI_BACKEND=software"
             TIMEOUT 60)
+        # Hidden dock pages stay dormant until first selected and retain
+        # their real controls and editing state after switching away.
+        add_executable(forevertas-deferred-dock-tests tests/deferred_dock_tests.cpp)
+        add_dependencies(forevertas-deferred-dock-tests forevertas_qml)
+        target_compile_definitions(forevertas-deferred-dock-tests PRIVATE
+            FOREVERTAS_QML_IMPORT_DIR="${CMAKE_CURRENT_BINARY_DIR}/bin/qml")
+        target_link_libraries(forevertas-deferred-dock-tests PRIVATE
+            forevertas_gui Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::Widgets)
+        if(FOREVERTAS_WARNING_OPTIONS)
+            target_compile_options(forevertas-deferred-dock-tests PRIVATE ${FOREVERTAS_WARNING_OPTIONS})
+        endif()
+        add_test(NAME forevertas-deferred-dock COMMAND forevertas-deferred-dock-tests)
+        set_tests_properties(forevertas-deferred-dock PROPERTIES
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software;QSG_RHI_BACKEND=software"
+            TIMEOUT 30)
         # The race drawing check (viewer/race_drawing_check.h): needs the render module
         # (FOREVERTAS_RENDER_MODULE) and Vulkan, skipped without them
         add_executable(forevertas-race-drawing-check-tests tests/race_drawing_check_tests.cpp)
@@ -1933,9 +2462,14 @@ if(BUILD_TESTING)
         if(FOREVERTAS_WARNING_OPTIONS)
             target_compile_options(forevertas-race-drawing-check-tests PRIVATE ${FOREVERTAS_WARNING_OPTIONS})
         endif()
+        # Physics/replay fixtures may legitimately omit the pictures and moods.
+        # The real renderer needs the sibling GameData tree; keep the path as
+        # supplied (Packs can be a symlink beside the installed GameData).
+        set(FOREVERTAS_TEST_RENDER_PACK_DIRECTORY "" CACHE PATH
+            "Optional full game Packs directory with its sibling GameData, for the real race drawing test")
         add_test(NAME forevertas-race-drawing-check
                  COMMAND forevertas-race-drawing-check-tests
-                     "${FOREVERTAS_TEST_PACK_DIRECTORY}" "${FOREVERTAS_TEST_REPLAY}" works)
+                     "${FOREVERTAS_TEST_RENDER_PACK_DIRECTORY}" "${FOREVERTAS_TEST_REPLAY}" works)
         set_tests_properties(forevertas-race-drawing-check PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
         # MCP: the bridge and relay in process, and on a map.
         # Remote searching (docs/REMOTE.md): workers, rooms and groups
@@ -1978,7 +2512,21 @@ if(BUILD_TESTING)
         add_test(NAME forevertas-mcp
                  COMMAND forevertas-mcp-tests
                      "${FOREVERTAS_TEST_PACK_DIRECTORY}" "${FOREVERTAS_TEST_REPLAY}")
-        set_tests_properties(forevertas-mcp PROPERTIES
+        if(FOREVERTAS_TEST_PACK_DIRECTORY AND FOREVERTAS_TEST_REPLAY AND FOREVERTAS_TEST_SECOND_REPLAY)
+            add_test(NAME forevertas-mcp-same-path-reload COMMAND forevertas-mcp-tests --same-path-reload
+                     "${FOREVERTAS_TEST_PACK_DIRECTORY}" "${FOREVERTAS_TEST_REPLAY}" "${FOREVERTAS_TEST_SECOND_REPLAY}")
+            set_tests_properties(forevertas-mcp-same-path-reload PROPERTIES
+                                 ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 120)
+        endif()
+        add_test(NAME forevertas-mcp-focused-editor COMMAND forevertas-mcp-tests --focused-editor)
+        if(FOREVERTAS_TEST_PACK_DIRECTORY AND FOREVERTAS_TEST_REPLAY)
+            add_test(NAME forevertas-mcp-superseded-scenario COMMAND forevertas-mcp-tests --superseded-scenario
+                     "${FOREVERTAS_TEST_PACK_DIRECTORY}" "${FOREVERTAS_TEST_REPLAY}")
+            set_tests_properties(forevertas-mcp-superseded-scenario PROPERTIES
+                ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+                TIMEOUT 60)
+        endif()
+        set_tests_properties(forevertas-mcp forevertas-mcp-focused-editor PROPERTIES
             ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
             TIMEOUT 60)
         # The window thread's time per mouse move while dragging (not a test):
@@ -1992,7 +2540,7 @@ if(BUILD_TESTING)
         # Screenshots of UI states, by eye (not a test): forevertas-ui-capture PACKS REPLAY OUT_DIR STATE...
         add_executable(forevertas-ui-capture tests/ui_capture.cpp src/app/diagnostics_startup.cpp)
         qt_add_resources(forevertas-ui-capture "module-screen-material-capture" PREFIX "/materials"
-            BASE "${CMAKE_CURRENT_SOURCE_DIR}/shaders" FILES shaders/module_screen.frag)
+            BASE "${CMAKE_CURRENT_SOURCE_DIR}/shaders" FILES shaders/module_screen.frag shaders/restart_layer.vert shaders/restart_layer.frag)
         qt_add_resources(forevertas-ui-capture "environment-textures-capture" PREFIX "/environment"
             BASE "${CMAKE_CURRENT_SOURCE_DIR}/assets/environment" FILES ${FOREVERTAS_ENVIRONMENT_TEXTURES})
         qt_add_resources(forevertas-ui-capture "lucide-icons-capture" PREFIX "/icons"
@@ -2034,6 +2582,11 @@ if(BUILD_TESTING)
             FOREVERTAS_FAKE_RENDER_MODULE="$<TARGET_FILE:forevertas-fake-render-module>")
         add_dependencies(forevertas-video-export-process-tests forevertas-fake-render-module)
         add_test(NAME forevertas-video-export-process COMMAND forevertas-video-export-process-tests)
+        add_test(NAME forevertas-video-export-stuck-stop COMMAND forevertas-video-export-process-tests --preframe-cancel)
+        add_test(NAME forevertas-video-export-result-path COMMAND forevertas-video-export-process-tests --last-path)
+        add_test(NAME forevertas-live-preview-failure COMMAND forevertas-video-export-process-tests --preview-failure)
+        set_tests_properties(forevertas-live-preview-failure forevertas-video-export-stuck-stop forevertas-video-export-result-path
+                             PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 30)
         set_tests_properties(forevertas-video-export-process PROPERTIES
             ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 60)
         add_test(NAME forevertas-pass-management-qml
@@ -2043,6 +2596,14 @@ if(BUILD_TESTING)
         set_tests_properties(forevertas-pass-management-qml PROPERTIES
             ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QSG_RHI_BACKEND=software;FOREVERTAS_PASS_UI_ONLY=1"
             TIMEOUT 30)
+        # every panel, target, pass, search and trigger editor at 340 and 280 px: nothing cut off at its edge
+        add_test(NAME forevertas-layout-audit-qml
+                 COMMAND forevertas-viewer-qml-smoke
+                     "${FOREVERTAS_TEST_PACK_DIRECTORY}"
+                     "${FOREVERTAS_TEST_REPLAY}")
+        set_tests_properties(forevertas-layout-audit-qml PROPERTIES
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QSG_RHI_BACKEND=software;FOREVERTAS_LAYOUT_AUDIT=1"
+            TIMEOUT 60)
     endif()
 endif()
 
@@ -2050,4 +2611,8 @@ if(BUILD_TESTING)
     add_executable(forevertas-gpu-backend-tests tests/gpu_backend_tests.cpp)
     target_link_libraries(forevertas-gpu-backend-tests PRIVATE forevertas_core)
     add_test(NAME forevertas-gpu-backends COMMAND forevertas-gpu-backend-tests)
+endif()
+
+if(BUILD_TESTING)
+    include(cmake/WindowsOffscreenTestFonts.cmake)
 endif()

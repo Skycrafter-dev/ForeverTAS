@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Controls.impl
 import QtQuick.Layouts
 import ForeverTAS.Viewer 1.0
 import "settings"
@@ -12,17 +13,27 @@ ColumnLayout {
     property var controller: null
     // the row open on its settings ("" none)
     property string openId: ""
+    property bool pendingVoiceCpu: false
+    function voiceCpuDevice() { return deviceRows.itemAt(controller.searchDeviceRows.indexOf("cpu")) }
+    function voiceCpuDetail(threads) {
+        const d=voiceCpuDevice()
+        return d && d.open ? (threads?d.threadField:d.engineControl):null
+    }
+    function voiceCpuRow() {
+        return deviceRows.itemAt(controller.searchDeviceRows.indexOf("cpu"))?.voiceCheck
+    }
 
     spacing: 4
 
     Label {
         objectName: "searchDevicesTitle"
         property string helpId: "search.devices"
+        visible: false
         text: qsTr("Devices")
-        font.weight: Font.Medium
     }
 
     Repeater {
+        id: deviceRows
         // (rows stay while their devices change: a field being typed in keeps the keyboard)
         model: root.controller ? root.controller.searchDeviceRows : []
 
@@ -36,6 +47,10 @@ ColumnLayout {
             readonly property bool open: root.openId === deviceId
             readonly property bool gpu: deviceId === "cuda" || deviceId === "hip"
             readonly property bool running: root.controller.running
+            readonly property Item voiceCheck: deviceCheck.indicator
+            readonly property alias detailDisclosure: optionsButton
+            readonly property Item engineControl: cpuEngine.voiceControl
+            readonly property Item threadField: cpuWorkers.voiceControl
 
             objectName: "searchDevice_" + deviceId
             Layout.fillWidth: true
@@ -46,33 +61,34 @@ ColumnLayout {
                 spacing: 6
 
                 ThemedCheckBox {
+                    id: deviceCheck
                     objectName: "searchDeviceCheck_" + row.deviceId
                     property string helpId: "search.devices"
-                    checked: row.device.used
+                    checked: root.pendingVoiceCpu ? row.deviceId === "cpu" : row.device.used
                     enabled: !row.running
                     onToggled: root.controller.setDeviceUsed(row.deviceId, checked)
                 }
 
-                ColumnLayout {
+                IconImage {
+                    source: "qrc:/icons/" + (row.gpu ? "gpu" : row.deviceId === "cpu" ? "cpu" : "network") + ".svg"
+                    sourceSize: Qt.size(15, 15)
+                    color: deviceCheck.checked ? AppTheme.accent : AppTheme.textFaint
+                }
+                Label {
+                    objectName: "searchDeviceName_" + row.deviceId
                     Layout.fillWidth: true
-                    spacing: 0
-
-                    Label {
-                        objectName: "searchDeviceName_" + row.deviceId
-                        Layout.fillWidth: true
-                        text: row.device.name
-                        elide: Text.ElideRight
-                        color: row.device.available ? AppTheme.text : AppTheme.textMuted
-                    }
-
-                    Label {
-                        objectName: "searchDeviceSummary_" + row.deviceId
-                        Layout.fillWidth: true
-                        text: row.device.summary
-                        elide: Text.ElideRight
-                        color: AppTheme.textMuted
-                        font.pixelSize: 11
-                    }
+                    text: root.pendingVoiceCpu && row.deviceId === "cpu"
+                        ? qsTr("%1 · Optimized (pending)").arg(row.device.name) : row.device.name
+                    elide: Text.ElideRight
+                    color: row.device.available ? AppTheme.text : AppTheme.textMuted
+                    HoverHandler { id: nameHover }
+                    ToolTip.visible: nameHover.hovered && (row.device.summary ?? "").length > 0
+                    ToolTip.text: row.device.summary ?? ""
+                }
+                Label {
+                    objectName: "searchDeviceSummary_" + row.deviceId
+                    visible: false
+                    text: row.device.summary
                 }
 
                 Label {
@@ -84,6 +100,7 @@ ColumnLayout {
                 }
 
                 ThemedIconButton {
+                    id: optionsButton
                     objectName: "searchDeviceSettings_" + row.deviceId
                     width: 22
                     height: 22
@@ -129,6 +146,7 @@ ColumnLayout {
                 spacing: 6
 
                 SettingCombo {
+                    id: cpuEngine
                     visible: row.deviceId === "cpu"
                     comboObjectName: "cpuEngineCombo"
                     label: qsTr("Physics engine")
@@ -143,6 +161,7 @@ ColumnLayout {
                 }
 
                 SettingTextField {
+                    id: cpuWorkers
                     objectName: "cpuWorkerSettings"
                     visible: row.deviceId === "cpu" && !root.controller.cpuReference
                     fieldObjectName: "cpuWorkerCountField"

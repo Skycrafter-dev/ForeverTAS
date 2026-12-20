@@ -8,9 +8,15 @@ The Inputs panel shows the selected run's inputs, one row per tick, time running
 
 Click or drag to move through the race (drag the yellow line to move it finely); the wheel steps a tenth of a second, Ctrl+wheel or a right-drag zooms.
 
+The thin strip beside it is the whole run at once, the stretch the timeline shows framed on it. Hover it to see the time a click goes to, then click to jump there: each pixel is a whole number of ticks, so round times land exactly (14.50 s on a 30 s run, for example). Hold the button and move away from the strip to go finer, down to single ticks: every 40 px further halves the step.
+
 ## Camera {#camera}
 
 Free, orbital, and the game's three car cameras (keys 1, 2, 3). **Target** frames the chosen box, point or pose.
+
+**View > Speedometer** and **View > Gear and revs** open two panels (closed at first) with the shown run's speed in big figures (km/h), and its gear (R in reverse) with its revs (a bar up to the engine's top, and in rpm). They open in the race view's lower right; move them anywhere like any panel.
+
+The free camera (key 7) moves with W A S D or the arrows, E and C straight up and down, and Page Up and Page Down up and down as it looks (as the game's free camera). The mouse wheel changes its field of view, 70° at first as in the game; it's remembered.
 
 ## Playback {#playback}
 

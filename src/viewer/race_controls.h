@@ -3,6 +3,7 @@
 
 #include <QObject>
 #include <QPointer>
+#include <QTimer>
 #include <QString>
 #include <QVariantList>
 #include <QVariantMap>
@@ -17,6 +18,9 @@ class RaceViewerController;
 class RaceControls : public QObject {
     Q_OBJECT
     Q_PROPERTY(QObject *viewer READ viewer WRITE setViewer NOTIFY viewerChanged)
+    Q_PROPERTY(QObject *keyWindow READ keyWindow WRITE setKeyWindow NOTIFY keyWindowChanged)
+    Q_PROPERTY(bool commandKeysEnabled MEMBER commandKeysEnabled_)
+    Q_PROPERTY(bool voiceKeyEnabled MEMBER voiceKeyEnabled_)
     // Keyboards whose letters sit like AZERTY ones: the defaults follow the
     // keys' places (QWERTY Q is AZERTY A).
     Q_PROPERTY(bool azerty READ azerty CONSTANT)
@@ -35,6 +39,8 @@ public:
     QObject *viewer() const;
     void setViewer(QObject *viewer);
     bool azerty() const;
+    QObject *keyWindow() const { return keyWindow_; }
+    void setKeyWindow(QObject *window);
     int savestateCount() const { return savestateCount_; }
     QVariantList actions() const;
     QVariantMap bindings() const { return bindings_; }
@@ -66,6 +72,10 @@ public:
     Q_INVOKABLE QString goTo(const QString &text);
 
 signals:
+    void keyWindowChanged();
+    void talkKey(bool pressed);
+    void cancelTalkKey();
+    void commandFieldRequested();
     void viewerChanged();
     void bindingsChanged();
     void lastGoToChanged();
@@ -73,6 +83,14 @@ signals:
     void goToRequested();
 
 private:
+    bool eventFilter(QObject*, QEvent*) override;
+    QPointer<QObject> keyWindow_;
+    bool commandKeysEnabled_ = false, voiceKeyEnabled_ = false;
+    int heldVoiceKey_ = 0;
+    QTimer pendingVoiceRelease_;
+    quint64 releaseStamp_ = 0;
+    quint32 releaseScan_ = 0;
+    void finishVoiceKeyRelease();
     void load();
     void save();
     void run(const QString &action, bool pressed, bool autoRepeat);

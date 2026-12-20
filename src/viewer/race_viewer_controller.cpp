@@ -1,9 +1,12 @@
 #include "viewer/race_viewer_controller.h"
+#include "viewer/scenario_epoch.h"
 #include "viewer/viewer_shared.h"
 #include "viewer/go_to.h"
 
 #include "app/app_settings.h"
 #include "app/map_triggers.h"
+#include "app/replay_event_reference.h"
+#include "app/local_checkpoint_comparison.h"
 #include "diagnostics/diagnostics_log.h"
 
 #include "evaluators/distance_target_evaluator.h"
@@ -25,6 +28,7 @@
 #include <forevervalidator/experimental/physics_sandbox.h>
 #include <forevervalidator/native.h>
 
+#include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFileInfo>
@@ -53,6 +57,8 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <unordered_map>
+#include <unordered_set>
 #include <string_view>
 #include <tuple>
 #include <utility>
@@ -823,7 +829,7 @@ std::shared_ptr<const RaceCameraResources> LoadCameraResources(
         const QString &packsDirectory,
         forevervalidator::VehicleModel vehicleModel,
         const forevervalidator::experimental::PhysicsSandboxSceneView &scene,
-        const forevervalidator::experimental::PhysicsSandbox &sandbox) {
+        std::shared_ptr<const forevervalidator::experimental::PhysicsSandbox> collision) {
     const std::string packName = VehicleCameraPackName(vehicleModel);
     if (packName.empty()) {
         return {};
@@ -840,12 +846,9 @@ std::shared_ptr<const RaceCameraResources> LoadCameraResources(
     resources->vehicleModel = vehicleModel;
     resources->vehicleEnvironment = std::move(loaded).Value();
     resources->hoodLocalPosition = HoodCameraPosition(scene);
-    if (auto copy = forevervalidator::experimental::ClonePhysicsSandbox(
-                sandbox)) {
-        resources->collision = std::make_shared<
-                const forevervalidator::experimental::PhysicsSandbox>(
-                std::move(copy).Value());
-    }
+    // A static segment query only reads the loaded source. It doesn't drive
+    // the car or need another mutable physics world and query accelerator.
+    resources->collision = std::move(collision);
     using forevervalidator::camera::RaceCameraProfile;
     if (!resources->vehicleEnvironment.HasProfile(
                 RaceCameraProfile::Race)) {
@@ -1086,7 +1089,8 @@ std::array<float, 4u> FaceColor(const ViewerTriangle &triangle,
 
 RaceViewerMeshBuffers BuildMeshBuffers(
         const std::vector<ViewerTriangle> &triangles,
-        int carPalette) {
+        int carPalette,
+        bool withWire = true) {
     RaceViewerMeshBuffers result;
     if (triangles.empty()) {
         return result;
@@ -1103,8 +1107,9 @@ RaceViewerMeshBuffers BuildMeshBuffers(
 
     result.filled.resize(static_cast<qsizetype>(triangles.size()) *
                          FilledBytesPerTriangle);
-    result.wire.resize(static_cast<qsizetype>(triangles.size()) *
-                       WireBytesPerTriangle);
+    if (withWire)
+        result.wire.resize(static_cast<qsizetype>(triangles.size()) *
+                           WireBytesPerTriangle);
     auto *filled = reinterpret_cast<FilledVertex *>(result.filled.data());
     auto *wire = reinterpret_cast<WireVertex *>(result.wire.data());
     result.boundsMin = triangles.front().a;
@@ -1123,6 +1128,7 @@ RaceViewerMeshBuffers BuildMeshBuffers(
                          color[0], color[1], color[2], color[3]};
             ExpandBounds(point, result.boundsMin, result.boundsMax);
         }
+        if (!withWire) continue;
         addWire(triangle.a);
         addWire(triangle.b);
         addWire(triangle.b);
@@ -1131,6 +1137,134 @@ RaceViewerMeshBuffers BuildMeshBuffers(
         addWire(triangle.a);
     }
     return result;
+}
+
+// A point's heat (0 to 1) in the colours of the Wireframe view, cold to hot.
+std::array<float, 3u> HeatColor(float heat) {
+    struct Stop {
+        float at;
+        float r, g, b;
+    };
+    static constexpr std::array<Stop, 7u> kStops{{{0.00f, 0.16f, 0.20f, 0.42f},
+                                                  {0.30f, 0.20f, 0.42f, 0.95f},
+                                                  {0.45f, 0.10f, 0.80f, 0.95f},
+                                                  {0.60f, 0.45f, 0.95f, 0.35f},
+                                                  {0.75f, 1.00f, 0.70f, 0.10f},
+                                                  {0.90f, 1.00f, 0.20f, 0.15f},
+                                                  {1.00f, 1.00f, 0.35f, 0.95f}}};
+    heat = std::clamp(heat, 0.0f, 1.0f);
+    std::size_t upper = 1u;
+    while (upper + 1u < kStops.size() && kStops[upper].at < heat) ++upper;
+    const Stop &a = kStops[upper - 1u];
+    const Stop &b = kStops[upper];
+    const float f = b.at > a.at ? std::clamp((heat - a.at) / (b.at - a.at), 0.0f, 1.0f) : 0.0f;
+    return {a.r + (b.r - a.r) * f, a.g + (b.g - a.g) * f, a.b + (b.b - a.b) * f};
+}
+
+// The map's edges for the Wireframe view, each once, coloured by how many
+// triangles meet at their ends (where many do, contacts behave oddly:
+// ubers): a point's heat is log2 of its triangles over log2 of 128, so 128
+// and more are the hottest, 40 well above 10 and 10 well above 2; an edge
+// goes from one end's colour to the other's. Points closer than a
+// millimetre are one. Each point x, y, z, r, g, b, a; two indices an edge.
+//
+// Without the blocks' helpers (helpers: what the map editor shows of a
+// block, a checkpoint's arrow and frame), nor the sphere around the stadium (withoutSphere,
+// Stadium maps): its triangles are the map's only ones with an edge of more
+// than 2 km (from 5.5 km; the others' longest, under 1 km).
+void BuildHeatWire(const FilledVertex *corners, std::size_t triangleCount, const std::vector<bool> &helpers,
+                   RaceViewerMeshBuffers &buffers, bool withoutSphere) {
+    const auto started = std::chrono::steady_clock::now();
+    constexpr float kSphereEdge = 2000.0f;
+    const auto sphere = [&corners](std::size_t triangle) {
+        const FilledVertex *const at = corners + triangle * 3u;
+        const auto length = [](const FilledVertex &a, const FilledVertex &b) {
+            return std::hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+        };
+        return std::max({length(at[0], at[1]), length(at[1], at[2]), length(at[2], at[0])}) > kSphereEdge;
+    };
+    std::size_t leftOut = 0u, helperTriangles = 0u;
+    struct Key {
+        std::int32_t x, y, z;
+        bool operator==(const Key &other) const { return x == other.x && y == other.y && z == other.z; }
+    };
+    struct KeyHash {
+        std::size_t operator()(const Key &key) const {
+            return (static_cast<std::size_t>(static_cast<std::uint32_t>(key.x)) * 73856093u) ^
+                   (static_cast<std::size_t>(static_cast<std::uint32_t>(key.y)) * 19349663u) ^
+                   (static_cast<std::size_t>(static_cast<std::uint32_t>(key.z)) * 83492791u);
+        }
+    };
+    const auto keyOf = [](const FilledVertex &point) {
+        return Key{static_cast<std::int32_t>(std::lround(point.x * 1000.0f)),
+                   static_cast<std::int32_t>(std::lround(point.y * 1000.0f)),
+                   static_cast<std::int32_t>(std::lround(point.z * 1000.0f))};
+    };
+    std::unordered_map<Key, std::uint32_t, KeyHash> indexOf;
+    indexOf.reserve(triangleCount);
+    std::vector<const FilledVertex *> points;
+    std::vector<std::uint32_t> meeting;   // triangles at each point
+    std::vector<std::uint32_t> lines;
+    std::unordered_set<std::uint64_t> edges;
+    edges.reserve(triangleCount * 2u);
+    lines.reserve(triangleCount * 4u);
+    for (std::size_t triangle = 0u; triangle < triangleCount; ++triangle) {
+        if (triangle < helpers.size() && helpers[triangle]) {
+            ++helperTriangles;
+            continue;
+        }
+        if (withoutSphere && sphere(triangle)) {
+            ++leftOut;
+            continue;
+        }
+        std::array<std::uint32_t, 3u> corner{};
+        const FilledVertex *const at = corners + triangle * 3u;
+        for (std::size_t index = 0u; index < 3u; ++index) {
+            const auto [found, added] = indexOf.try_emplace(keyOf(at[index]), static_cast<std::uint32_t>(points.size()));
+            if (added) {
+                points.push_back(&at[index]);
+                meeting.push_back(0u);
+            }
+            corner[index] = found->second;
+        }
+        for (std::size_t index = 0u; index < 3u; ++index) {
+            // (once a triangle, whatever its corners)
+            if (std::find(corner.begin(), corner.begin() + static_cast<std::ptrdiff_t>(index), corner[index]) ==
+                corner.begin() + static_cast<std::ptrdiff_t>(index))
+                ++meeting[corner[index]];
+            const std::uint32_t from = corner[index];
+            const std::uint32_t to = corner[(index + 1u) % 3u];
+            if (from == to) continue;
+            const std::uint64_t edge = (static_cast<std::uint64_t>(std::min(from, to)) << 32u) | std::max(from, to);
+            if (!edges.insert(edge).second) continue;
+            lines.push_back(from);
+            lines.push_back(to);
+        }
+    }
+    const auto most = std::max_element(meeting.begin(), meeting.end());
+    diagnostics::Log("wireframe: %zu points, %zu edges (left out: %zu triangles of blocks' helpers, %zu of the "
+                     "stadium's sphere); at most %u triangles at one point (%zu points with 40 or more), in %lld ms",
+                     points.size(), lines.size() / 2u, helperTriangles, leftOut, most == meeting.end() ? 0u : *most,
+                     static_cast<std::size_t>(std::count_if(meeting.begin(), meeting.end(),
+                                                            [](std::uint32_t count) { return count >= 40u; })),
+                     static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - started).count()));
+    buffers.wire.resize(static_cast<qsizetype>(points.size() * 7u * sizeof(float)));
+    auto *vertex = reinterpret_cast<float *>(buffers.wire.data());
+    const float hottest = std::log2(128.0f);
+    for (std::size_t index = 0u; index < points.size(); ++index) {
+        const std::array<float, 3u> color =
+                HeatColor(std::log2(static_cast<float>(std::max<std::uint32_t>(1u, meeting[index]))) / hottest);
+        *vertex++ = points[index]->x;
+        *vertex++ = points[index]->y;
+        *vertex++ = points[index]->z;
+        *vertex++ = color[0];
+        *vertex++ = color[1];
+        *vertex++ = color[2];
+        *vertex++ = 1.0f;
+    }
+    buffers.wireIndices.resize(static_cast<qsizetype>(lines.size() * sizeof(std::uint32_t)));
+    std::memcpy(buffers.wireIndices.data(), lines.data(), lines.size() * sizeof(std::uint32_t));
 }
 
 RaceViewerMeshBuffers BuildTrajectoryMesh(
@@ -1392,21 +1526,25 @@ RaceViewerLoadResult LoadMapData(const QString &packsDirectory,
                 "loading scenario failed");
         PhysicsSandboxSceneView scene = Require(
                 sandbox.ReadScene(), "reading scenario scene failed");
-        result.cameraResources = LoadCameraResources(
-                packsDirectory, initialState.vehicleModel, scene, sandbox);
         result.mapKey = MapKey(scene);
         result.mapName = QString::fromUtf8(Require(
                 sandbox.ReadMapName(),
                 "reading scenario map name failed"));
         std::vector<ViewerTriangle> triangles;
         triangles.reserve(scene.collisionTriangles.size());
+        result.trackHelpers.reserve(scene.collisionTriangles.size());
         for (const PhysicsSandboxCollisionTriangle &triangle :
              scene.collisionTriangles) {
             triangles.push_back({
                     ToQt(triangle.a), ToQt(triangle.b), ToQt(triangle.c)});
+            result.trackHelpers.push_back(triangle.helper);
+            // (EPlugSurfaceMaterialId_NotCollidable: the car passes through)
+            result.trackPassable.push_back(triangle.helper || triangle.material == 28u);
         }
-        result.track = BuildMeshBuffers(triangles, -1);
+        // (its wire is made when the Wireframe view shows: buildTrackWire)
+        result.track = BuildMeshBuffers(triangles, -1, false);
         result.triangleCount = static_cast<qint64>(triangles.size());
+        result.stadium = initialState.mapEnvironment == forevervalidator::MapEnvironment::Stadium;
 
         for (const PhysicsSandboxEllipsoid &ellipsoid :
              scene.carEllipsoids) {
@@ -1418,9 +1556,15 @@ RaceViewerLoadResult LoadMapData(const QString &packsDirectory,
                                     ellipsoid.rotationY,
                                     ellipsoid.rotationZ).normalized());
             item.insert(QStringLiteral("radii"), ToQt(ellipsoid.radii));
+            // the wheel it is (0 front left .. 3 back right), or -1
+            const auto shape = static_cast<std::int32_t>(&ellipsoid - scene.carEllipsoids.data());
+            const auto wheel = std::find(scene.carWheelShapes.begin(), scene.carWheelShapes.end(), shape);
+            item.insert(QStringLiteral("wheel"), wheel == scene.carWheelShapes.end()
+                                                         ? -1 : static_cast<int>(wheel - scene.carWheelShapes.begin()));
             result.carEllipsoids.push_back(std::move(item));
         }
         result.carShape = scene.carEllipsoids;
+        result.engineRevsMaximum = scene.engineRevsMaximum;
         result.checkpointTriggers = scene.checkpointTriggers;
 
         const std::vector<PhysicsSandboxInputEvent> canonicalInputs =
@@ -1437,6 +1581,13 @@ RaceViewerLoadResult LoadMapData(const QString &packsDirectory,
                 std::move(fixedInputs),
                 initialState,
                 simulationHorizonMs);
+        // This runtime becomes SharedMapScene::source, never a driven runtime.
+        // The alias keeps its immutable sandbox alive even when a camera
+        // outlives the map entry; each driver/preview still gets its own clone.
+        const std::shared_ptr<const PhysicsSandbox> collision(result.manualRuntime,
+                                                               &result.manualRuntime->sandbox);
+        result.cameraResources = LoadCameraResources(
+                packsDirectory, initialState.vehicleModel, scene, collision);
     } catch (const std::exception &exception) {
         result.error = QString::fromUtf8(exception.what());
     } catch (...) {
@@ -1453,11 +1604,24 @@ RaceViewerLoadResult LoadMapData(const QString &packsDirectory,
 struct SharedMapScene {
     RaceViewerLoadResult scene;
     std::mutex cloneLock;
-    std::shared_ptr<ManualDriveRuntime> source;
+    // Published only after loading; shared by clone creation and read-only
+    // camera collision queries, and never advanced by either.
+    std::shared_ptr<const ManualDriveRuntime> source;
 };
 
 std::mutex gSharedMapScenesLock;
-std::map<QString, std::weak_ptr<SharedMapScene>> gSharedMapScenes;
+// Only worker threads wait on this one-key load. Other maps and searches taking
+// an already-published scene never wait for heavy map construction.
+struct InFlightMap {
+    std::once_flag once;
+    std::shared_ptr<SharedMapScene> scene;
+    RaceViewerLoadResult failure;
+};
+struct SharedMapEntry {
+    std::weak_ptr<SharedMapScene> scene;
+    std::weak_ptr<InFlightMap> loading;
+};
+std::map<QString, SharedMapEntry> gSharedMapScenes;
 
 std::shared_ptr<ManualDriveRuntime> CopyRuntime(SharedMapScene &shared) {
     const std::lock_guard<std::mutex> hold(shared.cloneLock);
@@ -1474,13 +1638,14 @@ std::shared_ptr<ManualDriveRuntime> CopyRuntime(SharedMapScene &shared) {
     SetLoadedMapCopier([](const std::string &packs, const std::string &replay,
                           std::optional<std::uint32_t> seed)
                                -> std::optional<forevervalidator::experimental::PhysicsSandbox> {
-        const QString key = QString::fromStdString(packs) + QLatin1Char('\n') + QString::fromStdString(replay) +
-                QLatin1Char('\n') + (seed ? QString::number(*seed) : QString());
+        const auto path = QString::fromStdString(replay);
+        const auto key = SharedScenarioKey(QString::fromStdString(packs), path,
+                                           seed ? QString::number(*seed) : QString(), ScenarioEpoch(path));
         std::shared_ptr<SharedMapScene> shared;
         {
             const std::lock_guard<std::mutex> hold(gSharedMapScenesLock);
             const auto found = gSharedMapScenes.find(key);
-            if (found != gSharedMapScenes.end()) shared = found->second.lock();
+            if (found != gSharedMapScenes.end()) shared = found->second.scene.lock();
         }
         if (shared == nullptr || shared->source == nullptr) return std::nullopt;
         const std::lock_guard<std::mutex> hold(shared->cloneLock);
@@ -1496,27 +1661,46 @@ RaceViewerLoadResult LoadSharedMapData(const QString &packsDirectory, const QStr
                                        PhysicsBackend backend, std::uint32_t simulationHorizonMs,
                                        std::optional<std::uint32_t> validationSeed) {
     // the seed sets where the car starts: one shared simulation per seed
-    const QString key = packsDirectory + QLatin1Char('\n') + replayPath + QLatin1Char('\n') +
-            (validationSeed ? QString::number(*validationSeed) : QString());
+    const auto epoch = ScenarioEpoch(replayPath);
+    const auto key = SharedScenarioKey(packsDirectory, replayPath,
+                                       validationSeed ? QString::number(*validationSeed) : QString(), epoch);
     std::shared_ptr<SharedMapScene> shared;
+    std::shared_ptr<InFlightMap> flight;
     {
         const std::lock_guard<std::mutex> hold(gSharedMapScenesLock);
-        shared = gSharedMapScenes[key].lock();
-    }
-    if (shared == nullptr) {
-        RaceViewerLoadResult loaded =
-                LoadMapData(packsDirectory, replayPath, backend, simulationHorizonMs, validationSeed);
-        if (!loaded.error.isEmpty() || loaded.manualRuntime == nullptr) return loaded;
-        shared = std::make_shared<SharedMapScene>();
-        shared->source = std::move(loaded.manualRuntime);
-        shared->scene = std::move(loaded);
-        const std::lock_guard<std::mutex> hold(gSharedMapScenesLock);
-        for (auto entry = gSharedMapScenes.begin(); entry != gSharedMapScenes.end();) {
-            entry = entry->second.expired() ? gSharedMapScenes.erase(entry) : std::next(entry);
+        auto &entry = gSharedMapScenes[key];
+        shared = entry.scene.lock();
+        if (!shared) {
+            flight = entry.loading.lock();
+            if (!flight) {
+                flight = std::make_shared<InFlightMap>();
+                entry.loading = flight;
+                for (auto it = gSharedMapScenes.begin(); it != gSharedMapScenes.end();) {
+                    if (it->second.scene.expired() && it->second.loading.expired()) it = gSharedMapScenes.erase(it);
+                    else ++it;
+                }
+            }
         }
-        gSharedMapScenes[key] = shared;
+    }
+    if (!shared) {
+        std::call_once(flight->once, [&] {
+            auto loaded = LoadMapData(packsDirectory, replayPath, backend, simulationHorizonMs, validationSeed);
+            if (!loaded.error.isEmpty() || !loaded.manualRuntime) {
+                flight->failure = std::move(loaded);
+                return;
+            }
+            auto completed = std::make_shared<SharedMapScene>();
+            completed->source = std::move(loaded.manualRuntime);
+            completed->scene = std::move(loaded);
+            const std::lock_guard<std::mutex> hold(gSharedMapScenesLock);
+            gSharedMapScenes[key].scene = completed;
+            flight->scene = std::move(completed);
+        });
+        shared = flight->scene;
+        if (!shared) return flight->failure;
     }
     RaceViewerLoadResult result = shared->scene;
+    result.sourceEpoch = epoch;
     result.manualRuntime = CopyRuntime(*shared);
     result.previewRuntime = CopyRuntime(*shared);
     if (result.manualRuntime == nullptr) {
@@ -2111,7 +2295,8 @@ void AppendCheckpointTransitions(
                 frame.finishTimeMs.has_value()
                         ? static_cast<std::int64_t>(*frame.finishTimeMs)
                         : frame.timeMs,
-                true});
+                true,
+                frame.finishTimeMs.has_value()});
     }
 }
 
@@ -2191,6 +2376,7 @@ std::size_t ImprovementPreviewBytes(std::size_t frameCount) {
 
 RaceViewerController::RaceViewerController(QObject *parent)
     : QObject(parent), simulationDebugger_(this) {
+    connect(this,&RaceViewerController::selectedRunChanged,this,[this]{jumps_.clear();});
     // The opt-in live best car was removed; drop its stale preference.
     app::AppSettings::Instance().remove(QStringLiteral("viewer/liveBestUpdates"));
     ViewerShared &shared = ViewerShared::Instance();
@@ -2349,6 +2535,49 @@ QQuick3DGeometry *RaceViewerController::trackWireGeometry() {
     return &trackWireGeometry_;
 }
 
+void RaceViewerController::setWireframeShown(bool value) {
+    if (wireframeShown_ == value) return;
+    wireframeShown_ = value;
+    emit wireframeShownChanged();
+    if (value && !trackWireMade_) buildTrackWire();
+}
+
+void RaceViewerController::setStadiumSphereShown(bool value) {
+    if (stadiumSphereShown_ == value) return;
+    stadiumSphereShown_ = value;
+    emit stadiumSphereShownChanged();
+    // (made again with or without it: only a Stadium map's changes)
+    if (stadium_ && trackWireMade_) buildTrackWire();
+}
+
+// The map's wire, from its triangles (the filled mesh's corners), off the
+// window's thread: on a large map it takes seconds, so only once the
+// Wireframe view shows.
+void RaceViewerController::buildTrackWire() {
+    const QByteArray corners = trackFilledGeometry_.vertexData();
+    if (corners.isEmpty()) return;
+    trackWireMade_ = true;
+    const int generation = ++trackWireGeneration_;
+    const QVector3D boundsMin = sceneBoundsMin_;
+    const QVector3D boundsMax = sceneBoundsMax_;
+    const bool withoutSphere = stadium_ && !stadiumSphereShown_;
+    QPointer<RaceViewerController> self(this);
+    QThread *const thread = QThread::create([self, generation, corners, helpers = trackHelpers_,
+                                             boundsMin, boundsMax, withoutSphere] {
+        auto buffers = std::make_shared<RaceViewerMeshBuffers>();
+        BuildHeatWire(reinterpret_cast<const FilledVertex *>(corners.constData()),
+                      static_cast<std::size_t>(corners.size()) / (3u * sizeof(FilledVertex)), helpers,
+                      *buffers, withoutSphere);
+        QMetaObject::invokeMethod(qApp, [self, generation, buffers, boundsMin, boundsMax] {
+            if (self == nullptr || generation != self->trackWireGeneration_) return;
+            self->trackWireGeometry_.setIndexedLines(std::move(buffers->wire), std::move(buffers->wireIndices),
+                                                     boundsMin, boundsMax);
+        }, Qt::QueuedConnection);
+    });
+    connect(thread, &QThread::finished, thread, &QObject::deleteLater);
+    thread->start();
+}
+
 QQuick3DGeometry *RaceViewerController::ellipsoidFilledGeometry() {
     return ellipsoidFilledGeometries_.front().get();
 }
@@ -2464,6 +2693,65 @@ double RaceViewerController::distanceToTrigger(
                                                      trigger.triangles, car));
     }
     return best;
+}
+
+double RaceViewerController::groundHeightUnder(const QVector3D &position, const QQuaternion &rotation) const {
+    const QByteArray corners = trackFilledGeometry_.vertexData();
+    const auto *vertices = reinterpret_cast<const FilledVertex *>(corners.constData());
+    const std::size_t count = static_cast<std::size_t>(corners.size()) / (3u * sizeof(FilledVertex));
+    if (count == 0u || carShape_.empty()) return std::numeric_limits<double>::quiet_NaN();
+    // the triangles under the car (and a little above it), from where it is down to 200 m below
+    float reach = 0.0f;
+    for (const auto &shape : carShape_) {
+        reach = std::max(reach, std::hypot(shape.position.x, shape.position.y, shape.position.z) +
+                                        std::max({shape.radii.x, shape.radii.y, shape.radii.z}));
+    }
+    std::vector<forevervalidator::experimental::PhysicsSandboxCollisionTriangle> ground;
+    for (std::size_t triangle = 0u; triangle < count; ++triangle) {
+        if (triangle < trackPassable_.size() && trackPassable_[triangle]) continue;
+        const FilledVertex *const at = vertices + triangle * 3u;
+        const float minX = std::min({at[0].x, at[1].x, at[2].x}), maxX = std::max({at[0].x, at[1].x, at[2].x});
+        const float minZ = std::min({at[0].z, at[1].z, at[2].z}), maxZ = std::max({at[0].z, at[1].z, at[2].z});
+        const float minY = std::min({at[0].y, at[1].y, at[2].y}), maxY = std::max({at[0].y, at[1].y, at[2].y});
+        if (maxX < position.x() - reach || minX > position.x() + reach || maxZ < position.z() - reach ||
+            minZ > position.z() + reach || minY > position.y() + reach || maxY < position.y() - 200.0f - reach) {
+            continue;
+        }
+        ground.push_back({{at[0].x, at[0].y, at[0].z}, {at[1].x, at[1].y, at[1].z}, {at[2].x, at[2].y, at[2].z}});
+    }
+    if (ground.empty()) return std::numeric_limits<double>::quiet_NaN();
+    forevervalidator::experimental::PhysicsSandboxCarState car;
+    car.rotationX = rotation.x();
+    car.rotationY = rotation.y();
+    car.rotationZ = rotation.z();
+    car.rotationW = rotation.scalar();
+    const auto clearance = [&](double y) {
+        car.position = {position.x(), static_cast<float>(y), position.z()};
+        return CarDistanceToTriangles(carShape_, ground, car);
+    };
+    // Out of the ground first (in it, the shapes meet faces from behind or
+    // overlap), then down, each step no longer than the clearance (the
+    // shapes can't pass a surface), to within a tenth of a millimetre.
+    double y = position.y();
+    for (int raise = 0; raise < 40 && clearance(y) <= 0.0; ++raise) y += 0.25;
+    double above = y;   // (the lowest height found clear)
+    for (int step = 0; step < 4000; ++step) {
+        const double gap = clearance(y);
+        if (gap <= 0.0) {
+            // (a step went in: the contact is between the two)
+            double low = y;
+            for (int half = 0; half < 40 && above - low > 0.00005; ++half) {
+                const double middle = (above + low) * 0.5;
+                (clearance(middle) > 0.0 ? above : low) = middle;
+            }
+            return above;
+        }
+        if (gap < 0.0001) return y;
+        if (y < position.y() - 200.0) break;
+        above = y;
+        y -= std::min(gap * 0.9, 50.0);
+    }
+    return std::numeric_limits<double>::quiet_NaN();
 }
 
 QVariantList RaceViewerController::trajectoryPaths() const {
@@ -2613,6 +2901,8 @@ bool RaceViewerController::previewingHistory() const {
 void RaceViewerController::setPreviewingHistory(bool value) {
     if (previewingHistory_ == value) return;
     previewingHistory_ = value;
+    ++previewRoleRevision_;
+    playedInputPreviewSerial_ = 0u;
     emit previewingHistoryChanged();
 }
 
@@ -2716,8 +3006,29 @@ QVector3D RaceViewerController::carVelocity() const {
                           : SampleTelemetryFrame(run->frames, timeMs_).linearSpeed;
 }
 
+int RaceViewerController::carSpeedKmh() const {
+    return static_cast<int>(std::floor(carVelocity().length() * 3.6f));
+}
+
+QString RaceViewerController::carGear() const {
+    const RaceViewerRun *const run = selectedRun();
+    const int gear = run == nullptr ? 0 : SampleTelemetryFrame(run->frames, timeMs_).gear;
+    return gear < 0 ? QStringLiteral("R") : gear == 0 ? QStringLiteral("N") : QString::number(gear);
+}
+
+int RaceViewerController::carRevs() const {
+    const RaceViewerRun *const run = selectedRun();
+    return run == nullptr ? 0 : static_cast<int>(std::lround(SampleTelemetryFrame(run->frames, timeMs_).rpm));
+}
+
+double RaceViewerController::carRevsShare() const {
+    return engineRevsMaximum_ > 0.0f ? std::clamp(carRevs() / static_cast<double>(engineRevsMaximum_), 0.0, 1.0)
+                                     : 0.0;
+}
+
 QVector3D RaceViewerController::carHeading() const {
-    return carRotation_.rotatedVector(QVector3D(0.0f, 0.0f, -1.0f));
+    // The car's nose is its local +Z (measured against the run's own travel direction).
+    return carRotation_.rotatedVector(QVector3D(0.0f, 0.0f, 1.0f));
 }
 
 namespace {
@@ -3047,7 +3358,7 @@ QVariantMap RaceViewerController::conditionPreview(
             SampleTelemetryFrame(run->frames, timeMs_);
     const RaceViewerFrame previous = SampleTelemetryFrame(
             run->frames, std::max<qint64>(0, timeMs_ - kViewerTickDurationMs));
-    const bool passed = compiled.program->Evaluate(
+    bool passed = compiled.program->Evaluate(
             ConditionStateOf(previous), ConditionStateOf(current),
             ConditionExecutionContext{
                     0u, 0.0, 0.0, static_cast<double>(timeMs_) / 1000.0});
@@ -3159,7 +3470,7 @@ QVariantMap RaceViewerController::conditionPreview(
     QVariantList segments;
     QHash<QString, qsizetype> shown;
     const ConditionTriggers triggers = app::MapTriggers::ForConditions(loadedMapKey_);
-    const QStringList scriptLines = script.split(QLatin1Char('\n'));
+    const QStringList scriptLines = QString::fromStdString(BlankBlockComments(script.toStdString())).split(QLatin1Char('\n'));
     for (const QString &line : scriptLines) {
         const std::string text = line.toStdString();
         const std::string_view stripped = StripScriptComment(text);
@@ -3167,6 +3478,33 @@ QVariantMap RaceViewerController::conditionPreview(
         if (rule.isEmpty()) continue;
         const auto one = CompileConditionScript(rule.toStdString(), {}, triggers);
         if (!one.program) continue;
+        if (one.program->HasWindows()) {
+            // over the whole shown run: when it failed, or when it was met
+            const auto &window = one.program->cuda.windows.front();
+            ConditionWindowState windows;
+            std::optional<qint64> at;
+            for (std::size_t index = 1u; index < run->frames.size() && !windows.failed; ++index) {
+                const std::uint32_t met = windows.met;
+                one.program->Tick(ConditionStateOf(run->frames[index - 1u]), ConditionStateOf(run->frames[index]),
+                                  ConditionExecutionContext{0u, 0.0, 0.0,
+                                                            static_cast<double>(run->frames[index].timeMs) / 1000.0},
+                                  windows);
+                if (windows.met != met || (windows.failed && window.once == false)) at = run->frames[index].timeMs;
+            }
+            const bool met = one.program->Met(windows);
+            passed = passed && met;
+            const QString span = QStringLiteral("%1 %2–%3 s")
+                                         .arg(window.once ? QStringLiteral("once") : QStringLiteral("always"))
+                                         .arg(window.fromMs / 1000.0, 0, 'f', 2)
+                                         .arg(window.toMs / 1000.0, 0, 'f', 2);
+            const QString verdict = window.once
+                    ? (met ? QStringLiteral("met at %1 s").arg(*at / 1000.0, 0, 'f', 2) : QStringLiteral("never met"))
+                    : (met ? QStringLiteral("holds") : at ? QStringLiteral("fails at %1 s").arg(*at / 1000.0, 0, 'f', 2)
+                                                          : QStringLiteral("not reached"));
+            segments.push_back(QVariantMap{{QStringLiteral("text"), span + QStringLiteral(": ") + verdict},
+                                           {QStringLiteral("passed"), met}});
+            continue;
+        }
         const bool holds = one.program->Evaluate(
                 ConditionStateOf(previous), ConditionStateOf(current),
                 ConditionExecutionContext{0u, 0.0, 0.0, static_cast<double>(timeMs_) / 1000.0});
@@ -3359,6 +3697,54 @@ QVariantList RaceViewerController::checkpointSplits() const {
                 static_cast<qulonglong>(split.index));
         result.push_back(std::move(item));
     }
+    return result;
+}
+
+std::vector<std::int64_t> RaceViewerController::checkpointTimesMs() const {
+    std::vector<std::int64_t> result;
+    if (const RaceViewerRun *const run = selectedRun(); run != nullptr) {
+        result.reserve(run->checkpointSplits.size());
+        for (const RaceViewerSplit &split : run->checkpointSplits) result.push_back(split.timeMs);
+    }
+    return result;
+}
+
+QVariantList RaceViewerController::checkpointChoices() const {
+    QVariantList result;
+    const RaceViewerRun *const run = selectedRun();
+    const std::uint32_t laps = run != nullptr && !run->frames.empty() ? std::max(1u, run->frames.back().totalLaps) : 1u;
+    const auto item = [&](const QString &label, std::int64_t timeMs, bool finish, std::uint32_t index, std::uint32_t lap) {
+        return QVariantMap{{QStringLiteral("label"), label},
+                           {QStringLiteral("timeMs"), static_cast<qlonglong>(timeMs)},
+                           {QStringLiteral("finish"), finish},
+                           {QStringLiteral("index"), index},
+                           {QStringLiteral("lap"), lap},
+                           {QStringLiteral("laps"), laps}};
+    };
+    std::int64_t finishMs = -1;
+    if (run != nullptr) {
+        // each checkpoint's lap and place in it: a frame that completes a lap
+        // gives its last checkpoint (the lap line) to the lap it completes
+        std::uint32_t collected = 0u;
+        std::uint32_t completed = 0u;
+        std::uint32_t lapStart = 0u;
+        for (const RaceViewerFrame &frame : run->frames) {
+            for (std::uint32_t checkpoint = collected + 1u; checkpoint <= frame.checkpointsCollected; ++checkpoint) {
+                const bool closesLap = frame.completedLaps > completed && checkpoint == frame.checkpointsCollected;
+                const std::uint32_t lap = closesLap ? frame.completedLaps : completed + 1u;
+                const std::uint32_t index = checkpoint - lapStart;
+                result.append(item(laps > 1 ? tr("CP %1, lap %2").arg(index).arg(lap) : tr("CP %1").arg(index),
+                                   frame.timeMs, false, index, lap));
+            }
+            if (frame.completedLaps > completed) lapStart = frame.checkpointsCollected;
+            collected = std::max(collected, frame.checkpointsCollected);
+            completed = std::max(completed, frame.completedLaps);
+        }
+        for (const RaceViewerSplit &split : run->checkpointSplits) {
+            if (split.isFinish) finishMs = split.timeMs;
+        }
+    }
+    result.append(item(tr("Finish"), finishMs, true, 0u, laps));
     return result;
 }
 
@@ -4068,6 +4454,7 @@ void RaceViewerController::setPreviewInputScript(const QString &value) {
         return;
     }
     previewInputScript_ = value;
+    playedInputPreviewSerial_ = 0u;
     emit previewInputScriptChanged();
     if (loaded_ && !loading_ && !manualDriving_) {
         scheduleInputPreviewRebuild();
@@ -4086,6 +4473,129 @@ void RaceViewerController::focusInputPreview() {
     jumpToStart();
 }
 
+
+std::optional<quint64> RaceViewerController::localSettledInputPreviewSerial(
+        const QString &exactInputs, bool historyPreview) const {
+    if (QThread::currentThread()!=thread() || !loaded_ || loading_ || shuttingDown_ || manualDriving_ ||
+        rewinding_ || simulationDebugger_.active() || selectedRunId_!=QLatin1String("preview") ||
+        previewingHistory_!=historyPreview || !playedInputPreviewSerial_ ||
+        playedInputPreviewSerial_!=inputPreviewSerial_ || inputPreviewBuildPending_ || inputPreviewThread_ ||
+        exactInputs.isEmpty() || exactInputs.size()>1024*1024 || exactInputs!=previewInputScript_) return {};
+    const auto *const run=selectedRun();
+    if (!run || run->frames.size()<2) return {};
+    return playedInputPreviewSerial_;
+}
+
+app::ReplayEventSnapshot RaceViewerController::localReplayEventSnapshot() const {
+    app::ReplayEventSnapshot snapshot;
+    const auto *run = selectedRun();
+    if (!run || loading() || !loaded() || run->frames.empty()) return snapshot;
+    snapshot.identity = {run->id, loadSerial_, runGeometryRevision_};
+    snapshot.currentMs = timeMs_;
+    // Live hints can extend the editor's duration toward the search
+    // horizon. Do not promise to seek to an unsampled tick or clamp it.
+    snapshot.durationMs = std::min<qint64>(durationMs_, run->frames.back().timeMs);
+    snapshot.tickMs = kViewerTickDurationMs;
+    // This is the whole loaded run. checkpointSplits() is a public view
+    // clipped to the current playhead and can't resolve a future pickup.
+    snapshot.splits.reserve(run->checkpointSplits.size());
+    for (const auto &split : run->checkpointSplits)
+        snapshot.splits.push_back({split.index, split.timeMs, split.isFinish, split.hasRecordedFinishTime});
+    return snapshot;
+}
+
+std::optional<quint64> RaceViewerController::localSettledComparisonSerial() const {
+    if (QThread::currentThread()!=thread() || !loaded_ || loading_ || shuttingDown_ ||
+        loadedMapKey_.isEmpty() || comparisonThread_ || !comparison_ || !playedComparisonSerial_ ||
+        playedComparisonSerial_!=comparisonSerial_ || comparison_->mapKey!=loadedMapKey_)
+        return std::nullopt;
+    return playedComparisonSerial_;
+}
+
+const std::vector<RaceViewerFrame> *RaceViewerController::localComparisonFrames(quint64 expectedSerial) const {
+    if (!expectedSerial || localSettledComparisonSerial() != expectedSerial) return nullptr;
+    const auto *const run = findRun(QStringLiteral("comparison"));
+    if (!run || run == selectedRun() || run->frames.empty()) return nullptr;
+    return &run->frames;
+}
+
+app::LocalPlayedCheckpointPair RaceViewerController::localPlayedCheckpointPair(
+        const QString &exactHistoryInputs) const {
+    using Pair=app::LocalPlayedPairState;
+    using Clock=app::LocalPickupClockState;
+    app::LocalPlayedCheckpointPair pair;
+    if (QThread::currentThread()!=thread() || !loaded_ || loading_ || shuttingDown_ || manualDriving_ ||
+        rewinding_ || simulationDebugger_.active() || loadedMapKey_.isEmpty()) return pair;
+    const auto compared=localSettledComparisonSerial();
+    if (!compared) {
+        pair.status=Pair::NeedComparison;
+        return pair;
+    }
+    const auto *const historyRun=findRun(QStringLiteral("preview"));
+    const auto *const referenceRun=findRun(QStringLiteral("comparison"));
+    const auto settled=localSettledInputPreviewSerial(exactHistoryInputs,true);
+    if (!historyRun || !referenceRun || !settled || loadedValidationSeed_.has_value() ||
+        loadedBackend_!=kAuxiliarySimulationBackend) return pair;
+
+    // Viewer frames carry a collected count, not the physical trigger ID.
+    // Only one ordinary checkpoint slot makes the two first pickups
+    // unambiguously the same gate. Never infer a slot from geometry/proximity.
+    using Role=forevervalidator::experimental::PhysicsSandboxCheckpointTriggerRole;
+    std::optional<quint32> uniqueSlot;
+    for (const auto &trigger:checkpointTriggers_) {
+        if (trigger.role!=Role::Checkpoint) continue;
+        if (uniqueSlot && *uniqueSlot!=trigger.checkpointSlot) {
+            pair.status=Pair::AmbiguousCourse;
+            return pair;
+        }
+        uniqueSlot=trigger.checkpointSlot;
+    }
+    if (!uniqueSlot || (!historyRun->frames.empty() && historyRun->frames.front().totalLaps>1u) ||
+        (!referenceRun->frames.empty() && referenceRun->frames.front().totalLaps>1u)) {
+        pair.status=Pair::AmbiguousCourse;
+        return pair;
+    }
+
+    const auto candidate=app::ReadObservedSingleCheckpoint(historyRun->frames);
+    const auto reference=app::ReadObservedSingleCheckpoint(referenceRun->frames);
+    if (candidate.status==Clock::Unreliable || reference.status==Clock::Unreliable) {
+        pair.status=Pair::UnreliableClock;
+        return pair;
+    }
+    if (!candidate.timeMs || !reference.timeMs) { pair.status=Pair::MissingPickup; return pair; }
+    pair.status=Pair::Ready;
+    pair.mapKey=loadedMapKey_;
+    pair.comparisonName=comparison_->name.simplified().left(120);
+    pair.historyRun={historyRun->id,loadSerial_,runGeometryRevision_};
+    pair.comparisonRun={referenceRun->id,loadSerial_,runGeometryRevision_};
+    pair.historyPreviewSerial=*settled;
+    pair.comparisonSerial=*compared;
+    pair.checkpointSlot=*uniqueSlot;
+    pair.historyPickupMs=candidate.timeMs;
+    pair.comparisonPickupMs=reference.timeMs;
+    return pair;
+}
+
+std::optional<qint64> RaceViewerController::localCheckpointTime(int number, bool next) const {
+    // Composed mutations and standalone seek resolve the same actual
+    // selected-run pickup, including the same ambiguity/finish rules.
+    if (number < 0 || (number > 0 && next)) return std::nullopt;
+    const auto kind = next ? app::ReplayEventKind::Next
+            : number > 0 ? app::ReplayEventKind::Number : app::ReplayEventKind::Only;
+    const auto resolved = app::ResolveReplayEvent({kind, number, 0}, localReplayEventSnapshot());
+    return resolved.status == app::ReplayEventStatus::Unique ? resolved.timeMs : std::nullopt;
+}
+
+void RaceViewerController::seekAndRemember(qint64 to) {
+    const auto from=timeMs_;
+    setTimeMs(to);
+    jumps_.record(loadSerial_,selectedRunId_,from,timeMs_);
+}
+
+qint64 RaceViewerController::previousJumpOrRewind() {
+    return jumps_.back(loadSerial_,selectedRunId_,timeMs_);
+}
+
 QString RaceViewerController::goTo(const QString &text) {
     GoToContext context;
     context.currentMs = timeMs_;
@@ -4099,7 +4609,7 @@ QString RaceViewerController::goTo(const QString &text) {
     if (!result.timeMs) return result.error;
     // the race being driven stands still to be looked at earlier
     if (manualDriving_ && playing_) pause();
-    setTimeMs(*result.timeMs);
+    seekAndRemember(*result.timeMs);
     return {};
 }
 
@@ -4132,6 +4642,29 @@ void RaceViewerController::setSimulationHorizonMs(qint64 value) {
     stopManualDrive();
     scheduleInputPreviewRebuild();
     scheduleStoredRunRebuilds();
+}
+
+void RaceViewerController::setPreviewAfterInputsMs(qint64 value) {
+    if (value < -1) value = -1;
+    if (previewAfterInputsMs_ == value) return;
+    previewAfterInputsMs_ = value;
+    cancelInputPreviewBuild();
+    if (!loaded_) return;
+    scheduleInputPreviewRebuild();
+    scheduleStoredRunRebuilds();
+}
+
+std::uint32_t RaceViewerController::horizonFor(const QString &script) const {
+    if (previewAfterInputsMs_ < 0) return static_cast<std::uint32_t>(simulationHorizonMs_);
+    const InputScriptParseResult parsed = ParseInputScript(script.toStdString());
+    qint64 last = 0;
+    if (parsed) {
+        for (const ParsedInputCommand &command : parsed.commands) last = std::max<qint64>(last, command.userTimeMs);
+    }
+    // on the 10 ms tick
+    const qint64 end = (last + previewAfterInputsMs_ + kViewerTickDurationMs - 1) / kViewerTickDurationMs *
+                       kViewerTickDurationMs;
+    return static_cast<std::uint32_t>(std::clamp<qint64>(end, kViewerTickDurationMs, kMaximumSimulationHorizonMs));
 }
 
 void RaceViewerController::setTakeOverOnInput(bool value) {
@@ -4229,12 +4762,12 @@ void RaceViewerController::togglePlayback() {
 
 void RaceViewerController::jumpToStart() {
     pause();
-    setCurrentTick(0);
+    seekAndRemember(0);
 }
 
 void RaceViewerController::jumpToEnd() {
     pause();
-    setTimeMs(durationMs_);
+    seekAndRemember(durationMs_);
 }
 
 void RaceViewerController::startManualDrive() {
@@ -4464,7 +4997,7 @@ bool RaceViewerController::isMapLoaded(const QString &packsDirectory,
                                        const QString &replayPath) const {
     return loaded_ && !loading_ &&
             loadedPacksDirectory_ == CanonicalMapPath(packsDirectory) &&
-            loadedReplayPath_ == CanonicalMapPath(replayPath) &&
+            loadedReplayPath_ == CanonicalMapPath(replayPath) && loadedSourceEpoch_ == ScenarioEpoch(replayPath) &&
             loadedValidationSeed_ == validationSeed_;
 }
 
@@ -4775,6 +5308,9 @@ QString RaceViewerController::endLive() {
     if (live != runs_.end()) {
         if (takeover) {
             live->inputs = effectiveManualInputs();
+            // (kept as driven, to its Preview extent)
+            const qint64 end = horizonFor(QString::fromStdString(FormatInputScript(live->inputs)));
+            while (live->frames.size() > 1u && live->frames.back().timeMs > end) live->frames.pop_back();
             live->attemptNumber = ++attemptCounter_;
             live->id = QStringLiteral("attempt-%1").arg(live->attemptNumber);
             live->name = QStringLiteral("Attempt %1").arg(live->attemptNumber);
@@ -5635,13 +6171,15 @@ void RaceViewerController::startInputPreviewBuild() {
     inputPreviewBuildPending_ = false;
     const std::uint64_t previewSerial = inputPreviewSerial_;
     const std::uint64_t loadSerial = loadSerial_;
+    previewBuildRoleRevision_ = previewRoleRevision_;
     const QString packsDirectory = loadedPacksDirectory_;
     const QString replayPath = loadedReplayPath_;
     const std::optional<std::uint32_t> validationSeed = loadedValidationSeed_;
     const PhysicsBackend backend = loadedBackend_;
-    const std::uint32_t simulationHorizonMs =
-            static_cast<std::uint32_t>(simulationHorizonMs_);
     const QString script = previewInputScript_;
+    // (the Preview extent of the inputs shown: a History row's or a
+    // revision's own last input, not the base's)
+    const std::uint32_t simulationHorizonMs = horizonFor(script);
     const float trajectoryRadius = static_cast<float>(
             std::clamp(sceneRadius_ * 0.0004, 0.015, 0.15));
     std::shared_ptr<ManualDriveRuntime> runtime = inputPreviewRuntime_;
@@ -5702,7 +6240,7 @@ void RaceViewerController::applyInputPreviewResult(
         std::uint64_t loadSerial,
         RaceViewerInputPreviewResult result,
         bool partial) {
-    static_cast<void>(partial);
+    const auto playedRole=previewBuildRoleRevision_;
     if (loadSerial == loadSerial_ && result.runtime != nullptr &&
         inputPreviewRuntime_ == nullptr) {
         inputPreviewRuntime_ = result.runtime;
@@ -5788,6 +6326,9 @@ void RaceViewerController::applyInputPreviewResult(
     if (resumePlayback) {
         play();
     }
+    if (!partial && playedRole==previewRoleRevision_ &&
+        previewSerial==inputPreviewSerial_ && loadSerial==loadSerial_)
+        playedInputPreviewSerial_ = previewSerial;
     emit stateChanged();
 }
 
@@ -5832,6 +6373,7 @@ void RaceViewerController::startStoredRunRebuilds() {
         QString script;
         PhysicsBackend backend;
         std::shared_ptr<ManualDriveRuntime> runtime;
+        std::uint32_t horizon = 0;
     };
     std::vector<Job> jobs;
     for (const RaceViewerRun &run : runs_) {
@@ -5841,11 +6383,9 @@ void RaceViewerController::startStoredRunRebuilds() {
             run.attemptNumber > 0) {
             continue;
         }
-        jobs.push_back({run.id,
-                        run.name,
-                        QString::fromStdString(FormatInputScript(run.inputs)),
-                        kAuxiliarySimulationBackend,
-                        run.runtime});
+        const QString script = QString::fromStdString(FormatInputScript(run.inputs));
+        // (each to its own Preview extent: a best with later inputs further)
+        jobs.push_back({run.id, run.name, script, kAuxiliarySimulationBackend, run.runtime, horizonFor(script)});
     }
     storedRunBuildPending_ = false;
     if (jobs.empty()) return;
@@ -5856,8 +6396,6 @@ void RaceViewerController::startStoredRunRebuilds() {
     const QString packsDirectory = loadedPacksDirectory_;
     const QString replayPath = loadedReplayPath_;
     const std::optional<std::uint32_t> validationSeed = loadedValidationSeed_;
-    const std::uint32_t horizon =
-            static_cast<std::uint32_t>(simulationHorizonMs_);
     const float radius = static_cast<float>(
             std::clamp(sceneRadius_ * 0.0004, 0.015, 0.15));
     // Each run is shown as soon as it is rebuilt (on this thread, in
@@ -5892,7 +6430,6 @@ void RaceViewerController::startStoredRunRebuilds() {
              packsDirectory,
              replayPath,
              validationSeed,
-             horizon,
              radius]() mutable {
                 for (Job &job : jobs) {
                     RaceViewerInputPreviewResult result = BuildInputPreview(
@@ -5900,7 +6437,7 @@ void RaceViewerController::startStoredRunRebuilds() {
                             replayPath,
                             validationSeed,
                             job.backend,
-                            horizon,
+                            job.horizon,
                             job.script,
                             radius,
                             std::move(job.runtime));
@@ -6154,7 +6691,7 @@ void RaceViewerController::applyLoadResult(
         }
         return;
     }
-    const bool sameMap = loaded_ &&
+    const bool sameMap = loaded_ && loadedSourceEpoch_ == result.sourceEpoch &&
             loadedPacksDirectory_ == result.packsDirectory &&
             loadedReplayPath_ == result.replayPath &&
             loadedValidationSeed_ == result.validationSeed;
@@ -6167,15 +6704,16 @@ void RaceViewerController::applyLoadResult(
             true,
             result.track.boundsMin,
             result.track.boundsMax);
-    trackWireGeometry_.setMesh(
-            std::move(result.track.wire),
-            static_cast<int>(sizeof(WireVertex)),
-            QQuick3DGeometry::PrimitiveType::Lines,
-            false,
-            result.track.boundsMin,
-            result.track.boundsMax);
+    // another map: its wire, when the Wireframe view shows
+    stadium_ = result.stadium;
+    trackHelpers_ = std::move(result.trackHelpers);
+    trackPassable_ = std::move(result.trackPassable);
+    ++trackWireGeneration_;
+    trackWireGeometry_.clearMesh();
+    trackWireMade_ = false;
     carEllipsoids_ = std::move(result.carEllipsoids);
     carShape_ = std::move(result.carShape);
+    engineRevsMaximum_ = result.engineRevsMaximum;
     checkpointTriggers_ = std::move(result.checkpointTriggers);
     triangleCount_ = result.triangleCount;
     // the map's extent: its collision geometry's
@@ -6185,14 +6723,19 @@ void RaceViewerController::applyLoadResult(
             1.0, 0.5 * static_cast<double>(
                     (result.track.boundsMax -
                      result.track.boundsMin).length()));
+    if (wireframeShown_) buildTrackWire();
     timeMs_ = 0;
     loadedPacksDirectory_ = result.packsDirectory;
     loadedReplayPath_ = result.replayPath;
+    loadedSourceEpoch_ = result.sourceEpoch;
     loadedValidationSeed_ = result.validationSeed;
     loadedBackend_ = result.backend;
     loadedMapKey_ = result.mapKey;
     loadedMapName_ = result.mapName;
     if (active_) ViewerShared::Instance().whiteboard().setMapIdentity(result.mapKey, result.mapName);
+    loadedStartView_ = result.manualRuntime
+            ? std::optional<forevervalidator::experimental::PhysicsSandboxStateView>(result.manualRuntime->state)
+            : std::nullopt;
     manualRuntime_ = std::move(result.manualRuntime);
     cameraResources_ = std::move(result.cameraResources);
     cameraRuntime_ = cameraResources_
@@ -6335,6 +6878,7 @@ void RaceViewerController::loadComparison(const QString &replayPath) {
             diagnostics::Log("comparison car: %s, %zu frames", qUtf8Printable(replayPath),
                              comparison_->frames.size());
             showComparison(true);
+            if (serial==comparisonSerial_) playedComparisonSerial_ = serial;
             setStatusText(QStringLiteral("Comparison car added"));
         }
         emit comparisonChanged();
@@ -6575,7 +7119,7 @@ void RaceViewerController::startOutline() {
     const QString replayPath = loadedReplayPath_;
     const std::optional<std::uint32_t> validationSeed = loadedValidationSeed_;
     const PhysicsBackend backend = loadedBackend_;
-    const auto horizon = static_cast<std::uint32_t>(simulationHorizonMs_);
+    const std::uint32_t horizon = horizonFor(request.script);
     auto result = std::make_shared<RaceViewerInputPreviewResult>();
     QThread *const thread = QThread::create(
             [result, packsDirectory, replayPath, validationSeed, backend, horizon, script = request.script,

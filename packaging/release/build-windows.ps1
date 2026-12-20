@@ -18,8 +18,13 @@ param(
     [string]$HipGfx = "",
     [long]$SourceDateEpoch = 0,
     [string]$VcpkgCommit = "",
+    # ForeverValidator's pinned sha, fetched from validator.git in sources.tar
+    [string]$ValidatorPin = "",
     [string]$Sccache = "",
     [switch]$Check,
+    [switch]$WithVoice,
+    # the bundled voice module's version (its file: voice-module/ in sources.tar)
+    [string]$VoiceModuleVersion = "",
     # -Check: the app ships the In-game render module (release.py: a release does)
     [switch]$ExpectRenderModule
 )
@@ -62,6 +67,8 @@ function Invoke-Clean([string]$Exe, [string[]]$Arguments, [int]$TimeoutSeconds =
     $Info.EnvironmentVariables["PATH"] = "$env:SystemRoot\System32;$env:SystemRoot"
     $Info.EnvironmentVariables["QT_QPA_PLATFORM"] = "windows"
     $Info.EnvironmentVariables["QSG_RHI_BACKEND"] = "software"
+    $Info.EnvironmentVariables.Remove("FOREVERTAS_SPEECH_MODEL")
+    $Info.EnvironmentVariables.Remove("FOREVERTAS_RENDER_MODULE")
     $Process = [System.Diagnostics.Process]::Start($Info)
     $Output = $Process.StandardOutput.ReadToEndAsync()
     $Errors = $Process.StandardError.ReadToEndAsync()
@@ -69,7 +76,28 @@ function Invoke-Clean([string]$Exe, [string[]]$Arguments, [int]$TimeoutSeconds =
         $Process.Kill()
         return @{ Code = -1; Text = "did not finish in $TimeoutSeconds s" }
     }
-    return @{ Code = $Process.ExitCode; Text = "$($Output.Result)$($Errors.Result)".Trim() }
+    return @{ Code = $Process.ExitCode; Text = "$($Output.Result)`n$($Errors.Result)".Trim() }
+}
+
+# Zero alone can mean an older binary ignored the flag; require the CLI's actual reply.
+function Test-VoiceModule($Result, [string]$Version) {
+    # the bundled voice module loads and passes its self-test; or none when the release bundles none
+    if (-not $Version) { return $Result.Code -eq 1 -and (($Result.Text -split '\r?\n') -ccontains 'voice module: none bundled') }
+    return $Result.Code -eq 0 -and $Result.Text -match "(?m)^voice module: $([regex]::Escape($Version)) ready \(\d+ self-test cases, max fuel \d+\)\s*$"
+}
+
+function Test-OptionalVoiceClean($Result) {
+    return ($Result.Code -eq 1 -and
+            (($Result.Text -split '\r?\n') -ccontains 'local voice: Moonshine runtime ready; model not installed'))
+}
+
+# Require the app to report the API it actually loaded. A clean process cannot take a developer override.
+function Test-BundledRenderReady($Result, [int]$ExpectedApi) {
+    if ($Result.Code -ne 0 -or $ExpectedApi -lt 1) { return $false }
+    foreach ($Line in ($Result.Text -split '\r?\n')) {
+        if ($Line -cmatch ("^render module: .+, API " + $ExpectedApi + "(, video export)?$")) { return $true }
+    }
+    return $false
 }
 
 function Find-First([string[]]$Candidates, [string]$What) {
@@ -121,14 +149,40 @@ if ($Check) {
             $Failures++
             Write-Host "render module: shipped without its libraries' licenses"
         }
+        $Header = Get-Content -Raw -LiteralPath (Join-Path $Src 'src/viewer/render_module_api.h')
+        $Api = [regex]::Matches($Header, '(?m)^#define\s+FTRM_API_VERSION\s+([1-9]\d*)\s*$')
+        if ($Api.Count -ne 1) { throw 'Expected one render module API in the release host' }
         $Result = Invoke-Clean $Exe @("--check-render-module")
-        if ($Result.Code -ne 0) {
+        if (!(Test-BundledRenderReady $Result ([int]$Api[0].Groups[1].Value))) {
             $Failures++
             Write-Host "render module: FAILED ($($Result.Code)) $($Result.Text)"
         } else {
             Write-Host "Windows $($Result.Text) (loaded by the app with only Windows on PATH)"
         }
     }
+    $Result = Invoke-Clean $Exe @("--check-local-voice")
+    if (!(Test-OptionalVoiceClean $Result)) {
+        $Failures++
+        Write-Host "local voice: FAILED ($($Result.Code)) $($Result.Text)"
+    } else {
+        Write-Host "Windows $($Result.Text) (loaded by the app with only Windows on PATH)"
+    }
+    $Result = Invoke-Clean $Exe @("--check-voice-module")
+    if (!(Test-VoiceModule $Result $VoiceModuleVersion)) {
+        $Failures++
+        Write-Host "voice module: FAILED ($($Result.Code)) $($Result.Text)"
+    } else {
+        Write-Host "Windows $($Result.Text) (loaded by the app with only Windows on PATH)"
+    }
+    $Capabilities = Join-Path $env:TEMP "forevertas-capabilities.json"
+    $Result = Invoke-Clean $Exe @("--export-capabilities", $Capabilities)
+    if ($Result.Code -ne 0 -or $Result.Text -notmatch '(?m)^capabilities: \d+, surface [0-9a-f]{16}\s*$') {
+        $Failures++
+        Write-Host "capabilities: FAILED ($($Result.Code)) $($Result.Text)"
+    } else {
+        Write-Host "Windows $($Result.Text.Trim())"
+    }
+    Remove-Item $Capabilities -ErrorAction SilentlyContinue
     if ($Failures -gt 0) { exit 1 }
     exit 0
 }
@@ -167,6 +221,22 @@ New-Item -ItemType Directory -Force $Incoming | Out-Null
 Invoke-Native "extracting sources" { tar.exe -xf (Join-Path $Root "sources.tar") -C $Incoming }
 Sync-Tree (Join-Path $Incoming "src") $Src
 Sync-Tree (Join-Path $Incoming "validator") $Validator
+$ValidatorRepo = Join-Path $Root "validator.git"
+Sync-Tree (Join-Path $Incoming "validator.git") $ValidatorRepo
+$ParakeetSdk = ""
+$VoiceSdk = ""
+if ($WithVoice) {
+    $ParakeetSdk = Join-Path $Root "parakeet-sdk"
+    Sync-Tree (Join-Path $Incoming "parakeet-sdk") $ParakeetSdk
+    $VoiceSdk = Join-Path $Root "voice-sdk"
+    Sync-Tree (Join-Path $Incoming "voice-sdk") $VoiceSdk
+}
+$VoiceModule = ""
+if ($VoiceModuleVersion) {
+    $VoiceModule = Join-Path $Root "voice-module\forevertas-voice.wasm"
+    New-Item -ItemType Directory -Force (Split-Path $VoiceModule) | Out-Null
+    Copy-Item (Join-Path $Incoming "voice-module\forevertas-voice.wasm") $VoiceModule -Force
+}
 Remove-Item $Incoming -Recurse -Force
 
 # --- toolchain -------------------------------------------------------------------
@@ -184,7 +254,8 @@ if ($SourceDateEpoch -gt 0) { $env:SOURCE_DATE_EPOCH = "$SourceDateEpoch" }
 $Jobs = [Environment]::ProcessorCount
 New-Item -ItemType Directory -Force $Out, (Join-Path $Out "compute") | Out-Null
 $Common = @("-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
-            "-DFETCHCONTENT_SOURCE_DIR_FOREVERVALIDATOR=$Validator",
+            "-DFETCHCONTENT_SOURCE_DIR_FOREVERVALIDATOR=",
+            "-DFOREVERTAS_VALIDATOR_REPOSITORY=file:///$($ValidatorRepo -replace '\\', '/')",
             "-DFOREVERTAS_ENABLE_TWIN=ON",
             "-DCMAKE_TOOLCHAIN_FILE=$VcpkgRoot/scripts/buildsystems/vcpkg.cmake",
             "-DCMAKE_C_COMPILER=clang-cl", "-DCMAKE_CXX_COMPILER=clang-cl",
@@ -206,14 +277,32 @@ if ($Parts -match "\bapp\b") {
                       ForEach-Object { $_.FullName -replace '\\', '/' }) -join ';'
     Invoke-Native "configuring the app" {
         cmake -S $Src -B $AppBuild @Common -DBUILD_TESTING=OFF "-DCMAKE_PREFIX_PATH=$QtRoot" `
+            "-DFOREVERTAS_PARAKEET_SDK_DIR=$ParakeetSdk" `
+            "-DFOREVERTAS_LOCAL_SPEECH_SDK_DIR=$VoiceSdk" `
+            "-DFOREVERTAS_VOICE_MODULE=$($VoiceModule -replace '\\', '/')" "-DFOREVERTAS_VOICE_MODULE_VERSION=$VoiceModuleVersion" `
             "-DFOREVERTAS_WINDOWS_RUNTIME_DIR=$VcpkgBin" `
             "-DFOREVERTAS_WINDOWS_MSVC_RUNTIME_DIR=$env:VCToolsRedistDir/x64/Microsoft.VC143.CRT" `
             "-DFOREVERTAS_EXTRA_INSTALL_FILES=$Extra" "-DFOREVERTAS_EXTRA_LICENSE_FILES=$ExtraLicenses" | Out-Null
     }
     Invoke-Native "building the app" { cmake --build $AppBuild --parallel $Jobs }
+    if ($ValidatorPin) {
+        # ForeverValidator was fetched by its pin, not copied in
+        $Fetched = (git -C (Join-Path $AppBuild "_deps\forevervalidator-src") rev-parse HEAD).Trim()
+        if ($Fetched -ne $ValidatorPin) { throw "ForeverValidator is $Fetched, not the pinned $ValidatorPin" }
+        Write-Host "ForeverValidator fetched by its pin: $Fetched"
+    }
     Remove-Item $App -Recurse -Force -ErrorAction SilentlyContinue
     Invoke-Native "installing the app" { cmake --install $AppBuild --prefix $App }
     Copy-Item (Join-Path $AppBuild "generated\forevertas_compute_abi.h") (Join-Path $Out "compute-abi.h") -Force
+    if ($WithVoice) {
+        Invoke-Native "verifying the installed speech payload and notices" {
+            & $Python -I (Join-Path $Src "packaging/release/voice_payload.py") windows $App
+        }
+        $Speech = Invoke-Clean (Join-Path $App "ForeverTAS.exe") @("--check-local-voice")
+        if (!(Test-OptionalVoiceClean $Speech)) { throw "expected healthy speech runtime and model not yet installed ($($Speech.Code)): $($Speech.Text)" }
+    }
+    $Module = Invoke-Clean (Join-Path $App "ForeverTAS.exe") @("--check-voice-module")
+    if (!(Test-VoiceModule $Module $VoiceModuleVersion)) { throw "the bundled voice module did not pass ($($Module.Code)): $($Module.Text)" }
     # starts without a GPU and without anything on PATH but Windows
     $Smoke = Invoke-Clean (Join-Path $App "ForeverTAS.exe") @("--qml-smoke-test")
     if ($Smoke.Code -ne 0) { throw "the app does not start ($($Smoke.Code)): $($Smoke.Text)" }

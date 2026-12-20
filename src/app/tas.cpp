@@ -3,6 +3,9 @@
 #include "app/autorestart_options.h"
 
 #include <QDateTime>
+#include <QFile>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QUuid>
 
 namespace forevertas::app {
@@ -16,6 +19,86 @@ QString NowUtc() {
 
 Tas::Tas(QString id, QObject *parent) : QObject(parent), id_(std::move(id)), createdUtc_(NowUtc()) {}
 
+QString Tas::baseScript() const {
+    if (baseScript_) return *baseScript_;
+    QFile f(baseFile_);
+    if (!f.open(QIODevice::ReadOnly)) return {};
+    auto bytes = f.readAll();
+    if (f.error() != QFileDevice::NoError) return {};
+    auto script = QString::fromUtf8(bytes);
+    if (readers_) baseScript_ = script;
+    return script;
+}
+
+bool Tas::readDetails() const {
+    if (detailsReady_) return true;
+    QFile file(recordFile_);
+    if (!file.open(QIODevice::ReadOnly)) return false;
+    const auto doc = QJsonDocument::fromJson(file.readAll());
+    if (!doc.isObject() || doc.object().value(QStringLiteral("id")).toString() != id_) return false;
+    lineage_ = doc.object().value(QStringLiteral("lineage")).toVariant().toList();
+    defaultSetup_ = doc.object().value(QStringLiteral("defaultSetup")).toVariant().toMap();
+    detailsReady_ = true;
+    return true;
+}
+
+QVariantList Tas::lineage() const {
+    if (!readDetails()) return {};
+    auto result = lineage_; releaseCleanDetails(); return result;
+}
+QVariantMap Tas::defaultSetup() const {
+    if (!readDetails()) return {};
+    auto result = defaultSetup_; releaseCleanDetails(); return result;
+}
+
+void Tas::restoreIndex(const QVariantMap &info, int count, const QString &recordFile, const QString &baseFile) {
+    restore(info, {});
+    recordFile_ = recordFile; baseFile_ = baseFile;
+    baseScript_.reset(); lineageCount_ = count; detailsReady_ = false;
+}
+
+void Tas::releaseCleanDetails() const {
+    if (readers_ || recordFile_.isEmpty() || editSerial_ != committedSerial_) return;
+    if (detailsReady_) lineageCount_ = int(lineage_.size());
+    lineage_.clear(); defaultSetup_.clear(); detailsReady_ = false;
+}
+
+void Tas::releaseCleanPayload() {
+    if (readers_ || recordFile_.isEmpty() || editSerial_ != committedSerial_) return;
+    releaseCleanDetails(); baseScript_.reset();
+}
+
+void Tas::pinPayload() {
+    if (++readers_ != 1) return;
+    if (!readDetails()) {
+        emit payloadReadFailed(tr("Could not read the saved details for %1. Check your results folder.").arg(name_));
+        return;
+    }
+    static_cast<void>(baseScript());
+    if (!baseScript_)
+        emit payloadReadFailed(tr("Could not read the saved Base for %1. Check your results folder.").arg(name_));
+}
+
+void Tas::unpinPayload() {
+    Q_ASSERT(readers_ > 0);
+    if (--readers_ == 0) releaseCleanPayload();
+}
+
+void Tas::markCommitted(quint64 serial, const QString &recordFile, const QString &baseFile) {
+    if (serial != editSerial_) return;
+    committedSerial_ = serial;
+    recordFile_ = recordFile; baseFile_ = baseFile;
+    releaseCleanPayload();
+}
+
+std::shared_ptr<TasBaseFeed> Tas::feed() const {
+    if (auto held = feed_.lock()) return held;
+    auto created = std::make_shared<TasBaseFeed>();
+    created->publish({baseRevision_, baseScript()});
+    feed_ = created;
+    return created;
+}
+
 QString Tas::NewId() {
     return QUuid::createUuid().toString(QUuid::WithoutBraces);
 }
@@ -24,6 +107,7 @@ void Tas::setName(const QString &value) {
     const QString trimmed = value.trimmed();
     if (trimmed.isEmpty() || trimmed == name_) return;
     name_ = trimmed;
+    ++editSerial_;
     emit nameChanged();
     emit changed();
 }
@@ -35,6 +119,7 @@ void Tas::setMap(const QString &scenarioPath, const QString &mapKey, const QStri
     scenarioPath_ = scenarioPath;
     mapKey_ = mapKey;
     mapName_ = mapName;
+    ++editSerial_;
     emit mapChanged();
     emit changed();
 }
@@ -42,6 +127,7 @@ void Tas::setMap(const QString &scenarioPath, const QString &mapKey, const QStri
 void Tas::setValidationSeed(std::optional<std::uint32_t> seed) {
     if (validationSeed_ == seed) return;
     validationSeed_ = seed;
+    ++editSerial_;
     emit mapChanged();
     emit changed();
 }
@@ -53,8 +139,13 @@ void Tas::setStored(bool value) {
 }
 
 void Tas::setDefaultSetup(const QVariantMap &setup) {
+    if (!readDetails()) {
+        emit payloadReadFailed(tr("Could not read the saved setup for %1. It has not been overwritten.").arg(name_));
+        return;
+    }
     if (defaultSetup_ == setup) return;
     defaultSetup_ = setup;
+    ++editSerial_;
     emit defaultSetupChanged();
     emit changed();
 }
@@ -65,7 +156,11 @@ void Tas::initialize(const QString &name, const QVariantMap &origin) {
 }
 
 void Tas::setBase(const QString &script, const BaseChange &change) {
-    if (script == baseScript_ && !lineage_.isEmpty()) return;
+    if (!readDetails()) {
+        emit payloadReadFailed(tr("Could not read the saved history for %1. The Base has not been overwritten.").arg(name_));
+        return;
+    }
+    if (script == baseScript() && !lineage_.isEmpty()) return;
     const bool coalesce = change.kind == QLatin1String("edit") && !lineage_.isEmpty() &&
             lineage_.last().toMap().value(QStringLiteral("kind")).toString() == QLatin1String("edit") &&
             lineage_.last().toMap().value(QStringLiteral("tabId")).toString() == change.tabId &&
@@ -73,7 +168,7 @@ void Tas::setBase(const QString &script, const BaseChange &change) {
     if (coalesce) unwritten_.remove(lineage_.takeLast().toMap().value(QStringLiteral("revision")).toInt());
     baseScript_ = script;
     ++baseRevision_;
-    unwritten_.insert(baseRevision_, baseScript_);
+    unwritten_.insert(baseRevision_, script);
     QVariantMap entry{{QStringLiteral("revision"), baseRevision_},
                       {QStringLiteral("kind"), change.kind.isEmpty() ? QStringLiteral("edit") : change.kind},
                       {QStringLiteral("utc"), NowUtc()}};
@@ -82,7 +177,8 @@ void Tas::setBase(const QString &script, const BaseChange &change) {
     if (!change.source.isEmpty()) entry.insert(QStringLiteral("source"), change.source);
     if (!change.note.isEmpty()) entry.insert(QStringLiteral("note"), change.note);
     lineage_.append(entry);
-    feed_->publish({baseRevision_, baseScript_});
+    if (auto held = feed_.lock()) held->publish({baseRevision_, script});
+    ++editSerial_;
     emit baseChanged(baseRevision_, change.tabId);
     emit changed();
 }
@@ -97,10 +193,12 @@ bool Tas::unwrittenBase(int revision, QString *script) const {
 void Tas::noteSearched(int revision) {
     if (searchedRevision_ == revision) return;
     searchedRevision_ = revision;
+    ++editSerial_;
     emit changed();
 }
 
 QVariantMap Tas::record() const {
+    if (!readDetails()) return {};
     return {{QStringLiteral("id"), id_},
             {QStringLiteral("name"), name_},
             {QStringLiteral("mapKey"), mapKey_},
@@ -128,8 +226,9 @@ void Tas::restore(const QVariantMap &record, const QString &baseScript) {
     defaultSetup_ = record.value(QStringLiteral("defaultSetup")).toMap();
     const qint64 seed = record.value(QStringLiteral("validationSeed"), -1).toLongLong();
     validationSeed_ = seed >= 0 ? std::optional<std::uint32_t>(static_cast<std::uint32_t>(seed)) : std::nullopt;
+    detailsReady_ = true;
     baseScript_ = baseScript;
-    feed_->publish({baseRevision_, baseScript_});
+    if (auto held = feed_.lock()) held->publish({baseRevision_, baseScript});
 }
 
 }  // namespace forevertas::app

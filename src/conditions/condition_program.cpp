@@ -1,6 +1,8 @@
 #include "conditions/condition_program.h"
 #include "conditions/condition_catalog.h"
 
+#include <forevervalidator/experimental/ellipsoid_distance.h>
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -26,6 +28,44 @@ std::string_view StripScriptComment(std::string_view line) {
             return line.substr(0, i);
     }
     return line;
+}
+
+std::string BlankBlockComments(std::string_view source) {
+    std::string out(source);
+    bool quoted = false;
+    bool escaped = false;
+    bool lineComment = false;
+    bool blockComment = false;
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        const char c = out[i];
+        if (c == '\n') {
+            lineComment = false;
+            quoted = false;
+            continue;
+        }
+        if (blockComment) {
+            if (c == '*' && i + 1 < out.size() && out[i + 1] == '/') {
+                blockComment = false;
+                out[i + 1] = ' ';
+            }
+            out[i] = ' ';
+            if (!blockComment) ++i;
+            continue;
+        }
+        if (lineComment) continue;
+        if (escaped) { escaped = false; continue; }
+        if (quoted && c == '\\') { escaped = true; continue; }
+        if (c == '"') { quoted = !quoted; continue; }
+        if (quoted) continue;
+        if (c == '#' || (c == '/' && i + 1 < out.size() && out[i + 1] == '/')) {
+            lineComment = true;
+        } else if (c == '/' && i + 1 < out.size() && out[i + 1] == '*') {
+            blockComment = true;
+            out[i] = ' ';
+            out[++i] = ' ';
+        }
+    }
+    return out;
 }
 
 namespace {
@@ -313,8 +353,21 @@ private:
             return true;
         }
         if (name == "distance") {
+            // distance(car.wheels.frontleft.geometry, point), either way
+            // round: to a wheel's collision shape
+            int wheel = -1;
+            if (ParseWheelGeometry(&wheel)) {
+                if (!ConsumeComma()) return Fail(error, "write it as distance(car.wheels.frontleft.geometry, (x, y, z))");
+                return ParseWheelDistancePoint(wheel, error);
+            }
             const std::size_t first = output_->size();
             if (!ParseVector(error) || !ConsumeComma()) return false;
+            if (ParseWheelGeometry(&wheel)) {
+                SkipSpaces();
+                if (!Consume(")")) return Fail(error, "expected ')' after distance arguments");
+                EmitWheelShapeDistance(wheel);
+                return true;
+            }
             // distance(car.position, box1): to a trigger of the map
             const ConditionTrigger *trigger = nullptr;
             if (!ParseTriggerName(&trigger, false, error)) return false;
@@ -360,6 +413,47 @@ private:
             return true;
         }
         return Fail(error, "unknown condition function '" + name + "'");
+    }
+
+    // car.wheels.frontleft.geometry (any of the four): the wheel's collision
+    // shape, which only distance() takes; nothing read when it's not one.
+    bool ParseWheelGeometry(int *wheel) {
+        SkipSpaces();
+        const std::size_t start = position_;
+        std::string identifier;
+        if (ParseIdentifier(&identifier)) {
+            const std::string lower = Lower(identifier);
+            const std::array<const char *, 4> names{"frontleft", "frontright", "backleft", "backright"};
+            for (std::size_t i = 0; i < names.size(); ++i) {
+                if (lower == std::string("car.wheels.") + names[i] + ".geometry") {
+                    *wheel = static_cast<int>(i);
+                    return true;
+                }
+            }
+        }
+        position_ = start;
+        return false;
+    }
+
+    // distance(a wheel's geometry, ...)'s point and its closing ')'
+    bool ParseWheelDistancePoint(int wheel, std::string *error) {
+        const ConditionTrigger *trigger = nullptr;
+        const std::size_t start = position_;
+        if (!ParseTriggerName(&trigger, false, error)) return false;
+        if (trigger != nullptr) return FailAt(error, start, "a wheel's geometry measures to a point (x, y, z), not to a trigger");
+        if (!ParseVector(error)) return false;
+        SkipSpaces();
+        if (!Consume(")")) return Fail(error, "expected ')' after distance arguments");
+        EmitWheelShapeDistance(wheel);
+        return true;
+    }
+
+    void EmitWheelShapeDistance(int wheel) {
+        PhysicsSandboxCudaConditionInstruction instruction;
+        instruction.opcode = PhysicsSandboxCudaConditionOpcode::WheelShapeDistance;
+        instruction.value = static_cast<PhysicsSandboxCudaConditionValue>(
+                static_cast<std::uint32_t>(PhysicsSandboxCudaConditionValue::WheelShape0) + static_cast<std::uint32_t>(wheel));
+        output_->push_back(instruction);
     }
 
     bool ParseVector(std::string *error) {
@@ -623,6 +717,10 @@ private:
             if ((entry.type == "vector") != vector) continue;
             if (name != entry.name &&
                 std::find(entry.aliases.begin(), entry.aliases.end(), name) == entry.aliases.end()) continue;
+            if (entry.type == "geometry") {
+                contextError_ = "is a wheel's shape: measure to it with distance(" + entry.name + ", (x, y, z))";
+                return false;
+            }
             if (entry.telemetryOnly) {
                 const auto value = telemetry_ != nullptr ? telemetry_->find(entry.name) : ConditionVariables::const_iterator{};
                 if (telemetry_ == nullptr || entry.type == "text") {
@@ -643,6 +741,10 @@ private:
             if (telemetry_ != nullptr && entry.conditionsOnly) {
                 contextError_ = "is the search's, not the run's: not in the telemetry";
                 return false;
+            }
+            if (entry.previous) {
+                EmitSource(PhysicsSandboxCudaConditionOpcode::Previous, entry.value);
+                return true;
             }
             EmitSource(vector ? PhysicsSandboxCudaConditionOpcode::Vector
                               : PhysicsSandboxCudaConditionOpcode::Scalar,
@@ -742,9 +844,12 @@ std::optional<std::string> ValidateInstructionTypes(
     std::vector<bool> vectors;
     for (const auto &instruction : instructions) {
         const auto opcode = instruction.opcode;
-        if (opcode == Opcode::Constant || opcode == Opcode::Scalar ||
+        if (opcode == Opcode::Constant || opcode == Opcode::Scalar || opcode == Opcode::Previous ||
             opcode == Opcode::ConstantVector || opcode == Opcode::Vector) {
             vectors.push_back(opcode == Opcode::ConstantVector || opcode == Opcode::Vector);
+        } else if (opcode == Opcode::WheelShapeDistance) {
+            if (vectors.empty() || !vectors.back()) return "distance to a wheel's geometry requires a point";
+            vectors.back() = false;
         } else if (opcode == Opcode::KilometersPerHour || opcode == Opcode::Degrees ||
                    opcode == Opcode::Absolute || opcode == Opcode::SquareRoot || opcode == Opcode::Round) {
             if (vectors.empty() || vectors.back()) return "function requires a finite scalar argument";
@@ -846,9 +951,36 @@ std::optional<Value> EvaluateInstructions(
                 value = {component == 1 ? value.x : component == 2 ? value.y : component == 3 ? value.z : 0.0};
             }
             stack.push_back(value);
+        } else if (instruction.opcode == PhysicsSandboxCudaConditionOpcode::Previous) {
+            // (the value as the previous tick left it: the GPU reads it before the tick's step)
+            const Value value = Source(instruction.value, previous, previous, context);
+            if (value.vector) return std::nullopt;
+            stack.push_back(value);
         } else if (instruction.opcode == PhysicsSandboxCudaConditionOpcode::KilometersPerHour || instruction.opcode == PhysicsSandboxCudaConditionOpcode::Degrees) {
             if (stack.empty() || stack.back().vector) return std::nullopt;
             stack.back().x *= instruction.opcode == PhysicsSandboxCudaConditionOpcode::KilometersPerHour ? 3.6 : 57.29577951308232;
+        } else if (instruction.opcode == PhysicsSandboxCudaConditionOpcode::WheelShapeDistance) {
+            // (the GPU's WheelShapeDistance: the shape where the tick left it)
+            const auto wheel = static_cast<std::uint32_t>(instruction.value) -
+                    static_cast<std::uint32_t>(PhysicsSandboxCudaConditionValue::WheelShape0);
+            if (stack.empty() || !stack.back().vector || wheel >= current.wheelShapes.size()) return std::nullopt;
+            const auto &shape = current.wheelShapes[wheel];
+            if (!(shape.radii.x > 0.0f) || !(shape.radii.y > 0.0f) || !(shape.radii.z > 0.0f)) return std::nullopt;
+            const auto flat = [](const forevervalidator::experimental::PhysicsSandboxTransform &transform, float *out) {
+                const forevervalidator::Vector3 parts[4] = {transform.basisX, transform.basisY, transform.basisZ,
+                                                            transform.translation};
+                for (int i = 0; i < 4; ++i) {
+                    out[3 * i] = parts[i].x;
+                    out[3 * i + 1] = parts[i].y;
+                    out[3 * i + 2] = parts[i].z;
+                }
+            };
+            float body[12], onBody[12];
+            flat(current.body, body);
+            flat(shape.onBody, onBody);
+            const Value point = stack.back();
+            stack.back() = {forevervalidator::experimental::WheelShapeDistance(
+                    body, onBody, shape.radii.x, shape.radii.y, shape.radii.z, point.x, point.y, point.z)};
         } else if (instruction.opcode == PhysicsSandboxCudaConditionOpcode::Absolute ||
                    instruction.opcode == PhysicsSandboxCudaConditionOpcode::SquareRoot ||
                    instruction.opcode == PhysicsSandboxCudaConditionOpcode::Round) {
@@ -892,9 +1024,43 @@ bool ConditionProgram::Evaluate(
         const PhysicsSandboxStateView &previous,
         const PhysicsSandboxStateView &current,
         const ConditionExecutionContext &context) const {
+    if (cuda.instructions.empty()) return true;   // (windowed rules only)
     const auto value = EvaluateInstructions(
             cuda.instructions, previous, current, context);
     return value && value->x != 0.0;
+}
+
+std::int64_t ConditionProgram::WindowsEndMs() const {
+    std::int64_t end = 0;
+    for (const auto &window : cuda.windows) end = std::max(end, window.toMs);
+    return end;
+}
+
+bool ConditionProgram::Tick(const PhysicsSandboxStateView &previous, const PhysicsSandboxStateView &current,
+                            const ConditionExecutionContext &context, ConditionWindowState &state) const {
+    const auto time = static_cast<std::int64_t>(current.timeMs);
+    for (std::size_t index = 0; index < cuda.windows.size() && !state.failed; ++index) {
+        const auto &window = cuda.windows[index];
+        const std::uint32_t bit = 1u << index;
+        if (window.once && (state.met & bit) != 0u) continue;
+        if (time >= window.fromMs && time <= window.toMs) {
+            const auto value = EvaluateInstructions(window.instructions, previous, current, context);
+            const bool holds = value && value->x != 0.0;
+            if (window.once && holds) state.met |= bit;
+            if (!window.once && !holds) state.failed = true;
+        } else if (window.once && time > window.toMs) {
+            state.failed = true;   // (its window is over, unmet)
+        }
+    }
+    return !state.failed && Evaluate(previous, current, context);
+}
+
+bool ConditionProgram::Met(const ConditionWindowState &state) const {
+    if (state.failed) return false;
+    for (std::size_t index = 0; index < cuda.windows.size(); ++index) {
+        if (cuda.windows[index].once && (state.met & (1u << index)) == 0u) return false;
+    }
+    return true;
 }
 
 std::optional<double> ScalarExpressionProgram::Evaluate(
@@ -913,13 +1079,16 @@ ScalarExpressionCompileResult CompileScalarExpression(
     if (source.size() > kMaximumSourceBytes) return {{}, "expression exceeds the 16384-byte source limit"};
     ScalarExpressionProgram program;
     std::string error;
-    Parser parser(StripScriptComment(source), variables, &program.instructions, nullptr, &triggers);
+    const std::string text = BlankBlockComments(source);
+    Parser parser(StripScriptComment(text), variables, &program.instructions, nullptr, &triggers);
     if (!parser.ParseExpression(&error)) return {{}, error};
     if (program.instructions.size() > kMaximumInstructions) {
         return {{}, "expression exceeds the 2048-instruction limit"};
     }
     if (const auto typeError = ValidateInstructionTypes(program.instructions)) return {{}, typeError};
-    const PhysicsSandboxStateView emptyState;
+    // (a car at rest with wheels: an expression that has a value somewhere)
+    PhysicsSandboxStateView emptyState;
+    for (auto &wheel : emptyState.wheelShapes) wheel.radii = {1.0f, 1.0f, 1.0f};
     if (!program.Evaluate(emptyState, emptyState, {})) {
         return {{}, "expression must produce a finite scalar"};
     }
@@ -932,8 +1101,9 @@ ScalarExpressionCompileResult CompileTelemetryExpression(
         const ConditionTriggers &triggers) {
     if (source.size() > kMaximumSourceBytes) return {{}, "expression exceeds the 16384-byte source limit"};
     const ConditionVariables noVariables;
+    const std::string text = BlankBlockComments(source);
     const auto compile = [&](bool comparison, ScalarExpressionProgram *program, std::string *error) {
-        Parser parser(StripScriptComment(source), noVariables, &program->instructions, &telemetry, &triggers);
+        Parser parser(StripScriptComment(text), noVariables, &program->instructions, &telemetry, &triggers);
         if (!(comparison ? parser.ParseComparison(error) : parser.ParseExpression(error))) return false;
         if (program->instructions.size() > kMaximumInstructions) {
             *error = "expression exceeds the 2048-instruction limit";
@@ -955,11 +1125,230 @@ ScalarExpressionCompileResult CompileTelemetryExpression(
     return {{}, error};
 }
 
+namespace {
+
+struct WindowPrefix {
+    bool once = false;
+    std::int64_t fromMs = 0;
+    std::int64_t toMs = 0;
+    std::string_view rule;
+};
+
+// A line's `always A-B:` or `once A-B:` (A and B race seconds, `..` also
+// between them); nothing for a plain line, *error for a broken prefix.
+std::optional<WindowPrefix> ReadWindowPrefix(std::string_view line, std::string *error) {
+    std::size_t at = 0u;
+    const auto skip = [&] { while (at < line.size() && std::isspace(static_cast<unsigned char>(line[at]))) ++at; };
+    skip();
+    WindowPrefix prefix;
+    const auto word = [&](std::string_view name) {
+        if (line.size() - at <= name.size()) return false;
+        for (std::size_t i = 0; i < name.size(); ++i)
+            if (std::tolower(static_cast<unsigned char>(line[at + i])) != name[i]) return false;
+        return std::isspace(static_cast<unsigned char>(line[at + name.size()])) != 0;
+    };
+    if (word("always")) at += 6;
+    else if (word("once")) { at += 4; prefix.once = true; }
+    else return std::nullopt;
+    const auto seconds = [&](std::int64_t *ms) {
+        skip();
+        double value = 0.0;
+        const auto [end, failure] = std::from_chars(line.data() + at, line.data() + line.size(), value);
+        if (failure != std::errc{} || !std::isfinite(value) || value < 0.0) return false;
+        at = static_cast<std::size_t>(end - line.data());
+        *ms = std::llround(value * 1000.0);
+        return true;
+    };
+    const char *const form = prefix.once ? "write it as once 2.0-4.5: rule (race seconds)"
+                                         : "write it as always 2.0-4.5: rule (race seconds)";
+    if (!seconds(&prefix.fromMs)) { *error = form; return std::nullopt; }
+    skip();
+    if (at < line.size() && line[at] == '-') ++at;
+    else if (line.substr(at, 2) == "..") at += 2;
+    else { *error = form; return std::nullopt; }
+    if (!seconds(&prefix.toMs)) { *error = form; return std::nullopt; }
+    skip();
+    if (at >= line.size() || line[at] != ':') { *error = form; return std::nullopt; }
+    ++at;
+    if (prefix.toMs < prefix.fromMs) { *error = "the window ends before it starts"; return std::nullopt; }
+    prefix.rule = line.substr(at);
+    if (std::all_of(prefix.rule.begin(), prefix.rule.end(), [](unsigned char c) { return std::isspace(c); })) {
+        *error = "a rule goes after the window's colon";
+        return std::nullopt;
+    }
+    return prefix;
+}
+
+}  // namespace
+
+namespace {
+
+bool IdentifierStart(char c) { return std::isalpha(static_cast<unsigned char>(c)) || c == '_'; }
+bool IdentifierChar(char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; }
+
+std::string Lower(std::string_view text) {
+    std::string result(text);
+    std::transform(result.begin(), result.end(), result.begin(), [](unsigned char c) { return std::tolower(c); });
+    return result;
+}
+
+std::string_view TrimView(std::string_view text) {
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) text.remove_prefix(1);
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) text.remove_suffix(1);
+    return text;
+}
+
+// `let NAME = VALUE`: its name and value, or nullopt for another line;
+// *error when it starts with let but isn't one.
+struct LetLine {
+    std::string_view name;
+    std::string_view value;
+};
+std::optional<LetLine> ReadLet(std::string_view line, std::string *error) {
+    const std::string_view text = TrimView(StripScriptComment(line));
+    if (text.size() < 4 || Lower(text.substr(0, 3)) != "let" || !std::isspace(static_cast<unsigned char>(text[3])))
+        return std::nullopt;
+    std::string_view rest = TrimView(text.substr(4));
+    std::size_t end = 0;
+    while (end < rest.size() && IdentifierChar(rest[end])) ++end;
+    const std::string_view name = rest.substr(0, end);
+    rest = TrimView(rest.substr(end));
+    if (name.empty() || !IdentifierStart(name.front()) || rest.empty() || rest.front() != '=' ||
+        (rest.size() > 1 && rest[1] == '=')) {
+        *error = "write it as let NAME = VALUE";
+        return std::nullopt;
+    }
+    static const std::vector<std::string> reserved{"car", "race", "input", "map", "previous", "prev", "let", "and",
+                                                   "or", "not", "min", "max", "target", "always", "once", "true",
+                                                   "false", "var", "variable"};
+    if (std::find(reserved.begin(), reserved.end(), Lower(name)) != reserved.end()) {
+        *error = std::string(name) + " is a word the scripts already use: pick another name";
+        return std::nullopt;
+    }
+    const std::string_view value = TrimView(rest.substr(1));
+    if (value.empty()) {
+        *error = "there is no value after =";
+        return std::nullopt;
+    }
+    return LetLine{name, value};
+}
+
+// The line with each name defined so far read as its value, outside quoted
+// names and comments; a member (`.name`) or a function (`name(`) is left.
+std::string ExpandNames(std::string_view line, const std::vector<std::pair<std::string, std::string>> &names) {
+    std::string out;
+    out.reserve(line.size());
+    for (std::size_t i = 0; i < line.size();) {
+        const char c = line[i];
+        if (c == '"') {
+            const std::size_t start = i++;
+            while (i < line.size() && line[i] != '"') i += line[i] == '\\' ? 2 : 1;
+            i = std::min(line.size(), i + 1);
+            out.append(line.substr(start, i - start));
+            continue;
+        }
+        if (c == '#' || (c == '/' && i + 1 < line.size() && line[i + 1] == '/')) {
+            out.append(line.substr(i));
+            break;
+        }
+        if (IdentifierStart(c) && (i == 0 || !IdentifierChar(line[i - 1]))) {
+            std::size_t end = i;
+            while (end < line.size() && IdentifierChar(line[end])) ++end;
+            const std::string_view word = line.substr(i, end - i);
+            std::size_t before = i;
+            while (before > 0 && std::isspace(static_cast<unsigned char>(line[before - 1]))) --before;
+            std::size_t after = end;
+            while (after < line.size() && std::isspace(static_cast<unsigned char>(line[after]))) ++after;
+            const bool member = before > 0 && line[before - 1] == '.';
+            const bool call = after < line.size() && line[after] == '(';
+            const std::string key = Lower(word);
+            const auto found = std::find_if(names.rbegin(), names.rend(),
+                                            [&](const auto &entry) { return entry.first == key; });
+            if (!member && !call && found != names.rend()) {
+                out += '(';
+                out += found->second;
+                out += ')';
+            } else {
+                out.append(word);
+            }
+            i = end;
+            continue;
+        }
+        out += c;
+        ++i;
+    }
+    return out;
+}
+
+}  // namespace
+
+ScriptLetsResult ExpandScriptLets(const std::string &written) {
+    ScriptLetsResult result;
+    std::vector<std::pair<std::string, std::string>> names;
+    const std::string source = BlankBlockComments(written);
+    std::istringstream lines(source);
+    std::string line;
+    std::size_t lineNumber = 0;
+    bool first = true;
+    while (std::getline(lines, line)) {
+        ++lineNumber;
+        if (!first) result.expanded += '\n';
+        first = false;
+        std::string error;
+        const std::optional<LetLine> let = ReadLet(line, &error);
+        if (!error.empty()) {
+            result.error = "line " + std::to_string(lineNumber) + ": " + error;
+            return result;
+        }
+        if (let) {
+            names.emplace_back(Lower(let->name), ExpandNames(let->value, names));
+            result.lets.push_back({std::string(let->name), std::string(let->value), lineNumber});
+            continue;   // (an empty line in its place)
+        }
+        result.expanded += names.empty() ? line : ExpandNames(line, names);
+    }
+    if (!source.empty() && source.back() == '\n') result.expanded += '\n';
+    return result;
+}
+
+std::string SetScriptLet(const std::string &source, const std::string &name, const std::string &value,
+                         std::size_t fromLine, std::size_t toLine) {
+    std::string out;
+    std::istringstream lines(source);
+    // (a let inside a /* */ comment is no let)
+    std::istringstream blankedLines(BlankBlockComments(source));
+    std::string line;
+    std::string blanked;
+    std::size_t lineNumber = 0;
+    bool first = true;
+    while (std::getline(lines, line)) {
+        std::getline(blankedLines, blanked);
+        ++lineNumber;
+        if (!first) out += '\n';
+        first = false;
+        std::string error;
+        const std::optional<LetLine> let = ReadLet(blanked, &error);
+        if (let && Lower(let->name) == Lower(name) && lineNumber >= fromLine && (toLine == 0 || lineNumber <= toLine)) {
+            // keep the line's indentation, name and any comment after the value
+            const std::size_t valueAt = static_cast<std::size_t>(let->value.data() - blanked.data());
+            out += line.substr(0, valueAt) + value + line.substr(valueAt + let->value.size());
+            continue;
+        }
+        out += line;
+    }
+    if (!source.empty() && source.back() == '\n') out += '\n';
+    return out;
+}
+
 ConditionCompileResult CompileConditionScript(
-        const std::string &source,
+        const std::string &written,
         const ConditionVariables &variables,
         const ConditionTriggers &triggers) {
-    if (source.size() > kMaximumSourceBytes) return {{}, "Condition script exceeds the 16384-byte source limit"};
+    if (written.size() > kMaximumSourceBytes) return {{}, "Condition script exceeds the 16384-byte source limit"};
+    // its let lines read as the values they name
+    const ScriptLetsResult lets = ExpandScriptLets(written);
+    if (lets.error) return {{}, "Condition " + *lets.error};
+    const std::string &source = lets.expanded;
     ConditionProgram result;
     std::istringstream lines(source);
     std::string line;
@@ -970,6 +1359,26 @@ ConditionCompileResult CompileConditionScript(
         const std::string_view expression = StripScriptComment(line);
         if (std::all_of(expression.begin(), expression.end(), [](unsigned char c) { return std::isspace(c); })) continue;
         std::string error;
+        // `always 2-4.5: rule` or `once 2-4.5: rule` (race seconds, both included)
+        const std::optional<WindowPrefix> prefix = ReadWindowPrefix(expression, &error);
+        if (!error.empty()) return {{}, "Condition line " + std::to_string(lineNumber) + ": " + error};
+        if (prefix) {
+            if (result.cuda.windows.size() == PhysicsSandboxCudaMaximumConditionWindows)
+                return {{}, "Condition line " + std::to_string(lineNumber) + ": at most " +
+                                    std::to_string(PhysicsSandboxCudaMaximumConditionWindows) + " always/once lines"};
+            PhysicsSandboxCudaConditionWindow window;
+            window.once = prefix->once;
+            window.fromMs = prefix->fromMs;
+            window.toMs = prefix->toMs;
+            Parser windowParser(prefix->rule, variables, &window.instructions, nullptr, &triggers);
+            if (!windowParser.ParseComparison(&error)) return {{}, "Condition line " + std::to_string(lineNumber) + ": " + error};
+            if (window.instructions.size() > kMaximumInstructions)
+                return {{}, "Condition script exceeds the 2048-instruction limit"};
+            if (const auto typeError = ValidateInstructionTypes(window.instructions))
+                return {{}, "Condition line " + std::to_string(lineNumber) + ": " + *typeError};
+            result.cuda.windows.push_back(std::move(window));
+            continue;
+        }
         Parser parser(expression, variables, &result.cuda.instructions, nullptr, &triggers);
         if (!parser.ParseComparison(&error)) return {{}, "Condition line " + std::to_string(lineNumber) + ": " + error};
         if (count++ != 0u) result.cuda.instructions.push_back({PhysicsSandboxCudaConditionOpcode::LogicalAnd});
@@ -978,7 +1387,7 @@ ConditionCompileResult CompileConditionScript(
         if (const auto typeError = ValidateInstructionTypes(result.cuda.instructions))
             return {{}, "Condition line " + std::to_string(lineNumber) + ": " + *typeError};
     }
-    if (count == 0u) return {std::nullopt, std::nullopt};
+    if (count == 0u && result.cuda.windows.empty()) return {std::nullopt, std::nullopt};
     return {std::move(result), std::nullopt};
 }
 

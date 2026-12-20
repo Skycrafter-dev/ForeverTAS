@@ -3,6 +3,10 @@
 #include "app/app_preferences.h"
 #include "viewer/race_viewer_controller.h"
 
+#include <QGuiApplication>
+#include <QKeyEvent>
+#include <QQuickWindow>
+#include <QQuickItem>
 #include <QJsonDocument>
 #include <QJsonObject>
 
@@ -92,7 +96,26 @@ QString PadName(int button) {
 
 RaceControls::RaceControls(QObject *parent)
     : QObject(parent),
-      lastGoTo_(app::AppPreferences::Instance().uiSetting(QStringLiteral("goToLast"), QString()).toString()) {}
+      lastGoTo_(app::AppPreferences::Instance().uiSetting(QStringLiteral("goToLast"), QString()).toString()) {
+    // Core X11 can encode one auto-repeat as a release and press of the same
+    // scan code at the same server timestamp. Depending on when those events
+    // reach Qt, the otherwise-identical release may not be marked repeat.
+    pendingVoiceRelease_.setSingleShot(true);
+    pendingVoiceRelease_.setTimerType(Qt::PreciseTimer);
+    pendingVoiceRelease_.setInterval(12);
+    connect(&pendingVoiceRelease_, &QTimer::timeout, this, &RaceControls::finishVoiceKeyRelease);
+}
+
+void RaceControls::finishVoiceKeyRelease() {
+    pendingVoiceRelease_.stop();
+    releaseStamp_ = 0;
+    releaseScan_ = 0;
+    if (!heldVoiceKey_) return;
+    heldVoiceKey_ = 0;
+    auto *win = qobject_cast<QQuickWindow *>(keyWindow_.data());
+    if (voiceKeyEnabled_ && win && win->isActive()) emit talkKey(false);
+    else emit cancelTalkKey();
+}
 
 QObject *RaceControls::viewer() const { return viewer_.data(); }
 
@@ -104,10 +127,84 @@ void RaceControls::setViewer(QObject *viewer) {
     if (viewer_ != nullptr) load();
 }
 
+void RaceControls::setKeyWindow(QObject *window) {
+    if (keyWindow_ == window) return;
+    if (keyWindow_) keyWindow_->removeEventFilter(this);
+    pendingVoiceRelease_.stop();
+    if (heldVoiceKey_) { heldVoiceKey_ = 0; emit cancelTalkKey(); }
+    keyWindow_ = qobject_cast<QQuickWindow *>(window);
+    if (keyWindow_) keyWindow_->installEventFilter(this);
+    emit keyWindowChanged();
+}
+
+bool RaceControls::eventFilter(QObject *watched, QEvent *event) {
+    if (!keyWindow_ || watched != keyWindow_) return false;
+    auto *win = static_cast<QQuickWindow *>(watched);
+    if (event->type() == QEvent::WindowDeactivate) {
+        pendingVoiceRelease_.stop();
+        if (heldVoiceKey_) { heldVoiceKey_ = 0; emit cancelTalkKey(); }
+        return false;
+    }
+    const auto type = event->type();
+    if (type != QEvent::ShortcutOverride && type != QEvent::KeyPress && type != QEvent::KeyRelease) return false;
+    auto *key = static_cast<QKeyEvent *>(event);
+    // Always consume the matching up edge even when a command changed focus.
+    if (heldVoiceKey_ && key->key() == heldVoiceKey_ && pendingVoiceRelease_.isActive() && type == QEvent::KeyPress) {
+        // Equal nonzero timestamp AND scan, not merely two fast key events.
+        // A genuine rapid re-press with another timestamp is not swallowed.
+        if (key->nativeScanCode() == releaseScan_ &&
+            (key->isAutoRepeat() || key->timestamp() == releaseStamp_)) {
+            pendingVoiceRelease_.stop();
+            key->accept();
+            return true;
+        }
+        finishVoiceKeyRelease();
+    }
+    if (heldVoiceKey_ && key->key() == heldVoiceKey_) {
+        if (type == QEvent::KeyRelease && !key->isAutoRepeat()) {
+            if (QGuiApplication::platformName() == QStringLiteral("xcb") &&
+                key->nativeScanCode() && key->timestamp()) {
+                releaseScan_ = key->nativeScanCode();
+                releaseStamp_ = key->timestamp();
+                pendingVoiceRelease_.start();
+            } else {
+                finishVoiceKeyRelease();
+            }
+        }
+        key->accept(); return true;
+    }
+    if (!commandKeysEnabled_ || !win->isActive() || type == QEvent::KeyRelease) return false;
+    bool editor = false;
+    for (auto *i = win->activeFocusItem(); i; i = i->parentItem()) {
+        // Leave dialogs, popups and their native navigation alone.
+        if (i->inherits("QQuickPopupItem")) return false;
+        editor |= i->flags().testFlag(QQuickItem::ItemAcceptsInputMethod)
+               || i->inherits("QQuickTextInput") || i->inherits("QQuickTextEdit") || i->inherits("QQuickSpinBox");
+    }
+    const auto mods = int(key->modifiers()) & kModifierMask;
+    if (editor && !mods) return false;
+    auto bound = [&](const char *id) {
+        return Contains(bindings_.value(QLatin1String(id)).toList(), Key(key->key(), mods));
+    };
+    const bool cmd = bound("commandPalette") && (!editor || (mods & (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier)));
+    const bool talk = voiceKeyEnabled_ && !editor && bound("voiceTalk");
+    const bool play = !editor && key->key() == Qt::Key_Space && bound("pause");
+    if (!cmd && !talk && !play) return false;
+    key->accept();
+    if (type == QEvent::KeyPress && !key->isAutoRepeat()) {
+        if (cmd) emit commandFieldRequested();
+        else if (talk) { heldVoiceKey_ = key->key(); emit talkKey(true); }
+        else run(QStringLiteral("pause"), true, false);
+    }
+    return true;
+}
+
 bool RaceControls::azerty() const { return app::AppPreferences::Instance().keyboardIsAzerty(); }
 
 QVariantList RaceControls::actions() const {
     QVariantList list{
+            QVariantMap{{QStringLiteral("id"), QStringLiteral("voiceTalk")}, {QStringLiteral("label"), tr("Voice: talk / mute")}},
+            QVariantMap{{QStringLiteral("id"), QStringLiteral("commandPalette")}, {QStringLiteral("label"), tr("Open command field")}},
             QVariantMap{{QStringLiteral("id"), QStringLiteral("accelerate")}, {QStringLiteral("label"), tr("Accelerate")}},
             QVariantMap{{QStringLiteral("id"), QStringLiteral("brake")}, {QStringLiteral("label"), tr("Brake")}},
             QVariantMap{{QStringLiteral("id"), QStringLiteral("left")}, {QStringLiteral("label"), tr("Steer left")}},
@@ -149,6 +246,8 @@ QStringList RaceControls::actionIds() const {
 
 QVariantMap RaceControls::defaultBindings() const {
     QVariantMap result{
+            {QStringLiteral("voiceTalk"), QVariantList{Key(Qt::Key_V)}},
+            {QStringLiteral("commandPalette"), QVariantList{Key(Qt::Key_E, Qt::ControlModifier)}},
             {QStringLiteral("accelerate"), QVariantList{Key(Qt::Key_Up)}},
             {QStringLiteral("brake"), QVariantList{Key(Qt::Key_Down)}},
             {QStringLiteral("left"), QVariantList{Key(Qt::Key_Left)}},
@@ -342,7 +441,7 @@ bool RaceControls::handle(QObject *event, bool pressed) {
     if (event == nullptr) return false;
     const QString action =
             actionForKey(event->property("key").toInt(), event->property("modifiers").toInt(), pressed);
-    if (action.isEmpty()) return false;
+    if (action.isEmpty() || action == "voiceTalk" || action == "commandPalette") return false;
     event->setProperty("accepted", true);
     run(action, pressed, event->property("isAutoRepeat").toBool());
     return true;
@@ -363,6 +462,8 @@ bool RaceControls::handlePad(int button, bool pressed) {
 }
 
 void RaceControls::run(const QString &action, bool pressed, bool autoRepeat) {
+    if (action == "voiceTalk") { if (voiceKeyEnabled_ && !autoRepeat) emit talkKey(pressed); return; }
+    if (action == "commandPalette") { if (commandKeysEnabled_ && pressed && !autoRepeat) emit commandFieldRequested(); return; }
     if (viewer_ == nullptr) return;
     RaceViewerController &viewer = *viewer_;
     const bool once = pressed && !autoRepeat;

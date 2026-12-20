@@ -1,4 +1,5 @@
 #include "app/search_worker.h"
+#include "app/restart_timeline_sample.h"
 #include "diagnostics/diagnostics_log.h"
 
 #include "app/compact_number_format.h"
@@ -6,19 +7,51 @@
 #include "app/rolling_throughput.h"
 #include "app/search_session_store.h"
 #include "mutations/input_event_formatter.h"
+#include "searches/algorithm_registry.h"
 #include "searches/result_input_script.h"
 #include "time_format.h"
 
 #include <chrono>
+#include <cmath>
 #include <exception>
 #include <mutex>
 #include <optional>
 #include <QRandomGenerator>
 #include <random>
+#include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace forevertas::app {
 namespace {
+
+// A finish target's search whose passes all start once the base run has
+// finished: nothing they change can make it finish sooner (on a graphics
+// card it failed as physics the card does not support). Its base is run on
+// the CPU to tell, the map kept loaded for the search.
+void RefuseWhenPassesStartAfterFinish(const SearchRequest &request, const SearchRunControl &control) {
+    const std::string &target = request.evaluationTarget.id;
+    const auto event = request.evaluationTarget.settings.find("eventType");
+    const bool finishTarget = target == kPreciseFinishTimeEvaluationId ||
+            ((target == kCheckpointTimeEvaluationId || target == kDistanceTargetEvaluationId) &&
+             event != request.evaluationTarget.settings.end() && event->second == "finish");
+    if (!finishTarget || request.modifiers.empty()) return;
+    const std::optional<std::int64_t> start = EvaluationStartMs(request.modifiers, request.simulationHorizonMs);
+    if (!start) return;
+    // (quietly: its stages are not the search's)
+    SearchRunControl check = control;
+    check.progressChanged = nullptr;
+    const std::optional<SearchResult> base = EvaluateBaseline(request, &check);
+    if (!base) return;
+    const auto &state = base->bestState;
+    if (!state.finishTimeMs && !state.raceCompleted) return;
+    const std::int64_t finishMs = state.finishTimeMs ? static_cast<std::int64_t>(*state.finishTimeMs)
+                                                     : static_cast<std::int64_t>(state.timeMs);
+    // (an input in the tick the run finishes in can still change how it finishes)
+    if (*start < finishMs + static_cast<std::int64_t>(kSearchTickDurationMs)) return;
+    throw std::invalid_argument("every pass starts after the base run finishes (at " + std::to_string(finishMs) +
+                                " ms)");
+}
 
 QString IterationLabel(
         SearchWinnerSource source,
@@ -334,10 +367,38 @@ void SearchWorker::run() {
     control.deviceIterationsChanged = [this](const std::vector<std::uint64_t> &counts) {
         emit deviceIterationsChanged(QVector<qulonglong>(counts.begin(), counts.end()));
     };
+    struct WatchState {
+        std::mutex lock;
+        std::optional<LocalSearchWatch> threshold;
+        std::uint64_t attempts = 0;
+    };
+    const auto watchState = std::make_shared<WatchState>();
+    const auto pulse = [this, watchState](std::uint64_t completed, std::optional<double> score) {
+        if (!watch_ || stopRequested_->load(std::memory_order_relaxed) ||
+            cancellationRequested_->load(std::memory_order_relaxed)) return;
+        QVariantMap report;
+        {
+            std::lock_guard hold(watchState->lock);
+            if (!watchState->threshold) return;
+            watchState->attempts = std::max(watchState->attempts, completed);
+            auto &threshold = *watchState->threshold;
+            const auto outcome = threshold.observe(watchState->attempts, score);
+            if (outcome == LocalSearchPing::None) return;
+            report.insert(QStringLiteral("search_id"), QString::number(static_cast<qulonglong>(searchId_)));
+            report.insert(QStringLiteral("reason"), outcome == LocalSearchPing::Faster ?
+                          QStringLiteral("speed") : QStringLiteral("attempts"));
+            report.insert(QStringLiteral("attempts"), QString::number(static_cast<qulonglong>(watchState->attempts)));
+            report.insert(QStringLiteral("base_kph"), threshold.baseMps() * 3.6);
+            report.insert(QStringLiteral("threshold_kph"), threshold.requiredMps() * 3.6);
+            if (score) report.insert(QStringLiteral("candidate_kph"), *score * 3.6);
+        }
+        emit localWatchTriggered(report);
+    };
     control.statisticsChanged =
-            [this, throughput = RollingThroughput()](
+            [this, throughput = RollingThroughput(), pulse](
                     const SearchStatisticsUpdate &statistics) mutable {
                 emit iterationCountChanged(statistics.iterations);
+                pulse(statistics.iterations, std::nullopt);
                 const double rate = throughput.Observe(statistics.iterations, statistics.elapsed);
                 emit throughputChanged(rate);
                 emit metricsChanged(
@@ -350,9 +411,9 @@ void SearchWorker::run() {
             std::make_shared<std::atomic_uint64_t>(0u);
     const auto currentRestart = std::make_shared<std::atomic_uint64_t>(0u);
     const auto publishImprovement =
-            [this, publishedTrajectoryNumber, currentRestart](
+            [this, publishedTrajectoryNumber](
                     const SearchLiveUpdate &live,
-                    std::string_view backendId) {
+                    std::string_view backendId, std::uint64_t restart) {
                 if (live.bestTimeline.empty()) {
                     return;
                 }
@@ -362,8 +423,7 @@ void SearchWorker::run() {
                         publishedTrajectoryNumber->fetch_add(
                                 1u, std::memory_order_relaxed) +
                         1u;
-                improvement->restartNumber =
-                        currentRestart->load(std::memory_order_relaxed);
+                improvement->restartNumber = restart;
                 improvement->packsDirectory =
                         FilePathFromUtf8(request_.packDirectory);
                 improvement->replayPath =
@@ -392,8 +452,10 @@ void SearchWorker::run() {
                            latestSource = SearchWinnerSource::Baseline,
                            latestIteration =
                                    std::optional<std::uint64_t>{},
-                           publishImprovement, currentRestart](
+                           publishImprovement, currentRestart, pulse](
                                   const SearchLiveUpdate &live) mutable {
+        if (live.winnerSource != SearchWinnerSource::Baseline)
+            pulse(live.iterations, live.bestScore);
         if (!restartBase && live.winnerSource == SearchWinnerSource::Baseline) {
             restartBase.emplace();
             restartBase->bestScore = live.bestScore;
@@ -416,8 +478,8 @@ void SearchWorker::run() {
             retainedResult->iterations = live.iterations;
             retainedResult->elapsed = live.elapsed;
         }
-        publishImprovement(
-                live, PhysicsBackendId(kAuxiliarySimulationBackend));
+        publishImprovement(live, PhysicsBackendId(kAuxiliarySimulationBackend),
+                           currentRestart->load(std::memory_order_relaxed));
         emit bestChanged(
                 FormatLive(live, QStringLiteral("Current best")),
                 latestInputsText);
@@ -437,21 +499,7 @@ void SearchWorker::run() {
     };
     // A GPU search's bests get their frames later, on the CPU: the last one
     // sampled, for the result when the search is stopped.
-    struct SampledBest {
-        std::mutex lock;
-        std::optional<SearchLiveUpdate> live;
-    };
-    const auto sampledBest = std::make_shared<SampledBest>();
-    if (IsGpuBackend(request_.backend)) {
-        control.improvementTimelineSampled =
-                [publishImprovement, sampledBest](const SearchLiveUpdate &live) {
-                    publishImprovement(
-                            live,
-                            PhysicsBackendId(kAuxiliarySimulationBackend));
-                    const std::lock_guard<std::mutex> hold(sampledBest->lock);
-                    sampledBest->live = live;
-                };
-    }
+    const auto sampledBest = std::make_shared<RestartTimelineSample>();
 
     std::optional<SearchSessionLocation> activeSession;
     std::uint64_t restartNumber = 0;
@@ -459,6 +507,30 @@ void SearchWorker::run() {
     try {
         if (cancellationRequested_->load(std::memory_order_relaxed)) {
             throw SearchCancelled();
+        }
+        RefuseWhenPassesStartAfterFinish(request_, control);
+        if (watch_) {
+            emit stageChanged(QStringLiteral("Measuring base speed..."), true);
+            SearchRequest baseline = request_;
+            baseline.condition = watch_->baseCondition;
+            SearchRunControl baselineControl;
+            baselineControl.cancellationRequested = [this] {
+                return stopRequested_->load(std::memory_order_relaxed) ||
+                       cancellationRequested_->load(std::memory_order_relaxed);
+            };
+            const auto result = EvaluateBaseline(baseline, &baselineControl);
+            if (!result || !std::isfinite(result->bestScore))
+                throw std::runtime_error("The original base did not score in this speed window. No search was run.");
+            {
+                std::lock_guard hold(watchState->lock);
+                watchState->threshold.emplace(result->bestScore, watch_->improvementKph, watch_->attempts);
+            }
+            emit localWatchBaseline(QVariantMap{
+                {QStringLiteral("base_kph"), result->bestScore * 3.6},
+                {QStringLiteral("target_kph"), result->bestScore * 3.6 + watch_->improvementKph},
+                {QStringLiteral("window_start_ms"), QString::fromStdString(baseline.evaluationTarget.settings.at("minTimeMs")).toInt()},
+                {QStringLiteral("horizon_ms"), baseline.simulationHorizonMs},
+                {QStringLiteral("attempts"), QString::number(static_cast<qulonglong>(watch_->attempts))}});
         }
         emit stageChanged(QStringLiteral("Creating search history..."), true);
         SearchTags tags = tags_;
@@ -531,8 +603,18 @@ void SearchWorker::run() {
                                      static_cast<unsigned long long>(searchId_), error.what());
                 }
             }
-            if (hooks_) hooks_(control);
             currentRestart->store(restartNumber, std::memory_order_relaxed);
+            if (IsGpuBackend(request_.backend)) {
+                const SearchBaseGeneration generation{restartNumber, baseRevision_};
+                sampledBest->begin(generation);
+                control.improvementTimelineSampled = [sampledBest, generation, publishImprovement]
+                        (const SearchLiveUpdate &live) {
+                    if (sampledBest->remember(generation, live))
+                        publishImprovement(live, PhysicsBackendId(kAuxiliarySimulationBackend),
+                                           generation.restart);
+                };
+            }
+            if (hooks_) hooks_(control);
             if (diagnostics::LogOpen()) {
                 std::string modifiers;
                 for (const OptionConfiguration &modifier : request_.modifiers) {
@@ -625,14 +707,8 @@ void SearchWorker::run() {
             }
         }
         if (retainedResult) {   // stopped: the best found so far is the result
-            if (retainedResult->bestTimeline.empty()) {
-                const std::lock_guard<std::mutex> hold(sampledBest->lock);
-                if (sampledBest->live && sampledBest->live->winnerSource == retainedResult->winnerSource &&
-                    sampledBest->live->winningIterationIndex == retainedResult->winningIterationIndex &&
-                    sampledBest->live->mutationImprovementCount == retainedResult->mutationImprovementCount) {
-                    retainedResult->bestTimeline = std::move(sampledBest->live->bestTimeline);
-                }
-            }
+            if (retainedResult->bestTimeline.empty())
+                sampledBest->restore({restartNumber, baseRevision_}, *retainedResult);
             auto completion = std::make_shared<SearchCompletion>();
             completion->searchId = searchId_;
             completion->summary = FormatLive(*retainedResult, QStringLiteral("Search stopped. Best"));

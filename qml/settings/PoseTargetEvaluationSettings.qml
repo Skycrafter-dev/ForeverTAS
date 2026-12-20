@@ -33,6 +33,26 @@ ColumnLayout {
             enabled: !root.controller.running
             onActivated: index => root.targets.selectTarget(index)
         }
+        ThemeControls.ThemedButton {
+            objectName: "editTargetTriggerButton"
+            text: qsTr("Edit")
+            checkable: true
+            checked: root.controller.targetTriggerEditing
+            enabled: !root.controller.running && root.targets.count > 0
+            onClicked: root.controller.editTargetTrigger(checked)
+        }
+    }
+
+    // the chosen pose, edited here as in the Triggers panel
+    Loader {
+        Layout.fillWidth: true
+        active: !!root.controller && root.controller.targetTriggerEditing === true
+        visible: active
+        sourceComponent: ThemeControls.TriggerPoseEditor {
+            controller: root.controller
+            viewer: root.viewer
+            viewport: root.viewport
+        }
     }
 
     Label {
@@ -40,7 +60,8 @@ ColumnLayout {
         wrapMode: Text.WordWrap
         font.pixelSize: 12
         color: ThemeControls.AppTheme.textMuted
-        text: qsTr("Add, move and turn car poses in the Triggers panel.")
+        visible: !root.controller.targetTriggerEditing
+        text: qsTr("Edit changes the chosen one here; add more in the Triggers panel.")
     }
 
     TimeWindowSettings {
@@ -53,7 +74,6 @@ ColumnLayout {
     }
 
     SettingSlider {
-
         helpId: "pose-target.rotationWeightPercent"
         sliderObjectName: "rotationWeightSlider"
         label: qsTr("Rotation weight (%)")
@@ -68,10 +88,19 @@ ColumnLayout {
                 "rotationWeightPercent", value)
     }
 
-    PoseWeightsEditor {
-        settings: root.settings
-        running: root.controller.running
-        onEdited: (key, value) =>
-            root.controller.setEvaluationTargetSetting(key, value)
+    MoreFold {
+        foldObjectName: "poseMore"
+        summary: root.controller.changedSettings(
+                     "pose-target", root.settings ?? ({}),
+                     ["weightX", "weightY", "weightZ", "weightYaw", "weightPitch", "weightRoll"],
+                     { weightX: qsTr("weights"), weightY: qsTr("weights"), weightZ: qsTr("weights"),
+                       weightYaw: qsTr("weights"), weightPitch: qsTr("weights"), weightRoll: qsTr("weights") })
+
+        PoseWeightsEditor {
+            settings: root.settings
+            running: root.controller.running
+            onEdited: (key, value) =>
+                root.controller.setEvaluationTargetSetting(key, value)
+        }
     }
 }

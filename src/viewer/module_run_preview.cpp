@@ -34,16 +34,18 @@ constexpr double kLongestLoopMs = 120000.0;
 // one drawn stays loaded for the next.
 class PreviewDrawer : public QObject {
 public:
-    static PreviewDrawer &Instance() {
-        static PreviewDrawer *drawer = [] {
+    // Both entry points that obtain the drawer run on the GUI thread.
+    // Releasing an unused preview must not start a worker just to do nothing.
+    static PreviewDrawer *Get(bool create) {
+        static PreviewDrawer *drawer = nullptr;
+        if (!drawer && create) {
             auto *thread = new QThread();
             thread->setObjectName(QStringLiteral("ModuleRunPreview"));
-            auto *made = new PreviewDrawer();
-            made->moveToThread(thread);
+            drawer = new PreviewDrawer();
+            drawer->moveToThread(thread);
             thread->start();
-            return made;
-        }();
-        return *drawer;
+        }
+        return drawer;
     }
 
     struct Request {
@@ -80,6 +82,13 @@ private:
         };
         // (made on a device lost since: made again on the new one)
         if (module_ != nullptr && generation_ != RenderModuleDeviceGeneration()) release();
+        // A request queued before device loss must not create another
+        // standalone renderer after the window has fallen back.
+        if (!RenderModuleVulkanReady()) {
+            release();
+            fail(QObject::tr("The In-game renderer is unavailable."));
+            return;
+        }
         if (module_ == nullptr || packs_ != request.packs || map_ != request.map) {
             QMetaObject::invokeMethod(request.item.data(), [item = request.item, serial = request.serial] {
                 if (item) item->loading(serial);
@@ -166,19 +175,22 @@ ModuleRunPreview::ModuleRunPreview(QQuickItem *parent) : QQuickItem(parent) {
     setFlag(ItemHasContents, true);
     timer_.setInterval(kFrameIntervalMs);
     connect(&timer_, &QTimer::timeout, this, &ModuleRunPreview::tick);
-    connect(&EcoMode::Instance(), &EcoMode::changed, this, &ModuleRunPreview::availableChanged);
+    const auto deviceChanged = [this] { resetSource(); emit availableChanged(); };
+    connect(&RenderModuleDeviceEvents::Instance(), &RenderModuleDeviceEvents::replaced, this, deviceChanged);
+    connect(&EcoMode::Instance(), &EcoMode::changed, this, deviceChanged);
 }
 
 ModuleRunPreview::~ModuleRunPreview() = default;
 
 bool ModuleRunPreview::available() {
     const RenderModuleLibrary &library = LoadedRenderModule();
-    return library.loaded && library.drawPixels != nullptr && KnownRaceDrawing() != RaceDrawing::Fails &&
+    return library.loaded && RenderModuleVulkanReady() && library.drawPixels != nullptr &&
+            KnownRaceDrawing() != RaceDrawing::Fails &&
             !EcoMode::Instance().on();
 }
 
 void ModuleRunPreview::ReleaseMap() {
-    if (LoadedRenderModule().loaded) PreviewDrawer::Instance().releaseLater();
+    if (auto *drawer = PreviewDrawer::Get(false)) drawer->releaseLater();
 }
 
 QObject *ModuleRunPreview::viewer() const { return viewer_; }
@@ -186,22 +198,43 @@ QObject *ModuleRunPreview::viewer() const { return viewer_; }
 void ModuleRunPreview::setViewer(QObject *viewer) {
     auto *const controller = qobject_cast<RaceViewerController *>(viewer);
     if (controller == viewer_) return;
+    if (viewer_) disconnect(viewer_, nullptr, this, nullptr);
     viewer_ = controller;
-    controlsRevision_ = 0;
+    sourcePath_ = controller ? controller->loadedReplayPath() : QString();
+    sourceMap_ = controller ? controller->loadedMapKey() : QString();
+    sourceLoaded_ = controller && controller->loaded();
+    sourceLoading_ = controller && controller->loading();
+    if (controller) {
+        connect(controller, &RaceViewerController::stateChanged, this, [this] {
+            if (!viewer_) return;
+            const auto path = viewer_->loadedReplayPath();
+            const auto map = viewer_->loadedMapKey();
+            const bool loaded = viewer_->loaded(), loading = viewer_->loading();
+            if (sourcePath_ == path && sourceMap_ == map && sourceLoaded_ == loaded && sourceLoading_ == loading) return;
+            sourcePath_ = path; sourceMap_ = map; sourceLoaded_ = loaded; sourceLoading_ = loading;
+            resetSource();
+        });
+        connect(controller, &QObject::destroyed, this, [this] {
+            viewer_ = nullptr;
+            resetSource();
+            emit sourceChanged();
+        });
+    }
+    resetSource();
     emit sourceChanged();
 }
 
 void ModuleRunPreview::setInputs(const QString &inputs) {
     if (inputs == inputs_) return;
     inputs_ = inputs;
-    controlsRevision_ = 0;
+    resetSource();
     emit sourceChanged();
 }
 
 void ModuleRunPreview::setRunning(bool running) {
     if (running == running_) return;
     running_ = running;
-    if (running_) {
+    if (running_ && !failed_) {
         // From its start each time it shows.
         raceTimeMs_ = startMs_;
         clock_.start();
@@ -218,12 +251,29 @@ void ModuleRunPreview::setStartMs(double startMs) {
     if (startMs == startMs_) return;
     startMs_ = startMs;
     // the loop's length again, from the new start
-    controlsRevision_ = 0;
+    resetSource();
     emit sourceChanged();
 }
 
+void ModuleRunPreview::retry() {
+    if (failed_) resetSource();
+}
+
+void ModuleRunPreview::resetSource() {
+    ++request_; // queued replies still belong to the previous run/device
+    inFlight_ = false;
+    controlsRevision_ = 0;
+    image_ = {};
+    imageChanged_ = true;
+    setReady(false);
+    setStatus({});
+    if (failed_) { failed_ = false; emit failureChanged(); }
+    if (running_) { raceTimeMs_ = startMs_; clock_.start(); timer_.start(); }
+    update();
+}
+
 void ModuleRunPreview::tick() {
-    if (!running_ || !available() || viewer_ == nullptr || !viewer_->loaded()) return;
+    if (!running_ || failed_ || !viewer_ || viewer_->loading() || !viewer_->loaded() || !available()) return;
     // The run's controls, again when its inputs or map changed.
     if (controlsRevision_ == 0) {
         static quint64 revisions = 0;
@@ -263,7 +313,7 @@ void ModuleRunPreview::requestFrame() {
     frame.raceTimeMs = raceTimeMs_;
     frame.showCar = 1;
     inFlight_ = true;
-    PreviewDrawer::Instance().draw(std::move(request));
+    PreviewDrawer::Get(true)->draw(std::move(request));
 }
 
 void ModuleRunPreview::frameDrawn(quint64 request, const QImage &image, const QVector3D &car, double raceTimeMs) {
@@ -282,8 +332,16 @@ void ModuleRunPreview::frameDrawn(quint64 request, const QImage &image, const QV
 
 void ModuleRunPreview::frameFailed(quint64 request, const QString &error) {
     if (request != request_) return;
+    ++request_; // ignore any queued progress or frame from the failed source
     inFlight_ = false;
+    timer_.stop();
+    image_ = {};
+    imageChanged_ = true;
+    setReady(false);
+    failed_ = true;
     setStatus(error);
+    emit failureChanged();
+    update();
 }
 
 void ModuleRunPreview::loading(quint64 request) {

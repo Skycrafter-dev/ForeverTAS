@@ -11,6 +11,19 @@ import ForeverTAS.Viewer 1.0
 ApplicationWindow {
     id: window
 
+    // Keep dock shells available to the layout manager. Build the heavier
+    // controls only on first presentation, then preserve edits and scroll
+    // across tab switches. A disabled feature still releases its contents.
+    component DeferredDockBody: Loader {
+        required property bool presented
+        property bool available: true
+        property bool visited: false
+        onPresentedChanged: if (presented) visited = true
+        Component.onCompleted: if (presented) visited = true
+        asynchronous: true
+        active: available && visited
+    }
+
     // The tabs (docs/TABS.md): the window shows the active one, its search
     // (controller) and its race viewer.
     required property var tabs
@@ -42,6 +55,18 @@ ApplicationWindow {
         property: "viewer"
         value: window.viewer
     }
+    // the car's shapes, for a car pose's wheel kept on a point
+    Binding {
+        target: window.controller.poseTargets
+        property: "carShapes"
+        value: window.viewer.carEllipsoids
+    }
+    Binding {
+        target: window.targetController.poseTargets
+        property: "carShapes"
+        value: window.viewer.carEllipsoids
+        when: window.targetController !== window.controller
+    }
     // While the Setups window is open, this tab's own settings and Start wait
     // (disabled), and the race view shows and edits the setup's target
     // (its shapes, windows and point).
@@ -54,6 +79,9 @@ ApplicationWindow {
     property var logs: null
     // The MCP bridge (Edit > Preferences > MCP).
     property var mcp: null
+    property var voiceModules: null
+    property var localControl: null
+    property var localVoice: null
     // Other machines searching for this one (docs/REMOTE.md)
     property var remote: null
     // TAS together (TogetherLink, docs/REMOTE.md): the session, tied to the tabs
@@ -176,6 +204,12 @@ ApplicationWindow {
     // In-game draws the map; until its first frame, and for the depth that
     // hides what is behind the map, the Simplified map stands in.
     readonly property bool flatMapShown: renderMode === "simplified" || renderMode === "module"
+    // Why the map loaded can't be drawn as picked (In-game, Simplified):
+    // said in a notice, the Neutral map drawn meanwhile.
+    readonly property string mapDrawProblem: !window.viewer.loaded ? ""
+        : renderMode === "simplified" ? flatMap.error
+        : renderMode === "module" && !moduleRenderView.ready && !moduleRenderView.loading
+          ? moduleRenderView.status : ""
     readonly property bool moduleMapShown: renderMode === "module"
                                            && moduleRenderView.ready
     // The render module draws the selected run's car as the game does,
@@ -190,8 +224,9 @@ ApplicationWindow {
     EditHistory {
         id: editHistory
         objectName: "editHistory"
-        controller: window.controller
-        viewer: window.viewer
+        property var historyTab: window.session
+        onHistoryTabChanged: editHistory.setTabSources(historyTab)
+        Component.onCompleted: editHistory.setTabSources(historyTab)
     }
 
     // a new base script into its editor (unless it is being typed)
@@ -291,6 +326,8 @@ ApplicationWindow {
     Component.onCompleted: {
         // the Help panel follows the pointer and the focus here
         Help.watch(window)
+        if (window.localControl)
+            window.localControl.watchGuidedInput(window)
         // the guided first run rings controls of this window
         Guide.attach(window, window.tabs, dockSpace.layout)
         // Some window systems place a new window themselves: put it back
@@ -579,7 +616,12 @@ ApplicationWindow {
         anchors.centerIn: parent
         modal: true
         title: qsTr("Replace base input script?")
-        onAccepted: window.controller.extractReplayInputs()
+        onAboutToShow: replaceBaseRemember.checked = false
+        onAccepted: {
+            if (replaceBaseRemember.checked)
+                Preferences.setAnswer("replaceBase", "replace")
+            window.controller.extractReplayInputs()
+        }
 
         footer: DialogButtonBox {
             spacing: 8
@@ -603,10 +645,19 @@ ApplicationWindow {
             }
         }
 
-        Label {
+        ColumnLayout {
             width: 360
-            text: qsTr("Extracting replay inputs will replace the current script.")
-            wrapMode: Text.WordWrap
+            spacing: 8
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("Extracting replay inputs will replace the current script.")
+                wrapMode: Text.WordWrap
+            }
+            ThemedCheckBox {
+                id: replaceBaseRemember
+                objectName: "replaceBaseRemember"
+                text: qsTr("Don't ask again (Preferences > Questions changes it)")
+            }
         }
     }
 
@@ -674,7 +725,7 @@ ApplicationWindow {
                 Layout.bottomMargin: -parent.spacing
                 clip: true
 
-                TextArea {
+                ThemedTextArea {
                     id: telemetryScriptEditor
                     objectName: "telemetryScriptEditor"
                     color: AppTheme.text
@@ -918,6 +969,13 @@ ApplicationWindow {
         id: shareCodeNotice
         parent: Overlay.overlay
     }
+    // why In-game or Simplified can't draw the map, said when it happens
+    ShareCodeNotice {
+        id: mapDrawNotice
+        objectName: "mapDrawNotice"
+        parent: Overlay.overlay
+    }
+    onMapDrawProblemChanged: if (mapDrawProblem.length > 0) mapDrawNotice.show(mapDrawProblem, true)
     Connections {
         target: window.shareCodes
         function onPasted() { shareCodeDialog.show() }
@@ -978,10 +1036,11 @@ ApplicationWindow {
         target: window.tabs
         function onOpenReady(plan) {
             window.openingFile = false
-            // nothing to choose: an empty tab, a map with no TAS yet
+            // nothing to choose: an empty tab, a map with no TAS yet; or
+            // the choice remembered (Preferences > Questions)
             if (plan.activeTabEmpty && plan.tases.length === 0)
                 window.tabs.openPrepared(plan, "new", false)
-            else
+            else if (!window.tabs.openAsRemembered(plan))
                 openRunDialog.show(plan)
         }
         function onOpenFailed(path, reason) {
@@ -1064,7 +1123,8 @@ ApplicationWindow {
     }
 
     function extractInputs() {
-        if (window.controller.baseInputScript.trim().length > 0)
+        if (window.controller.baseInputScript.trim().length > 0
+                && Preferences.answer("replaceBase") !== "replace")
             replaceBaseInputScriptDialog.open()
         else
             window.controller.extractReplayInputs()
@@ -1088,6 +1148,12 @@ ApplicationWindow {
         return DockDefaults.state(w, h, AppTheme.margin, AppTheme.gap, AppTheme.headerHeight)
     }
 
+    // Space around the panels, or none (View menu)
+    Binding {
+        target: AppTheme
+        property: "panelGaps"
+        value: Preferences.panelGaps
+    }
     // Zoom, glass look: saved preferences.
     QtObject {
         Component.onCompleted: {
@@ -1172,7 +1238,7 @@ ApplicationWindow {
         const session = window.tabs.tabAt(index)
         if (!session)
             return
-        if (session.controller.running) {
+        if (session.controller.running && Preferences.answer("closeSearchingTab") !== "close") {
             closeTabDialog.index = index
             closeTabDialog.open()
         } else {
@@ -1188,10 +1254,19 @@ ApplicationWindow {
         modal: true
         property int index: -1
         title: qsTr("Close %1?").arg(window.tabs.tabAt(index) ? window.tabs.tabAt(index).name : "")
-        contentItem: Label {
-            text: qsTr("This tab is searching: closing it stops its search. Its results so far stay in History.")
-            wrapMode: Text.WordWrap
-            color: AppTheme.text
+        contentItem: ColumnLayout {
+            spacing: 8
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("This tab is searching: closing it stops its search. Its results so far stay in History.")
+                wrapMode: Text.WordWrap
+                color: AppTheme.text
+            }
+            ThemedCheckBox {
+                id: closeTabRemember
+                objectName: "closeTabRemember"
+                text: qsTr("Don't ask again (Preferences > Questions changes it)")
+            }
         }
         footer: DialogButtonBox {
             spacing: 8
@@ -1207,7 +1282,12 @@ ApplicationWindow {
             }
             background: Item {}
         }
-        onAccepted: window.tabs.closeTab(index)
+        onAboutToShow: closeTabRemember.checked = false
+        onAccepted: {
+            if (closeTabRemember.checked)
+                Preferences.setAnswer("closeSearchingTab", "close")
+            window.tabs.closeTab(index)
+        }
     }
     // TAS together: ending the session for everyone can't be undone, asked first
     GlassDialog {
@@ -1319,21 +1399,30 @@ ApplicationWindow {
         readonly property bool open: dockSpace.layout.revision >= 0 && dockSpace.layout.isOpen(panelId)
         readonly property string group: dockSpace.layout.revision >= 0 ? dockSpace.layout.groupOf(panelId) : ""
         readonly property bool floating: open && dockSpace.layout.revision >= 0 && dockSpace.layout.isFloating(group)
-        ThemedMenuItem {
+        // A submenu's four styled actions have no global shortcuts. Do not
+        // build all of them for every dock panel before View is ever opened.
+        property bool actionsCreated: false
+        onAboutToShow: {
+            if (actionsCreated) return
+            actionsCreated = true
+            for (const factory of [shownAction, headerAction, floatingAction, collapsedAction])
+                panelMenu.addItem(factory.createObject(panelMenu))
+        }
+        readonly property Component shownAction: ThemedMenuItem {
             objectName: "panelShownMenuItem"
             text: qsTr("Shown")
             showMark: true
             marked: panelMenu.open
             onTriggered: dockSpace.setOpen(panelMenu.panelId, !panelMenu.open)
         }
-        ThemedMenuItem {
+        readonly property Component headerAction: ThemedMenuItem {
             objectName: "panelHeaderMenuItem"
             text: qsTr("Header")
             showMark: true
             marked: dockSpace.layout.hiddenHeaders.indexOf(panelMenu.panelId) < 0
             onTriggered: dockSpace.setHeaderShown(panelMenu.panelId, !marked)
         }
-        ThemedMenuItem {
+        readonly property Component floatingAction: ThemedMenuItem {
             objectName: "panelFloatingMenuItem"
             text: qsTr("Floating")
             showMark: true
@@ -1341,7 +1430,7 @@ ApplicationWindow {
             marked: panelMenu.floating
             onTriggered: dockSpace.toggleFloating(panelMenu.group)
         }
-        ThemedMenuItem {
+        readonly property Component collapsedAction: ThemedMenuItem {
             objectName: "panelCollapsedMenuItem"
             text: qsTr("Collapsed")
             showMark: true
@@ -1388,7 +1477,834 @@ ApplicationWindow {
         id: raceControls
         objectName: "raceControls"
         viewer: window.viewer
+        keyWindow: window
+        commandKeysEnabled: window.canOpenCommands && window.active && !localPalette.visible
+        voiceKeyEnabled: localVoiceBar.visible && localVoiceBar.available
+        onTalkKey: pressed => { if (pressed) localVoiceBar.pressMic(); else localVoiceBar.releaseMic() }
+        onCancelTalkKey: if (localVoiceBar.voice?.listening) localVoiceBar.cancel()
+        onCommandFieldRequested: localPalette.open()
         onGoToRequested: goToPopup.open()
+    }
+
+    // Intent dispatch stays inside this window: the local palette does
+    // not enable MCP or require an external process or network connection.
+    readonly property bool canOpenCommands: localControl !== null && !setupsEditing
+        && !openingFile && !preferencesDialog.visible && !(shutdown && shutdown.closing)
+    LocalCommandPalette {
+        id: localPalette
+        parent: Overlay.overlay
+        backend: window.localControl
+        configuredVoiceVersion: window.voiceModules?.activeVersion || ""
+        onPresentTypedGuide: handoff => localVoiceBar.presentTyped(handoff)
+        onTypedWarm: (ticket,waiting) => localVoiceBar.showModuleWait(ticket,waiting,true)
+        summaryText: value => localVoiceBar.concise(value)
+        history: editHistory
+        session: window.session
+        onDismissCue: actionTrail.clear()
+    }
+
+    LocalVoiceControl {
+        id: localVoiceBar
+        parent: tabStrip.commandSlot
+        anchors.fill: parent
+        voice: window.localVoice
+        configuredVoiceVersion: window.voiceModules?.activeVersion || ""
+        backend: window.localControl
+        history: editHistory
+        session: window.session
+        available: window.canOpenCommands && window.active && !localPalette.visible
+        voiceKeyLabel: { raceControls.revision; return raceControls.keyText("voiceTalk") }
+        commandKeyLabel: { raceControls.revision; return raceControls.keyText("commandPalette") }
+        cueMode: localPalette.cueMode
+        onCue: (outcome, origin) => window.beginVoicePath(outcome, origin)
+        onEarlyCue: (outcome, origin) => window.offerVoicePlan(outcome, origin)
+        onDismissCue: window.clearVoicePresentation()
+        onConfigurePreferences: { preferencesDialog.section=6; preferencesDialog.open() }
+        onInspect: (outcome, text, ticket) => localPalette.inspectVoice(outcome, text, ticket)
+    }
+
+    // Native voice paths describe controls and use their ordinary handlers.
+    // They never dispatch a controller edit and then draw a fake click.
+    function voiceAnchor(kind, row, anchor, arrive) {
+        return {kind, row, anchor, arrive}
+    }
+    function voicePanel(panel, steps) {
+        if (!panel)
+            return true
+        if (!dockSpace.canUsePanel(panel)) {
+            // If a dock is simply closed, show it using its native action.
+            // Never undo Hide All, drag, split or maximize behind the user.
+            if(!dockSpace.ready || dockSpace.hideAll || dockSpace.dragFrame || dockSpace.splitting ||
+               dockSpace.maximizedPanel || !dockSpace.panel(panel)?.available || dockSpace.isOpen(panel))return false
+            const open=voiceAnchor("open-panel:"+panel,0,() => window.menuAnchor(viewMenu),
+                () => { dockSpace.setOpen(panel,true); return dockSpace.canUsePanel(panel) })
+            open.skip=() => dockSpace.canUsePanel(panel)
+            steps.push(open)
+        }
+        const step = voiceAnchor("panel:" + panel, 0,
+                        () => dockSpace.panelTabItem(panel), () => dockSpace.selectShownPanel(panel))
+        step.skip = () => dockSpace.showingPanel(panel)
+        steps.push(step)
+        return true
+    }
+    function clearVoicePasses() {
+        passTools.selector.closeGuidedOption()
+        modifierComposition.clearPendingFlags()
+    }
+    function revealVoiceItem(scroll, item) {
+        const flick = scroll?.contentItem
+        if (!flick || !item || !flick.contentItem)
+            return false
+        const destination = item.mapToItem(flick.contentItem, 0, 0)
+        flick.contentY = Math.max(0, Math.min(flick.contentHeight - flick.height, destination.y - 20))
+        return true
+    }
+    function clearVoicePlan() {
+        window.clearVoicePasses()
+        voiceTarget.pendingVoiceId = ""
+        voiceConditions.pendingVoiceLine = ""
+        voiceSearchDevices.pendingVoiceCpu = false
+        voiceAlgorithm.pendingVoiceId = ""
+    }
+    function addVoicePlan(outcome, steps) {
+        const data = outcome.data
+        const ticket = outcome.ticket
+        const committingPlan = outcome.status === "prepared"
+        const windows = [], target = [], setup = []
+        if (data.seek_needed) {
+            if (!voicePanel("inputs", steps)) return false
+            steps.push(voiceAnchor("early-checkpoint", 0, () => raceTimeline,
+                                   () => localControl.visitCheckpoint(ticket)))
+        }
+        if (data.passes.length > 0) {
+            for (const row of data.passes) {
+                const index = row.number - 1
+                windows.push(voiceAnchor("open-pass-dropdown", row.number,
+                    () => passTools.selector.indicator,
+                    () => passTools.selector.openGuidedOption(index)))
+                windows.push(voiceAnchor("select-pass", row.number,
+                    () => passTools.selector.guidedOptionItem(index),
+                    () => passTools.selector.activateGuidedOption(index)))
+                windows.push(voiceAnchor("pass-window-start", row.number,
+                    () => modifierComposition.voiceWindowControl(index, row.id, false),
+                    () => modifierComposition.stageVoiceWindow(index, row.id, {minTimeMs: String(data.min_ms)})))
+                windows.push(voiceAnchor("pass-window-end", row.number,
+                    () => modifierComposition.voiceWindowControl(index, row.id, true),
+                    () => {
+                        const value = localControl.visitGuidedPass(ticket, row.number, row.id)
+                        return value.status === "staged" && modifierComposition.stageVoiceWindow(index, row.id,
+                            {maxTimeMs: String(data.checkpoint_ms), maxTimeMode: "fixed"})
+                    }))
+            }
+        }
+        if (data.stage_target) target.push(voiceAnchor("plan-target", 0, () => voiceTarget.voiceTarget("velocity"),
+            () => { voiceTarget.pendingVoiceId = "velocity"; return true }))
+        if (data.condition) {
+            target.push(voiceAnchor("reveal-condition", 0, () => targetScroll,
+                () => window.revealVoiceItem(targetScroll, voiceConditions.voiceConditionEditor)))
+            target.push(voiceAnchor("plan-condition", 0, () => voiceConditions.voiceConditionEditor,
+                () => { voiceConditions.pendingVoiceLine = data.condition; return true }))
+        }
+        if (data.choose_cpu || data.choose_algorithm) {
+            if (data.choose_cpu) {
+                setup.push(voiceAnchor("reveal-device", 0, () => searchScroll,
+                    () => window.revealVoiceItem(searchScroll, voiceSearchDevices.voiceCpuRow())))
+                setup.push(voiceAnchor("plan-device", 0, () => voiceSearchDevices.voiceCpuRow(),
+                    () => { voiceSearchDevices.pendingVoiceCpu = true; return true }))
+            }
+            if (data.choose_algorithm) {
+                const algorithm = "basic-brute-force"
+                // Simplified view uses real strategy tiles rather than a hidden combo.
+                const tile = () => voiceAlgorithm.voiceTarget(algorithm)
+                setup.push(voiceAnchor("reveal-algorithm", 0, () => searchScroll,
+                    () => window.revealVoiceItem(searchScroll, tile())))
+                setup.push(voiceAnchor("select-algorithm", 0, tile, () => {
+                    if (!tile()?.enabled || !tile()?.visible) return false
+                    voiceAlgorithm.pendingVoiceId = algorithm
+                    return true
+                }))
+            }
+        }
+        if (!appendVoicePlanPanel("passes", windows, steps) ||
+            !appendVoicePlanPanel("target", target, steps) ||
+            !appendVoicePlanPanel("search", setup, steps))
+            return false
+        if (committingPlan) {
+            if (!voicePanel("results", steps)) return false
+            steps.push(voiceAnchor("plan-start", 0, () => searchStartControl, () => true))
+        }
+        // Only actual arrivals count. Navigation may have to be resolved
+        // again when switching panels; a moved semantic anchor is live.
+        for (const step of steps) {
+            if (step.kind.startsWith("panel:")) continue
+            const key = window.voicePlanKey(step)
+            const arrive = step.arrive
+            step.skip = () => !!window.voicePlanSeen[key]
+            step.arrive = () => {
+                if (arrive() === false) return false
+                window.voicePlanSeen[key] = true
+                return true
+            }
+        }
+        return true
+    }
+
+    property string voicePlanTicket: ""
+    property var voicePlanSeen: ({})
+    property var voicePlanOffer: null
+    property Item voicePlanOrigin: null
+    function voicePlanKey(step) { return step.kind + "#" + step.row }
+    function appendVoicePlanPanel(panel, group, steps) {
+        const fresh = group.filter(step => !window.voicePlanSeen[voicePlanKey(step)])
+        if (!fresh.length) return true
+        if (!voicePanel(panel, steps)) return false
+        for (const step of fresh) steps.push(step)
+        return true
+    }
+    property bool voiceGuideMenuOwned: false
+    // A menu's heading in the menu bar: the cue for commands whose control is in that menu.
+    function menuAnchor(menu) {
+        for (let i=0; i<menuBar.count; ++i)
+            if (menuBar.menuAt(i) === menu)
+                return menuBar.itemAt(i)
+        return null
+    }
+    function fileMenuAnchor() { return menuAnchor(fileMenu) }
+    // Checked local requests carried out with the controls' own code.
+    Connections {
+        target: window.localControl
+        function onUiAction(id, data) {
+            if (id === "viewer.camera") {
+                window.stopFollowing()
+                viewport.focusCurrentCar()
+            } else if (id === "replay.open_picker" && window.canOpenMap) {
+                window.openMapOrReplay()
+            } else if (id === "replay.compare_picker") {
+                const path = window.controller.chooseComparisonReplay()
+                if (path.length > 0)
+                    window.viewer.loadComparison(path)
+            } else if (id === "settings.packs_picker") {
+                packsDialog.open()
+            } else if (id === "settings.results_picker") {
+                Preferences.browseForResultsFolder()
+            } else if (id === "app.show_panel") {
+                // As the View menu does: open it if closed, then bring it to the front.
+                const known = !!dockSpace.panel(data.panel) && dockSpace.panel(data.panel).available
+                if (known && !dockSpace.hideAll && !dockSpace.isOpen(data.panel)) dockSpace.setOpen(data.panel, true)
+                window.localControl.reportUiAction(known && dockSpace.selectShownPanel(data.panel))
+            } else if (id === "app.hide_panel") {
+                const open = dockSpace.isOpen(data.panel)
+                if (open) dockSpace.closePanel(data.panel)
+                window.localControl.reportUiAction(open && !dockSpace.isOpen(data.panel))
+            } else if (id === "app.hide_all_panels") {
+                dockSpace.hideAll = data.hide
+                window.localControl.reportUiAction(dockSpace.hideAll === data.hide)
+            } else if (id === "history.select") {
+                if (data.group) {
+                    historyPanel.openSearch(data.row)
+                    window.localControl.reportUiAction(historyPanel.history.search === data.key)
+                } else {
+                    historyPanel.choose(data.row, true)
+                    window.localControl.reportUiAction(historyPanel.voiceResultKey === data.key)
+                }
+            } else if (id === "settings.cue_mode") {
+                localPalette.cueMode = data.mode
+                window.localControl.reportUiAction(localPalette.cueMode === data.mode)
+            } else if (id === "results.video_export") {
+                const available = videoExportDialog.exporter.available
+                if (available) videoExportDialog.open()
+                window.localControl.reportUiAction(available)
+            } else if (id === "app.reset_layout") {
+                dockSpace.resetLayout()
+                window.localControl.reportUiAction(true)
+            }
+        }
+    }
+    function guideHelpAnchor() {
+        for (let i=0; i<menuBar.count; ++i)
+            if (menuBar.menuAt(i) === helpMenu)
+                return menuBar.itemAt(i)
+        return null
+    }
+    function openVoiceGuideMenu() {
+        const heading=guideHelpAnchor()
+        if (!heading || helpMenu.visible)
+            return false
+        voiceGuideMenuOwned=true
+        helpMenu.popup(heading,0,heading.height)
+        return true
+    }
+    function closeVoiceGuideMenu() {
+        if (voiceGuideMenuOwned)
+            helpMenu.close()
+    }
+    function clearVoicePresentation() {
+        const wasPlan = !!voicePlanTicket
+        voicePlanTicket = ""
+        voicePlanSeen = ({})
+        voicePlanOffer = null
+        voicePlanOrigin = null
+        actionTrail.clear(wasPlan)
+        historyPanel.closeVoiceResultMenu()
+        closeVoiceGuideMenu()
+        if (wasPlan) window.clearVoicePlan()
+    }
+    function abortVoicePlan(ticket) {
+        if (ticket !== voicePlanTicket) return
+        window.clearVoicePresentation()
+        if (localVoiceBar.prepared === ticket) {
+            localVoiceBar.dropGuide(ticket, qsTr("Target changed"))
+        } else {
+            // Missing/moved controls must not leave a draft that could
+            // disappear and silently start a search on final release.
+            localVoiceBar.cancel()
+        }
+    }
+    function offerVoicePlan(outcome, origin) {
+        const ticket = outcome.ticket || ""
+        if (!ticket) return
+        if (ticket !== voicePlanTicket || outcome.data?.reset_preview)
+            window.clearVoicePresentation()
+        voicePlanTicket = ticket
+        voicePlanOrigin = origin
+        voicePlanOffer = outcome
+        if (!actionTrail.active || actionTrail.action !== "search.compose")
+            window.advanceVoicePlan()
+    }
+    function advanceVoicePlan() {
+        const outcome = voicePlanOffer
+        const ticket = voicePlanTicket
+        if (!outcome || !ticket || actionTrail.active) return
+        voicePlanOffer = null
+        const committingPlan = outcome.status === "prepared"
+        const steps = []
+        const fail = () => window.abortVoicePlan(ticket)
+        if (!window.addVoicePlan(outcome, steps)) { fail(); return }
+        if (!steps.length) return
+        const current = () => window.canOpenCommands && window.active && ticket === window.voicePlanTicket &&
+            (committingPlan ? localControl.guidedCurrent(ticket) : localControl.previewCurrent(ticket))
+        const done = () => {
+            if (ticket !== window.voicePlanTicket) return
+            if (!committingPlan) { window.advanceVoicePlan(); return }
+            actionTrail.aboutToAct("native-commit", 0, actionTrail.lastActionFrame)
+            actionTrail.applying = true
+            const result = localVoiceBar.completeGuide(ticket)
+            modifierComposition.synchronizePassModel()
+            window.clearVoicePlan()
+            voicePlanTicket = ""
+            voicePlanSeen = ({})
+            voicePlanOffer = null
+            voicePlanOrigin = null
+            actionTrail.applying = false
+            actionTrail.phase = result.status
+            if (result.status === "accepted")
+                actionTrail.observed("native-commit", 0, actionTrail.lastActionFrame)
+        }
+        if (!actionTrail.follow("search.compose", steps, voicePlanOrigin, current, done, fail))
+            fail()
+    }
+    Timer {
+        interval: 120
+        repeat: true
+        running: !!window.voicePlanTicket
+        onTriggered: {
+            const ticket = window.voicePlanTicket
+            if (!actionTrail.applying && !(localVoiceBar.prepared === ticket
+                ? localControl.guidedCurrent(ticket) : localControl.previewCurrent(ticket)))
+                window.abortVoicePlan(ticket)
+        }
+    }
+
+    function voiceBuildOnBestControl(strategy, expected) {
+        const settings = voiceAlgorithm.settingsItem
+        if (!settings || settings.controller !== window.controller ||
+                strategy !== "basic-brute-force" || voiceAlgorithm.selectedId !== strategy)
+            return null
+        const control = settings.voiceBuildOnBestControl
+        return control && control.enabled && control.checked === expected ? control : null
+    }
+
+    // Resolve live semantic settings rather than stale coordinates or an
+    // index into the current form: the form is rebuilt when its owner changes.
+    function findVoiceChild(root,accept) {
+        if(!root)return null
+        if(accept(root))return root
+        for(const child of root.children || []) {
+            const found=findVoiceChild(child,accept)
+            if(found)return found
+        }
+        return null
+    }
+    function voiceOptionControl(data) {
+        const root=data.number>0?modifierComposition.voiceSettingsItem(data.number-1,data.ownerId):
+                   data.number<0?voiceTarget.settingsItem:voiceAlgorithm.settingsItem
+        const found=findVoiceChild(root,i => i.helpId && (i.helpId===data.ownerId+"."+data.fieldKey ||
+            i.helpId.endsWith("."+data.fieldKey)))
+        return found ? (found.voiceControl || found) : null
+    }
+    function addFoldVisits(steps,resolve,scroll) {
+        // Re-evaluate the ancestor chain on arrival, after the real pass or
+        // panel has been selected. Open outer folds first, before their children.
+        const first=() => {
+            let outer=null
+            for(let item=resolve();item;item=item.parent)if(item.voiceHeading && !item.open)outer=item
+            return outer
+        }
+        for(let i=0;i<4;i++){
+            const expose=voiceAnchor("reveal-setting-fold",0,() => scroll,() => window.revealVoiceItem(scroll,first()?.voiceHeading))
+            expose.skip=() => !first() || actionTrail.liveRect(first().voiceHeading).width>0
+            steps.push(expose)
+            const unfold=voiceAnchor("open-setting-fold",0,() => first()?.voiceHeading,() => {const f=first();if(!f)return false;f.open=true;return true})
+            unfold.skip=() => !first()
+            steps.push(unfold)
+        }
+    }
+    function voiceRoute(key, data) {
+        const paths = {
+                "viewer.speed": ["playback", () => playbackRate],
+                "viewer.faster": ["playback", () => playbackRate],
+                "viewer.slower": ["playback", () => playbackRate],
+                "viewer.play": ["playback", () => playPauseButton],
+                "viewer.pause": ["playback", () => playPauseButton],
+                "viewer.seek": ["inputs", () => raceTimeline],
+                "viewer.step": ["inputs", () => raceTimeline],
+                "tabs.next": ["", () => tabStrip.tabItem(data.target)],
+                "tabs.previous": ["", () => tabStrip.tabItem(data.target)],
+                "tabs.focus": ["", () => tabStrip.tabItem(data.target)],
+                "search.start": ["results", () => searchStartControl],
+                "search.horizon": ["search", () => horizonField],
+                "tas.add_input": ["base", () => baseInputScriptScroll],
+                "tas.delete_inputs_after": ["base", () => baseInputScriptScroll],
+                "tas.undo_base": ["base", () => baseInputScriptScroll],
+                "tas.keep_best": ["results", () => searchInputs.voiceKeepControl],
+                "search.evaluate_base": ["results", () => evaluateBaseControl],
+                "search.set_strategy": ["search", () => voiceAlgorithm.voiceTarget(data.id)],
+                "search.set_target": ["target", () => voiceTarget.voiceTarget(data.id)],
+                "search.use_cpu": ["search", () => voiceSearchDevices.voiceCpuRow()],
+                "passes.set_one": ["passes", () => passTools.selector.indicator],
+                "passes.remove": ["passes", () => passTools.selector.indicator],
+                "passes.move": ["passes", () => passTools.selector.indicator],
+                "passes.add": ["passes", () => passTools.addControl],
+                "settings.cpu_workers": ["search", () => voiceSearchDevices.voiceCpuDetail(true)],
+                "viewer.select_run": ["race", () => runSelector],
+                "notifications.existing_job": ["results", () => voiceAttempts],
+                "notifications.cancel_existing": ["results", () => voiceAttempts],
+                "results.export": ["results", () => searchInputs.voiceCopyControl],
+                "results.undo_export": ["results", () => searchInputs.voiceCopyControl],
+                "results.copy_best": ["results", () => searchInputs.voiceCopyControl],
+                "search.restart_every": ["search", () => window.findVoiceChild(restartControls,i => i.objectName==="autoRestartTimeCheckBox")],
+                "search.restarts_off": ["search", () => restartControls],
+                "search.cancel_evaluation": ["results", () => evaluateBaseControl],
+                "tas.delete_inputs_between": ["base", () => baseInputScriptScroll],
+                "tas.delete_inputs_at": ["base", () => baseInputScriptScroll],
+                "tas.change_input": ["base", () => baseInputScriptScroll],
+                "search.set_option": [data.number>0?"passes":data.number<0?"target":"search", () => window.voiceOptionControl(data)],
+                "viewer.camera": ["race", () => [null, farCameraControl, nearCameraControl, internalCameraControl][data.preset] || null],
+                "replay.open_picker": ["", () => window.fileMenuAnchor()],
+                "replay.compare_picker": ["", () => window.fileMenuAnchor()],
+                "replay.remove_comparison": ["", () => window.fileMenuAnchor()],
+                "settings.packs_picker": ["", () => window.fileMenuAnchor()],
+                "settings.results_picker": ["", () => window.menuAnchor(editMenu)],
+                "setups.use": ["", () => window.menuAnchor(editMenu)],
+                "setups.save": ["", () => window.menuAnchor(editMenu)],
+                "history.use_setup": ["history", () => historyPanel.voiceOpenResultControl],
+                "viewer.drive_start": ["race", () => runSelector],
+                "viewer.drive_stop": ["race", () => runSelector],
+                "settings.improvement_sound": ["", () => window.menuAnchor(editMenu)],
+                "tas.shift_inputs_after": ["base", () => baseInputScriptScroll],
+                "analysis.debug_start": ["inputs", () => raceTimeline],
+                "tabs.new": ["", () => tabStrip],
+                "tabs.duplicate": ["", () => tabStrip.tabItem(window.tabs.currentIndex)],
+                "tabs.close": ["", () => tabStrip.tabItem(window.tabs.currentIndex)],
+                "results.copy_run_code": ["results", () => searchInputs.voiceRunCodeControl],
+                "setups.copy_code": ["", () => window.menuAnchor(editMenu)],
+                "tas.branch_here": ["", () => tabStrip.tabItem(window.tabs.currentIndex)],
+                "tas.new_from_start": ["", () => tabStrip.tabItem(window.tabs.currentIndex)],
+                "tas.save_setup": ["", () => tabStrip.tabItem(window.tabs.currentIndex)],
+                "tabs.rename": ["", () => tabStrip.tabItem(window.tabs.currentIndex)],
+                "tas.rename": ["", () => tabStrip.tabItem(window.tabs.currentIndex)],
+                "tabs.focus_name": ["", () => tabStrip.tabItem(data.target)],
+                "passes.duplicate": ["passes", () => passTools.selector.indicator],
+                "passes.reset": ["passes", () => passTools.selector.indicator],
+                "app.show_panel": ["", () => window.menuAnchor(viewMenu)],
+                "app.hide_panel": ["", () => window.menuAnchor(viewMenu)],
+                "app.hide_all_panels": ["", () => window.menuAnchor(viewMenu)],
+                "app.reset_layout": ["", () => window.menuAnchor(viewMenu)],
+                "tas.open": ["", () => tabStrip],
+                "results.video_export": ["", () => window.fileMenuAnchor()],
+                "settings.cue_mode": ["", () => window.menuAnchor(editMenu)],
+                "history.select": ["history", () => historyPanel.voiceHistoryTable],
+                "search.restart_after_attempts": ["search", () => window.findVoiceChild(restartControls,i => i.objectName==="autoRestartAttemptsCheckBox")],
+                "search.restart_on_stall": ["search", () => window.findVoiceChild(restartControls,i => i.objectName==="autoRestartStallCheckBox")],
+                "passes.set_range": ["passes", () => passTools.selector.indicator],
+                "history.keep_selected": ["history", () => historyPanel.voiceOpenResultControl],
+                "history.share_run": ["history", () => historyPanel.voiceOpenResultControl],
+                "history.copy_inputs": ["history", () => historyPanel.voiceOpenResultControl],
+                "search.clear_condition": ["target", () => voiceConditions.voiceConditionEditor],
+                "search.randomize_seeds": ["search", () => randomSeedsControl],
+                "search.set_backend": ["search", () => voiceSearchDevices.voiceCpuDetail(false)],
+                "analysis.debug_stop": ["inputs", () => raceTimeline],
+                "analysis.preview_attempts": ["results", () => previewAttemptsControl],
+                "history.open_copy": ["history", () => historyPanel.voiceOpenResultControl],
+                "guide.open_first": ["", () => voiceGuideMenuOwned && helpMenu.opened && guideMenuItem.enabled ? guideMenuItem : null],
+                "app.help": ["", () => window.guideHelpAnchor()],
+                "app.available": ["", () => window.guideHelpAnchor()],
+                "app.examples_about": ["", () => window.guideHelpAnchor()],
+                "app.explain": ["", () => window.guideHelpAnchor()],
+                "app.status": ["", () => tabStrip.tabItem(window.tabs.currentIndex)],
+                "app.undo_voice_edit": ["", () => window.menuAnchor(editMenu)],
+                "app.redo_voice_edit": ["", () => window.menuAnchor(editMenu)],
+                "search.stop": ["results", () => searchStopControl],
+                "search.status": ["results", () => voiceAttempts],
+                "search.current_best": ["results", () => searchInputs],
+                "search.base_score": ["results", () => evaluateBaseControl],
+                "search.strategy_settings": ["search", () => voiceAlgorithm.settingsItem || voiceAlgorithm],
+                "search.condition": ["target", () => voiceConditions.voiceConditionEditor],
+                "search.list_options": [data.argument==="target"?"target":"search", () => data.argument==="target"?voiceTarget:voiceAlgorithm],
+                "search.setup_summary": ["search", () => voiceAlgorithm],
+                "search.restart_on_goal": ["search", () => window.findVoiceChild(restartControls,i => i.objectName==="autoRestartGoalCheckBox")],
+                "history.list": ["history", () => historyPanel.voiceHistoryTable],
+                "history.compare_first_pickup": ["history", () => historyPanel.voiceResultRow() || historyPanel.voiceHistoryTable],
+                "viewer.clock": ["inputs", () => raceTimeline],
+                "viewer.back": ["inputs", () => raceTimeline],
+                "viewer.rewind": ["inputs", () => raceTimeline],
+                "viewer.input_jump": ["inputs", () => raceTimeline],
+                "viewer.telemetry": ["telemetry", () => telemetryPanel],
+                "viewer.trajectory": ["race", () => viewport],
+                "map.checkpoints": ["splits", () => checkpointSplitOverlay],
+                "map.nearest_checkpoint": ["race", () => viewport],
+                "map.whiteboard": ["race", () => viewport],
+                "map.drawings_visible": ["race", () => viewport],
+                "map.inspect_layout": ["race", () => viewport],
+                "analysis.compare_lines": ["race", () => viewport],
+                "analysis.attempt_preview": ["results", () => previewAttemptsControl],
+                "passes.list": ["passes", () => passTools.selector],
+                "passes.list_all": ["passes", () => passTools.selector],
+                "passes.describe": ["passes", () => passTools.selector],
+                "tabs.list": ["", () => tabStrip],
+                "tas.list": ["tases", () => tasesDockPanel],
+                "tas.inputs": ["base", () => baseInputScriptScroll],
+                "tas.inputs_between": ["base", () => baseInputScriptScroll],
+                "setups.list": ["", () => window.menuAnchor(editMenu)],
+                "settings.toggle": ["", () => window.menuAnchor(editMenu)],
+                "settings.time_unit": ["", () => window.menuAnchor(editMenu)],
+                "results.folder": ["", () => window.menuAnchor(editMenu)],
+                "target": ["target", () => voiceTarget.voiceTarget("volume-entry-time")],
+                "box_place": ["race", () => viewport],
+                "box_size": ["race", () => viewport],
+                "condition": ["target", () => voiceConditions.voiceConditionEditor],
+                "point_place_v1": ["target", () => voiceTarget.voiceTarget("point-target")],
+                "target_translate_v1": ["race", () => viewport],
+                "target_radial_v1": ["race", () => viewport],
+                "target_resize_v1": ["race", () => viewport]
+        }
+        return paths[key] || null
+    }
+    function appendPassSelection(steps,row){
+        const index=row.number-1
+        steps.push(voiceAnchor("open-pass-dropdown",row.number,() => passTools.selector.indicator,
+                    () => passTools.selector.openGuidedOption(index)))
+        steps.push(voiceAnchor("select-pass",row.number,() => passTools.selector.guidedOptionItem(index),
+                    () => passTools.selector.activateGuidedOption(index)))
+    }
+    function addCommandPassRoute(key,data,steps){
+        if(!voicePanel("passes",steps))return false
+        for(const row of data.rowVisits){
+            appendPassSelection(steps,row)
+            const target=() => {
+                if(key==="search.set_option")return window.voiceOptionControl(data)
+                if(key==="passes.set_one" || key==="passes.set_range")
+                    return modifierComposition.enabledControl(row.number-1,row.id,row.enabled)
+                if(key==="passes.remove")return passTools.removeControl
+                if(key==="passes.move")return Number(data.argument)>row.number?passTools.downControl:passTools.upControl
+                return passTools.selector
+            }
+            if(key==="search.set_option"){
+                addFoldVisits(steps,target,passesScroll)
+                const reveal=voiceAnchor("reveal-pass-setting",row.number,() => passesScroll,() => window.revealVoiceItem(passesScroll,target()))
+                reveal.skip=() => actionTrail.liveRect(target()).width>0
+                steps.push(reveal)
+            }
+            steps.push(voiceAnchor("pass:"+key,row.number,target,() => true))
+        }
+        return true
+    }
+    function addProgramRoute(step, steps){
+        const key=step.key
+        if(step.rowVisits && step.rowVisits.length)return addCommandPassRoute(key,step,steps)
+        if(key==="window"){
+            if(!voicePanel("passes",steps))return false
+            for(const row of step.passes || []){
+                appendPassSelection(steps,row)
+                const index=row.number-1
+                const values={minTimeMs:String(step.min_ms),maxTimeMs:String(step.max_ms),maxTimeMode:"fixed"}
+                steps.push(voiceAnchor("program-window-start",row.number,() => modifierComposition.voiceWindowControl(index,row.id,false),() => true))
+                steps.push(voiceAnchor("program-window-end",row.number,() => modifierComposition.voiceWindowControl(index,row.id,true),
+                    () => modifierComposition.stageVoiceWindow(index,row.id,values)))
+            }
+            // No changed enabled rows: the pass selector explains this no-op.
+            if(!(step.passes || []).length)steps.push(voiceAnchor("program-pass-state",0,() => passTools.selector,() => true))
+            return true
+        }
+        const route=voiceRoute(key,step)
+        if(!route || !voicePanel(route[0],steps))return false
+        const scroll=route[0]==="target"?targetScroll:route[0]==="search"?searchScroll:route[0]==="results"?resultsScroll:null
+        if(scroll){
+            const r=voiceAnchor("reveal:"+key,0,() => scroll,() => window.revealVoiceItem(scroll,route[1]()))
+            r.skip=() => actionTrail.liveRect(route[1]()).width>0
+            steps.push(r)
+        }
+        steps.push(voiceAnchor("program:"+key,0,route[1],() => true))
+        return true
+    }
+    function beginVoicePath(outcome, origin) {
+        const reviewing = outcome.status === "review"
+        const key = outcome.command
+        const ticket = outcome.ticket || ""
+        const data = outcome.data || {}
+        if (!reviewing && outcome.status !== "prepared")
+            return
+        const steps = []
+        const fail = function() {
+            if (key === "search.compose") window.clearVoicePlan()
+            else window.clearVoicePasses()
+            if (key === "history.open_copy") historyPanel.closeVoiceResultMenu()
+            if (key === "guide.open_first") window.closeVoiceGuideMenu()
+            if (reviewing) localVoiceBar.showReview(ticket)
+            else localVoiceBar.dropGuide(ticket, qsTr("No visible control"))
+        }
+        const byPass = key === "passes.enable" || key === "passes.disable" || key === "passes.undo"
+        const byWindow = key === "passes.set_window" || (key === "passes.undo" && data.restore_windows)
+        if (key === "search.compose") {
+            window.offerVoicePlan(outcome, origin)
+            return
+        }
+        if (key === "voice.program") {
+            for(const step of data.steps || []) if(!addProgramRoute(step,steps)){fail();return}
+            if(!steps.length){fail();return}
+        } else if (data.rowVisits && data.rowVisits.length) {
+            if(!addCommandPassRoute(key,data,steps)){fail();return}
+        } else if (key === "viewer.seek" && data.followup_play) {
+            if (!voicePanel("inputs", steps)) { fail(); return }
+            steps.push(voiceAnchor("replay-sequence-seek",0,() => raceTimeline,
+                () => localControl.visitGuidedReplaySequence(ticket,false)))
+            if (!voicePanel("playback",steps)) { fail(); return }
+            steps.push(voiceAnchor("replay-sequence-play",0,() => playPauseButton,
+                () => localControl.visitGuidedReplaySequence(ticket,true)))
+        } else if (key === "search.set_build_on_best") {
+            if (!voicePanel("search", steps)) { fail(); return }
+            const control = () => window.voiceBuildOnBestControl(data.strategy, data.before)
+            const reveal = voiceAnchor("reveal-build-on-best", 0, () => searchScroll,
+                () => window.revealVoiceItem(searchScroll, control()))
+            reveal.skip = () => actionTrail.liveRect(control()).width > 0
+            steps.push(reveal)
+            steps.push(voiceAnchor("stage-build-on-best", 0, control,
+                () => localControl.visitGuidedBuildOnBest(ticket, data.strategy, data.before)))
+        } else if (byWindow) {
+            if ((data.passes || []).length && !voicePanel("passes", steps)) { fail(); return }
+            for (const row of data.passes || []) {
+                const index = row.number - 1
+                const windowValues = data.restore_windows ? row.window : {
+                    minTimeMs: String(data.min_ms), maxTimeMs: String(data.checkpoint_ms), maxTimeMode: "fixed"
+                }
+                steps.push(voiceAnchor("open-pass-dropdown", row.number,
+                    () => passTools.selector.indicator,
+                    () => passTools.selector.openGuidedOption(index)))
+                steps.push(voiceAnchor("select-pass", row.number,
+                    () => passTools.selector.guidedOptionItem(index),
+                    () => passTools.selector.activateGuidedOption(index)))
+                steps.push(voiceAnchor("pass-window-pair", row.number,
+                    () => modifierComposition.voiceWindowControl(index, row.id, true),
+                    () => {
+                        // Preview both ends together, so crossing the previous
+                        // limit never presents an impossible intermediate range.
+                        const value = localControl.visitGuidedPass(ticket, row.number, row.id)
+                        return value.status === "staged" &&
+                            modifierComposition.stageVoiceWindow(index, row.id, windowValues)
+                    }))
+            }
+            if (data.navigate_ms !== undefined && data.navigate_ms !== null) {
+                if (!voicePanel("inputs", steps)) { fail(); return }
+                steps.push(voiceAnchor("window-navigation", 0, () => raceTimeline,
+                    () => localControl.visitGuidedWindowNavigation(ticket)))
+            }
+        } else if (byPass) {
+            if (!voicePanel("passes", steps)) { fail(); return }
+            // Reopen the real selector for each row, even the one
+            // that happened to be selected before the command began.
+            for (const row of data.passes || []) {
+                if (row.enabled_before === row.enabled_after)
+                    continue
+                const index = row.number - 1
+                steps.push(voiceAnchor("open-pass-dropdown", row.number,
+                    () => passTools.selector.indicator,
+                    () => passTools.selector.openGuidedOption(index)))
+                steps.push(voiceAnchor("select-pass", row.number,
+                    () => passTools.selector.guidedOptionItem(index),
+                    () => passTools.selector.activateGuidedOption(index)))
+                steps.push(voiceAnchor("stage-pass", row.number,
+                    () => modifierComposition.enabledControl(index, row.id, row.enabled_before),
+                    () => {
+                        const result = localControl.visitGuidedPass(ticket, row.number, row.id)
+                        return result.status === "staged" && modifierComposition.displayPendingFlag(result.data)
+                    }))
+            }
+        } else {
+            const route = voiceRoute(key,data)
+            if (!route || !voicePanel(route[0], steps)) { fail(); return }
+            // In a short dock the footer is clipped, but the normal
+            // selected-row context menu exposes the exact same action.
+            // Use whichever real control is present once History is shown.
+            if (key === "history.select") {
+                const item = () => historyPanel.voiceEntry(data.row, data.group)
+                const reveal = voiceAnchor("reveal-history-entry", data.row + 1,
+                    () => historyPanel.voiceHistoryTable, () => historyPanel.revealVoiceEntry(data.row, data.group))
+                reveal.skip = () => actionTrail.liveRect(item()).width > 0
+                steps.push(reveal)
+                steps.push(voiceAnchor("apply:" + key, data.row + 1, item, () => true))
+            } else if (key === "history.open_copy") {
+                const footerVisible = () => actionTrail.liveRect(route[1]()).width > 0
+                const reveal = voiceAnchor("reveal-history-result", 0,
+                    () => historyPanel.voiceHistoryTable, () => historyPanel.revealVoiceResultRow())
+                reveal.skip = () => footerVisible() || actionTrail.liveRect(historyPanel.voiceResultRow()).width > 0
+                steps.push(reveal)
+                const menu = voiceAnchor("open-history-result-menu", 0,
+                    () => historyPanel.voiceResultRow(), () => historyPanel.openVoiceResultMenu())
+                menu.skip = footerVisible
+                steps.push(menu)
+                steps.push(voiceAnchor("apply:" + key, 0,
+                    () => historyPanel.voiceResultMenuAction() || (footerVisible() ? route[1]() : null), () => true))
+            } else if (key === "history.keep_selected" || key === "history.share_run" ||
+                       key === "history.copy_inputs" || key === "history.use_setup") {
+                // The selected row itself, revealed as for History copies.
+                const reveal = voiceAnchor("reveal-history-result", 0,
+                    () => historyPanel.voiceHistoryTable, () => historyPanel.revealVoiceResultRow())
+                reveal.skip = () => actionTrail.liveRect(historyPanel.voiceResultRow()).width > 0
+                steps.push(reveal)
+                steps.push(voiceAnchor(reviewing ? "review:" + key : "apply:" + key, 0,
+                    () => historyPanel.voiceResultRow(), () => true))
+            } else {
+                // Controls lower in a scrolled panel are brought into view first.
+                const scrolls = {"results.copy_best": resultsScroll, "tas.keep_best": resultsScroll,
+                                 "notifications.existing_job": resultsScroll, "notifications.cancel_existing": resultsScroll,
+                                 "results.export": resultsScroll, "results.undo_export": resultsScroll,
+                                 "results.copy_run_code": resultsScroll,
+                                 "search.evaluate_base": resultsScroll, "search.cancel_evaluation": resultsScroll,
+                                 "analysis.preview_attempts": resultsScroll, "search.use_cpu": searchScroll,
+                                 "settings.cpu_workers": searchScroll, "search.set_strategy": searchScroll}
+                if(!scrolls[key] && route[0]==="target")scrolls[key]=targetScroll
+                if(!scrolls[key] && route[0]==="search" && key!=="search.horizon")scrolls[key]=searchScroll
+                if(!scrolls[key] && route[0]==="results")scrolls[key]=resultsScroll
+                if(key==="search.set_backend" || key==="settings.cpu_workers"){
+                    const detail=() => voiceSearchDevices.voiceCpuDevice()?.detailDisclosure
+                    const expose=voiceAnchor("reveal-device-settings",0,() => searchScroll,() => window.revealVoiceItem(searchScroll,detail()))
+                    expose.skip=() => voiceSearchDevices.openId==="cpu" || actionTrail.liveRect(detail()).width>0
+                    steps.push(expose)
+                    const expand=voiceAnchor("open-device-settings",0,detail,() => {voiceSearchDevices.openId="cpu"; return true})
+                    expand.skip=() => voiceSearchDevices.openId==="cpu"
+                    steps.push(expand)
+                }
+                if ((key==="search.set_option" || key==="search.randomize_seeds") && scrolls[key])addFoldVisits(steps,route[1],scrolls[key])
+                if (scrolls[key]) {
+                    const reveal = voiceAnchor("reveal:" + key, 0, () => scrolls[key],
+                        () => window.revealVoiceItem(scrolls[key], route[1]()))
+                    reveal.skip = () => actionTrail.liveRect(route[1]()).width > 0
+                    steps.push(reveal)
+                }
+                if (key === "guide.open_first")
+                    steps.push(voiceAnchor("open-help-guide",0,() => window.guideHelpAnchor(),() => window.openVoiceGuideMenu()))
+                steps.push(voiceAnchor(reviewing ? "review:" + key : "apply:" + key, 0, route[1], () => true))
+            }
+        }
+        const current = () => window.canOpenCommands && window.active &&
+            (reviewing ? localVoiceBar.pendingReview && localVoiceBar.outcome.ticket === ticket
+                       : localControl.guidedCurrent(ticket))
+        const done = () => {
+            if (reviewing) {
+                localVoiceBar.showReview(ticket)
+                return
+            }
+            if(!localControl.markGuidedArrival(ticket,key,actionTrail.lastActionFrame)){fail();return}
+            const cue = key === "history.open_copy" ? "history-preflight"
+                        : key === "guide.open_first" ? "guide-preflight" : "native-commit"
+            actionTrail.aboutToAct(cue, 0, actionTrail.lastActionFrame)
+            actionTrail.applying = true
+            const result = localVoiceBar.completeGuide(ticket)
+            if (key === "history.open_copy") historyPanel.closeVoiceResultMenu()
+            if (key === "guide.open_first") window.closeVoiceGuideMenu()
+            modifierComposition.synchronizePassModel()
+            if (key === "search.compose") window.clearVoicePlan()
+            else window.clearVoicePasses()
+            actionTrail.applying = false
+            actionTrail.phase = result.status
+            if (result.status === "ok" || result.status === "accepted")
+                actionTrail.observed(cue, 0, actionTrail.lastActionFrame)
+        }
+        if (!actionTrail.follow(key, steps, origin, current, done, fail))
+            fail()
+    }
+
+    LocalActionTrail {
+        id: actionTrail
+        parent: Overlay.overlay
+        session: window.session
+        mode: localPalette.cueMode
+    }
+    LocalVoiceNotice {
+        parent: Overlay.overlay
+        bar: localVoiceBar
+        sceneArea: window.framedRect
+    }
+    function presentLocalNewTab(result) {
+        if (result.status === "prepared" && result.data?.opened_before_seek) {
+            localVoiceBar.continueOpenedReplay(result)
+            return
+        }
+        if (localPalette.visible && localPalette.result.command === result.command) {
+            if (result.status !== "accepted") {
+                localPalette.publish(result, null)
+                return
+            }
+            // The new tab already exists; dismiss the typed palette
+            // without cancelling the now-completed preflight.
+            localPalette.close()
+        }
+        localVoiceBar.publish(result, false)
+    }
+    Connections {
+        target: window.localControl
+        function onHistoryCopyFinished(result) { window.presentLocalNewTab(result) }
+        function onHistoryListingFinished(result) {
+            if (localPalette.visible && localPalette.result.request === result.request)
+                localPalette.publish(result, null)
+            else if (localVoiceBar.outcome.request === result.request)
+                localVoiceBar.publish(result, false)
+        }
+        function onFirstRunFinished(result) { window.presentLocalNewTab(result) }
+        function onGuidedInterrupted(ticket) {
+            actionTrail.clear(true)
+            window.clearVoicePresentation()
+            window.clearVoicePlan()
+            localVoiceBar.interrupt(ticket)
+        }
+    }
+    Connections {
+        target: window.controller
+        function onModifierPassesChanged() {
+            if (actionTrail.active && (actionTrail.action.startsWith("passes.") ||
+                actionTrail.action === "search.compose") && !actionTrail.applying)
+                actionTrail.clear()
+        }
+        function onLocalSearchBaseline(report) { localVoiceBar.watchReady(report) }
+        function onLocalSearchPing(report) { localVoiceBar.ping(report) }
+    }
+    onCanOpenCommandsChanged: if (!canOpenCommands && localPalette.visible) localPalette.close()
+    Connections {
+        target: window
+        function onActiveChanged() {
+            if (!window.active && localPalette.visible)
+                localPalette.close()
+        }
     }
 
     // "Go to..." from the race keys: a box over the race view, the last
@@ -1440,6 +2356,9 @@ ApplicationWindow {
         anchors.centerIn: parent
         width: Math.min(560, window.width - 32)
         mcp: window.mcp
+        voiceModules: window.voiceModules
+        voiceBar: localVoiceBar
+        commandPalette: localPalette
         remote: window.remote
         raceControls: raceControls
         gamepad: window.viewer.gamepad
@@ -1726,6 +2645,10 @@ ApplicationWindow {
                 property real orbitPitch: -20
                 property real orbitDistance: 38
                 property real cameraFieldOfView: 55
+                // the free camera's, vertical as the game's (its free camera:
+                // 70°); the mouse wheel changes it, remembered
+                property real freeCameraFieldOfView: Number(Preferences.uiSetting("freeCameraFieldOfView", 70))
+                onFreeCameraFieldOfViewChanged: Preferences.setUiSetting("freeCameraFieldOfView", freeCameraFieldOfView)
                 property bool freeCamera: false
                 property bool orbitalCamera: false
                 property bool pointPlacementActive: false
@@ -1833,6 +2756,10 @@ ApplicationWindow {
                 property bool freeMoveRight: false
                 property bool freeMoveUp: false
                 property bool freeMoveDown: false
+                // PageUp / PageDown: up and down as the camera looks (the
+                // game's free camera), E and C straight up and down
+                property bool freeMoveViewUp: false
+                property bool freeMoveViewDown: false
                 property real freeMoveSpeed: 0
                 property real freeMoveStartedAt: 0
                 property real freeMoveLastStepAt: 0
@@ -1861,6 +2788,7 @@ ApplicationWindow {
                     return freeMoveForward || freeMoveBackward
                         || freeMoveLeft || freeMoveRight
                         || freeMoveUp || freeMoveDown
+                        || freeMoveViewUp || freeMoveViewDown
                 }
 
                 function releaseFreeMovement() {
@@ -1870,6 +2798,8 @@ ApplicationWindow {
                     freeMoveRight = false
                     freeMoveUp = false
                     freeMoveDown = false
+                    freeMoveViewUp = false
+                    freeMoveViewDown = false
                     freeMoveSpeed = 0
                     freeMoveStartedAt = 0
                     freeMoveLastStepAt = 0
@@ -1890,6 +2820,10 @@ ApplicationWindow {
                         freeMoveUp = active
                     else if (direction === "down")
                         freeMoveDown = active
+                    else if (direction === "viewUp")
+                        freeMoveViewUp = active
+                    else if (direction === "viewDown")
+                        freeMoveViewDown = active
                     else
                         return false
 
@@ -1921,6 +2855,10 @@ ApplicationWindow {
                         return "up"
                     if (key === Qt.Key_C)
                         return "down"
+                    if (key === Qt.Key_PageUp)
+                        return "viewUp"
+                    if (key === Qt.Key_PageDown)
+                        return "viewDown"
                     return ""
                 }
 
@@ -2023,6 +2961,21 @@ ApplicationWindow {
                         y += 1
                     if (freeMoveDown)
                         y -= 1
+                    // (the camera's up: right × forward)
+                    const viewUp = Qt.vector3d(
+                        right.y * forward.z - right.z * forward.y,
+                        right.z * forward.x - right.x * forward.z,
+                        right.x * forward.y - right.y * forward.x)
+                    if (freeMoveViewUp) {
+                        x += viewUp.x
+                        y += viewUp.y
+                        z += viewUp.z
+                    }
+                    if (freeMoveViewDown) {
+                        x -= viewUp.x
+                        y -= viewUp.y
+                        z -= viewUp.z
+                    }
                     const length = Math.sqrt(x * x + y * y + z * z)
                     if (length <= 0.000001)
                         return true
@@ -2035,6 +2988,11 @@ ApplicationWindow {
                 }
 
                 function zoomOrbit(wheelDeltaY) {
+                    if (freeCamera && !carCameraActive) {
+                        freeCameraFieldOfView = Math.max(20, Math.min(110,
+                            freeCameraFieldOfView - wheelDeltaY / 24))
+                        return true
+                    }
                     if (carCameraActive || freeCamera)
                         return false
                     leaveExactWhiteboardView()
@@ -2448,9 +3406,11 @@ ApplicationWindow {
                 // from inside or behind it, the handles lie within its
                 // outline), but not over the map in front of both.
                 // Boxes, shapes and car poses are edited while the Triggers
-                // panel shows (a click picks one for editing, never the target's).
+                // panel shows (a click picks one for editing, never the target's),
+                // or the target's own with Edit in the Target panel.
                 readonly property bool triggersEditing:
                     dockSpace.layout.revision >= 0 && dockSpace.layout.isShown("triggers")
+                    || window.controller.targetTriggerEditing
 
                 function editorPick(view, x, y) {
                     const bodies = ["select", "custom-select", "pose-select"]
@@ -3106,9 +4066,42 @@ ApplicationWindow {
                         window.visualStyle("car:improvements",
                                            { color: "#ffffff", opacity: 1 })
 
+                    // Instance transforms do not participate in Qt's sort against the map.
+                    // Clip each fragment on the actual translucent plane: far-side pieces
+                    // blend before the surface; near-side pieces after it.
+                    readonly property bool layered: visible && window.renderMode === "simplified"
+                        && !layerStyle.throughBlocks && Number.isFinite(flatMap.translucentY)
+                    Repeater3D {
+                        model: improvementCarsNode.layered ? 2 : 0
+                        delegate: Model {
+                            required property int index
+                            property bool nearSide: index === 1
+                            objectName: nearSide ? "nearSurfaceRestartCars" : "farSurfaceRestartCars"
+                            geometry: window.viewer.ellipsoidFilledGeometry
+                            instancing: window.viewer.improvementCars
+                            castsShadows: false
+                            receivesShadows: false
+                            // This is a blend-order key, not a depth-buffer offset.
+                            depthBias: nearSide ? -1000000 : 1000000
+                            materials: CustomMaterial {
+                                shadingMode: CustomMaterial.Shaded
+                                cullMode: Material.BackFaceCulling
+                                sourceBlend: CustomMaterial.SrcAlpha
+                                destinationBlend: CustomMaterial.OneMinusSrcAlpha
+                                depthDrawMode: Material.NeverDepthDraw
+                                property color layerColor: improvementCarsNode.layerStyle.color
+                                property real layerOpacity: improvementCarsNode.layerStyle.opacity
+                                property real surfaceY: flatMap.translucentY
+                                property real side: (viewport.sceneCameraPosition.y >= surfaceY ? 1 : -1)
+                                property bool drawNear: nearSide
+                                vertexShader: "qrc:/materials/restart_layer.vert"
+                                fragmentShader: "qrc:/materials/restart_layer.frag"
+                            }
+                        }
+                    }
                     Model {
                         objectName: "improvementCarsFilledModel"
-                        visible: window.renderMode !== "wireframe"
+                        visible: window.renderMode !== "wireframe" && !improvementCarsNode.layered
                         geometry: window.viewer.ellipsoidFilledGeometry
                         instancing: window.viewer.improvementCars
                         castsShadows: false
@@ -3417,13 +4410,19 @@ ApplicationWindow {
 
                     environment: SceneEnvironment {
                         objectName: "mapEnvironment"
-                        // The module's image shows behind the map.
+                        // The module's image shows behind the map; the
+                        // wireframe's colours on a dark ground, as they are.
                         backgroundMode: window.moduleMapShown
                                         ? SceneEnvironment.Transparent
-                                        : SceneEnvironment.SkyBox
+                                        : window.renderMode === "wireframe"
+                                          ? SceneEnvironment.Color
+                                          : SceneEnvironment.SkyBox
+                        clearColor: "#0b1016"
                         antialiasingMode: SceneEnvironment.MSAA
                         antialiasingQuality: SceneEnvironment.Medium
-                        tonemapMode: SceneEnvironment.TonemapModeAces
+                        tonemapMode: window.renderMode === "wireframe"
+                                     ? SceneEnvironment.TonemapModeNone
+                                     : SceneEnvironment.TonemapModeAces
                         probeExposure: 1.0
                         skyboxBlurAmount: 0.0
                         specularAAEnabled: true
@@ -3474,6 +4473,7 @@ ApplicationWindow {
                                 // Vertical, over the framed part of the view.
                                 property real fieldOfView: viewport.carCameraActive
                                     ? window.viewer.carCameraFieldOfView
+                                    : viewport.freeCamera ? viewport.freeCameraFieldOfView
                                     : viewport.cameraFieldOfView
                                 projection: window.framedProjection(
                                     fieldOfView, clipNear, clipFar)
@@ -3527,6 +4527,17 @@ ApplicationWindow {
                     // In-game's first frame.
                     FlatMap {
                         id: flatMap
+                        // Order against the shared horizontal translucent surface, without
+                        // assuming a game-specific water height or magic vertex colour.
+                        readonly property real translucentY: {
+                            let lo = Infinity, hi = -Infinity
+                            for (const mesh of meshes) {
+                                if (mesh.planarMinY === undefined) continue
+                                lo = Math.min(lo, mesh.planarMinY)
+                                hi = Math.max(hi, mesh.planarMaxY)
+                            }
+                            return Number.isFinite(lo) && hi - lo < 0.003 ? (hi + lo) * 0.5 : NaN
+                        }
                         packsDirectory: window.viewer.loadedPacksDirectory
                         mapPath: window.viewer.loadedReplayPath
                         mapKey: window.viewer.loadedMapKey
@@ -3583,7 +4594,9 @@ ApplicationWindow {
                                  && (window.renderMode === "neutral"
                                      || window.renderMode === "collision"
                                      || window.renderMode ===
-                                        "material-debug")
+                                        "material-debug"
+                                     || (window.flatMapShown
+                                         && flatMap.error.length > 0))
                         geometry: window.viewer.loaded
                                   ? window.viewer.trackFilledGeometry
                                   : null
@@ -3596,6 +4609,17 @@ ApplicationWindow {
                         }
                     }
 
+                    // each edge in the colours of its ends: how many triangles meet there
+                    Binding {
+                        target: window.viewer
+                        property: "wireframeShown"
+                        value: window.renderMode === "wireframe"
+                    }
+                    Binding {
+                        target: window.viewer
+                        property: "stadiumSphereShown"
+                        value: Preferences.stadiumSphere
+                    }
                     Model {
                         objectName: "trackWireModel"
                         visible: window.viewer.loaded
@@ -3605,33 +4629,41 @@ ApplicationWindow {
                                   : null
                         materials: DefaultMaterial {
                             lighting: DefaultMaterial.NoLighting
-                            diffuseColor: "#b8d9c7"
+                            vertexColorsEnabled: true
+                            diffuseColor: "white"
+                            lineWidth: 2
                             cullMode: Material.NoCulling
                         }
                     }
 
                     Repeater3D {
-                        model: window.viewer.trajectoryPaths
+                        id: sceneTrajectoryRows
+                        // The live improvement's name/number changes for every best.
+                        // Replacing a QVariantList model destroys every 3D delegate.
+                        // Keep the slots; their bindings still follow each current row.
+                        readonly property var pathRows: window.viewer.trajectoryPaths
+                        model: pathRows.length
 
                         delegate: Model {
-                            required property var modelData
+                            required property int index
+                            readonly property var pathRow: sceneTrajectoryRows.pathRows[index] ?? ({})
                             readonly property var layerStyle:
-                                window.visualStyle(modelData.visualId,
-                                                   { color: modelData.color,
-                                                     opacity: modelData.opacity,
+                                window.visualStyle(pathRow.visualId,
+                                                   { color: pathRow.color,
+                                                     opacity: pathRow.opacity,
                                                      width: 3 })
 
                             objectName: "trajectoryPathModel"
                             visible: window.viewer.loaded
-                                     && (modelData.visible ?? true)
+                                     && (pathRow.visible ?? true)
                                      && layerStyle.visible
                                      && !layerStyle.throughBlocks
-                            geometry: modelData.geometry
+                            geometry: pathRow.geometry ?? null
                             castsShadows: false
                             receivesShadows: false
                             materials: DefaultMaterial {
                                 lighting: DefaultMaterial.NoLighting
-                                vertexColorsEnabled: modelData.vertexColors ?? false
+                                vertexColorsEnabled: pathRow.vertexColors ?? false
                                 diffuseColor: layerStyle.color
                                 opacity: layerStyle.opacity
                                 lineWidth: layerStyle.width
@@ -3940,13 +4972,15 @@ ApplicationWindow {
                                   opacity: 1 })
 
                         objectName: "selectedRunCarRoot"
+                        // Under In-game, which draws this car itself, the
+                        // model carries In-game's image: it looks the same
+                        // and puts what is behind the car behind it.
                         visible: window.viewer.loaded
                                  && window.viewer.runCount > 0
-                                 && layerStyle.visible
-                                 && !layerStyle.throughBlocks
+                                 && (window.moduleCarShown
+                                     || (layerStyle.visible && !layerStyle.throughBlocks))
                                  && !(viewport.carCameraActive
                                       && window.viewer.hideSelectedCar)
-                                 && !window.moduleCarShown
                         position: window.viewer.carPosition
                         rotation: window.viewer.carRotation
 
@@ -3969,7 +5003,8 @@ ApplicationWindow {
                                              "wireframe"
                                     geometry: window.viewer
                                         .selectedEllipsoidFilledGeometry
-                                    materials: DefaultMaterial {
+                                    materials: window.moduleCarShown ? [moduleScreenMaterial] : [carMaterial]
+                                    property DefaultMaterial carMaterial: DefaultMaterial {
                                         lighting:
                                             DefaultMaterial.NoLighting
                                         vertexColorsEnabled: true
@@ -4058,27 +5093,33 @@ ApplicationWindow {
                     }
 
                     Repeater3D {
-                        model: window.viewer.trajectoryPaths
+                        id: throughTrajectoryRows
+                        // The live improvement's name/number changes for every best.
+                        // Replacing a QVariantList model destroys every 3D delegate.
+                        // Keep the slots; their bindings still follow each current row.
+                        readonly property var pathRows: window.viewer.trajectoryPaths
+                        model: pathRows.length
 
                         delegate: Model {
-                            required property var modelData
+                            required property int index
+                            readonly property var pathRow: throughTrajectoryRows.pathRows[index] ?? ({})
                             readonly property var layerStyle:
-                                window.visualStyle(modelData.visualId,
-                                                   { color: modelData.color,
-                                                     opacity: modelData.opacity,
+                                window.visualStyle(pathRow.visualId,
+                                                   { color: pathRow.color,
+                                                     opacity: pathRow.opacity,
                                                      width: 3 })
 
                             objectName:
                                 "throughBlocksPathModel"
                             visible: layerStyle.throughBlocks
                                      && layerStyle.visible
-                                     && (modelData.visible ?? true)
-                            geometry: modelData.geometry
+                                     && (pathRow.visible ?? true)
+                            geometry: pathRow.geometry ?? null
                             castsShadows: false
                             receivesShadows: false
                             materials: DefaultMaterial {
                                 lighting: DefaultMaterial.NoLighting
-                                vertexColorsEnabled: modelData.vertexColors ?? false
+                                vertexColorsEnabled: pathRow.vertexColors ?? false
                                 diffuseColor: layerStyle.color
                                 opacity: layerStyle.opacity
                                 lineWidth: layerStyle.width
@@ -4531,8 +5572,20 @@ ApplicationWindow {
                 }
 
                 Column {
-                    anchors.centerIn: parent
-                    width: Math.min(parent.width / AppTheme.zoom - 60, 430)
+                    id: raceViewHint
+                    objectName: "raceViewHint"
+                    // in the part of the race view no panel covers (DockLayoutModel::freeCenter)
+                    readonly property rect area: {
+                        const free = dockSpace.layout.freeCenter
+                        if (free.width <= 0 || free.height <= 0)
+                            return Qt.rect(0, 0, parent.width, parent.height)
+                        const from = dockSpace.mapToItem(parent, free.x, free.y)
+                        const to = dockSpace.mapToItem(parent, free.x + free.width, free.y + free.height)
+                        return Qt.rect(from.x, from.y, to.x - from.x, to.y - from.y)
+                    }
+                    x: area.x + (area.width - width) / 2
+                    y: area.y + (area.height - height) / 2
+                    width: Math.max(120, Math.min(area.width / AppTheme.zoom - 60, 430))
                     scale: AppTheme.zoom
                     spacing: 12
                     visible: !window.viewer.loaded
@@ -4668,6 +5721,9 @@ ApplicationWindow {
                     objectName: "timelinePanel"
                     anchors.fill: parent
                     color: AppTheme.panel
+                    // wide enough (time across, mostly): the time, the tick and
+                    // the legend on one line above the timeline
+                    readonly property bool oneRow: width >= 520
 
                     ColumnLayout {
                         anchors.fill: parent
@@ -4675,20 +5731,24 @@ ApplicationWindow {
 
                         Rectangle {
                             Layout.fillWidth: true
-                            Layout.preferredHeight: 62
+                            Layout.preferredHeight: timelinePanel.oneRow ? 32 : 62
                             color: AppTheme.panelAlternate
 
-                            ColumnLayout {
+                            GridLayout {
                                 anchors.fill: parent
                                 anchors.leftMargin: 14
-                                anchors.rightMargin: 14
-                                anchors.topMargin: 8
-                                anchors.bottomMargin: 8
-                                spacing: 2
+                                anchors.rightMargin: timelinePanel.oneRow ? 44 : 14
+                                anchors.topMargin: timelinePanel.oneRow ? 0 : 8
+                                anchors.bottomMargin: timelinePanel.oneRow ? 0 : 8
+                                flow: timelinePanel.oneRow ? GridLayout.LeftToRight : GridLayout.TopToBottom
+                                columnSpacing: 14
+                                rowSpacing: 2
 
                                 Label {
                                     objectName: "timelineTimeLabel"
-                                    text: window.viewer.timeText.replace(" / ", "\n/ ")
+                                    Layout.alignment: Qt.AlignVCenter
+                                    text: timelinePanel.oneRow ? window.viewer.timeText
+                                                               : window.viewer.timeText.replace(" / ", "\n/ ")
                                     color: AppTheme.text
                                     font.family: "monospace"
                                     font.pixelSize: 12
@@ -4696,6 +5756,7 @@ ApplicationWindow {
                                 }
 
                                 Label {
+                                    Layout.alignment: Qt.AlignVCenter
                                     text: window.viewer.runCount > 0
                                           ? qsTr("Tick %1 / %2 · 100 Hz")
                                                 .arg(window.viewer.currentTick)
@@ -4707,11 +5768,41 @@ ApplicationWindow {
                                     color: AppTheme.textMuted
                                     font.pixelSize: 10
                                 }
+
+                                RowLayout {
+                                    visible: timelinePanel.oneRow
+                                    Layout.fillWidth: true
+                                    Layout.alignment: Qt.AlignVCenter
+                                    spacing: 8
+                                    Item { Layout.fillWidth: true }
+                                    Repeater {
+                                        model: [{ label: qsTr("Steer"), color: AppTheme.info },
+                                                { label: qsTr("Accelerate"), color: AppTheme.accent },
+                                                { label: qsTr("Brake"), color: AppTheme.error }]
+                                        delegate: RowLayout {
+                                            required property var modelData
+                                            spacing: 5
+                                            Rectangle {
+                                                Layout.preferredWidth: 10
+                                                Layout.preferredHeight: 10
+                                                radius: 2
+                                                color: modelData.color
+                                            }
+                                            Label {
+                                                text: modelData.label
+                                                color: AppTheme.viewerOverlayMuted
+                                                font.pixelSize: 10
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             ThemedIconButton {
                                 objectName: "timelineRotateButton"
                                 anchors.right: parent.right
-                                anchors.rightMargin: 12
+                                anchors.rightMargin: timelinePanel.oneRow ? 8 : 12
+                                implicitWidth: timelinePanel.oneRow ? 26 : 30
+                                implicitHeight: timelinePanel.oneRow ? 26 : 30
                                 anchors.verticalCenter: parent.verticalCenter
                                 icon.source: "qrc:/icons/rotate-cw.svg"
                                 checkable: true
@@ -4722,29 +5813,73 @@ ApplicationWindow {
                             }
                         }
 
-                        RaceTimeline {
-                            id: raceTimeline
-                            objectName: "raceTimeline"
+                        // the timeline, and the whole run after it (right of it,
+                        // or under it when time goes across)
+                        GridLayout {
                             Layout.fillWidth: true
                             Layout.fillHeight: true
-                            viewer: window.viewer
-                            enabled: window.viewer.runCount > 0
-                                     && !window.viewer.manualDriving
-                            pixelsPerTick: 3
-                            horizontal: timelinePreferences.horizontal
+                            columns: timelinePreferences.horizontal ? 1 : 2
+                            rowSpacing: 0
+                            columnSpacing: 0
 
-                            QtObject {
-                                id: timelinePreferences
-                                property bool horizontal: String(AppSettings.value(
-                                    "timeline/horizontal", false)) === "true"
-                                onHorizontalChanged: AppSettings.setValue(
-                                    "timeline/horizontal", horizontal)
+                            RaceTimeline {
+                                id: raceTimeline
+                                objectName: "raceTimeline"
+                                Layout.fillWidth: true
+                                Layout.fillHeight: true
+                                viewer: window.viewer
+                                enabled: window.viewer.runCount > 0
+                                         && !window.viewer.manualDriving
+                                pixelsPerTick: 3
+                                horizontal: timelinePreferences.horizontal
+
+                                QtObject {
+                                    id: timelinePreferences
+                                    property bool horizontal: String(AppSettings.value(
+                                        "timeline/horizontal", false)) === "true"
+                                    onHorizontalChanged: AppSettings.setValue(
+                                        "timeline/horizontal", horizontal)
+                                }
+                            }
+
+                            RaceOverview {
+                                id: raceOverview
+                                objectName: "raceOverview"
+                                Layout.fillWidth: horizontal
+                                Layout.fillHeight: !horizontal
+                                Layout.preferredWidth: horizontal ? -1 : 30
+                                Layout.preferredHeight: horizontal ? 26 : -1
+                                viewer: window.viewer
+                                enabled: raceTimeline.enabled
+                                horizontal: timelinePreferences.horizontal
+                                windowTicks: raceTimeline.visibleTicks
+
+                                // the time a click goes to
+                                Rectangle {
+                                    objectName: "raceOverviewReadout"
+                                    visible: raceOverview.readoutShown
+                                    x: raceOverview.horizontal ? raceOverview.readoutAlong - width / 2 : -width - 6
+                                    y: raceOverview.horizontal ? -height - 4 : raceOverview.readoutAlong - height / 2
+                                    width: readoutLabel.implicitWidth + 12
+                                    height: readoutLabel.implicitHeight + 6
+                                    radius: 4
+                                    color: Qt.rgba(0, 0, 0, 0.75)
+
+                                    Label {
+                                        id: readoutLabel
+                                        anchors.centerIn: parent
+                                        text: raceOverview.readoutText
+                                        color: AppTheme.viewerOverlayText
+                                        font.pixelSize: 11
+                                    }
+                                }
                             }
                         }
 
                         Rectangle {
                             Layout.fillWidth: true
                             Layout.preferredHeight: 50
+                            visible: !timelinePanel.oneRow
                             color: AppTheme.panelAlternate
 
                             RowLayout {
@@ -4809,7 +5944,7 @@ ApplicationWindow {
                     simplifiedAvailable: flatMap.available
                     moduleRenderLabel: moduleRenderView.available
                                        ? moduleRenderView.label : ""
-                    moduleRenderStatus: moduleRenderView.status
+                    moduleRenderStatus: window.renderMode === "simplified" ? flatMap.error : moduleRenderView.status
                     moduleRenderProblem: moduleRenderView.problem
                     moduleRenderLoading: moduleRenderView.loading
                     moduleRenderLoadingSeconds: moduleRenderView.loadingSeconds
@@ -4857,13 +5992,7 @@ ApplicationWindow {
                             Layout.alignment: Qt.AlignVCenter
                             spacing: 0
 
-                            Label {
-                                text: qsTr("Race view")
-                                color: AppTheme.viewerOverlayText
-                                font.pixelSize: 17
-                                font.weight: Font.DemiBold
-                            }
-
+                            // (the panel's title says Race view already)
                             Label {
                                 Layout.fillWidth: true
                                 text: window.viewer.loaded
@@ -4986,6 +6115,7 @@ ApplicationWindow {
                         }
 
                         ThemedButton {
+                            id: farCameraControl
                             objectName: "focusCarButton"
                             Layout.preferredWidth: Math.max(52, implicitWidth)
                             Layout.preferredHeight: 32
@@ -5005,6 +6135,7 @@ ApplicationWindow {
                         }
 
                         ThemedButton {
+                            id: nearCameraControl
                             objectName: "nearCameraButton"
                             Layout.preferredWidth: Math.max(60, implicitWidth)
                             Layout.preferredHeight: 32
@@ -5024,6 +6155,7 @@ ApplicationWindow {
                         }
 
                         ThemedButton {
+                            id: internalCameraControl
                             objectName: "internalCameraButton"
                             Layout.preferredWidth: Math.max(82, implicitWidth)
                             Layout.preferredHeight: 32
@@ -5057,6 +6189,32 @@ ApplicationWindow {
                             }
                         }
                     }
+                }
+            }
+
+            // the car's speed, and its gear and revs, big (closed at first)
+            DockPanel {
+                objectName: "speedometerPanel"
+                panelId: "speedometer"
+                title: qsTr("Speedometer")
+                available: Preferences.viewerVisible && window.viewer.loaded
+
+                CarGauges {
+                    anchors.centerIn: parent
+                    viewer: window.viewer
+                    speedShown: true
+                }
+            }
+            DockPanel {
+                objectName: "gearRevsPanel"
+                panelId: "gearRevs"
+                title: qsTr("Gear and revs")
+                available: Preferences.viewerVisible && window.viewer.loaded
+
+                CarGauges {
+                    anchors.centerIn: parent
+                    viewer: window.viewer
+                    revsShown: true
                 }
             }
 
@@ -5125,8 +6283,10 @@ ApplicationWindow {
                 objectName: "splitsPanel"
                 panelId: "splits"
                 title: qsTr("Splits")
+                // Always there with the race view: hiding it until the first
+                // checkpoint moved every other panel each time a run played
+                // or jumped past it.
                 available: Preferences.viewerVisible
-                           && window.viewer.checkpointSplits.length > 0
 
                 Rectangle {
                     id: checkpointSplitOverlay
@@ -5176,6 +6336,19 @@ ApplicationWindow {
                                     > checkpointSplitList.height
                                     ? ScrollBar.AsNeeded
                                     : ScrollBar.AlwaysOff
+                        }
+
+                        Label {
+                            objectName: "checkpointSplitEmpty"
+                            anchors.fill: parent
+                            anchors.margins: 12
+                            visible: checkpointSplitList.count === 0
+                            text: qsTr("Checkpoint times show here as the run passes them.")
+                            color: AppTheme.viewerOverlayMuted
+                            wrapMode: Text.WordWrap
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                            font.pixelSize: 11
                         }
 
                         delegate: Rectangle {
@@ -5506,6 +6679,7 @@ ApplicationWindow {
                                 onClicked: window.viewer.slower()
                             }
                             Label {
+                                id: playbackRate
                                 objectName: "speedLabel"
                                 Layout.preferredWidth: 46
                                 horizontalAlignment: Text.AlignHCenter
@@ -5757,6 +6931,8 @@ ApplicationWindow {
                 id: basePanel
                 objectName: "basePanel"
                 panelId: "base"
+                // (its rows are made to fit from this width)
+                minimumContentWidth: 280
                 title: qsTr("Base")
 
                 Rectangle {
@@ -5997,6 +7173,8 @@ ApplicationWindow {
                 id: targetPanel
                 objectName: "targetPanel"
                 panelId: "target"
+                // (its rows are made to fit from this width)
+                minimumContentWidth: 280
                 title: qsTr("Target")
 
                 Rectangle {
@@ -6043,11 +7221,13 @@ ApplicationWindow {
                                 title: qsTr("Evaluation")
 
                                 AlgorithmSelector {
+                                    id: voiceTarget
                                     objectName: "evaluationTargetSelector"
                                     Layout.fillWidth: true
                                     title: qsTr("Target")
                                     comboObjectName: "evaluationTargetCombo"
                                     iconMode: true
+                                    savedTargets: true
                                     options: window.controller.evaluationTargetOptions
                                     selectedId: window.controller.evaluationTargetId
                                     controller: window.controller
@@ -6066,6 +7246,7 @@ ApplicationWindow {
                                 title: qsTr("Conditions")
 
                                 ConditionsEditor {
+                                    id: voiceConditions
                                     controller: window.controller
                                     locked: window.setupsEditing
                                 }
@@ -6084,6 +7265,8 @@ ApplicationWindow {
                 id: triggersPanel
                 objectName: "triggersPanel"
                 panelId: "triggers"
+                // (its rows are made to fit from this width)
+                minimumContentWidth: 280
                 title: qsTr("Triggers")
 
                 TriggersPanel {
@@ -6099,6 +7282,8 @@ ApplicationWindow {
                 id: passesPanel
                 objectName: "passesPanel"
                 panelId: "passes"
+                // (its rows are made to fit from this width)
+                minimumContentWidth: 280
                 title: qsTr("Passes")
 
                 Rectangle {
@@ -6120,6 +7305,7 @@ ApplicationWindow {
                         spacing: 8
 
                         ModifierPassControls {
+                            id: passTools
                             Layout.fillWidth: true
                             composition: modifierComposition
                         }
@@ -6162,6 +7348,7 @@ ApplicationWindow {
 
                                 ModifierComposition {
                                     id: modifierComposition
+                                    objectName: "modifierComposition"
                                     Layout.fillWidth: true
                                     onPassActivated: passesScroll.contentItem.contentY = 0
                                     controller: window.controller
@@ -6184,6 +7371,8 @@ ApplicationWindow {
                 id: searchPanel
                 objectName: "searchPanel"
                 panelId: "search"
+                // (its rows are made to fit from this width)
+                minimumContentWidth: 280
                 title: qsTr("Search")
 
                 Rectangle {
@@ -6228,10 +7417,10 @@ ApplicationWindow {
                                 Layout.leftMargin: 20
                                 Layout.rightMargin: 20
                                 spacing: 8
+                                Item { Layout.fillWidth: true }
                                 ThemedButton {
                                     id: builtInSetupsButton
                                     objectName: "builtInSetupsButton"
-                                    Layout.fillWidth: true
                                     text: qsTr("Setups")
                                     icon.source: "qrc:/icons/chevron-down.svg"
                                     enabled: !window.controller.running
@@ -6273,14 +7462,35 @@ ApplicationWindow {
                                             text: qsTr("Manage setups...")
                                             onTriggered: setupsDialog.open()
                                         }
+                                        ThemedMenuItem {
+                                            objectName: "copySettingsCodeButton"
+                                            text: qsTr("Copy settings code")
+                                            onTriggered: window.shareCodes.copySettingsCodeOfTab(window.tabs.currentIndex)
+                                        }
                                     }
                                 }
-                                ThemedButton {
-                                    objectName: "copySettingsCodeButton"
+                            }
+
+                            // how it searches: one tile each, its settings under them
+                            ColumnLayout {
+                                objectName: "searchSection"
+                                Layout.fillWidth: true
+                                Layout.leftMargin: 20
+                                Layout.rightMargin: 20
+                                spacing: 8
+
+                                AlgorithmSelector {
+                                    id: voiceAlgorithm
+                                    objectName: "searchAlgorithmSelector"
                                     Layout.fillWidth: true
-                                    text: qsTr("Copy settings code")
-                                    icon.source: "qrc:/icons/copy.svg"
-                                    onClicked: window.shareCodes.copySettingsCodeOfTab(window.tabs.currentIndex)
+                                    iconMode: true
+                                    comboObjectName: "searchAlgorithmCombo"
+                                    settingsAsSubmenu: true
+                                    options: window.controller.searchAlgorithmOptions
+                                    selectedId: window.controller.searchAlgorithmId
+                                    controller: window.controller
+                                    onSelectionRequested: id =>
+                                        window.controller.searchAlgorithmId = id
                                 }
                             }
 
@@ -6306,16 +7516,35 @@ ApplicationWindow {
                                 }
 
                                 SearchDevices {
+                                    id: voiceSearchDevices
                                     objectName: "searchDevices"
                                     Layout.fillWidth: true
                                     Layout.topMargin: 6
                                     controller: window.controller
                                 }
 
+                                // where searched runs end (the gold mark, dragged) and how far
+                                // previews run on after it (hatched)
+                                WindowTrack {
+                                    objectName: "searchEndBar"
+                                    property string helpId: "search.horizon"
+                                    Layout.fillWidth: true
+                                    Layout.topMargin: 6
+                                    Layout.preferredHeight: 26
+                                    endOnly: true
+                                    viewer: window.viewer
+                                    fromMs: 0
+                                    toMs: Number(window.controller.simulationHorizonMs) || 0
+                                    previewMs: Math.max(0, window.controller.previewEndMs)
+                                    color: AppTheme.accent
+                                    enabled: !window.controller.running
+                                    onEdited: (fromMs, toMs) => window.controller.simulationHorizonMs = String(toMs)
+                                }
                                 RowLayout {
                                     Layout.fillWidth: true
                                     DurationField {
                                         Layout.fillWidth: true
+                                        id: horizonField
                                         objectName: "simulationHorizonSettings"
                                         fieldObjectName: "simulationHorizonField"
                                         label: qsTr("Search end")
@@ -6331,10 +7560,26 @@ ApplicationWindow {
                                             * window.viewer.tickDurationMs))
                                         captureToolTip: qsTr("Set horizon to now (10 ms tick)")
                                         maximum: 2147481040
-                                        dragStep: 1000
                                         liveScrub: false
                                         onEdited: value =>
                                             window.controller.simulationHorizonMs = value
+                                        // the windows or the target's time go past it
+                                        leading: ThemedButton {
+                                            objectName: "extendSearchHorizonButton"
+                                            visible: window.controller.requiredSimulationHorizonMs >
+                                                     Number(window.controller.simulationHorizonMs)
+                                            enabled: !window.controller.running
+                                            implicitHeight: 28
+                                            leftPadding: 8
+                                            rightPadding: 8
+                                            text: qsTr("Extend")
+                                            font.pixelSize: 12
+                                            ToolTip.visible: hovered
+                                            ToolTip.delay: 400
+                                            ToolTip.text: qsTr("Extend the search end to %1: a window or the target's time goes past it").arg(
+                                                DurationDisplay.text(window.controller.requiredSimulationHorizonMs, DurationDisplay.unit))
+                                            onClicked: window.controller.extendSimulationHorizon()
+                                        }
                                     }
                                     WindowChainButton {
                                         Layout.alignment: Qt.AlignTop
@@ -6362,7 +7607,6 @@ ApplicationWindow {
                                                    : window.controller.previewExtentMs
                                             minimum: window.controller.previewExtentAfterInputs ? 0 : 10
                                             maximum: 2147481040
-                                            dragStep: 1000
                                             liveScrub: false
                                             onEdited: value => {
                                                 if (window.controller.previewExtentAfterInputs)
@@ -6371,39 +7615,24 @@ ApplicationWindow {
                                                     window.controller.previewExtentMs = value
                                             }
                                         }
-                                        RowLayout {
+                                        ChoiceStrip {
+                                            stripObjectName: "previewExtentModeCombo"
+                                            helpId: "search.previewExtent"
                                             Layout.fillWidth: true
-                                            spacing: 6
-                                            StyledComboBox {
-                                                objectName: "previewExtentModeCombo"
-                                                property string helpId: "search.previewExtent"
-                                                Layout.fillWidth: true
-                                                model: [
-                                                    { id: "after", label: qsTr("After the last input") },
-                                                    { id: "time", label: qsTr("At this time") }
-                                                ]
-                                                textRole: "label"
-                                                valueRole: "id"
-                                                selectedValue: window.controller.previewExtentAfterInputs ? "after" : "time"
-                                                onActivated: index => {
-                                                    if (valueAt(index) === "after") {
-                                                        window.controller.previewExtentAfterInputs = true
-                                                    } else if (window.controller.previewEndMs >= 10) {
-                                                        // the time it reaches now, kept
-                                                        window.controller.previewExtentMs = String(window.controller.previewEndMs)
-                                                    } else {
-                                                        window.controller.previewExtentAfterInputs = false
-                                                    }
+                                            options: [
+                                                { label: qsTr("After the last input"), value: "after" },
+                                                { label: qsTr("To a time"), value: "time" }
+                                            ]
+                                            value: window.controller.previewExtentAfterInputs ? "after" : "time"
+                                            onSelected: value => {
+                                                if (value === "after") {
+                                                    window.controller.previewExtentAfterInputs = true
+                                                } else if (window.controller.previewEndMs >= 10) {
+                                                    // the time it reaches now, kept
+                                                    window.controller.previewExtentMs = String(window.controller.previewEndMs)
+                                                } else {
+                                                    window.controller.previewExtentAfterInputs = false
                                                 }
-                                            }
-                                            Label {
-                                                objectName: "previewEndLabel"
-                                                visible: window.controller.previewExtentAfterInputs
-                                                         && window.controller.previewEndMs >= 0
-                                                text: qsTr("to %1").arg(DurationDisplay.text(window.controller.previewEndMs,
-                                                                                            DurationDisplay.unit))
-                                                color: AppTheme.textMuted
-                                                font.pixelSize: 11
                                             }
                                         }
                                     }
@@ -6415,60 +7644,33 @@ ApplicationWindow {
                                         running: window.controller.running
                                     }
                                 }
-                                ThemedButton {
-                                    objectName: "extendSearchHorizonButton"
-                                    Layout.fillWidth: true
-                                    visible: window.controller.requiredSimulationHorizonMs >
-                                             Number(window.controller.simulationHorizonMs)
-                                    enabled: !window.controller.running
-                                    text: qsTr("Extend search end to %1").arg(
-                                              DurationDisplay.text(window.controller.requiredSimulationHorizonMs, DurationDisplay.unit))
-                                    onClicked: window.controller.extendSimulationHorizon()
-                                }
+                                // rarely changed, folded so it isn't by accident
+                                MoreFold {
+                                    title: qsTr("Advanced")
+                                    foldObjectName: "searchAdvancedFold"
+                                    summary: window.controller.randomizeSeedsOnStart ? "" : qsTr("same seeds on each Start")
 
-                                ThemedCheckBox {
-                                    objectName: "randomizeSeedsOnStartCheckBox"
-                                    text: qsTr("Randomize pass seeds on Start")
-                                    checked: window.controller.randomizeSeedsOnStart
-                                    enabled: !window.controller.running
-                                    onToggled:
-                                        window.controller.randomizeSeedsOnStart =
-                                            checked
+                                    ThemedCheckBox {
+                                        id: randomSeedsControl
+                                        objectName: "randomizeSeedsOnStartCheckBox"
+                                        text: qsTr("New pass seeds on each Start")
+                                        checked: window.controller.randomizeSeedsOnStart
+                                        enabled: !window.controller.running
+                                        onToggled:
+                                            window.controller.randomizeSeedsOnStart =
+                                                checked
+                                    }
                                 }
 
                             }
 
-                            Rectangle {
-                                Layout.fillWidth: true
-                                Layout.preferredHeight: 1
+                            // when it starts over from the base
+                            AutoRestartSettings {
+                                id: restartControls
                                 Layout.leftMargin: 20
                                 Layout.rightMargin: 20
-                                color: AppTheme.border
-                            }
-
-                            ConfigurationSection {
-                                objectName: "searchSection"
-                                Layout.fillWidth: true
-                                Layout.leftMargin: 20
-                                Layout.rightMargin: 20
-                                title: qsTr("Search")
-
-                                AlgorithmSelector {
-                                    objectName: "searchAlgorithmSelector"
-                                    Layout.fillWidth: true
-                                    title: qsTr("Algorithm")
-                                    comboObjectName: "searchAlgorithmCombo"
-                                    options: window.controller.searchAlgorithmOptions
-                                    selectedId: window.controller.searchAlgorithmId
-                                    controller: window.controller
-                                    onSelectionRequested: id =>
-                                        window.controller.searchAlgorithmId = id
-                                }
-
-                                AutoRestartSettings {
-                                    controller: window.controller
-                                    locked: window.setupsEditing
-                                }
+                                controller: window.controller
+                                locked: window.setupsEditing
                             }
 
                             Item {
@@ -6488,9 +7690,10 @@ ApplicationWindow {
                 available: window.together !== null
                 minimumContentWidth: 340
 
-                Loader {
+                DeferredDockBody {
                     anchors.fill: parent
-                    active: window.together !== null
+                    presented: liveTasPanel.onTop
+                    available: window.together !== null
                     sourceComponent: LiveTasPanel {
                         together: window.together
                         tabs: window.tabs
@@ -6556,6 +7759,7 @@ ApplicationWindow {
                                 spacing: 8
 
                                 ThemedButton {
+                                    id: searchStartControl
                                     objectName: "startSearchButton"
                                     Layout.fillWidth: true
                                     text: qsTr("Start")
@@ -6572,6 +7776,7 @@ ApplicationWindow {
                                 }
 
                                 ThemedButton {
+                                    id: searchStopControl
                                     objectName: "stopSearchButton"
                                     Layout.fillWidth: true
                                     text: window.controller.stopping
@@ -6588,6 +7793,7 @@ ApplicationWindow {
                                 Layout.leftMargin: 20
                                 Layout.rightMargin: 20
                                 ThemedButton {
+                                    id: evaluateBaseControl
                                     objectName: "evaluateBaseButton"
                                     text: qsTr("Evaluate base")
                                     icon.source: "qrc:/icons/gauge.svg"
@@ -6612,6 +7818,7 @@ ApplicationWindow {
                                 Layout.rightMargin: 20
                                 spacing: 8
                                 ThemedCheckBox {
+                                    id: previewAttemptsControl
                                     objectName: "previewAttemptsCheckBox"
                                     text: qsTr("Preview")
                                     checked: window.attemptPreview ? window.attemptPreview.enabled : false
@@ -6640,7 +7847,7 @@ ApplicationWindow {
                                          ?? ({})
                             }
 
-                            TextArea {
+                            ThemedTextArea {
                                 objectName: "baseEvaluationResult"
                                 Layout.fillWidth: true
                                 Layout.leftMargin: 20
@@ -6708,6 +7915,7 @@ ApplicationWindow {
                                     spacing: 6
 
                                     Rectangle {
+                                        id: voiceAttempts
                                         objectName: "iterationsMetricCard"
                                         Layout.fillWidth: true
                                         Layout.preferredWidth: 1
@@ -6896,6 +8104,7 @@ ApplicationWindow {
 
                 HistoryPanel {
                     id: historyPanel
+                    Component.onCompleted: window.localControl?.bindHistoryPanel(historyPanel)
                     anchors.fill: parent
                     tabs: window.tabs
                     controller: window.controller
@@ -6958,15 +8167,17 @@ ApplicationWindow {
                     interactive: false
                 }
 
-                SimulationDebuggerPanel {
-                    id: simulationDebuggerPanel
-                    objectName: "simulationDebuggerPanel"
+                DeferredDockBody {
                     anchors.fill: parent
                     anchors.margins: 12
-                    expanded: window.codeEditorExpanded
-                    viewer: window.viewer
-                    onExpansionRequested: function(expanded) {
-                        window.codeEditorExpanded = expanded
+                    presented: codePanel.onTop
+                    sourceComponent: SimulationDebuggerPanel {
+                        objectName: "simulationDebuggerPanel"
+                        expanded: window.codeEditorExpanded
+                        viewer: window.viewer
+                        onExpansionRequested: function(expanded) {
+                            window.codeEditorExpanded = expanded
+                        }
                     }
                 }
             }
@@ -6978,6 +8189,7 @@ ApplicationWindow {
             width: parent.width
             height: window.tabBarHeight
             tabs: window.tabs
+            commandWidth: localVoiceBar.visible ? localVoiceBar.implicitWidth : 0
             backdropOrigin: Qt.point(-raceBackdrop.x,
                                      window.menuBarHeight * AppTheme.zoom - raceBackdrop.y)
             onCloseRequested: index => window.closeTab(index)
@@ -7075,6 +8287,22 @@ ApplicationWindow {
                 title: qsTr("&Edit")
 
                 ThemedMenuItem {
+                    objectName: "localCommandMenuItem"
+                    text: qsTr("Local commands…")
+                    shortcutText: { raceControls.revision; return raceControls.keyText("commandPalette") }
+                    enabled: window.canOpenCommands
+                    onTriggered: localPalette.open()
+                }
+                ThemedMenuItem {
+                    objectName: "localVoiceMenuItem"
+                    visible: !!window.localVoice
+                    text: qsTr("Voice options (Experimental)…")
+                    enabled: localVoiceBar.available && !localVoiceBar.canCancel
+                    onTriggered: localVoiceBar.openOptions()
+                }
+                MenuSeparator {}
+
+                ThemedMenuItem {
                     objectName: "undoMenuItem"
                     text: qsTr("Undo")
                     shortcutText: "Ctrl+Z"
@@ -7165,33 +8393,57 @@ ApplicationWindow {
                 objectName: "viewMenu"
                 title: qsTr("&View")
 
-                PanelMenu { panelId: "inputs"; title: qsTr("Inputs") }
-                PanelMenu { panelId: "graphics"; title: qsTr("Graphics") }
-                PanelMenu { panelId: "base"; title: qsTr("Base") }
-                PanelMenu { panelId: "target"; title: qsTr("Target") }
-                PanelMenu { panelId: "triggers"; title: qsTr("Triggers") }
-                PanelMenu { panelId: "passes"; title: qsTr("Passes") }
-                PanelMenu { panelId: "search"; title: qsTr("Search") }
-                PanelMenu { panelId: "results"; title: qsTr("Results") }
-                PanelMenu { panelId: "history"; title: qsTr("History") }
-                PanelMenu { panelId: "tases"; title: qsTr("TASes") }
-                PanelMenu { panelId: "code"; title: qsTr("Code") }
-                PanelMenu { panelId: "race"; title: qsTr("Race view") }
-                PanelMenu { panelId: "camera"; title: qsTr("Camera") }
-                PanelMenu { panelId: "telemetry"; title: qsTr("Scripted telemetry") }
-                PanelMenu { panelId: "splits"; title: qsTr("Splits") }
-                PanelMenu { panelId: "playback"; title: qsTr("Playback") }
-                PanelMenu { panelId: "manualDrive"; title: qsTr("Manual driving") }
-                PanelMenu { panelId: "attempts"; title: qsTr("Driven runs") }
-                PanelMenu { panelId: "whiteboard"; title: qsTr("Whiteboard") }
-                PanelMenu { panelId: "liveTas"; title: qsTr("TAS together") }
-                PanelMenu { panelId: "help"; title: qsTr("Help") }
+                // Keep View and its shortcuts live. Its dock submenus are
+                // user-interface objects, not the dock model; make their
+                // shells on first opening, keeping the declared display order.
+                onAboutToShow: panelMenuList.active = true
+                Instantiator {
+                    id: panelMenuList
+                    active: false
+                    model: [
+                        {key: "inputs", label: qsTr("Inputs")},
+                        {key: "graphics", label: qsTr("Graphics")},
+                        {key: "base", label: qsTr("Base")},
+                        {key: "target", label: qsTr("Target")},
+                        {key: "triggers", label: qsTr("Triggers")},
+                        {key: "passes", label: qsTr("Passes")},
+                        {key: "search", label: qsTr("Search")},
+                        {key: "results", label: qsTr("Results")},
+                        {key: "history", label: qsTr("History")},
+                        {key: "tases", label: qsTr("TASes")},
+                        {key: "code", label: qsTr("Code")},
+                        {key: "race", label: qsTr("Race view")},
+                        {key: "camera", label: qsTr("Camera")},
+                        {key: "telemetry", label: qsTr("Scripted telemetry")},
+                        {key: "splits", label: qsTr("Splits")},
+                        {key: "speedometer", label: qsTr("Speedometer")},
+                        {key: "gearRevs", label: qsTr("Gear and revs")},
+                        {key: "playback", label: qsTr("Playback")},
+                        {key: "manualDrive", label: qsTr("Manual driving")},
+                        {key: "attempts", label: qsTr("Driven runs")},
+                        {key: "whiteboard", label: qsTr("Whiteboard")},
+                        {key: "liveTas", label: qsTr("TAS together")},
+                        {key: "help", label: qsTr("Help")}
+                    ]
+                    delegate: PanelMenu {
+                        required property var modelData
+                        panelId: modelData.key
+                        title: modelData.label
+                    }
+                    onObjectAdded: (index, menu) => viewMenu.insertMenu(index, menu)
+                    // Instantiator owns the submenu and destroys it. Detach
+                    // without asking Menu to delete the same QObject.
+                    onObjectRemoved: (index, menu) => {
+                        if (viewMenu.menuAt(index) === menu) viewMenu.takeMenu(index)
+                    }
+                }
                 ThemedMenuItem {
                     text: qsTr("Drawings")
                     showMark: true
                     marked: whiteboardOverlay.drawingListOpen
                     onTriggered: whiteboardOverlay.drawingListOpen = !whiteboardOverlay.drawingListOpen
                 }
+
                 MenuSeparator {}
                 ThemedMenuItem {
                     objectName: "hideAllPanelsMenuItem"
@@ -7242,6 +8494,20 @@ ApplicationWindow {
                     onTriggered: glassLookPopup.open()
                 }
                 ThemedMenuItem {
+                    objectName: "panelsLockedMenuItem"
+                    text: qsTr("Keep panels in place")
+                    showMark: true
+                    marked: Preferences.panelsLocked
+                    onTriggered: Preferences.panelsLocked = !Preferences.panelsLocked
+                }
+                ThemedMenuItem {
+                    objectName: "panelGapsMenuItem"
+                    text: qsTr("Space around panels")
+                    showMark: true
+                    marked: Preferences.panelGaps
+                    onTriggered: Preferences.panelGaps = !Preferences.panelGaps
+                }
+                ThemedMenuItem {
                     objectName: "resetLayoutMenuItem"
                     text: qsTr("Reset layout")
                     onTriggered: dockSpace.resetLayout()
@@ -7252,6 +8518,7 @@ ApplicationWindow {
                 id: helpMenu
                 objectName: "helpMenu"
                 title: qsTr("&Help")
+                onClosed: window.voiceGuideMenuOwned=false
 
                 ThemedMenuItem {
                     objectName: "manualMenuItem"
@@ -7260,6 +8527,7 @@ ApplicationWindow {
                 }
 
                 ThemedMenuItem {
+                    id: guideMenuItem
                     objectName: "guideMenuItem"
                     text: qsTr("Guided first run")
                     onTriggered: Guide.start()
@@ -7396,7 +8664,7 @@ ApplicationWindow {
             Layout.fillWidth: true
             spacing: 8
 
-            TextField {
+            ThemedTextField {
                 Layout.fillWidth: true
                 text: Preferences.packsDirectory
                 enabled: !window.controller.running

@@ -122,6 +122,12 @@ def prepare_sources(args) -> int:
         raise SystemExit(f"{validator} does not have the pinned ForeverValidator commit {pin}")
     epoch = stage(ROOT, "HEAD", cache / "src")
     stage(validator, pin, cache / "validator")
+    # The builds fetch ForeverValidator by its pin from this bare repository
+    # (FOREVERTAS_VALIDATOR_REPOSITORY): exactly the pinned commit and its history.
+    bare = cache / "validator.git"
+    if not (bare / "HEAD").exists():
+        run(["git", "init", "-q", "--bare", str(bare)])
+    run(["git", "-C", str(validator), "push", "-q", "--force", str(bare), f"{pin}:refs/heads/pinned"])
     log(f"sources: ForeverTAS {run(['git', '-C', str(ROOT), 'rev-parse', '--short', 'HEAD']).strip()}, "
         f"ForeverValidator {pin[:7]}")
     return epoch
@@ -200,6 +206,57 @@ def record_render_module(out: Path, system: str, folder: Path | None) -> None:
         marker.write_text((folder.parent.parent / f"{system}.commit").read_text())
 
 
+# --- offline speech -----------------------------------------------------------
+
+def voice_sdk(args, platform: str) -> tuple[Path | None, list[str]]:
+    """Only stage known release inputs. A developer SDK may contain unrelated files."""
+    path = getattr(args, platform + "_voice_sdk", None)
+    if "app" not in args.parts:
+        return None, []
+    if not path:
+        raise SystemExit(f"a release app requires --{platform}-voice-sdk (see prepare_voice.py)")
+    root = Path(path).expanduser().resolve()
+    spec = json.loads((RELEASE / "voice.json").read_text())
+    files = {spec["headerName"]: spec["header"], **spec[platform]}
+    for name, digest in files.items():
+        file = root / name
+        if file.resolve() != file or not file.is_file() or sha256(file) != digest:
+            raise SystemExit(f"missing or incorrect voice file: {file}")
+    return root, sorted(files)
+
+
+def parakeet_sdk(args, platform):
+    if "app" not in args.parts:
+        return None, []
+    raw = getattr(args, platform + "_parakeet_sdk", None)
+    if not raw:
+        raise SystemExit(f"a release app requires --{platform}-parakeet-sdk (see prepare_parakeet.py)")
+    root = Path(raw).expanduser().resolve()
+    spec = json.loads((RELEASE / "parakeet-runtime.json").read_text())
+    files = {"include/sherpa-onnx/c-api/c-api.h":spec["header"],
+             **{"lib/"+name:want for name,want in spec[platform].items()}}
+    if platform=="windows":
+        files["lib/sherpa-onnx-c-api.lib"]=spec["windows_import_lib"]
+    for rel,want in files.items():
+        path=root/rel
+        if path.resolve()!=path or not path.is_file() or sha256(path)!=want:
+            raise SystemExit(f"missing or incorrect Parakeet SDK input: {rel}")
+    return root,sorted(files)
+
+
+def voice_module(args) -> tuple[Path | None, str]:
+    """The bundled voice module (voice-module.json): the file given with --voice-module, checked against the pin."""
+    spec = json.loads((RELEASE / "voice-module.json").read_text())
+    if "app" not in args.parts or not spec.get("version"):
+        return None, ""
+    if not args.voice_module:
+        raise SystemExit(f"this release bundles voice module {spec['version']}: pass --voice-module (its .wasm)")
+    file = Path(args.voice_module).expanduser().resolve()
+    if not file.is_file() or sha256(file) != spec["sha256"]:
+        raise SystemExit(f"the voice module {file} is not the pinned {spec['version']} ({spec['sha256'][:12]})")
+    return file, spec["version"]
+
+
 # --- Linux -------------------------------------------------------------------
 
 def engine() -> str:
@@ -233,7 +290,10 @@ def build_linux(args, epoch: int, out: Path, render: Path | None) -> None:
         (cache / folder).mkdir(parents=True, exist_ok=True)
     out.mkdir(parents=True, exist_ok=True)
     parts = " ".join(args.parts)
-    log(f"Linux: {parts}")
+    sdk, _ = voice_sdk(args, "linux")
+    pk_sdk, _ = parakeet_sdk(args, "linux")
+    module, module_version = voice_module(args)
+    log(f"Linux: {parts}" + (" + local speech" if sdk else "") + (f" + voice module {module_version}" if module else ""))
     # the In-game render module and its libraries, beside the app, and their licenses with its own
     extra = []
     if render is not None:
@@ -245,8 +305,14 @@ def build_linux(args, epoch: int, out: Path, render: Path | None) -> None:
     subprocess.run([
         container, "run", "--rm", "--init", *user_args(container),
         "-v", f"{cache / 'src'}:/src:ro", "-v", f"{cache / 'validator'}:/validator:ro",
+        "-v", f"{cache / 'validator.git'}:/validator.git:ro", "-e", f"VALIDATOR_PIN={validator_pin()}",
         "-v", f"{cache / 'build-linux'}:/build", "-v", f"{cache / 'cache-linux'}:/cache",
         "-v", f"{out}:/out", *extra,
+        *(["-v", f"{pk_sdk}:/parakeet-sdk:ro", "-e", "FOREVERTAS_PARAKEET_SDK_DIR=/parakeet-sdk"] if pk_sdk else []),
+        *(["-v", f"{sdk}:/voice-sdk:ro", "-e", "FOREVERTAS_LOCAL_SPEECH_SDK_DIR=/voice-sdk"] if sdk else []),
+        *(["-v", f"{module}:/voice-module/forevertas-voice.wasm:ro",
+           "-e", "FOREVERTAS_VOICE_MODULE=/voice-module/forevertas-voice.wasm",
+           "-e", f"FOREVERTAS_VOICE_MODULE_VERSION={module_version}"] if module else []),
         "-e", f"PARTS={parts}", "-e", f"JOBS={args.jobs}",
         "-e", f"CUDA_SM={','.join(str(sm) for sm in CONFIG['cuda']['sm'])}",
         "-e", f"CUDA_PTX={CONFIG['cuda']['ptx']}",
@@ -279,10 +345,22 @@ def build_windows(args, epoch: int, out: Path, render: Path | None) -> None:
     host = windows_host(args)
     root = CONFIG["windows"]["root"]
     log(f"Windows on {host}: {' '.join(args.parts)}")
+    sdk, voice_inputs = voice_sdk(args, "windows")
+    pk_sdk, pk_inputs = parakeet_sdk(args, "windows")
+    module, module_version = voice_module(args)
     bundle = cache / "windows-sources.tar"
     with tarfile.open(bundle, "w") as tar:
         tar.add(cache / "src", arcname="src")
         tar.add(cache / "validator", arcname="validator")
+        tar.add(cache / "validator.git", arcname="validator.git")
+        if pk_sdk:
+            for name in pk_inputs:
+                tar.add(pk_sdk/name,arcname="parakeet-sdk/"+name,recursive=False)
+        if sdk:
+            for name in voice_inputs:
+                tar.add(sdk / name, arcname="voice-sdk/" + name, recursive=False)
+        if module:
+            tar.add(module, arcname="voice-module/forevertas-voice.wasm", recursive=False)
     ssh = ["ssh", "-o", "BatchMode=yes", host]
     subprocess.run([*ssh, f"New-Item -ItemType Directory -Force '{root}' | Out-Null"], check=True)
     subprocess.run(["scp", "-q", str(bundle), f"{host}:{root}/sources.tar"], check=True)
@@ -297,7 +375,9 @@ def build_windows(args, epoch: int, out: Path, render: Path | None) -> None:
     subprocess.run([*ssh, f"powershell -NoProfile -ExecutionPolicy Bypass -File '{root}/build-windows.ps1' "
                           f"-Root '{root}' -Parts '{' '.join(args.parts)}' -CudaSm '{sm}' "
                           f"-CudaPtx {CONFIG['cuda']['ptx']} -HipGfx '{gfx}' -SourceDateEpoch {epoch} "
-                          f"-VcpkgCommit {CONFIG['windows']['vcpkg_commit']}"
+                          f"-VcpkgCommit {CONFIG['windows']['vcpkg_commit']} -ValidatorPin {validator_pin()}"
+                          + (" -WithVoice" if sdk else "")
+                          + (f" -VoiceModuleVersion '{module_version}'" if module else "")
                           + (f" -Sccache '{local_windows()['sccache']}'" if local_windows().get("sccache") else "")],
                    check=True)
     target = out / "windows"
@@ -374,8 +454,30 @@ def interface_key(out: Path, platform: str) -> str | None:
     return re.search(r'kComputeAbi\[\] = "([0-9a-f]+)"', header.read_text()).group(1)
 
 
+def check_required_render_pin(out: Path, systems: list[str], expected: str) -> list[str]:
+    """Gate an integration milestone on the complete, externally nominated merge SHA."""
+    if not re.fullmatch(r"[a-f0-9]{40}", expected):
+        return ["--expected-render-pin requires the full lowercase 40-character commit"]
+    if not systems or set(systems) - {"linux", "windows"}:
+        return ["pass linux and/or windows to --os"]
+    problems = []
+    for system in systems:
+        app = out / system / app_asset(system)
+        if not app.is_file() or app.stat().st_size == 0:
+            problems.append(f"{system}: expected packaged app is missing or empty")
+        marker = out / system / "render-module"
+        if not marker.is_file() or marker.read_text().strip() != expected:
+            problems.append(f"{system}: the recorded renderer is not the nominated full merge {expected}")
+    return problems
+
+
 def check(args) -> None:
     out = dist_dir(args)
+    pin = getattr(args, "expected_render_pin", None)
+    if pin is not None:
+        failures = check_required_render_pin(out, args.os, pin)
+        if failures:
+            raise SystemExit("\n".join(failures))
     problems = []
     for platform in ("linux", "windows"):
         if not (out / platform).exists():
@@ -431,6 +533,49 @@ def release_notes() -> str:
     return f"# ForeverTAS {version()}\n\n{downloads}{match.group(1).rstrip()}\n"
 
 
+def native_render_api() -> int:
+    text = (ROOT / "src/viewer/render_module_api.h").read_text()
+    matches = re.findall(r"^#define\s+FTRM_API_VERSION\s+([1-9]\d*)\s*$", text, re.M)
+    if len(matches) != 1:
+        raise ValueError("the release host does not declare one render module API")
+    return int(matches[0])
+
+
+def clean_probe_problems(output: str, expected: list[str], returncode: int, render_api: int | None = None) -> list[str]:
+    """Require one completed check per requested artifact, not just a count."""
+    problems = []
+    if returncode:
+        problems.append(f"the clean-system check process exited {returncode}")
+    records = re.findall(r"^@@ (\S+)\n((?:(?!^@@ ).)*?)^@@ exit (\d+)[ \t]*$", output, re.M | re.S)
+    names = [name for name, _, _ in records]
+    if names != expected:
+        problems.append(f"unexpected clean-system checks: expected {expected!r}, got {names!r}")
+    for name, text, code in records:
+        if name == "local-voice-not-installed":
+            if code != "1" or "local voice: Moonshine runtime ready; model not installed" not in text.splitlines():
+                problems.append("local voice: fresh install did not confirm healthy runtime with optional model absent")
+            continue
+        if name == "voice-module":
+            version = json.loads((RELEASE / "voice-module.json").read_text()).get("version")
+            if version and (code != "0" or not any(re.fullmatch(rf"voice module: {re.escape(version)} ready \(\d+ self-test cases, max fuel \d+\)", line)
+                                                   for line in text.splitlines())):
+                problems.append(f"voice-module: the bundled module {version} did not load and pass its self-test: {text.strip()[-400:]}")
+            if not version and (code != "1" or "voice module: none bundled" not in text.splitlines()):
+                problems.append(f"voice-module: expected no bundled module: {text.strip()[-400:]}")
+            continue
+        if name == "capabilities" and code == "0" and not re.search(r"^capabilities: \d+, surface [0-9a-f]{16}$", text, re.M):
+            problems.append(f"capabilities: the export did not report its surface: {text.strip()[-400:]}")
+        if code != "0":
+            problems.append(f"{name}: the app could not load it: {text.strip()[-400:]}")
+        elif name == "render-module" and render_api is not None and not any(
+                re.fullmatch(rf"render module: .+, API {render_api}(?:, video export)?", line)
+                for line in text.splitlines()):
+            problems.append(f"render-module: app did not confirm the expected native API {render_api}")
+        elif name == "local-voice" and "local voice: Moonshine Small English decoder ready" not in text.splitlines():
+            problems.append("local-voice: app exited successfully without confirming the verified Moonshine decoder")
+    return problems
+
+
 def check_linux_modules(args, out: Path) -> list[str]:
     """Each module loaded by the shipped AppImage in a clean system: no CUDA,
     no ROCm, nothing a user would not have. On this computer too, with a
@@ -448,28 +593,29 @@ def check_linux_modules(args, out: Path) -> list[str]:
                 for entry in entries)
         render = render_module_shipped(out, "linux")
         if render:
-            script += 'echo "@@ render-module"; /app/AppRun --check-render-module; echo "@@ exit $?"\n'
-        expected = len(entries) + (1 if render else 0)
+            script += 'echo "@@ render-module"; timeout 60s /app/AppRun --check-render-module; echo "@@ exit $?"\n'
+        script += 'echo "@@ local-voice-not-installed"; timeout 60s /app/AppRun --check-local-voice; echo "@@ exit $?"\n'
+        script += 'echo "@@ voice-module"; timeout 60s /app/AppRun --check-voice-module; echo "@@ exit $?"\n'
+        script += 'echo "@@ capabilities"; timeout 60s /app/AppRun --export-capabilities /tmp/capabilities.json; echo "@@ exit $?"\n'
+        expected = [entry["file"] for entry in entries] + (["render-module"] if render else []) + \
+                   ["local-voice-not-installed", "voice-module", "capabilities"]
         result = subprocess.run([
-                container, "run", "--rm", *user_args(container),
+                container, "run", "--rm", "--network", "none", *user_args(container),
                 "-v", f"{extracted}/squashfs-root:/app:ro", "-v", f"{out / 'linux' / 'compute'}:/compute:ro",
                 "-e", "QT_QPA_PLATFORM=offscreen", tag, "bash", "-c", script],
                 text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        # each module's output and exit code
-        codes = re.findall(r"@@ (\S+)\n(.*?)@@ exit (\d+)", result.stdout, re.S)
-        for name, text, code in codes:
-            if code != "0":
-                problems.append(f"{name}: the app could not load it: {text.strip()[-400:]}")
-            elif name == "render-module":
-                # its last line (the clean system's locale warnings come first)
-                log(f"Linux {text.strip().splitlines()[-1]} (loaded by the app in a clean system)")
-        if len(codes) != expected:
-            problems.append(f"the clean-system check ran {len(codes)} of {expected} modules: "
-                            f"{result.stdout.strip()[-400:]}")
-        log(f"Linux modules loaded by the app in a clean system: {expected - len(problems)} of {expected}")
+        problems.extend(clean_probe_problems(result.stdout, expected, result.returncode, native_render_api() if render else None))
+        if not problems:
+            log(f"Linux passed all {len(expected)} clean-system checks, including the absent-model state with healthy speech engine, "
+                "the bundled voice module's self-test and the capabilities export")
         licenses = Path(extracted) / "squashfs-root/usr/share/doc/ForeverTAS/licenses/render-module"
         if render and not any(licenses.glob("*.txt")):
             problems.append("the AppImage ships the render module without its libraries' licenses")
+        prefix = Path(extracted) / "squashfs-root/usr"
+        speech = subprocess.run([sys.executable, "-I", str(RELEASE / "voice_payload.py"), "appimage", str(prefix)],
+                                text=True, capture_output=True)
+        if speech.returncode:
+            problems.append(f"the AppImage speech payload did not verify: {speech.stderr.strip()[-600:]}")
         if args.packs and args.replay:
             searched = 0
             for entry in entries:
@@ -493,7 +639,9 @@ def check_windows_modules(args, out: Path) -> list[str]:
     result = subprocess.run(
             ["ssh", "-o", "BatchMode=yes", host,
              f"powershell -NoProfile -ExecutionPolicy Bypass -File '{root}/build-windows.ps1' -Root '{root}' -Check"
-             + (" -ExpectRenderModule" if render_module_shipped(out, "windows") else "")],
+             + (" -ExpectRenderModule" if render_module_shipped(out, "windows") else "")
+             + (f" -VoiceModuleVersion '{version}'"
+                if (version := json.loads((RELEASE / "voice-module.json").read_text()).get("version")) else "")],
             text=True, capture_output=True)
     print(result.stdout.strip())
     return [] if result.returncode == 0 else [f"Windows module check: {result.stderr.strip()[-400:]}"]
@@ -502,6 +650,9 @@ def check_windows_modules(args, out: Path) -> list[str]:
 # --- publish -----------------------------------------------------------------
 
 def publish(args) -> None:
+    if not (ROOT / "packaging" / "voice" / "voice-index.pub").is_file():
+        raise SystemExit("no voice module key: run packaging/voice/voice-sign.py keygen on the signing computer "
+                         "and commit the public key it prints as packaging/voice/voice-index.pub")
     out = dist_dir(args)
     tag = f"v{version()}"
     repository = CONFIG["repository"]
@@ -563,10 +714,17 @@ def main() -> None:
     parser.add_argument("--dist", default=str(ROOT / "dist"))
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
     parser.add_argument("--windows-host")
+    for system in ("linux", "windows"):
+        parser.add_argument(f"--{system}-parakeet-sdk", type=Path, help="pinned CPU speech SDK from prepare_parakeet.py")
+        parser.add_argument(f"--{system}-voice-sdk", type=Path,
+                            help=f"prepared {system} native speech SDK (runtime and header only, no weights; prepare_voice.py)")
+    parser.add_argument("--voice-module", help="the bundled voice module (.wasm) voice-module.json pins")
     parser.add_argument("--allow-dirty", action="store_true")
     parser.add_argument("--packs", help="check: a Packs folder, to search on this computer's GPU")
     parser.add_argument("--replay", help="check: a replay for that search")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--expected-render-pin", metavar="FULL_SHA",
+                        help="check: require every requested platform's app and exact recorded renderer commit")
     parser.add_argument("--without-render-module", action="store_true",
                         help="a test build without the In-game render module (publish refuses it)")
     args = parser.parse_args()

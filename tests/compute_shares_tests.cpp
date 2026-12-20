@@ -11,6 +11,7 @@
 #include "app/app_preferences.h"
 #include "app/app_settings.h"
 #include "app/compute_shares.h"
+#include "app/restart_timeline_sample.h"
 #include "app/tab_manager.h"
 #include "app/tas_library.h"
 #include "diagnostics/diagnostics_log.h"
@@ -47,6 +48,25 @@ int failures = 0;
 void Check(bool ok, const std::string &what) {
     std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
     if (!ok) ++failures;
+}
+
+void TestRestartTimelineOwnership() {
+    RestartTimelineSample cache;
+    const SearchBaseGeneration first{0, 3}, second{1, 4};
+    SearchLiveUpdate a, b;
+    a.bestTimeline.resize(1); a.bestTimeline.front().positionX = 12.5f;
+    b.bestTimeline.resize(1); b.bestTimeline.front().positionX = 93.5f;
+    // Both are baseline winners: all of their old cache identity fields coincide.
+    cache.begin(first); cache.remember(first, a); cache.begin(second);
+    SearchLiveUpdate stopped;
+    Check(!cache.restore(second, stopped) && stopped.bestTimeline.empty(),
+          "restart with identical counters cannot adopt preceding restart frames");
+    Check(!cache.remember(first, a) && !cache.restore(second, stopped),
+          "late GPU callback cannot repopulate current preview cache");
+    Check(cache.remember(second, b) && !cache.remember(first, a) &&
+          !cache.restore({1, 3}, stopped) && cache.restore(second, stopped) &&
+          stopped.bestTimeline.size() == 1 && stopped.bestTimeline[0].positionX == 93.5f,
+          "only frames from the exact restart and Base revision restore");
 }
 
 void Spin(int ms) {
@@ -164,13 +184,22 @@ void TestShareRules() {
         std::atomic<int> holders{0};
         std::atomic_bool overlapped{false};
         std::atomic<std::uint64_t> batches[2]{{0u}, {0u}};
-        // the first's batches take 4 ms, the second's 1 ms: the same time each
+        // Each thread writes its own counter, read only after both joins.
+        using Clock = std::chrono::steady_clock;
+        Clock::duration occupied[2]{};
+        // The first's batches take 4 ms, the second's 1 ms: the same time each.
         const auto run = [&](SearchRunControl &control, int index, int batchMs) {
             while (!stop.load()) {
                 if (!control.deviceTurn(forevervalidator::SimulationBackend::Cuda, std::chrono::milliseconds(20)))
                     continue;
                 if (++holders > 1) overlapped = true;
-                std::this_thread::sleep_for(std::chrono::milliseconds(batchMs));
+                // Windows can round sleep_for(1 ms) and sleep_for(4 ms)
+                // to the very same 15.6 ms tick. Use distinct workloads,
+                // and compare time actually held, as the scheduler does.
+                const auto started = Clock::now();
+                const auto until = started + std::chrono::milliseconds(batchMs);
+                while (Clock::now() < until) std::this_thread::yield();
+                occupied[index] += Clock::now() - started;
                 --holders;
                 control.deviceTurnDone(forevervalidator::SimulationBackend::Cuda);
                 ++batches[index];
@@ -182,8 +211,9 @@ void TestShareRules() {
         stop.store(true);
         one.join();
         two.join();
-        const double timeA = static_cast<double>(batches[0].load()) * 4.0;
-        const double timeB = static_cast<double>(batches[1].load()) * 1.0;
+        const double timeA = std::chrono::duration<double>(occupied[0]).count();
+        const double timeB = std::chrono::duration<double>(occupied[1]).count();
+        Check(batches[1].load() > batches[0].load(), "the shorter batches get more turns");
         std::printf("device: %llu batches of 4 ms, %llu of 1 ms (time ratio %.3f)\n",
                     static_cast<unsigned long long>(batches[0].load()),
                     static_cast<unsigned long long>(batches[1].load()), std::min(timeA, timeB) / std::max(timeA, timeB));
@@ -540,6 +570,7 @@ int main(int argc, char **argv) {
     QTemporaryDir root;
     qputenv("FOREVERTAS_AUTORESTARTS_ROOT", root.path().toUtf8());
     if (argc == 1) {
+        TestRestartTimelineOwnership();
         TestShareRules();
         TestEveryThreadRuns();
     } else if (argc == 4 && QString::fromLocal8Bit(argv[3]) == QLatin1String("restarts")) {

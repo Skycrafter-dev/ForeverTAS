@@ -50,8 +50,11 @@ GlassDialog {
         choose(id)
         if (id.length > 0)
             Qt.callLater(() => {
-                nameFieldHeight.forceActiveFocus()
-                nameFieldHeight.selectAll()
+                const field = editorBody.item?.nameEditor
+                if (field) {
+                    field.forceActiveFocus()
+                    field.selectAll()
+                }
             })
     }
 
@@ -68,6 +71,7 @@ GlassDialog {
     width: Math.min(980, parent ? parent.width - 32 : 980)
     height: Math.min(720, parent ? parent.height - 48 : 720)
     onAboutToShow: {
+        editorBody.active = true
         x = Math.max(16, (parent.width - width) / 2)
         y = Math.max(16, (parent.height - height) / 2)
         if (!library.edit(lastShownId, tabs.currentIndex))
@@ -199,7 +203,16 @@ GlassDialog {
         leftPadding: 8
     }
 
-    contentItem: RowLayout {
+    // The actual Popup is available from startup. Its private editing forms
+    // are not the live tab's settings; construct them only on first open,
+    // before about-to-show completes, then retain drafts and scroll state.
+    contentItem: Loader {
+        id: editorBody
+        active: false
+        sourceComponent: dialog.editorContent
+    }
+    readonly property Component editorContent: RowLayout {
+        readonly property alias nameEditor: nameFieldHeight
         spacing: 0
 
         // the lists: yours, then every built-in one
@@ -298,7 +311,7 @@ GlassDialog {
             RowLayout {
                 Layout.fillWidth: true
                 spacing: 8
-                TextField {
+                ThemedTextField {
                     id: nameFieldHeight
                     objectName: "setupNameField"
                     Layout.fillWidth: true
@@ -372,7 +385,7 @@ GlassDialog {
             Item {
                 Layout.fillWidth: true
                 Layout.preferredHeight: descriptionField.implicitHeight
-                TextField {
+                ThemedTextField {
                     id: descriptionField
                     objectName: "setupDescriptionField"
                     anchors.fill: parent
@@ -677,6 +690,7 @@ GlassDialog {
             title: qsTr("Target")
             comboObjectName: "setupTargetCombo"
             iconMode: true
+            savedTargets: true
             options: dialog.editor.evaluationTargetOptions
             selectedId: dialog.editor.evaluationTargetId
             controller: dialog.editor
@@ -696,6 +710,7 @@ GlassDialog {
         AlgorithmSelector {
             title: qsTr("Algorithm")
             comboObjectName: "setupSearchCombo"
+            iconMode: true
             options: dialog.editor.searchAlgorithmOptions
             selectedId: dialog.editor.searchAlgorithmId
             controller: dialog.editor

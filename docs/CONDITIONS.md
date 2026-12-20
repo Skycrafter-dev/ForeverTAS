@@ -14,7 +14,9 @@ Conditions use one boolean expression per line; all non-comment lines must hold.
 
 `#` and `//` start comments outside double-quoted external variable names, including inline comments. Quoted names may escape quotes and backslashes with a backslash. Comment-only conditions impose no constraint. Each condition script or individual custom-target expression is limited to 16,384 source bytes, 64 nesting levels, 2048 instructions, and 32 stacked values. Arithmetic and comparisons require scalars; use `distance` for vectors.
 
-Custom targets use `min EXPRESSION`, `max EXPRESSION`, or `target VALUE EXPRESSION`, one per line. Search-clock values are not car-state objectives and are rejected there. Previous values refer to the previous simulation observation, not another candidate. Conditions filter eligible observations; they do not stop the simulation.
+`let NAME = VALUE` names a value (a number, a vector or any expression, which may use names defined above it) in conditions and custom targets: the lines below read `NAME` as `(VALUE)`, and a later `let` of the same name replaces it from there on. Example: `let limit = 300` then `kmh(car.speed) > limit`. Saved targets and conditions show some of their lets as inputs. A let can't take a name the scripts already use (`car`, `race`, `min`...).
+
+Custom targets use `min EXPRESSION`, `max EXPRESSION`, or `target VALUE EXPRESSION`, one per line. Search-clock values are not car-state objectives and are rejected there. `car.prev.` reads any car or wheel value as the previous tick left it (`car.prev.wheels.frontleft.groundcontact`, `car.prev.gear`), not another candidate's; a search on a graphics card reads at most 8 different ones besides the position, speeds and angles. Conditions filter eligible observations; they do not stop the simulation.
 
 To reach a state as early (or as late) as possible, use the Time target: it scores the first tick in its evaluation window on which every condition holds, at 10 ms tick precision. A run whose conditions never hold has no score, not a zero-time success.
 
@@ -103,15 +105,43 @@ The race view's Scripted telemetry is text with values in braces, each an expres
 | `car.wheels.frontleft.groundcontact` |  | boolean | 0 or 1 | conditions, custom targets and telemetry | Wheel ground contact |
 | `car.wheels.frontleft.is_sliding` | `car.wheels.frontleft.is` | boolean | 0 or 1 | conditions, custom targets and telemetry | Wheel sliding flag |
 | `car.wheels.frontleft.surface` |  | integer | engine enum | conditions, custom targets and telemetry | Wheel contact surface ID |
+| `car.wheels.frontleft.geometry` |  | geometry | m | conditions, custom targets and telemetry | Wheel collision shape: distance(car.wheels.frontleft.geometry, (x, y, z)) measures to its surface (below 0 inside) |
 | `car.wheels.frontright.groundcontact` |  | boolean | 0 or 1 | conditions, custom targets and telemetry | Wheel ground contact |
 | `car.wheels.frontright.is_sliding` | `car.wheels.frontright.is` | boolean | 0 or 1 | conditions, custom targets and telemetry | Wheel sliding flag |
 | `car.wheels.frontright.surface` |  | integer | engine enum | conditions, custom targets and telemetry | Wheel contact surface ID |
+| `car.wheels.frontright.geometry` |  | geometry | m | conditions, custom targets and telemetry | Wheel collision shape: distance(car.wheels.frontright.geometry, (x, y, z)) measures to its surface (below 0 inside) |
 | `car.wheels.backleft.groundcontact` |  | boolean | 0 or 1 | conditions, custom targets and telemetry | Wheel ground contact |
 | `car.wheels.backleft.is_sliding` | `car.wheels.backleft.is` | boolean | 0 or 1 | conditions, custom targets and telemetry | Wheel sliding flag |
 | `car.wheels.backleft.surface` |  | integer | engine enum | conditions, custom targets and telemetry | Wheel contact surface ID |
+| `car.wheels.backleft.geometry` |  | geometry | m | conditions, custom targets and telemetry | Wheel collision shape: distance(car.wheels.backleft.geometry, (x, y, z)) measures to its surface (below 0 inside) |
 | `car.wheels.backright.groundcontact` |  | boolean | 0 or 1 | conditions, custom targets and telemetry | Wheel ground contact |
 | `car.wheels.backright.is_sliding` | `car.wheels.backright.is` | boolean | 0 or 1 | conditions, custom targets and telemetry | Wheel sliding flag |
 | `car.wheels.backright.surface` |  | integer | engine enum | conditions, custom targets and telemetry | Wheel contact surface ID |
+| `car.wheels.backright.geometry` |  | geometry | m | conditions, custom targets and telemetry | Wheel collision shape: distance(car.wheels.backright.geometry, (x, y, z)) measures to its surface (below 0 inside) |
+| `car.prev.freewheel` |  | boolean | 0 or 1 | conditions, custom targets and telemetry | Previous tick: Free-wheeling flag |
+| `car.prev.lateralcontact` |  | boolean | 0 or 1 | conditions, custom targets and telemetry | Previous tick: Lateral-contact flag |
+| `car.prev.sliding` | `car.prev.is_sliding`, `car.prev.is` | boolean | 0 or 1 | conditions, custom targets and telemetry | Previous tick: Car sliding flag |
+| `car.prev.gear` |  | integer | gear index | conditions, custom targets and telemetry | Previous tick: Current gear |
+| `car.prev.rpm` |  | scalar | native engine value | conditions, custom targets and telemetry | Previous tick: Engine RPM telemetry |
+| `car.prev.turning_rate` | `car.prev.tr` | scalar | native engine value | conditions, custom targets and telemetry | Previous tick: Turning-rate telemetry |
+| `car.prev.turbo_type` | `car.prev.tt` | integer | engine enum | conditions, custom targets and telemetry | Previous tick: Boost: 0 none, 1 a booster, 2 a roulette booster (its strength drawn at contact); 0 again when the boost ends |
+| `car.prev.turbo_boost_factor` | `car.prev.tbf` | scalar | factor | conditions, custom targets and telemetry | Previous tick: The boost's multiplier: the booster's strength, or the roulette's draw; it keeps its last value once the boost ends, so read it while car.turbo_type is not 0 |
+| `car.prev.burnout` |  | boolean | 0 or 1 | conditions, custom targets and telemetry | Previous tick: Burnout flag: spinning, donut or fading out |
+| `car.prev.burnout_phase` |  | integer | 0..3 | conditions, custom targets and telemetry | Previous tick: Burnout phase: 0 none, 1 spinning, 2 donut, 3 fading out |
+| `car.prev.cps` |  | integer | checkpoints | conditions, custom targets and telemetry | Previous tick: Cumulative accepted ordinary checkpoints across laps; excludes finish passages |
+| `car.prev.completed_laps` | `car.prev.laps` | integer | laps | conditions, custom targets and telemetry | Previous tick: Completed laps, including the final finish passage; separate from car.cps |
+| `car.prev.wheels.frontleft.groundcontact` |  | boolean | 0 or 1 | conditions, custom targets and telemetry | Previous tick: Wheel ground contact |
+| `car.prev.wheels.frontleft.is_sliding` | `car.prev.wheels.frontleft.is` | boolean | 0 or 1 | conditions, custom targets and telemetry | Previous tick: Wheel sliding flag |
+| `car.prev.wheels.frontleft.surface` |  | integer | engine enum | conditions, custom targets and telemetry | Previous tick: Wheel contact surface ID |
+| `car.prev.wheels.frontright.groundcontact` |  | boolean | 0 or 1 | conditions, custom targets and telemetry | Previous tick: Wheel ground contact |
+| `car.prev.wheels.frontright.is_sliding` | `car.prev.wheels.frontright.is` | boolean | 0 or 1 | conditions, custom targets and telemetry | Previous tick: Wheel sliding flag |
+| `car.prev.wheels.frontright.surface` |  | integer | engine enum | conditions, custom targets and telemetry | Previous tick: Wheel contact surface ID |
+| `car.prev.wheels.backleft.groundcontact` |  | boolean | 0 or 1 | conditions, custom targets and telemetry | Previous tick: Wheel ground contact |
+| `car.prev.wheels.backleft.is_sliding` | `car.prev.wheels.backleft.is` | boolean | 0 or 1 | conditions, custom targets and telemetry | Previous tick: Wheel sliding flag |
+| `car.prev.wheels.backleft.surface` |  | integer | engine enum | conditions, custom targets and telemetry | Previous tick: Wheel contact surface ID |
+| `car.prev.wheels.backright.groundcontact` |  | boolean | 0 or 1 | conditions, custom targets and telemetry | Previous tick: Wheel ground contact |
+| `car.prev.wheels.backright.is_sliding` | `car.prev.wheels.backright.is` | boolean | 0 or 1 | conditions, custom targets and telemetry | Previous tick: Wheel sliding flag |
+| `car.prev.wheels.backright.surface` |  | integer | engine enum | conditions, custom targets and telemetry | Previous tick: Wheel contact surface ID |
 | `camera.position` |  | vector | m | telemetry only | The race view's camera position |
 | `camera.x` |  | scalar | m | telemetry only | The race view's camera position component |
 | `camera.y` |  | scalar | m | telemetry only | The race view's camera position component |
@@ -132,7 +162,7 @@ The race view's Scripted telemetry is text with values in braces, each an expres
 | --- | --- | --- | --- | --- | --- | --- |
 | `kmh` |  | scalar | km/h | conditions, custom targets and telemetry | Convert m/s to km/h | `kmh(car.speed)` |
 | `deg` |  | scalar | degrees | conditions, custom targets and telemetry | Convert radians to degrees | `deg(car.yaw)` |
-| `distance` |  | scalar | input vector units | conditions, custom targets and telemetry | Euclidean distance between two vectors, or from a point to one of the map's triggers in metres (see Triggers) | `distance(car.position, (0,0,0))` |
+| `distance` |  | scalar | input vector units | conditions, custom targets and telemetry | Euclidean distance between two vectors, from a point to one of the map's triggers in metres (see Triggers), or from a wheel's collision shape to a point (below 0 inside it) | `distance(car.position, (0,0,0))` |
 | `inside` |  | boolean | holds or not | conditions and telemetry | The car's position is in that box or shape of the map (see Triggers) | `inside(box1)` |
 | `abs` |  | scalar | its argument's | conditions, custom targets and telemetry | Absolute value | `abs(car.vel.x)` |
 | `sqrt` |  | scalar |  | conditions, custom targets and telemetry | Square root (a negative gives no value) | `sqrt(car.vel.x * car.vel.x + car.vel.z * car.vel.z)` |
@@ -142,4 +172,4 @@ The race view's Scripted telemetry is text with values in braces, each an expres
 | `time_since` |  | scalar | wall-clock s | conditions only | Elapsed search time since a search timestamp; not simulation time | `time_since(last_improvement.time)` |
 | `variable` | `var` | vector | m | point-target conditions | Active point-target position; unavailable for other targets | `variable("bf_target_point")` |
 
-`variable`/`var` resolve constants supplied by the caller. The application currently supplies only the vector `bf_target_point`, and only to conditions when Point target is selected. Other names are rejected, not silently zero.
+`variable`/`var` resolve constants supplied by the caller. The application currently supplies only the vector `bf_target_point`, and only to conditions when the Point target is selected. Other names are rejected, not silently zero.

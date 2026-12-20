@@ -4,6 +4,7 @@
 #include "app/map_triggers.h"
 
 #include <QAbstractListModel>
+#include <QDeadlineTimer>
 #include <QString>
 #include <QTimer>
 #include <QVariantList>
@@ -120,6 +121,7 @@ private:
 
     std::vector<Target> targets_;
     QTimer persistenceTimer_;
+    QDeadlineTimer persistenceDeadline_;
     int selectedIndex_ = 0;
     int editedIndex_ = 0;
     bool editingEnabled_ = true;

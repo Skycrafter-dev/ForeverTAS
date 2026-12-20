@@ -1,0 +1,10 @@
+ForeverTAS voice control
+
+Speech is recognised on this computer by mse 1.0.2, ForeverTAS's own speech engine (see
+mse-NOTICE.txt). It runs the Moonshine Small streaming English model (quantized_26_11_02,
+142,465,862 bytes), which is not part of the installer: when you turn voice on, ForeverTAS asks
+before downloading it from download.moonshine.ai, checks every file, and from then on works
+offline. The model is MIT-licensed by Moonshine AI (LICENSE-Moonshine-model.txt).
+
+The Windows engine includes the MinGW-w64 runtime (mingw-w64-runtime.txt); both builds include
+the GCC runtime libraries under the GCC Runtime Library Exception.

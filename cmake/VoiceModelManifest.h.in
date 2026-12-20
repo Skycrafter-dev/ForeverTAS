@@ -1,0 +1,10 @@
+#pragma once
+namespace forevertas::app {
+inline constexpr char kMoonshineModelManifest[] = R"ftmodel(@FOREVERTAS_MOONSHINE_MODEL_JSON@)ftmodel";
+inline constexpr char kParakeetModelManifest[] = R"ftmodel(@FOREVERTAS_PARAKEET_MODEL_JSON@)ftmodel";
+#ifdef FOREVERTAS_PARAKEET
+inline constexpr auto &kVoiceModelManifest=kParakeetModelManifest;
+#else
+inline constexpr auto &kVoiceModelManifest=kMoonshineModelManifest;
+#endif
+}

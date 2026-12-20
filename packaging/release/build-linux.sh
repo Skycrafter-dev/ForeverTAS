@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The Linux half of a release, inside the toolchain image (linux.Dockerfile);
-# release.py runs it. Mounts: /src (ForeverTAS), /validator (ForeverValidator
-# at its pin), /build (build folders, kept between releases), /cache (ccache,
+# release.py runs it. Mounts: /src (ForeverTAS), /validator.git (a bare clone
+# holding ForeverValidator's pinned commit, fetched by its sha), /build (build folders, kept between releases), /cache (ccache,
 # AppImage tools), /out (results). Builds only what changed since the last
 # release: the folders and the compiler cache persist.
 #
@@ -20,7 +20,8 @@ export CCACHE_NOHASHDIR=1
 export CCACHE_IGNOREOPTIONS="--threads=*"
 
 common=(-G Ninja -DCMAKE_BUILD_TYPE=Release
-        -DFETCHCONTENT_SOURCE_DIR_FOREVERVALIDATOR=/validator
+        "-DFETCHCONTENT_SOURCE_DIR_FOREVERVALIDATOR="
+        -DFOREVERTAS_VALIDATOR_REPOSITORY=file:///validator.git
         -DFOREVERTAS_ENABLE_TWIN=ON
         -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
 
@@ -28,10 +29,20 @@ step() { printf '\n=== %s (%s)\n' "$1" "$(date +%T)"; }
 
 if [[ "${parts}" == *" app "* ]]; then
     step "app"
+    voice_sdk="${FOREVERTAS_LOCAL_SPEECH_SDK_DIR:-}"
     # FOREVERTAS_EXTRA_LICENSES: those of the libraries release.py ships beside the app
     cmake -S /src -B /build/app "${common[@]}" -DBUILD_TESTING=OFF -DCMAKE_INSTALL_PREFIX=/usr \
+        "-DFOREVERTAS_PARAKEET_SDK_DIR=${FOREVERTAS_PARAKEET_SDK_DIR:-}" \
+        "-DFOREVERTAS_LOCAL_SPEECH_SDK_DIR=${voice_sdk}" \
+        "-DFOREVERTAS_VOICE_MODULE=${FOREVERTAS_VOICE_MODULE:-}" \
+        "-DFOREVERTAS_VOICE_MODULE_VERSION=${FOREVERTAS_VOICE_MODULE_VERSION:-}" \
         "-DFOREVERTAS_EXTRA_LICENSE_FILES=${FOREVERTAS_EXTRA_LICENSES:-}" >/dev/null
     cmake --build /build/app --parallel "${jobs}"
+    # ForeverValidator was fetched by its pin, not copied in
+    fetched=$(git -C /build/app/_deps/forevervalidator-src rev-parse HEAD)
+    [[ "${fetched}" == "${VALIDATOR_PIN:?}" ]] ||
+        { echo "ForeverValidator is ${fetched}, not the pinned ${VALIDATOR_PIN}" >&2; exit 1; }
+    echo "ForeverValidator fetched by its pin: ${fetched}"
     # what releases must have, not just what this image happens to allow
     grep -q "FOREVERTAS_WAYLAND_POINTER_LOCK=1" /build/app/build.ninja ||
         { echo "the release app has no Wayland pointer lock" >&2; exit 1; }

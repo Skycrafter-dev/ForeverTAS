@@ -23,6 +23,10 @@
 #include <cmath>
 #include <utility>
 
+#ifdef Q_OS_WIN
+#include <windows.h>
+#endif
+
 void InitializeSimulationDebugResources() {
     Q_INIT_RESOURCE(simulation_debug_sources);
 }
@@ -139,9 +143,10 @@ SimulationDebuggerModel::SimulationDebuggerModel(QObject *parent)
     connect(&debugger_, &QProcess::errorOccurred, this,
             [this](QProcess::ProcessError) {
                 if (!stopping_ && active_) {
-                    failSession(
-                            QStringLiteral("LLDB could not run the reference "
-                                           "simulation."));
+                    failSession(QStringLiteral("LLDB could not run the reference simulation: %1 (exit code 0x%2)\n%3")
+                                        .arg(debugger_.errorString())
+                                        .arg(static_cast<quint32>(debugger_.exitCode()), 0, 16)
+                                        .arg(debuggerTail_.right(1500)));
                 }
             });
     connect(&debugger_,
@@ -318,9 +323,7 @@ bool SimulationDebuggerModel::preparing() const {
 }
 
 bool SimulationDebuggerModel::loadingReplay() const {
-    return active_ &&
-           statusText_ == QStringLiteral(
-                                  "Loading scenario in the Reference engine...");
+    return active_ && statusText_.startsWith(QStringLiteral("Loading scenario in the Reference engine..."));
 }
 bool SimulationDebuggerModel::active() const {
     return active_;
@@ -489,21 +492,21 @@ bool SimulationDebuggerModel::updateLine(int lineNumber, const QString &text) {
         source->edits.insert(lineId, SourceEdit{effectiveTick});
     }
     editError_.clear();
+    auto delivery=EditInterrupt::NotNeeded;
     if (active_) {
         syncSourceBreakpoints(*source);
         if (running_ && commandInFlight_ && !handlingDebuggerOutput_ &&
             (currentCommand_.kind == CommandKind::Run ||
              currentCommand_.kind == CommandKind::Continue)) {
-            editInterruptRequested_ = true;
-            debugger_.write("\x03", 1);
+            delivery=DeliverEditInterrupt(true,editInterruptRequested_,[this]{return interruptDebugger();});
         }
     }
     emit filesChanged();
     emit linesChanged();
-    setStatus(source->edits.contains(lineId)
+    setStatus(DescribeEditInterrupt(source->edits.contains(lineId)
                       ? QStringLiteral("Native edit queued for tick %1.")
                                 .arg(source->edits[lineId].effectiveTick)
-                      : QStringLiteral("Source line restored."));
+                      : QStringLiteral("Source line restored."),delivery));
     return true;
 }
 
@@ -626,25 +629,25 @@ bool SimulationDebuggerModel::toggleBreakpoint(const QString &path,
                 source.anchorLineNumbers[lineNumber - 1]);
     }
     saveBreakpoints();
+    auto delivery=EditInterrupt::NotNeeded;
     if (active_) {
         syncSourceBreakpoints(source);
         if (running_ && commandInFlight_ && !handlingDebuggerOutput_ &&
             (currentCommand_.kind == CommandKind::Run ||
              currentCommand_.kind == CommandKind::Continue)) {
-            editInterruptRequested_ = true;
-            debugger_.write("\x03", 1);
+            delivery=DeliverEditInterrupt(true,editInterruptRequested_,[this]{return interruptDebugger();});
         }
     }
     emit filesChanged();
     if (selectedFilePath_ == path) {
         emit linesChanged();
     }
-    setStatus(removed ? QStringLiteral("Breakpoint removed from %1:%2.")
+    setStatus(DescribeEditInterrupt(removed ? QStringLiteral("Breakpoint removed from %1:%2.")
                                 .arg(fileName(path))
                                 .arg(lineNumber)
                       : QStringLiteral("Breakpoint requested at %1:%2.")
                                 .arg(fileName(path))
-                                .arg(lineNumber));
+                                .arg(lineNumber),delivery));
     return true;
 }
 
@@ -848,13 +851,22 @@ void SimulationDebuggerModel::beginPendingSession() {
     setStatus(QStringLiteral("Starting the real reference physics engine..."));
     emit stateChanged();
     debugger_.setWorkingDirectory(QCoreApplication::applicationDirPath());
-    debugger_.start(runtimeTerminalPath_, DebuggerTerminalArguments(
-            NativeDebuggerTerminalPlatform(), runtimeLldbPath_,
-            {QStringLiteral("--no-lldbinit"), QStringLiteral("--no-use-colors")}));
+    const auto platform = NativeDebuggerTerminalPlatform();
+    // The previous LLDB's shutdown timers end here: they must not terminate the new one on the same process.
+    ++shutdownGeneration_;
+    pipeSession_ = platform == DebuggerTerminalPlatform::Windows;
+    debuggerStream_.reset(pipeSession_);
+    workerProcessId_.reset();
+    debuggerTail_.clear();
+    debugger_.start(DebuggerProgram(platform, DebuggerTools{runtimeLldbPath_, runtimeTerminalPath_, {}}),
+                    pipeSession_ ? DebuggerPipeSessionArguments()
+                                 : DebuggerTerminalArguments(platform, runtimeLldbPath_,
+                                                             {QStringLiteral("--no-lldbinit"),
+                                                              QStringLiteral("--no-use-colors")}));
     QTimer::singleShot(5000, this, [this, generation]() {
         if (generation == sessionGeneration_ && active_ &&
             (debugger_.state() != QProcess::Running || startupPromptsRemaining_ > 0)) {
-            failSession(QStringLiteral("LLDB did not produce an interactive prompt. Check Debugger tools and terminal runtime dependencies.\n%1")
+            failSession(QStringLiteral("LLDB did not produce an interactive prompt. Check Debugger tools and runtime dependencies.\n%1")
                                 .arg(debuggerBuffer_.right(2000)));
         }
     });
@@ -1901,9 +1913,29 @@ void SimulationDebuggerModel::sendNextCommand() {
     debugger_.write("\n");
 }
 
+bool SimulationDebuggerModel::interruptDebugger() {
+    if (!pipeSession_) {
+        return debugger_.write("\x03",1)==1;
+    }
+#ifdef Q_OS_WIN
+    // What LLDB itself does for Ctrl+C on Windows: break into the debugged process, which stops it.
+    if (const auto id = workerProcessId_) {
+        if (HANDLE process = OpenProcess(PROCESS_ALL_ACCESS, FALSE, static_cast<DWORD>(*id))) {
+            const bool delivered=DebugBreakProcess(process)!=FALSE;
+            CloseHandle(process);return delivered;
+        }
+    }
+#endif
+    return false;
+}
+
 void SimulationDebuggerModel::readDebuggerOutput() {
     const QByteArray chunk = debugger_.readAllStandardOutput();
-    debuggerBuffer_ += QString::fromLocal8Bit(chunk);
+    const QString decoded = debuggerStream_.append(chunk);
+    debuggerBuffer_ += decoded;
+    debuggerTail_ = (debuggerTail_ + decoded).right(4000);
+    // The buffer holds everything since the last prompt: the launch line is whole by the time it is used.
+    if (pipeSession_) workerProcessId_ = DebuggerLaunchedProcessId(debuggerBuffer_, workerProcessId_);
     consumeDebuggerPrompts();
 }
 
@@ -1953,8 +1985,10 @@ void SimulationDebuggerModel::consumeDebuggerPrompts() {
                         CommandKind::FunctionBreakpoint,
                         QStringLiteral("breakpoint set --method AdvanceTicks"));
                 queueCommand(CommandKind::Run, QStringLiteral("run"));
-                setStatus(QStringLiteral(
-                        "Loading scenario in the Reference engine..."));
+                setStatus(pipeSession_
+                                  ? QStringLiteral("Loading scenario in the Reference engine... On Windows LLDB "
+                                                   "first reads the engine's debug information: about a minute.")
+                                  : QStringLiteral("Loading scenario in the Reference engine..."));
             }
         } else if (hasCurrentCommand_) {
             const DebuggerCommand completed = currentCommand_;

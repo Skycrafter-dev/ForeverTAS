@@ -1,5 +1,6 @@
 #ifndef FOREVERTAS_VIEWER_RACE_VIEWER_CONTROLLER_H
 #define FOREVERTAS_VIEWER_RACE_VIEWER_CONTROLLER_H
+#include "jump_history.h"
 
 #include "physics_backend.h"
 #include "searches/search_algorithm.h"
@@ -31,6 +32,8 @@ class QThread;
 
 namespace forevertas::app {
 struct SearchCompletion;
+struct ReplayEventSnapshot;
+struct LocalPlayedCheckpointPair;
 }
 
 namespace forevertas::viewer {
@@ -85,6 +88,7 @@ struct RaceViewerSplit {
     std::uint32_t index = 0u;
     std::int64_t timeMs = 0;
     bool isFinish = false;
+    bool hasRecordedFinishTime = false;
 };
 
 struct RaceViewerInputSample {
@@ -128,11 +132,14 @@ std::vector<RaceViewerFrame> SimulateRunFrames(const QString &packsDirectory, co
 struct RaceViewerMeshBuffers {
     QByteArray filled;
     QByteArray wire;
+    // the wire's lines, two indices each (the track's: its points shared, with their colours)
+    QByteArray wireIndices;
     QVector3D boundsMin{};
     QVector3D boundsMax{};
 };
 
 struct RaceViewerLoadResult {
+    std::uint64_t sourceEpoch = 0;
     QString error;
     QString packsDirectory;
     QString replayPath;
@@ -143,9 +150,19 @@ struct RaceViewerLoadResult {
     QVariantList carEllipsoids;
     std::vector<forevervalidator::experimental::PhysicsSandboxEllipsoid>
             carShape;
+    float engineRevsMaximum = 0.0f;
     std::vector<forevervalidator::experimental::PhysicsSandboxCheckpointTrigger>
             checkpointTriggers;
     std::int64_t triangleCount = 0;
+    // per triangle of the track: part of a block's helper (what the map
+    // editor shows of a block: a checkpoint's arrow and frame), left out of
+    // the wire
+    std::vector<bool> trackHelpers;
+    // per triangle: one the car can't rest on (a helper, or NotCollidable:
+    // it passes through)
+    std::vector<bool> trackPassable;
+    // a Stadium map (the huge sphere around the stadium is among its triangles)
+    bool stadium = false;
     std::shared_ptr<ManualDriveRuntime> manualRuntime;
     // the input preview's own simulation, ready (a copy of the map's)
     std::shared_ptr<ManualDriveRuntime> previewRuntime;
@@ -171,6 +188,16 @@ class RaceViewerController final : public QObject {
                        trackFilledGeometry CONSTANT)
     Q_PROPERTY(QQuick3DGeometry *trackWireGeometry READ
                        trackWireGeometry CONSTANT)
+    // The Wireframe view shows: its lines are made (off the window's thread)
+    // while it does, for each map loaded, and only then.
+    Q_PROPERTY(bool wireframeShown READ wireframeShown WRITE setWireframeShown
+                       NOTIFY wireframeShownChanged)
+    // The Wireframe view draws the huge sphere around the stadium (its
+    // triangles of more than 2 km; Stadium maps).
+    Q_PROPERTY(bool stadiumSphereShown READ stadiumSphereShown WRITE setStadiumSphereShown
+                       NOTIFY stadiumSphereShownChanged)
+    // The map loaded is a Stadium map.
+    Q_PROPERTY(bool stadium READ stadium NOTIFY sceneChanged)
     Q_PROPERTY(QQuick3DGeometry *ellipsoidFilledGeometry READ
                        ellipsoidFilledGeometry CONSTANT)
     Q_PROPERTY(QQuick3DGeometry *selectedEllipsoidFilledGeometry READ
@@ -220,6 +247,13 @@ class RaceViewerController final : public QObject {
     Q_PROPERTY(QQuaternion carRotation READ carRotation NOTIFY poseChanged)
     Q_PROPERTY(QVector3D carVelocity READ carVelocity NOTIFY poseChanged)
     Q_PROPERTY(QVector3D carHeading READ carHeading NOTIFY poseChanged)
+    // The gauges: the selected run's car at the time shown, its speed in
+    // whole km/h, its gear (R in reverse), and its revs as a share of the
+    // engine's top (0..1).
+    Q_PROPERTY(int carSpeedKmh READ carSpeedKmh NOTIFY poseChanged)
+    Q_PROPERTY(QString carGear READ carGear NOTIFY poseChanged)
+    Q_PROPERTY(int carRevs READ carRevs NOTIFY poseChanged)
+    Q_PROPERTY(double carRevsShare READ carRevsShare NOTIFY poseChanged)
     Q_PROPERTY(int cameraPreset READ cameraPreset WRITE setCameraPreset NOTIFY
                        cameraPresetChanged)
     Q_PROPERTY(bool carCameraAvailable READ carCameraAvailable NOTIFY
@@ -249,6 +283,11 @@ class RaceViewerController final : public QObject {
     Q_PROPERTY(qint64 tickCount READ tickCount NOTIFY timelineChanged)
     Q_PROPERTY(int tickDurationMs READ tickDurationMs CONSTANT)
     Q_PROPERTY(QString timeText READ timeText NOTIFY timeChanged)
+    // The shown run's checkpoints and finish, in the order it takes them, for
+    // a target's checkpoint choice: [{label, timeMs, finish, index, lap,
+    // laps}] (index and lap as the Checkpoint time target counts them). The
+    // finish is always there (timeMs -1 when the run doesn't finish).
+    Q_PROPERTY(QVariantList checkpointChoices READ checkpointChoices NOTIFY timelineChanged)
     Q_PROPERTY(QVariantList checkpointSplits READ checkpointSplits NOTIFY
                        timeChanged)
     Q_PROPERTY(bool playing READ playing NOTIFY playbackChanged)
@@ -310,6 +349,11 @@ public:
 
     QQuick3DGeometry *trackFilledGeometry();
     QQuick3DGeometry *trackWireGeometry();
+    bool wireframeShown() const { return wireframeShown_; }
+    void setWireframeShown(bool value);
+    bool stadiumSphereShown() const { return stadiumSphereShown_; }
+    bool stadium() const { return stadium_; }
+    void setStadiumSphereShown(bool value);
     QQuick3DGeometry *ellipsoidFilledGeometry();
     QQuick3DGeometry *selectedEllipsoidFilledGeometry();
     QVariantList ellipsoidFilledGeometries() const;
@@ -329,6 +373,10 @@ public:
     Q_INVOKABLE double distanceToTrigger(const QString &target, int slot,
                                          const QVector3D &position,
                                          const QQuaternion &rotation) const;
+    // The height the car's position takes, at the same x, z and rotation,
+    // when it is lowered (or raised out of the ground) until one of its
+    // collision shapes rests on the map: NaN with no ground under it.
+    Q_INVOKABLE double groundHeightUnder(const QVector3D &position, const QQuaternion &rotation) const;
     QVariantList trajectoryPaths() const;
     quint64 visualStyleRevision() const;
     Q_INVOKABLE QVariantMap visualStyle(const QString &id) const;
@@ -358,6 +406,10 @@ public:
     QQuaternion carRotation() const;
     QVector3D carVelocity() const;
     QVector3D carHeading() const;
+    int carSpeedKmh() const;
+    QString carGear() const;
+    int carRevs() const;
+    double carRevsShare() const;
     // The selected run for the target overlays (EvaluationOverlay.qml),
     // without handing JavaScript every frame (runs reach hundreds of
     // thousands; a loop over them per mouse move froze the window): its
@@ -410,6 +462,9 @@ public:
     int tickDurationMs() const;
     QString timeText() const;
     QVariantList checkpointSplits() const;
+    // Every checkpoint and the finish of the shown run, in order (ms).
+    std::vector<std::int64_t> checkpointTimesMs() const;
+    QVariantList checkpointChoices() const;
     bool playing() const;
     bool takeOverOnInput() const;
     double playbackSpeed() const;
@@ -429,6 +484,11 @@ public:
     bool loaded() const;
     QString loadedReplayPath() const { return loadedReplayPath_; }
     QString loadedPacksDirectory() const { return loadedPacksDirectory_; }
+    QString loadedMapName() const { return loadedMapName_; }
+    // The loaded scenario's start (what loading it into a sandbox returns), for answers about the map.
+    const std::optional<forevervalidator::experimental::PhysicsSandboxStateView> &loadedStartView() const {
+        return loadedStartView_;
+    }
     bool loading() const;
     QString statusText() const;
     QVariantMap statusFailure() const { return statusFailure_; }
@@ -490,6 +550,9 @@ public slots:
     void setPreviewInputScript(const QString &value);
     void setPreviewingHistory(bool value);
     void setSimulationHorizonMs(qint64 value);
+    // Preview extent "after the last input": every run is shown to its own
+    // last input plus this (ms); -1 shows them all to simulationHorizonMs.
+    void setPreviewAfterInputsMs(qint64 value);
     void setTakeOverOnInput(bool value);
     void setPlaybackSpeed(double value);
     void setPresentationTime(double value);
@@ -519,6 +582,24 @@ public slots:
     // Goes to a place typed as it comes to mind (viewer/go_to.h: 30, 1:02.35,
     // +2, cp 3, next, finish, 50%...); "" when it went, else why not.
     Q_INVOKABLE QString goTo(const QString &text);
+    void seekAndRemember(qint64 timeMs);
+    qint64 previousJumpOrRewind();
+public:
+    // C++-only local-control reads: not slots, so moc never needs their types.
+    // Read a real picked-up split without navigating. With neither a number
+    // nor 'next', resolve only when the selected run picked up exactly one.
+    std::optional<qint64> localCheckpointTime(int number, bool next) const;
+    app::ReplayEventSnapshot localReplayEventSnapshot() const;
+    // Owner-thread and read-only. Returns the published full selected
+    // preview generation for these exact inputs/role, not a pending rebuild.
+    std::optional<quint64> localSettledInputPreviewSerial(
+            const QString &exactInputs, bool historyPreview=false) const;
+    app::LocalPlayedCheckpointPair localPlayedCheckpointPair(const QString &exactHistoryInputs) const;
+    // Cheap identity only: no clock scan, preview change, or loading.
+    std::optional<quint64> localSettledComparisonSerial() const;
+    // Owner-thread only. Borrowed until return to the event loop.
+    const std::vector<RaceViewerFrame> *localComparisonFrames(quint64 expectedSerial) const;
+public slots:
     Q_INVOKABLE void jumpToStart();
     Q_INVOKABLE void jumpToEnd();
     Q_INVOKABLE void startManualDrive();
@@ -568,6 +649,10 @@ public slots:
     Q_INVOKABLE bool hasPreviewTrajectories() const;
     // True when this map is fully loaded, however its paths are spelled.
     // Loaded with the validation seed set by setValidationSeed too.
+    // Native scene-sharing identity, not a pointer exposed through QML or MCP.
+    bool sharesStaticSceneWith(const RaceViewerController &other) const {
+        return sharedScene_ && sharedScene_ == other.sharedScene_;
+    }
     Q_INVOKABLE bool isMapLoaded(const QString &packsDirectory,
                                  const QString &replayPath) const;
     // The race's validation seed for the maps loaded from now on, when the
@@ -611,6 +696,8 @@ public slots:
     Q_INVOKABLE QString telemetryScriptError(const QString &script) const;
 
 signals:
+    void wireframeShownChanged();
+    void stadiumSphereShownChanged();
     void sceneChanged();
     void poseChanged();
     void timelineChanged();
@@ -742,6 +829,14 @@ private:
 
     RaceGeometry trackFilledGeometry_;
     RaceGeometry trackWireGeometry_;
+    void buildTrackWire();
+    bool wireframeShown_ = false;
+    bool stadiumSphereShown_ = false;
+    bool stadium_ = false;            // the map loaded is a Stadium map
+    std::vector<bool> trackHelpers_;   // the map loaded's (RaceViewerLoadResult)
+    std::vector<bool> trackPassable_;  // the map loaded's (RaceViewerLoadResult)
+    bool trackWireMade_ = false;      // for the map loaded (or being made)
+    int trackWireGeneration_ = 0;     // the latest making's number (older ones are dropped)
     bool active_ = true;
     std::vector<std::unique_ptr<RaceGeometry>>
             ellipsoidFilledGeometries_;
@@ -791,6 +886,7 @@ private:
     QVariantList carEllipsoids_;
     std::vector<forevervalidator::experimental::PhysicsSandboxEllipsoid>
             carShape_;
+    float engineRevsMaximum_ = 0.0f;   // the map's car (RaceViewerLoadResult)
     std::vector<forevervalidator::experimental::PhysicsSandboxCheckpointTrigger>
             checkpointTriggers_;
     QVariantList trajectoryPaths_;
@@ -847,15 +943,21 @@ private:
     bool carCameraInternal_ = false;
     QString statusText_ = QStringLiteral("No map loaded");
     QVariantMap statusFailure_;
+    JumpHistory jumps_;
     QString selectedRunId_;
     QString loadedPacksDirectory_;
     QString loadedReplayPath_;
+    std::uint64_t loadedSourceEpoch_ = 0;
     std::optional<std::uint32_t> loadedValidationSeed_;
     std::optional<std::uint32_t> validationSeed_;
     QString previewInputScript_;
     bool previewingHistory_ = false;
     bool selectNextInputPreview_ = false;
     qint64 simulationHorizonMs_ = 6000;
+    qint64 previewAfterInputsMs_ = -1;
+    // How far a run with these inputs is shown (the Preview extent): its own
+    // last input plus previewAfterInputsMs_, or simulationHorizonMs_.
+    std::uint32_t horizonFor(const QString &script) const;
     struct Savestate {
         bool saved = false;
         qint64 timeMs = 0;
@@ -951,6 +1053,7 @@ private:
     std::uint64_t comparisonSerial_ = 0u;
     QString loadedMapKey_;
     QString loadedMapName_;
+    std::optional<forevervalidator::experimental::PhysicsSandboxStateView> loadedStartView_;
     // The loaded map's shared scene (other tabs on the map load it from there).
     std::shared_ptr<const void> sharedScene_;
     RaceGeometry comparisonTrajectoryGeometry_;
@@ -963,6 +1066,11 @@ private:
     PhysicsBackend loadedBackend_ = PhysicsBackend::OptimizedCpu;
     bool inputPreviewBuildPending_ = false;
     bool storedRunBuildPending_ = false;
+    // Passive provenance for a played input preview; no direct UI actions.
+    quint64 previewRoleRevision_ = 1u;
+    quint64 previewBuildRoleRevision_ = 0u;
+    quint64 playedInputPreviewSerial_ = 0u;
+    quint64 playedComparisonSerial_ = 0u;
 };
 
 }  // namespace forevertas::viewer

@@ -10,6 +10,10 @@ enum class GbxFileKind { NotGbx, Replay, Challenge, Other };
 
 GbxFileKind ReadGbxFileKind(const QString &path);
 
+// A text file of inputs ("0.00 press up"...: the Base input script's language), not a replay or a map: what to say
+// instead of failing to decode it. Empty when PATH is not such a file.
+QString InputScriptFileMessage(const QString &path);
+
 }  // namespace forevertas::app
 
 #endif

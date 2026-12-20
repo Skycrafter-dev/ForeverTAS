@@ -2,10 +2,9 @@ import QtQuick
 import QtQuick.Controls
 
 // Small icon button in a panel header.
-Button {
+ThemedIconButton {
     id: control
 
-    readonly property bool themedControl: true
     property string iconName
     property string tip
 

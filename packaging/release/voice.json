@@ -1,0 +1,23 @@
+{
+  "engine": "mse",
+  "version": "1.0.2",
+  "source": "ForeverTAS speech engine mse, commit 713c2a9 (source bundle mse-engine-713c2a9.bundle, BUILD.txt)",
+  "model": "Moonshine Small streaming English quantized_26_11_02",
+  "modelDelivery": "consent-only-download",
+  "modelManifestSha256": "254f34b911f5cbec947c6a0b00f09010848cbc204f5a4233306f30ee4c21f68f",
+  "headerName": "mse.h",
+  "header": "3bf8c65101ae4832b3733ec808095cd625555ce9f0b9f2a2ab59c72145c42762",
+  "runtimeDir": "mse",
+  "licenses": {
+    "LICENSE-Moonshine-model.txt": "fa7d1174dd8af6a7cd280be20b80d10095ed4c19b5b20b61a7715c3ad790dc5f",
+    "NOTICE.txt": "e523895d23d2ad27d40fc5f9c869d6207581f9c713df346acbbfa61472a356ad",
+    "mingw-w64-runtime.txt": "43270e85280a76674fc840781d9863289b1565463d41696dabf61131a87ce710",
+    "mse-NOTICE.txt": "5ecfb76e39a1d6641971ebe3344f6b258bc5ad53129136b23e01475d387cfaee"
+  },
+  "linux": {
+    "libmse.so": "d19deb40f29d8aabf6afab69d8044eacae177f1a55ff44f96cf39c1c8386136c"
+  },
+  "windows": {
+    "mse.dll": "fda1c1ad8eb48d900e2b969c706236cb7533f51f68eb4e6f3172b9ef70e36ed3"
+  }
+}

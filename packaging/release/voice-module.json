@@ -1,0 +1,6 @@
+{
+  "comment": "The voice module the app ships (docs/VOICE_MODULES.md): a ForeverTAS-Voice build, passed to release.py with --voice-module and checked against this pin. Empty version: no bundled module.",
+  "version": "0.5.0-preview.15",
+  "sha256": "4da571244b42245b3f1e7697aa6e037dc84e86a18152186d61b186cb5ed578de",
+  "source": "ForeverTAS-Voice fd5d241 (forevertas-voice-0.5.0-preview.15.wasm, 1962022 bytes)"
+}

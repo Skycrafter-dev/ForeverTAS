@@ -10,12 +10,18 @@
 #include "app/help_catalog.h"
 #include "app/guided_run.h"
 #include "app/manual_catalog.h"
+#include "app/script_bank.h"
 #include "app/manual_diagram.h"
 #include "app/result_table.h"
 #include "app/script_editor.h"
 #include "app/unit_display.h"
 #include "viewer/module_run_preview.h"
 #include "viewer/flat_map.h"
+#include "viewer/race_overview_item.h"
+#include "viewer/angle_dial_item.h"
+#include "viewer/wheel_picker_item.h"
+#include "viewer/density.h"
+#include "viewer/window_track_item.h"
 #include "viewer/render_module_view.h"
 #include "viewer/race_controls.h"
 #include "viewer/target_readout.h"
@@ -199,6 +205,7 @@ void RaceTimelineItem::setPixelsPerTick(qreal value) {
     pixelsPerTick_ = clamped;
     update();
     emit pixelsPerTickChanged();
+    emit visibleTicksChanged();
 }
 
 bool RaceTimelineItem::horizontal() const {
@@ -213,6 +220,12 @@ void RaceTimelineItem::setHorizontal(bool value) {
     setCursor(QCursor(horizontal_ ? Qt::SizeHorCursor : Qt::SizeVerCursor));
     update();
     emit horizontalChanged();
+    emit visibleTicksChanged();
+}
+
+void RaceTimelineItem::geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry) {
+    QQuickPaintedItem::geometryChange(newGeometry, oldGeometry);
+    if (newGeometry.size() != oldGeometry.size()) emit visibleTicksChanged();
 }
 
 qreal RaceTimelineItem::along(const QPointF &point) const {
@@ -634,16 +647,16 @@ void RaceTimelineItem::queueScrub(qint64 timeMs) {
             : std::clamp<qint64>(
                       timeMs, 0, viewer_->timelineSeekLimitMs());
     hasPendingScrub_ = true;
-    if (!lastScrubUpdate_.isValid() ||
-        lastScrubUpdate_.elapsed() >= kScrubUpdateIntervalMs) {
+    if (!lastScrubUpdate_.isValid()) {
         applyPendingScrub();
         return;
     }
+    // A long burst of input can span several frame intervals without
+    // returning to the event loop. Don't seek poses we cannot yet draw.
+    // The timer applies the latest position, or finishScrub flushes it.
     if (!scrubUpdateTimer_.isActive()) {
-        scrubUpdateTimer_.start(std::max(
-                1,
-                kScrubUpdateIntervalMs -
-                        static_cast<int>(lastScrubUpdate_.elapsed())));
+        scrubUpdateTimer_.start(static_cast<int>(std::max<qint64>(
+                0, kScrubUpdateIntervalMs - lastScrubUpdate_.elapsed())));
     }
 }
 
@@ -696,6 +709,10 @@ void RegisterRaceViewerQmlTypes() {
     static const int steeringTypeId = qmlRegisterSingletonInstance(
             "ForeverTAS.Viewer", 1, 0, "SteeringDisplay",
             &forevertas::app::SteeringDisplay::Instance());
+    // a number shown in a field too narrow for it: its decimals go first
+    static const int numberDisplayTypeId = qmlRegisterSingletonInstance(
+            "ForeverTAS.Viewer", 1, 0, "NumberDisplay", &forevertas::app::NumberDisplay::Instance());
+    Q_UNUSED(numberDisplayTypeId);
     // Search results as History and Current best show them.
     static const int resultFormatTypeId = qmlRegisterSingletonInstance(
             "ForeverTAS.Viewer", 1, 0, "ResultFormat",
@@ -724,6 +741,16 @@ void RegisterRaceViewerQmlTypes() {
             qmlRegisterType<forevertas::app::ManualDiagram>("ForeverTAS.Viewer", 1, 0, "ManualDiagram");
     static const int timelineTypeId = qmlRegisterType<RaceTimelineItem>(
             "ForeverTAS.Viewer", 1, 0, "RaceTimeline");
+    // Saved custom targets and conditions.
+    static const int scriptBankTypeId = qmlRegisterSingletonInstance(
+            "ForeverTAS.Viewer", 1, 0, "ScriptBank", &forevertas::app::ScriptBank::Instance());
+    static const int overviewTypeId = qmlRegisterType<RaceOverviewItem>("ForeverTAS.Viewer", 1, 0, "RaceOverview");
+    static const int windowTrackTypeId = qmlRegisterType<WindowTrackItem>("ForeverTAS.Viewer", 1, 0, "WindowTrack");
+    static const int angleDialTypeId = qmlRegisterType<AngleDialItem>("ForeverTAS.Viewer", 1, 0, "AngleDialItem");
+    static const int wheelPickerTypeId = qmlRegisterType<WheelPickerItem>("ForeverTAS.Viewer", 1, 0, "WheelPickerItem");
+    // how dense a panel is, handed down to what is in it (Density.compact)
+    static const int densityTypeId = qmlRegisterUncreatableType<Density>(
+            "ForeverTAS.Viewer", 1, 0, "Density", QStringLiteral("Density is an attached property"));
     static const int wheelTypeId =
             qmlRegisterType<forevertas::app::PanelWheelRedirector>(
                     "ForeverTAS.Viewer", 1, 0, "PanelWheelRedirector");
@@ -765,6 +792,12 @@ void RegisterRaceViewerQmlTypes() {
     Q_UNUSED(guideTypeId);
     Q_UNUSED(manualDiagramTypeId);
     Q_UNUSED(timelineTypeId);
+    Q_UNUSED(overviewTypeId);
+    Q_UNUSED(windowTrackTypeId);
+    Q_UNUSED(angleDialTypeId);
+    Q_UNUSED(wheelPickerTypeId);
+    Q_UNUSED(densityTypeId);
+    Q_UNUSED(scriptBankTypeId);
     Q_UNUSED(wheelTypeId);
     Q_UNUSED(dockLayoutTypeId);
     Q_UNUSED(renderModuleTypeId);

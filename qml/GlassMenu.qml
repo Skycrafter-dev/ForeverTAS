@@ -22,6 +22,22 @@ Menu {
     rightPadding: 6
     implicitWidth: Math.min(520, Math.max(240, widestItem + leftPadding + rightPadding))
     delegate: ThemedMenuItem {}
+    // Qt's own list, without moving its (invisible) highlight to each item
+    // hovered: that took up to two seconds at every hover, the whole window
+    // drawn again all along, and the highlight answered the mouse late on
+    // slower graphics cards.
+    contentItem: ListView {
+        implicitHeight: contentHeight
+        model: menu.contentModel
+        interactive: Window.window
+                     ? contentHeight + menu.topPadding + menu.bottomPadding > menu.height
+                     : false
+        clip: true
+        currentIndex: menu.currentIndex
+        highlightMoveDuration: 0
+        highlightResizeDuration: 0
+        ScrollIndicator.vertical: ScrollIndicator {}
+    }
 
     background: GlassPopupBackground {
         implicitWidth: 240

@@ -178,7 +178,7 @@ struct RunPreview {
 
 struct SettingsPreview {
     // One line per present part, e.g. "Search: Tree search", "Passes: Random
-    // steering, Input insertion (off)", "Target: Precise finish time".
+    // steering, Added inputs (off)", "Target: Finish time".
     std::vector<std::string> lines;
 };
 

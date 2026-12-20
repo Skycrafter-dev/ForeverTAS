@@ -28,6 +28,8 @@ class RaceTimelineItem : public QQuickPaintedItem {
     // top, left steering under.
     Q_PROPERTY(bool horizontal READ horizontal WRITE setHorizontal NOTIFY
                        horizontalChanged)
+    // How many ticks it shows (the whole run's overview frames them).
+    Q_PROPERTY(qreal visibleTicks READ visibleTicks NOTIFY visibleTicksChanged)
 
 public:
     explicit RaceTimelineItem(QQuickItem *parent = nullptr);
@@ -40,6 +42,7 @@ public:
 
     bool horizontal() const;
     void setHorizontal(bool value);
+    qreal visibleTicks() const { return alongSize() / pixelsPerTick_; }
 
     void paint(QPainter *painter) override;
 
@@ -47,6 +50,7 @@ signals:
     void viewerChanged();
     void pixelsPerTickChanged();
     void horizontalChanged();
+    void visibleTicksChanged();
 
 protected:
     void mousePressEvent(QMouseEvent *event) override;
@@ -55,6 +59,7 @@ protected:
     void mouseUngrabEvent() override;
     void wheelEvent(QWheelEvent *event) override;
     void hoverMoveEvent(QHoverEvent *event) override;
+    void geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry) override;
 
 private:
     enum class DragMode {

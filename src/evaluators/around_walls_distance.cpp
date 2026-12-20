@@ -1073,7 +1073,10 @@ struct AroundWallsDistance::Impl {
         thread_local std::vector<std::pair<double, std::uint32_t>> heap;
         heap.clear();
         for (std::uint32_t i = 0; i < nodes.size(); ++i) heap.push_back({Key(p, i), i});
-        const auto later = [](const auto &a, const auto &b) { return a.first > b.first; };
+        // (the cheapest first, ties to the lower node: the GPU table's order)
+        const auto later = [](const auto &a, const auto &b) {
+            return a.first > b.first || (a.first == b.first && a.second > b.second);
+        };
         std::make_heap(heap.begin(), heap.end(), later);
         int count = 0;
         std::uint32_t last = Walls::kNoWall;
@@ -1341,14 +1344,13 @@ AroundWallsDistance::Path AroundWallsDistance::PathTo(
         candidates[count++] = {impl.Key(center, node), node};
     };
     // Near a floor, the floor points see what the car sees; the corners
-    // above and below it see past walls it does not (they still tell
-    // whether the trigger may be in plain sight).
+    // above and below it may see past walls it does not, but every
+    // candidate is still tried from the point itself, and theirs can be
+    // the shorter way (a node coming into sight as the car moves).
     for (const std::size_t corner : corners) {
         const Impl::CornerFound found = impl.Corner(corner);
         direct |= found.direct;
-        if (floorCount == 0) {
-            for (const std::uint32_t node : found.nodes) add(node);
-        }
+        for (const std::uint32_t node : found.nodes) add(node);
     }
     for (int i = 0; i < floorCount; ++i) {
         const Impl::CornerFound found = impl.Corner(floorPoints[i]);

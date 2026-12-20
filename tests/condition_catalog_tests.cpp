@@ -47,10 +47,20 @@ std::string Reference() {
            "bytes, 64 nesting levels, 2048 instructions, and 32 stacked values. "
            "Arithmetic and comparisons require scalars; use `distance` for vectors.\n\n"
 
+           "`let NAME = VALUE` names a value (a number, a vector or any expression, "
+           "which may use names defined above it) in conditions and custom targets: "
+           "the lines below read `NAME` as `(VALUE)`, and a later `let` of the same "
+           "name replaces it from there on. Example: `let limit = 300` then "
+           "`kmh(car.speed) > limit`. Saved targets and conditions show some of their "
+           "lets as inputs. A let can't take a name the scripts already use (`car`, "
+           "`race`, `min`...).\n\n"
+
            "Custom targets use `min EXPRESSION`, `max EXPRESSION`, or "
            "`target VALUE EXPRESSION`, one per line. Search-clock values are not "
-           "car-state objectives and are rejected there. Previous values refer to the "
-           "previous simulation observation, not another candidate. Conditions filter "
+           "car-state objectives and are rejected there. `car.prev.` reads any car or "
+           "wheel value as the previous tick left it (`car.prev.wheels.frontleft.groundcontact`, "
+           "`car.prev.gear`), not another candidate's; a search on a graphics card reads at "
+           "most 8 different ones besides the position, speeds and angles. Conditions filter "
            "eligible observations; they do not stop the simulation.\n\n"
            "To reach a state as early (or as late) as possible, use the Time target: "
            "it scores the first tick in its evaluation window on which every "
@@ -132,7 +142,7 @@ std::string Reference() {
     }
     out << "\n`variable`/`var` resolve constants supplied by the caller. The application "
            "currently supplies only the vector `bf_target_point`, and only to conditions "
-           "when Point target is selected. Other names are rejected, not silently zero.\n";
+           "when the Point target is selected. Other names are rejected, not silently zero.\n";
     return out.str();
 }
 }
@@ -150,6 +160,19 @@ int main(int argc, char **argv) {
         spellings.push_back(entry.name);
         for (const auto &name : spellings) {
             check(names.insert(name).second, name + " is duplicated");
+            if (entry.type == "geometry") {
+                // a wheel's shape: only distance() takes it, either way round
+                check(!CompileScalarExpression(name).program, name + " alone");
+                for (const std::string &expression : {"distance(" + name + ", (0,0,0))", "distance((0,0,0), " + name + ")"}) {
+                    const auto compiled = CompileScalarExpression(expression);
+                    check(compiled.program && compiled.program->instructions.back().value == entry.value &&
+                                  compiled.program->instructions.back().opcode ==
+                                          forevervalidator::experimental::PhysicsSandboxCudaConditionOpcode::WheelShapeDistance,
+                          expression);
+                    check(CompileConditionScript(expression + " >= 0").program.has_value(), expression + " in conditions");
+                }
+                continue;
+            }
             if (entry.telemetryOnly) {
                 // the telemetry's alone: refused elsewhere, a value there (text: alone in its braces)
                 const std::string expression = entry.type == "vector" ? "distance(" + name + ", (0,0,0))" : name;
@@ -211,6 +234,73 @@ int main(int argc, char **argv) {
     }
     check(!CompileScalarExpression("distance(var(\"bf_target_point\"),(0,0,0))").program,
           "point target must not exist outside its context");
+    // Windowed rules: `always A-B:` on each tick of its window, `once A-B:` on one
+    {
+        const auto compiled = CompileConditionScript("kmh(car.speed) > 10\nalways 1-2: car.y > 0\nonce 1.5..3: car.x > 5");
+        check(compiled.program && compiled.program->cuda.windows.size() == 2u &&
+                      !compiled.program->cuda.windows[0].once && compiled.program->cuda.windows[0].fromMs == 1000 &&
+                      compiled.program->cuda.windows[0].toMs == 2000 && compiled.program->cuda.windows[1].once &&
+                      compiled.program->cuda.windows[1].fromMs == 1500 && compiled.program->WindowsEndMs() == 3000,
+              "always/once lines read");
+        const auto runOf = [&](float yAt1500, float xAt2500) {
+            ConditionWindowState windows;
+            forevervalidator::experimental::PhysicsSandboxStateView previous{}, current{};
+            bool counted = false;
+            for (std::uint64_t time = 10; time <= 3500; time += 10) {
+                current.timeMs = time;
+                current.car.linearSpeed = {5.0f, 0.0f, 0.0f};   // 18 km/h
+                current.car.position = {time == 2500 ? xAt2500 : 0.0f, time == 1500 ? yAt1500 : 1.0f, 0.0f};
+                counted |= compiled.program->Tick(previous, current, {}, windows);
+                previous = current;
+            }
+            return std::pair{counted && compiled.program->Met(windows), windows.failed};
+        };
+        check(runOf(1.0f, 6.0f) == std::pair{true, false}, "a run meeting both windows counts");
+        check(runOf(-1.0f, 6.0f) == std::pair{false, true}, "an always rule failing on one tick fails the run");
+        check(runOf(1.0f, 0.0f) == std::pair{false, true}, "a once rule never met fails the run");
+        check(!CompileConditionScript("always 2-1: car.y > 0").program, "a window ending before it starts");
+        check(!CompileConditionScript("once 2-3:").program, "a window without a rule");
+        check(!CompileConditionScript("always two: car.y > 0").program, "a window without times");
+        check(CompileConditionScript("always 0-30: car.y > 0").program.has_value(), "a windowed rule alone");
+        check(CompileConditionScript("alwaysgreen > 0").error.has_value() &&
+                      CompileConditionScript("onceupon > 1").error.has_value(),
+              "names starting with always/once are no prefixes");
+    }
+    // A wheel's geometry: its ellipsoid where the body and its suspension have it
+    {
+        forevervalidator::experimental::PhysicsSandboxStateView state{};
+        // the body turned a quarter about y (its x along world -z), at (10, 2, 5)
+        state.body = {{0.0f, 0.0f, -1.0f}, {0.0f, 1.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {10.0f, 2.0f, 5.0f}};
+        state.wheelShapes[0].onBody.translation = {0.863f, 0.352f, 1.782f};
+        state.wheelShapes[0].radii = {0.182f, 0.364f, 0.364f};
+        // the wheel's centre in the world: 0.863 x + 0.352 y + 1.782 z + (10, 2, 5)
+        const double cx = 10.0 + 1.782, cy = 2.0 + 0.352, cz = 5.0 - 0.863;
+        const auto at = [&](double x, double y, double z) {
+            std::ostringstream out;
+            out.precision(17);
+            out << "distance(car.wheels.frontleft.geometry, (" << x << ", " << y << ", " << z << "))";
+            return out.str();
+        };
+        const std::pair<std::string, double> cases[] = {
+                {at(cx, cy, cz), -0.182},                        // its centre: the nearest face is its side
+                {at(cx, cy + 1.0, cz), 1.0 - 0.364},             // above it
+                {at(cx, cy, cz - 1.0), 1.0 - 0.182},             // beside it, along the body's x
+                {at(cx + 0.5, cy + 0.5, cz), std::sqrt(0.5) - 0.364},
+                {at(cx, cy + 0.3, cz - 0.3), 0.1736207392656099}};   // (sampled: the ellipse's nearest point)
+        for (const auto &[expression, expected] : cases) {
+            const auto compiled = CompileScalarExpression(expression);
+            const auto value = compiled.program ? compiled.program->Evaluate(state, state, {}) : std::nullopt;
+            check(value && std::abs(*value - expected) < 1e-6,
+                  expression + ": " + (value ? std::to_string(*value) : compiled.error.value_or("no value")));
+        }
+        const auto missing = CompileScalarExpression("distance(car.wheels.backright.geometry, (0,0,0))");
+        check(missing.program && !missing.program->Evaluate(state, state, {}), "a wheel without a shape has no distance");
+        std::vector<ConditionTrigger> triggers(1);
+        triggers[0].name = "box1";
+        check(!CompileConditionScript("distance(car.wheels.frontleft.geometry, box1) < 1", {}, triggers).program,
+              "a wheel's geometry measures to points only");
+        check(!CompileConditionScript("car.wheels.frontleft.geometry > 1").program, "a wheel's geometry alone");
+    }
     // Numbers read the same under a decimal-comma locale (French, German), as
     // on a lent machine whose environment sets one.
     {
@@ -232,6 +322,65 @@ int main(int argc, char **argv) {
         }
         check(CompileConditionScript("distance(car.position, (264,9.8,26)) < 1").program.has_value(),
               "a condition's vector literal under a decimal-comma locale");
+    }
+    // named values: `let NAME = VALUE`, read as (VALUE) below it, members
+    // and functions of the same name left, line numbers kept
+    {
+        const ScriptLetsResult lets = ExpandScriptLets(
+                "let limit = 300\nlet Spot = (1, 2, 3)\n# limit in a comment\n"
+                "kmh(car.speed) > limit and distance(car.position, spot) < LIMIT / 10\n"
+                "let limit = limit + 1\ncar.limit >= limit\n");
+        check(!lets.error && lets.lets.size() == 3u && lets.lets[1].name == "Spot" && lets.lets[1].value == "(1, 2, 3)" &&
+                      lets.lets[2].line == 5u &&
+                      lets.expanded == "\n\n# limit in a comment\n"
+                                       "kmh(car.speed) > (300) and distance(car.position, ((1, 2, 3))) < (300) / 10\n"
+                                       "\ncar.limit >= ((300) + 1)\n",
+              "let expansion: " + lets.expanded);
+        check(CompileConditionScript("let limit = 2\ncar.cps >= limit").program.has_value(), "a condition with a let");
+        const auto bad = CompileConditionScript("car.cps >= 1\nlet = 4");
+        check(bad.error && bad.error->find("line 2") != std::string::npos, "a let without a name is refused by line");
+        check(CompileConditionScript("let car = 4\ncar.cps >= car").error.has_value(), "a let named like car is refused");
+        auto settings = DefaultScriptedTargetOptionSettings();
+        settings["script"] = "let weight = 0.5\nmax weight * kmh(car.speed)";
+        check(!ValidateScriptedTargetOptionSettings(settings, 10), "a custom target with a let");
+        check(SetScriptLet("let a = 1 # one\nlet b = 2\nlet a = 3\n", "A", "7", 1, 2) ==
+                      "let a = 7 # one\nlet b = 2\nlet a = 3\n",
+              "a let's value replaced in its lines only");
+    }
+    // car.prev. for every car and wheel value: the previous tick's state
+    {
+        forevervalidator::experimental::PhysicsSandboxStateView previous{}, current{};
+        previous.car.gear = 2;
+        current.car.gear = 3;
+        previous.car.wheelContact[0] = false;
+        current.car.wheelContact[0] = true;
+        const auto landed = CompileConditionScript(
+                "car.wheels.frontleft.groundcontact = 1 and car.prev.wheels.frontleft.groundcontact = 0\n"
+                "car.prev.gear < car.gear");
+        check(landed.program && landed.program->Evaluate(previous, current, {}), "car.prev reads the previous tick");
+        check(landed.program && !landed.program->Evaluate(current, current, {}), "car.prev on the same tick");
+        check(CompileScalarExpression("car.prev.laps + car.prev.rpm").program.has_value(), "car.prev aliases");
+        check(!CompileConditionScript("distance(car.prev.wheels.frontleft.geometry, (0, 0, 0)) < 1").program,
+              "no previous wheel geometry");
+        check(!CompileConditionScript("car.prev.prev.gear > 1").program, "no car.prev.prev");
+    }
+    // /* */ comments over several lines: made spaces, lines and columns kept
+    {
+        check(BlankBlockComments("a /* b\nc */ d \"/*x\" # /* e\nf") == "a     \n     d \"/*x\" # /* e\nf",
+              "block comments blanked: " + BlankBlockComments("a /* b\nc */ d \"/*x\" # /* e\nf"));
+        check(CompileConditionScript("/* car.cps >= 99\nnot a rule */ car.cps >= 0").program.has_value(),
+              "a condition after a block comment");
+        const auto bad = CompileConditionScript("/* one\ntwo */\ncar.cps >=");
+        check(bad.error && bad.error->find("line 3") != std::string::npos, "lines counted through a block comment");
+        check(CompileConditionScript("car.cps >= 0 /* never closed\ncar.cps >=").program.has_value(),
+              "an unclosed block comment runs to the end");
+        const ScriptLetsResult lets = ExpandScriptLets("/* let a = 1 */\nlet a = 2\ncar.cps >= a");
+        check(!lets.error && lets.lets.size() == 1u && lets.lets[0].line == 2u, "a let inside a block comment is none");
+        check(SetScriptLet("/*\nlet a = 1\n*/\nlet a = 2\n", "a", "5", 1, 0) == "/*\nlet a = 1\n*/\nlet a = 5\n",
+              "a let inside a block comment is not set");
+        auto settings = DefaultScriptedTargetOptionSettings();
+        settings["script"] = "/* speed,\nnothing else */\nmax kmh(car.speed) /* km/h */";
+        check(!ValidateScriptedTargetOptionSettings(settings, 10), "a custom target with block comments");
     }
     if (!okay) return 1;
     const std::string document = Reference();

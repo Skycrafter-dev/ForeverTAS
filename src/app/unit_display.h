@@ -6,6 +6,10 @@
 #include <QVariant>
 #include <QVariantMap>
 
+#include <functional>
+
+class QFont;
+
 namespace forevertas::app {
 
 // How simulation times show and are typed, everywhere (QML: DurationDisplay).
@@ -61,6 +65,23 @@ signals:
 private:
     SteeringDisplay();
     QString unit_;
+};
+
+// A number shown in a field too narrow for it (QML: NumberDisplay): its
+// decimals go first, rounded, then only the whole part is left (shown as it
+// is even if it doesn't fit). Other text comes back as it is.
+class NumberDisplay : public QObject {
+    Q_OBJECT
+
+public:
+    static NumberDisplay &Instance();
+
+    Q_INVOKABLE QString fit(const QString &text, qreal width, const QFont &font) const;
+    // (the same, for a width test without a window's font)
+    static QString Fit(const QString &text, qreal width, const std::function<qreal(const QString &)> &measure);
+
+private:
+    NumberDisplay() = default;
 };
 
 }  // namespace forevertas::app

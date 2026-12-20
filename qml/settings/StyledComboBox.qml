@@ -12,9 +12,69 @@ ComboBox {
             currentIndex = indexOfValue(selectedValue)
     }
     onSelectedValueChanged: synchronizeSelection()
-    onModelChanged: Qt.callLater(synchronizeSelection)
-    onCountChanged: Qt.callLater(synchronizeSelection)
+    onModelChanged: { Qt.callLater(synchronizeSelection); refreshIfOpen() }
+    onCountChanged: { Qt.callLater(synchronizeSelection); refreshIfOpen() }
     Component.onCompleted: synchronizeSelection()
+
+    // Only measure when opening (or when an open model changes); a closed
+    // combobox in a busy settings panel should cost nothing per frame.
+    property string helpTip: ""
+    readonly property string closedTip: closedLabel.truncated ? displayText : helpTip
+    ToolTip.visible: hovered && !popup.visible && closedTip.length > 0
+    ToolTip.delay: 350
+    ToolTip.text: closedTip
+    FontMetrics { id: optionMetrics; font: control.font }
+    function refreshOpenWidth() {
+        let widest = 0
+        for (let i = 0; i < count; ++i) {
+            const lines = textAt(i).split("\n")
+            for (const line of lines)
+                widest = Math.max(widest, optionMetrics.advanceWidth(line), optionMetrics.boundingRect(line).width)
+        }
+        // Both insets, plus clearance for a vertical scrollbar.
+        popup.measuredWidth = Math.ceil(widest) + 2 * 11 + 16 + popup.leftPadding + popup.rightPadding + 2
+        popup.sceneLeft = control.mapToItem(null, 0, 0).x
+    }
+    function refreshIfOpen() { if (popup && popup.visible) Qt.callLater(refreshOpenWidth) }
+    onFontChanged: refreshIfOpen()
+    onTextRoleChanged: refreshIfOpen()
+    Connections {
+        ignoreUnknownSignals: true
+        target: control.model && typeof control.model.dataChanged === "function" ? control.model : null
+        function onDataChanged() { control.refreshIfOpen() }
+    }
+
+    property int guidedOptionIndex: -1
+    function openGuidedOption(index) {
+        if (!enabled || popup.visible || index < 0 || index >= count)
+            return false
+        guidedOptionIndex = index
+        popup.open()
+        if (index >= 9)
+            optionList.positionViewAtIndex(index, ListView.Contain)
+        return true
+    }
+    function guidedOptionItem(index) {
+        if (!popup.visible || guidedOptionIndex !== index)
+            return null
+        return optionList.itemAtIndex(index)
+    }
+    function activateGuidedOption(index, previewOnly) {
+        if (!guidedOptionItem(index))
+            return false
+        // Same native activation signal as a human selecting a delegate.
+        currentIndex = index
+        if (!previewOnly)
+            activated(index)
+        closeGuidedOption()
+        return true
+    }
+    function closeGuidedOption() {
+        if (guidedOptionIndex < 0)
+            return
+        guidedOptionIndex = -1
+        popup.close()
+    }
 
     readonly property bool slotStyled: true
     readonly property bool themedControl: true
@@ -43,9 +103,10 @@ ComboBox {
         required property int index
 
         width: control.popup.availableWidth
-        height: 36
-        leftPadding: 11
-        rightPadding: 11
+        height: Math.max(36, Math.ceil(optionLabel.implicitHeight) + 12)
+        leftPadding: mirrored ? 27 : 11
+        rightPadding: mirrored ? 11 : 27
+        font: control.font
         text: control.textAt(index)
         highlighted: control.highlightedIndex === index
         hoverEnabled: true
@@ -56,16 +117,22 @@ ComboBox {
         }
 
         contentItem: Text {
+            id: optionLabel
+            textFormat: Text.PlainText
+            wrapMode: Text.Wrap
             text: optionDelegate.text
             color: optionDelegate.effectiveTextColor
             font: optionDelegate.font
             verticalAlignment: Text.AlignVCenter
-            elide: Text.ElideRight
+            elide: Text.ElideNone
         }
 
     }
 
     contentItem: Text {
+        id: closedLabel
+        maximumLineCount: 1
+        textFormat: Text.PlainText
         objectName: control.objectName.length > 0
                     ? control.objectName + "Content"
                     : "styledComboContent"
@@ -120,6 +187,8 @@ ComboBox {
                     : "styledComboPopup"
         // Below the field, or above it when there is more room there (a
         // field near the window's bottom).
+        property real measuredWidth: 0
+        property real sceneLeft: 0
         property real roomBelow: 0
         property real roomAbove: 0
         // at most about twelve options; the rest scroll
@@ -128,7 +197,13 @@ ComboBox {
             + topPadding + bottomPadding
         readonly property bool opensAbove:
             wantedHeight > roomBelow && roomAbove > roomBelow
+        onOpened: {
+            if (control.guidedOptionIndex >= 0)
+                optionList.positionViewAtIndex(control.guidedOptionIndex, ListView.Contain)
+        }
+        onClosed: control.guidedOptionIndex = -1
         onAboutToShow: {
+            control.refreshOpenWidth()
             const top = control.mapToItem(null, 0, 0).y
             roomAbove = Math.max(0, top + 1 - topMargin)
             roomBelow = Math.max(0, control.Window.height
@@ -136,8 +211,12 @@ ComboBox {
                                     - bottomMargin)
         }
         y: opensAbove ? 1 - height : control.height - 1
-        width: Math.min(control.width,
-                        control.Window.width - leftMargin - rightMargin)
+        width: Math.min(Math.max(control.width, measuredWidth),
+                        Math.max(0,control.Window.width - leftMargin - rightMargin))
+        // Expand leftward near the right window edge, not beyond the screen.
+        x: Math.max(leftMargin - sceneLeft,
+                    Math.min(control.mirrored ? control.width - width : 0,
+                             control.Window.width - rightMargin - width - sceneLeft))
         implicitHeight: Math.min(wantedHeight,
                                  opensAbove ? roomAbove : roomBelow)
         topMargin: 8
@@ -155,6 +234,9 @@ ComboBox {
             implicitHeight: contentHeight
             model: control.popup.visible ? control.delegateModel : null
             currentIndex: control.highlightedIndex
+            // (the highlight goes at once: moved smoothly, the window was drawn again all along, as in menus)
+            highlightMoveDuration: 0
+            highlightResizeDuration: 0
             boundsBehavior: Flickable.StopAtBounds
             interactive: contentHeight > height
             ScrollBar.vertical: ScrollBar {

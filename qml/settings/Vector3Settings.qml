@@ -1,8 +1,11 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import ".." as ThemeControls
 
-ColumnLayout {
+// x, y and z on one row, each a field dragged sideways (its axis's colour),
+// its name at the left.
+RowLayout {
     id: root
 
     property string title
@@ -22,18 +25,19 @@ ColumnLayout {
 
     Label {
         visible: root.title.length > 0
+        Layout.preferredWidth: 64
         text: root.title
-        font.weight: Font.Medium
+        color: ThemeControls.AppTheme.textMuted
+        elide: Text.ElideRight
     }
 
-    GridLayout {
+    RowLayout {
         Layout.fillWidth: true
-        columns: 3
-        columnSpacing: 6
+        spacing: 4
 
         ScrubNumberField {
             Layout.fillWidth: true
-            scrubLabel: "X"
+            axis: "x"
             value: root.settings[root.xKey] ?? ""
             enabled: !root.running
             integer: false
@@ -45,7 +49,7 @@ ColumnLayout {
         }
         ScrubNumberField {
             Layout.fillWidth: true
-            scrubLabel: "Y"
+            axis: "y"
             value: root.settings[root.yKey] ?? ""
             enabled: !root.running
             integer: false
@@ -57,7 +61,7 @@ ColumnLayout {
         }
         ScrubNumberField {
             Layout.fillWidth: true
-            scrubLabel: "Z"
+            axis: "z"
             value: root.settings[root.zKey] ?? ""
             enabled: !root.running
             integer: false

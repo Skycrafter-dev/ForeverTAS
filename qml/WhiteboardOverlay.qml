@@ -320,7 +320,7 @@ Item {
             }
         }
 
-        TextField {
+        ThemedTextField {
             id: textEditor
             objectName: "whiteboardTextEditor"
             z: 12
@@ -969,7 +969,7 @@ Item {
                 }
             }
 
-            TextField {
+            ThemedTextField {
                 id: customColor
                 objectName: "whiteboardCustomColor"
                 Layout.fillWidth: true

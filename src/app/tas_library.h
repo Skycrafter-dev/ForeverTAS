@@ -12,6 +12,8 @@
 #include <QTimer>
 #include <QVariantMap>
 
+#include <atomic>
+#include <memory>
 #include <optional>
 
 namespace forevertas::app {
@@ -60,6 +62,10 @@ public:
     // nullptr with *error when the row or its map cannot be read.
     Tas *fromHistory(const QString &sessionDirectory, qint64 restart, const QString &name,
                      QString *error = nullptr);
+    // Read the native branch data without creating a TAS. An explicit cached
+    // completed record enables the scoped voice preflight and bounded read.
+    std::optional<NewTas> prepareHistoryCopy(const QString &sessionDirectory, qint64 restart,
+            const QString &name, QString *error, const QVariantMap *expectedRecord = nullptr) const;
     // A TAS of a tab with no map yet, now on a map: saved from now on.
     void adopt(Tas *tas);
     // Gone for good, with its saved files (the caller closed its tabs).
@@ -75,6 +81,7 @@ public:
     QString directory(const Tas *tas) const;
 
 signals:
+    void saveFailed(const QString &reason);
     void tasAdded(forevertas::app::Tas *tas);
     void tasRemoved(const QString &id, const QString &mapKey);
     // A TAS's name, base or default setup changed.
@@ -83,9 +90,9 @@ signals:
 private:
     void watch(Tas *tas);
     void scheduleSave(Tas *tas);
+    void queuePending();
     void save(Tas *tas);
-    // Its base revisions not written yet, each to its file (at once: the
-    // lineage names them, and they are read back from there).
+    // Stage immutable Base revisions for one metadata-last autosave transaction.
     void writeBases(Tas *tas);
     void resetToNewRoot();
 
@@ -95,9 +102,9 @@ private:
     QHash<QString, QString> folders_;
     QSet<QString> loadedMaps_;
     QSet<QString> pending_;
-    // What the writer's thread has still to put on the disk: base revisions (id + '/' + revision -> script) and
-    // deleted TASes, so reading them never waits for the disk
-    QHash<QString, QString> writing_;
+    // Never discard these on a failed write: the same edit must be retryable without retyping.
+    QHash<QString, QMap<int, QString>> writing_;
+    QHash<QString, std::shared_ptr<std::atomic_bool>> latestSave_;
     QSet<QString> removed_;
     QTimer saveTimer_;
 };

@@ -78,7 +78,7 @@ Window {
                     }
                 }
 
-                TextField {
+                ThemedTextField {
                     id: search
                     objectName: "manualSearch"
                     Layout.fillWidth: true

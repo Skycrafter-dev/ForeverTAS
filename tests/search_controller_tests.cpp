@@ -146,7 +146,8 @@ bool TestSearchDiagnostics() {
         {"loading replay for session: sandbox scenario could not be decoded", "input"},
         {"unknown evaluation target: removed-target", "configuration"},
         {"tree search has nothing to change: no pass changes the base inputs inside the search window",
-         "nothing-to-change"}};
+         "nothing-to-change"},
+        {"every pass starts after the base run finishes (at 21363 ms)", "after-finish"}};
     for (const auto &[raw, category] : cases) {
         const auto diagnostic = forevertas::app::SearchDiagnostic("Loading scene", raw);
         const auto formatted = forevertas::app::FormatSearchDiagnostic(diagnostic);
@@ -163,6 +164,12 @@ bool TestSearchDiagnostics() {
             return false;
         }
     }
+    // passes after the base's finish: says when it finishes, in the race's seconds
+    if (!Check(forevertas::app::SearchDiagnostic("Preparing search...",
+                                                 "every pass starts after the base run finishes (at 21363 ms)")
+                       .value("guidance").toString().contains(QStringLiteral("before 21.36")),
+               "passes after the finish: the message lost the base's finish time"))
+        return false;
     // A GPU winner the CPU did not confirm: its inputs are kept.
     const auto parity = forevertas::app::SearchDiagnostic(
             "Searching...",
@@ -491,10 +498,10 @@ bool TestDisabledModifierPasses() {
     const auto refused = configuration.validate(10, 1000);
     bool okay = Check(!refused.configuration, "invalid enabled pass was accepted");
     // the setting at fault named as the window shows it, with its value
-    if (refused.error != QStringLiteral("Pass 2 (Smooth steering deformation): \"Minimum time\" can't be "
+    if (refused.error != QStringLiteral("Pass 2 (Smooth steering): \"Window start\" can't be "
                                         "\"not a time\": it takes a whole number, 0 or more."))
         std::cerr << "refused as: " << refused.error.toStdString() << '\n';
-    okay &= Check(refused.error.startsWith(QStringLiteral("Pass 2 (Smooth steering deformation): \"Minimum time\"")),
+    okay &= Check(refused.error.startsWith(QStringLiteral("Pass 2 (Smooth steering): \"Window start\"")),
                   "the refused pass setting was not named");
     configuration.setModifierPassEnabled(1, false);
     const QVariant disabled = configuration.modifierPasses().at(1);
@@ -711,6 +718,8 @@ bool TestCuboidTargetModel() {
     settings.setValue(QStringLiteral("unrelated/largePayload"),
                       QByteArray(512 * 1024, 'x'));
     settings.sync();
+    const auto cuboidKey = QStringLiteral("targets/cuboids");
+    const QByteArray storedBeforeResize = MapStore().value(cuboidKey).toByteArray();
     QElapsedTimer resizeTimer;
     resizeTimer.start();
     constexpr int kResizeCount = 2000;
@@ -718,7 +727,9 @@ bool TestCuboidTargetModel() {
         okay &= model.resizeSelected(QStringLiteral("x"), 0.001);
     }
     const qint64 resizeElapsedMs = resizeTimer.elapsed();
-    okay &= Check(resizeElapsedMs < 250,
+    std::cout << kResizeCount << " cuboid resizes in " << resizeElapsedMs << " ms\n";
+    okay &= Check(resizeElapsedMs < 250, "continuous cuboid resize blocked the UI");
+    okay &= Check(MapStore().value(cuboidKey).toByteArray() == storedBeforeResize,
                   "continuous cuboid resize synchronously rewrote settings");
     const QString finalSizeX =
             model.editedTarget().value(QStringLiteral("sizeX")).toString();
@@ -3047,6 +3058,8 @@ bool TestAutorestartHistory(const QString &packsDirectory,
                   "cycle metadata was not saved atomically");
     SearchController restored(&Setup(), &TestTas());
     SetValidPaths(restored, packsDirectory, replayPath);
+    okay &= Check(restored.sessionOptions().isEmpty(), "a new controller read the map's sessions before they were asked");
+    restored.listSessions();
     okay &= Check(restored.cycleRows().size() >= 2 &&
                           !restored.sessionOptions().isEmpty(),
                   "saved map sessions did not reload");
@@ -3345,6 +3358,10 @@ bool TestResultNamesAndGoals() {
 // point far from the car), short attempts.
 void SetImprovingSearch(SearchController &controller, const QString &packsDirectory,
                         const QString &replayPath) {
+    // This group tests timer semantics and saved results, not parallel scaling.
+    // hardware_concurrency() would otherwise build one simulator per host CPU
+    // even on CI workers with just one or two CPUs in their assigned affinity.
+    Prefs().setCpuWorkerCount(QStringLiteral("1"));
     SetValidPaths(controller, packsDirectory, replayPath);
     controller.setBaseInputScript(QStringLiteral("0.00 press up"));
     controller.setSimulationBackendId(QStringLiteral("optimized-cpu"));
@@ -3460,7 +3477,21 @@ bool TestDurationFromFirstValid(const QString &packsDirectory, const QString &re
         });
         if (!Check(controller.canStart(), "the first-valid timer search could not start")) return false;
         controller.startSearch();
-        WaitUntil([&]() { return restarted; }, 3500);
+        // Loading the replay and creating a simulator are not part of the
+        // first-valid timer. On the Windows VM and under CTest contention,
+        // they alone can exceed the old 3.5-second allowance.
+        const bool active = WaitUntil([&]() {
+            return restarted || controller.attemptCount() > 0;
+        }, 20000);
+        okay &= Check(active, "the timer test never observed a completed attempt or restart");
+        if (active && !restarted) {
+            // A valid search must eventually restart; a negative witness must
+            // stay running beyond a full configured period after real work.
+            const bool observed = WaitUntil([&]() { return restarted || !controller.running(); },
+                                            valid ? 8000 : 1600);
+            if (!valid) okay &= Check(!observed && controller.running() && controller.attemptCount() > 0,
+                                      "the invalid search did not remain active through a full timer period");
+        }
         controller.stopSearch();
         okay &= Check(WaitUntil([&]() { return !controller.running(); }, 20000),
                       "the first-valid timer search did not stop");
@@ -3481,6 +3512,12 @@ bool TestChosenResultsFolder(const QString &packsDirectory, const QString &repla
     {
         SearchController controller(&Setup(), &TestTas());
         SetImprovingSearch(controller, packsDirectory, replayPath);
+        // The fresh tab's map is identified on a thread. If that lands after
+        // the search stops, History is refreshed and drops the session just
+        // saved; if it lands after the second controller lists sessions, there
+        // is no map to list them for. Wait for it, like a user opening History.
+        okay &= Check(WaitUntil([&]() { return !TestTas().mapKey().isEmpty(); }, 30000),
+                      "the replay's map was not identified");
         okay &= Check(!Prefs().resultsFolderChosen() &&
                               Prefs().resultsFolder() ==
                                       QDir::toNativeSeparators(forevertas::app::SearchSessionStore::DefaultRoot()),
@@ -3512,6 +3549,7 @@ bool TestChosenResultsFolder(const QString &packsDirectory, const QString &repla
         // History lists the sessions of the chosen folder
         SearchController restored(&Setup(), &TestTas());
         SetValidPaths(restored, packsDirectory, replayPath);
+        restored.listSessions();
         okay &= Check(!restored.sessionOptions().isEmpty() && restored.cycleRows().size() >= 2,
                       "History did not list the sessions in the chosen folder");
         Prefs().setResultsFolder(QString());
@@ -3576,7 +3614,8 @@ int main(int argc, char **argv) {
         std::cerr << "failed to create temporary replay file\n";
         return 1;
     }
-    replay.write("test");
+    // A replay is recognized by its GBX class, not its name: "GBX", version 6, "BUCR", class 0x03093000.
+    replay.write(QByteArray("GBX\x06\x00" "BUCR" "\x00\x30\x09\x03", 13));
     replay.close();
 
     bool okay = TestFinishTimeHistoryDisplay() && TestScriptedHistoryDisplay() && TestSearchDiagnostics() && TestCompactNumberFormatting() &&

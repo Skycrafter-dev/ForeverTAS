@@ -921,9 +921,14 @@ void RenderModuleView::startLoad() {
             module = nullptr;
         }
         if (module != nullptr) DrawFirstFrame(library, module);
-        const QString message = module != nullptr
+        QString message = module != nullptr
                 ? QString()
                 : ErrorText(error, tr("The map could not be loaded."));
+        if (const QString problem = GameFolderProblem(QString::fromUtf8(packs));
+            module == nullptr && !problem.isEmpty()) {
+            diagnostics::Log("in-game view: %s", qUtf8Printable(message));
+            message = problem;
+        }
         QMetaObject::invokeMethod(
                 this, [this, module, message, source] { loadPrepared(module, message, source); },
                 Qt::QueuedConnection);

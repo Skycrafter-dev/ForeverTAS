@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import ForeverTAS.Viewer 1.0
 import QtQuick.Layouts
 import ".." as ThemeControls
 
@@ -54,20 +55,6 @@ ColumnLayout {
                 "escalateAfterTrees", value)
     }
 
-    SettingTextField {
-        fieldObjectName: "escalationMigrationSecondsField"
-        label: qsTr("Share the best every, seconds (0 = at once)")
-
-        helpId: "adaptive-escalation.migrationSeconds"
-        value: root.settings["migrationSeconds"] ?? ""
-        running: root.controller.running
-        minimum: 0
-        maximum: 3600
-        onEdited: value =>
-            root.controller.setSearchAlgorithmSetting(
-                "migrationSeconds", value)
-    }
-
     SettingSwitch {
         objectName: "escalationAutoPromoteBestSwitch"
         label: qsTr("Build on each new best")
@@ -80,9 +67,24 @@ ColumnLayout {
                 "autoPromoteBest", checked ? "true" : "false")
     }
 
+    SettingTextField {
+        fieldObjectName: "escalationMigrationSecondsField"
+        label: qsTr("Share the best every (s, 0 = at once)")
+
+        helpId: "adaptive-escalation.migrationSeconds"
+        value: root.settings["migrationSeconds"] ?? ""
+        running: root.controller.running
+        minimum: 0
+        maximum: 3600
+        onEdited: value =>
+            root.controller.setSearchAlgorithmSetting(
+                "migrationSeconds", value)
+    }
+
     Label {
         objectName: "escalationSummary"
         Layout.fillWidth: true
+        visible: !Density.compact || !root.settingsValid
         text: root.settingsValid
               ? qsTr("Starts by changing one of %1 segments per attempt and "
                      + "doubles the changed segments after %2 trees without "

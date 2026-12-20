@@ -214,8 +214,16 @@ int main(int argc, char **argv) {
             "reference source preparation completed synchronously on the UI "
             "thread");
     int preparationPulses = 0;
-    okay &= Check(WaitForPreparation(*model, &preparationPulses) &&
-                          preparationPulses > 0,
+    // A missing/unusable dependency is not an event-loop stall. Keep it a
+    // hard failure, but report the first cause instead of running tests on
+    // an unavailable debugger and eventually timing out in another phase.
+    if (!WaitForPreparation(*model, &preparationPulses)) {
+        std::cerr << "reference debugger prerequisite failed: preparing=" << model->preparing()
+                  << ", event-loop pulses=" << preparationPulses
+                  << ", status=" << model->statusText().toStdString() << '\n';
+        return 1;
+    }
+    okay &= Check(preparationPulses > 0,
                   "reference source preparation blocked the UI event loop");
     const auto originalToolCheckLine = SourceLine(*model, QString::fromLatin1(kVehicleSource), kApplyControlsLine);
     const auto editedToolCheckLine = originalToolCheckLine + QStringLiteral(" // preserved during tool discovery");
@@ -379,10 +387,8 @@ int main(int argc, char **argv) {
                     startupStatuses.push_back(model->statusText());
                 }
                 if (model->loadingReplay()) {
-                    loadingReplaySeen =
-                            model->statusText() ==
-                            QStringLiteral(
-                                    "Loading scenario in the Reference engine...");
+                    loadingReplaySeen = model->statusText().startsWith(
+                            QStringLiteral("Loading scenario in the Reference engine..."));
                 }
                 if (countingTimelineSeekSignals) {
                     ++timelineSeekStateChanges;
@@ -579,19 +585,23 @@ int main(int argc, char **argv) {
                             ActiveLineIsSelectedAndMarked(*model),
                     "continuous playback moved the inspected source file or "
                     "failed to restore the exact breakpoint location");
+            // The line LLDB resolved: 37 with DWARF line tables (Linux), 36 (the next function's opening line,
+            // after its prologue) with CodeView (Windows).
+            int relocatedLine = -1;
+            for (int line = kRelocatedBreakpointRequestLine + 1; line <= kRelocatedBreakpointLine && relocatedLine < 0;
+                 ++line) {
+                if (model->lines().at(line - 1).toMap().value(QStringLiteral("breakpoint")).toBool())
+                    relocatedLine = line;
+            }
             okay &= Check(
                     !model->lines().at(kRelocatedBreakpointRequestLine - 1)
                                     .toMap()
                                     .value(QStringLiteral("breakpoint"))
                                     .toBool() &&
-                            model->lines()
-                                    .at(kRelocatedBreakpointLine - 1)
-                                    .toMap()
-                                    .value(QStringLiteral("breakpoint"))
-                                    .toBool() &&
+                            relocatedLine > kRelocatedBreakpointRequestLine &&
                             model->toggleBreakpoint(
                                     QString::fromLatin1(kVehicleSource),
-                                    kRelocatedBreakpointLine),
+                                    relocatedLine),
                     "non-executable breakpoint was not moved to the resolved "
                     "native source line");
             stepTick = model->executionTick();
@@ -940,12 +950,15 @@ int main(int argc, char **argv) {
             for (int repeat = 0; repeat < 2000; ++repeat) {
                 viewer.pause();
             }
+            // Pressed away from the current-tick handle at the middle (a press there holds the handle, which
+            // moves time the other way): this drags the timeline itself.
+            constexpr qreal kScrubPressY = 200.0;
             SendTimelineMouseEvent(
                     timeline,
                     QEvent::MouseButtonPress,
                     Qt::LeftButton,
                     Qt::LeftButton,
-                    QPointF(126.0, 300.0));
+                    QPointF(126.0, kScrubPressY));
             constexpr int kMoveCount = 4701;
             for (int move = 0; move < kMoveCount; ++move) {
                 SendTimelineMouseEvent(
@@ -967,7 +980,7 @@ int main(int argc, char **argv) {
             timelineSeekExpectedTime = std::clamp<qint64>(
                     static_cast<qint64>(std::llround(
                             static_cast<double>(scrubStartTime) -
-                            (finalY - 300.0) / timeline.pixelsPerTick() *
+                            (finalY - kScrubPressY) / timeline.pixelsPerTick() *
                                     viewer.tickDurationMs())),
                     0,
                     viewer.timelineSeekLimitMs());
@@ -1256,7 +1269,14 @@ int main(int argc, char **argv) {
                 poll.start();
             });
 
-    QTimer::singleShot(120000, &application, [&]() {
+#ifdef Q_OS_WIN
+    // Each LLDB start on Windows reads the engine's debug information first (about 45 s), and this test starts
+    // the session more than once.
+    constexpr int kTestDeadlineMs = 270000;
+#else
+    constexpr int kTestDeadlineMs = 120000;
+#endif
+    QTimer::singleShot(kTestDeadlineMs, &application, [&]() {
         std::cerr << "native simulation debugger test timed out; phase="
                   << static_cast<int>(phase)
                   << ", status=" << model->statusText().toStdString()

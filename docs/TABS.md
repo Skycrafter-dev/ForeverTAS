@@ -190,32 +190,57 @@ tab's name whole and cuts the others' short.
 
 ### History
 
-History is the shown tab's map's: every restart of every search on it,
-whatever its TAS or tab, saved or still running. It shows this TAS (the
-shown tab's) first, in a TAS together session too; **All TASes** shows every
-TAS's rows (the others' in the session among them), and a TAS chosen in the
-TASes panel (History) shows that one's. With nothing to show for this TAS,
-it says how many rows the map's other TASes have (someone else's too) and
-**Show all TASes** shows them. One row per restart:
+History is the shown tab's map's, and has two pages: the map's searches,
+and the restarts of the search opened.
+
+**The searches.** Every search on the map, whatever its TAS or tab, saved
+or still running. It shows this TAS's (the shown tab's) first, in a TAS
+together session too; **All TASes** shows every TAS's searches (the
+others' in the session among them), and a TAS chosen in the TASes panel
+(History) shows that one's. With nothing to show for this TAS, it says how
+many searches the map's other TASes have (someone else's too) and **Show
+all TASes** shows them. One row per search:
 
 | Column | What it says |
 | --- | --- |
-| (mark) | the TAS's colour (bright on each TAS's best row), a green dot while the restart runs, a check when it was kept |
-| Result | the target's first result (all its decimals); the header says which when every row has the same, else each value has its unit and Target shows |
-| Gain | the change from the base inputs' own result in the same restart, green when better, red when worse, 0 when the search found nothing better, a dash when the base had none |
-| Owner | whose row it is (TAS together), as soon as one row is someone else's |
-| TAS, Tab | the TAS and tab it searched for (their names now; "(deleted)", a closed tab greyed) |
-| Search, Restart | the TAS's searches counted from the first, and the restart in it |
-| Base | the TAS's base revision it searched from (greyed when the base has moved on) |
-| Target, Attempts, Elapsed, When | what it searched, its attempts, its time, when it was saved |
+| (mark) | the TAS's colour (bright on each TAS's best search), a green dot while it runs |
+| Search | the TAS's searches counted from the first |
+| When | when it started |
+| Owner | whose it is (TAS together), as soon as one search is someone else's |
+| TAS | the TAS it searched for (its name now; "(deleted)"), with All TASes or several TASes |
+| Target | what it searched |
+| Best | its restarts' best result (running: the live one too); the header says which when every search has the same, else each value has its unit |
+| Restarts, Gains | its restarts, and how many beat the base they searched from |
+| Tab, Search with | the tab it ran in (a closed tab greyed); the search, passes, physics |
 
-Narrow, the least needed columns go first (Target, Elapsed, When, Attempts,
-Base, Tab, Search, Restart, TAS); the result, the gain and the owner stay. A click on a header sorts by it, again the other way;
-Result sorts best first within each result kind; running restarts stay on
-top. **Filter** keeps the rows with every word typed (TAS, tab, target,
-settings, passes, owner); **Gains only** the rows better than their base;
-the right button's **Show only search N** one search's restarts. The number
-in the filter field is the rows shown (of the TAS chosen).
+Narrow, the least needed columns go first (Search with, Tab, Target,
+Restarts, Gains, When, TAS); the number, the best and the owner stay. A
+click on a header sorts by it, again the other way; Best sorts best first
+within each result kind; running searches stay on top. **Filter** keeps the
+searches with every word typed (TAS, tab, target, search, passes, owner);
+the number in it is the searches shown (of the TAS chosen). A click opens a
+search; Up, Down, Page Up, Page Down, Home and End choose one and Enter
+opens it. The right button also has Show only its TAS, Open its TAS in a
+new tab, Show its tab, Open its folder.
+
+**A search's restarts.** **← Searches** (Backspace, Alt+Left) goes back;
+beside it, which search it is (its number, its TAS when it isn't this
+tab's, its owner when someone else's, its target, when it started,
+"running"). One row per restart, saved or running:
+
+| Column | What it says |
+| --- | --- |
+| (mark) | the TAS's colour (bright on the TAS's best), a green dot while the restart runs, a check when it was kept |
+| Result | the target's first result (all its decimals); the header says which |
+| Gain | the change from the base inputs' own result in the same restart, green when better, red when worse, 0 when the search found nothing better, a dash when the base had none |
+| At | the race time of the result |
+| Restart | the restart in the search |
+| Base | the TAS's base revision it searched from (greyed when the base has moved on) |
+| Attempts, Elapsed, When | its attempts, its time, when it was saved |
+
+Narrow, Elapsed, Attempts, Base, At, When and Restart go, in that order. A
+click on a header sorts by it; Result sorts best first, running restarts
+stay on top. **Gains only** keeps the restarts better than their base.
 
 A click on a row shows its run in the race view (**Show base** goes back to
 the base); under the table it says, for the row chosen, its result and
@@ -227,16 +252,24 @@ passes, physics, attempts and time). **Keep** makes it the base of the shown
 tab's TAS, **New TAS** starts a TAS from it in a new tab that opens in the
 background (History and the tab shown stay; **Show it** shows it), **Copy**
 copies its inputs, **Inputs** shows them. The right button also has New TAS in
-this tab, Copy exact attempt count, Show only this TAS, Open its TAS in a
-new tab, Show its tab, Open its folder. Keys: Up, Down, Page Up, Page Down,
-Home and End choose a row (and show it), Ctrl+Enter keeps it, Ctrl+C
-copies its inputs, Ctrl+F goes to the filter.
+this tab, Copy exact attempt count, Open its TAS in a new tab, Show its
+tab, Open its folder. Keys: Up, Down, Page Up, Page Down, Home and End
+choose a row (and show it), Ctrl+Enter keeps it, Ctrl+C copies its inputs.
 
 Resting the pointer on a row shows its card (like a tab's): its result and
 gain, whose it is, its run seen from above over the shown tab's base as it
 is now, where it came from, what searched, attempts and time, and whether
-it was kept. History reads the newest 256 restarts of each search at
-first; **Show all** under the table reads every one.
+it was kept. History reads the search's newest 256 restarts at first;
+**Show all** under the table reads every one.
+
+**What is read, and when.** Nothing until the History or TASes panel is
+shown, and then off the window's thread: the map's sessions (its folder's, and its 0.3 key's; nothing of
+other maps), and for each its `session.json` and `summary.json`, what
+History counted of its restarts (`upTo`, the highest restart counted;
+`restarts`, `gains`, the result column, `best` and `bestRestart`,
+`last`). Restarts saved after `upTo` are read and counted, and the summary
+saved again: History keeps it, a search never writes it. A search's
+restarts are read when it is opened.
 
 Each restart saves the base inputs' own result in it (`base` in
 `restart-N.json`: what the gain is from) and when it was saved
@@ -257,7 +290,7 @@ the lineage with `source.base`).
 ### TASes
 
 The shown tab's map's TASes, oldest first, each with its colour (the same
-as in History), its best (of its rows for the target it searched last;
+as in History), its best (of its searches for the target it searched last;
 green while a search of it runs), its base revision, its restarts in
 History and, a line each, the tabs showing it: a green dot when it
 searches, its search's live best, its attempts and attempts per second
@@ -324,17 +357,33 @@ opens in the background). Each returns the new TAS's id and shows it.
 their TAS and tab; `tasId` "" for all) and `tabs.historyRows(session)` (its
 restarts, with `baseRevision`, `base` and `savedUtc`).
 
-**The History rows** (`app::HistoryModel`, `tabs.history`, one per window):
-the shown tab's map's restarts, saved and running, and other sources' rows.
-Filters: `tasFilter` (a TAS id, "" every TAS), `sessionFilter`,
-`textFilter`, `improvedOnly`; order: `sortKey` ("result", "gain", "when",
-"tas", "tab", "search", "restart", "base", "target", "attempts", "elapsed",
-"owner") and `sortAscending` (for "result", false is best first);
-`allRestarts`. Read-only: `mapKey`, `count`, `totalCount`, `tasCount`,
-`truncated`, `ownerShown`, `severalTases`, `sharedResult` ({label, kind}
-when every row shown has the same first result column). `get(row)`,
-`indexOfKey(key)`, `indexOf(session, restart)`, `inputsOf(row)`,
-`bestOfTas(tasId)`, `rowsOfTas(tasId)`, `searchOf(session)`, `reload()`.
+**History** (`app::HistoryModel`, `tabs.history`, one per window): the
+shown tab's map's searches and the restarts of the one opened.
+`historyShown` and `tasesShown` (the panels set them while they show):
+nothing is read while both are false; `loading` while the searches are
+read. `searches` (an `app::HistorySearchesModel`): the searches shown,
+filtered by `tasFilter` (a TAS id, "" every TAS) and `textFilter`, ordered
+by its `sortKey` ("when", "search", "best", "restarts", "gains", "target",
+"tas", "owner") and `sortAscending`; `get(row)`, `indexOfKey(key)`,
+`sharedResult`. Its roles: `key`, `owner`, `local`, `session`, `tasId`,
+`tasName`, `tasKnown`, `tasColor`, `tabId`, `tabName`, `tabOpen`,
+`searchNumber`, `targetId`, `target`, `settings`, `passes`, `created`,
+`last`, `running`, `restarts`, `gains`, `resultLabel`, `resultKind`,
+`better`, `best`, `bestText`, `bestRestart`, `bestCell`, `bestCellUnit`,
+`tasBest`.
+
+`search` (a search's key, "" none) opens a search: the model's rows are
+its restarts (`readingRows` while they are read), `openedSearch` its roles
+as `searches` has them. The rows' filter: `improvedOnly`; order: `sortKey`
+("result", "gain", "raceAt", "restart", "base", "attempts", "elapsed",
+"when") and `sortAscending` (for "result", false is best first);
+`allRestarts`. Read-only: `mapKey`, `count`, `totalCount` (the search's
+restarts), `searchCount`, `tasSearchCount`, `othersCount`, `truncated`,
+`ownerShown`, `severalTases`, `sharedResult` ({label, kind} when every row
+shown has the same first result column). `get(row)`, `indexOfKey(key)`,
+`indexOf(session, restart)`, `inputsOf(row)`, `bestOfTas(tasId)`,
+`rowsOfTas(tasId)`, `searchOf(session)`, `openFolder(searchKey)`,
+`reload()`.
 
 Roles: `key`, `owner` ("" for this ForeverTAS), `ownerId` and `rowId`
 (the source's ids for the owner and the row), `local`, `tasId`,
@@ -354,10 +403,10 @@ restart).
 model whose role names are the roles above; `roles` maps ours to its own
 names where they differ, and with a `mapKey` its rows show only on that map.
 A row with no owner is "Someone"'s; rows with no `tasId` are grouped by owner
-and `tasName`. Only a result (`result` or `resultText`) is needed; such rows
+and `tasName`, and into searches by owner, TAS and `searchNumber`. Only a result (`result` or `resultText`) is needed; such rows
 have no inputs (no run view, Keep or Copy). Its rows are read again whenever
 it changes and go with `removeSource(model)` or when it is deleted. The Owner
-column shows as soon as two owners have rows.
+column shows as soon as one search is someone else's.
 
 In TAS together, the session's History rows are a source on the session's
 map (`{owner: "personName", ownerId: "person", resultText: "result",

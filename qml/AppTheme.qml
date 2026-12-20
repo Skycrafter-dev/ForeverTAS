@@ -44,11 +44,15 @@ QtObject {
     // Radii elsewhere are given for the default corner and scale with it.
     readonly property real cornerScale: cornerRadius / 16
 
+    // Space around and between the panels; off, they sit edge to edge,
+    // square (Main follows the View menu's choice).
+    property bool panelGaps: true
+
     readonly property color glassTint: "#0d1210"
-    readonly property real panelRadius: cornerRadius
+    readonly property real panelRadius: panelGaps ? cornerRadius : 0
     readonly property real controlRadius: 7 * cornerScale
-    readonly property real gap: 8
-    readonly property real margin: 10
+    readonly property real gap: panelGaps ? 8 : 0
+    readonly property real margin: panelGaps ? 10 : 0
     readonly property real headerHeight: 32
 
     readonly property color window: "#0f1311"

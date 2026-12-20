@@ -62,7 +62,13 @@ std::optional<ScriptedSettings> ParseSettings(
     const auto given = settings.find("triggers");
     const ConditionTriggers triggers =
             given != settings.end() ? DecodeConditionTriggers(given->second) : ConditionTriggers{};
-    std::istringstream lines(settings.at("script"));
+    // its let lines read as the values they name
+    const ScriptLetsResult lets = ExpandScriptLets(settings.at("script"));
+    if (lets.error) {
+        *error = *lets.error;
+        return std::nullopt;
+    }
+    std::istringstream lines(lets.expanded);
     std::string line;
     std::size_t lineNumber = 0;
     while (std::getline(lines, line)) {

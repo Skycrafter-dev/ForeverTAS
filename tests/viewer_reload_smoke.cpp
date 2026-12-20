@@ -13,6 +13,24 @@ int main(int argc, char **argv) {
     QGuiApplication application(argc, argv);
     forevertas::viewer::RaceViewerController viewer;
     const QString packs = QString::fromLocal8Bit(argv[1]);
+    if (QString::fromLocal8Bit(argv[3]) == QStringLiteral("--parallel-same-map")) {
+        forevertas::viewer::RaceViewerController second;
+        const QString map = QString::fromLocal8Bit(argv[2]);
+        QTimer poll; poll.setInterval(10);
+        QObject::connect(&poll,&QTimer::timeout,[&]{
+            if (!viewer.isMapLoaded(packs,map) || !second.isMapLoaded(packs,map)) return;
+            if (!viewer.sharesStaticSceneWith(second)) {
+                std::cerr << "parallel same-map tabs retained different physical scenes\n";
+                application.exit(1); return;
+            }
+            std::cout << "two simultaneous native viewers share one physical scene\n";
+            application.exit(0);
+        });
+        QTimer::singleShot(30000,&application,[&]{ std::cerr << "parallel load timed out\n"; application.exit(2); });
+        // Both workers are dispatched before returning to the UI loop.
+        viewer.loadMap(packs,map); second.loadMap(packs,map); poll.start();
+        return application.exec();
+    }
     const QString replays[]{
             QString::fromLocal8Bit(argv[2]),
             QString::fromLocal8Bit(argv[3]),

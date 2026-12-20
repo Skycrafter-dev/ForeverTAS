@@ -1,4 +1,5 @@
 #include "app/search_controller.h"
+#include "app/gbx_file.h"
 
 #include "app/map_triggers.h"
 #include "evaluators/scripted_target_evaluator.h"
@@ -22,6 +23,7 @@
 #include "mutations/input_event_formatter.h"
 #include "mutations/replay_input_script.h"
 #include "searches/algorithm_registry.h"
+#include "searches/setting_labels.h"
 #include "searches/option_settings_utils.h"
 #include "time_format.h"
 #include "speed_format.h"
@@ -195,7 +197,7 @@ QString WhyBaseHasNoScore(SearchRequest request, const QString &script, const Co
         if (!EvaluateBaseline(request, &control)) return QStringLiteral("No score: the base inputs don't reach the target.");
     }
     QStringList never;
-    const QStringList lines = script.split(QLatin1Char('\n'));
+    const QStringList lines = QString::fromStdString(BlankBlockComments(script.toStdString())).split(QLatin1Char('\n'));
     for (qsizetype index = 0; index < lines.size(); ++index) {
         const std::string line = lines[index].toStdString();
         const std::string_view stripped = StripScriptComment(line);
@@ -249,6 +251,7 @@ SearchController::SearchController(SetupStore *setup, Tas *tas, QObject *parent)
 }
 
 void SearchController::initialize() {
+    tas_->pinPayload();
     // FOREVERTAS_STUCK_MS: a shorter limit than two minutes (for tests)
     const int stuckMs = qEnvironmentVariableIntValue("FOREVERTAS_STUCK_MS");
     stuckAfterMs_ = stuckMs > 0 ? stuckMs : 2 * 60 * 1000;
@@ -293,6 +296,11 @@ void SearchController::initialize() {
             &PoseTargetModel::selectedTargetChanged,
             this,
             &SearchController::synchronizeSelectedPoseTarget);
+    connect(&cuboidTargets_, &CuboidTargetModel::selectedTargetChanged, this, &SearchController::followTargetTrigger);
+    connect(&customVolumeTargets_, &CustomVolumeTargetModel::selectedTargetChanged, this,
+            &SearchController::followTargetTrigger);
+    connect(&poseTargets_, &PoseTargetModel::selectedTargetChanged, this, &SearchController::followTargetTrigger);
+    connect(this, &SearchController::evaluationTargetIdChanged, this, &SearchController::followTargetTrigger);
     AppPreferences &preferences = Preferences();
     connect(&preferences, &AppPreferences::searchPreferencesChanged, this,
             &SearchController::refreshValidation);
@@ -453,7 +461,9 @@ bool SearchController::setTas(Tas *tas) {
     if (tas == nullptr || tas == tas_) return tas == tas_;
     if (running_ || extractingReplayInputs_ || evaluatingBase()) return false;
     disconnect(tas_, nullptr, this, nullptr);
+    tas_->unpinPayload();
     tas_ = tas;
+    tas_->pinPayload();
     if (ownTas_ && ownTas_.get() != tas) ownTas_.reset();
     connectTas();
     useMapTriggers();
@@ -500,6 +510,7 @@ void SearchController::setSearchBaseRevision(int revision) {
 
 SearchController::~SearchController() {
     waitForWorker();
+    tas_->unpinPayload();
 }
 
 QString SearchController::packsDirectory() const {
@@ -532,9 +543,9 @@ bool SearchController::canExtractReplayInputs() const {
     return !shuttingDown_ && !running_ && !extractingReplayInputs_ && !evaluatingBase() &&
             packsInfo.isDir() && packsInfo.isReadable() &&
             replayInfo.isFile() && replayInfo.isReadable() &&
-            replayInfo.fileName().endsWith(
-                    QStringLiteral(".Replay.Gbx"),
-                    Qt::CaseInsensitive);
+            // Same 13-byte class check as File > Open. Public replays can
+            // have a plain .gbx or extensionless download name.
+            ReadGbxFileKind(replayInfo.absoluteFilePath()) == GbxFileKind::Replay;
 }
 
 QString SearchController::replayInputStatusText() const {
@@ -1008,6 +1019,30 @@ void SearchController::editTrigger(const QString &kind, int index) {
     else if (kind == QLatin1String("pose")) poseTargets_.editTarget(index);
     else return;
     setEditedTriggerKind(kind);
+}
+
+void SearchController::editTargetTrigger(bool editing) {
+    if (targetTriggerEditing_ != editing) {
+        targetTriggerEditing_ = editing;
+        emit targetTriggerEditingChanged();
+    }
+    followTargetTrigger();
+}
+
+void SearchController::followTargetTrigger() {
+    if (!targetTriggerEditing_) return;
+    const QString target = evaluationTargetId();
+    if (target == QLatin1String(kVolumeEntryEvaluationId)) {
+        editTrigger(QStringLiteral("box"), cuboidTargets_.selectedIndex());
+    } else if (target == QLatin1String(kCustomVolumeEntryEvaluationId)) {
+        editTrigger(QStringLiteral("shape"), customVolumeTargets_.selectedIndex());
+    } else if (target == QLatin1String(kPoseTargetEvaluationId)) {
+        editTrigger(QStringLiteral("pose"), poseTargets_.selectedIndex());
+    } else {
+        // (a target without a trigger of its own)
+        targetTriggerEditing_ = false;
+        emit targetTriggerEditingChanged();
+    }
 }
 
 bool SearchController::renameTrigger(const QString &kind, int index, const QString &name) {
@@ -1606,6 +1641,18 @@ void SearchController::setSearchAlgorithmSetting(const QString &key,
     refreshValidation();
 }
 
+bool SearchController::setLocalBasicBuildOnBest(quint64 revision, const BasicBuildOnBestState &expected,
+                                                const BasicBuildOnBestState &wanted) {
+    if (shuttingDown_ || running_ || stopping_ || extractingReplayInputs_ || evaluatingBase() ||
+        setup_->revision() != revision) return false;
+    const auto changed = configuration_.setBasicBuildOnBest(expected, wanted);
+    if (setup_->revision() != revision) {
+        emit searchAlgorithmSettingsChanged();
+        refreshValidation();
+    }
+    return changed && setup_->revision() == revision + 1 && configuration_.basicBuildOnBest() == wanted;
+}
+
 void SearchController::addModifierPass(const QString &id) {
     if (!configuration_.addModifierPass(id)) return;
     emit modifierPassesChanged();
@@ -1634,6 +1681,22 @@ void SearchController::setModifierPassEnabled(int index, bool enabled) {
     if (running_ || !configuration_.setModifierPassEnabled(index, enabled)) return;
     emit modifierPassesChanged();
     refreshValidation();
+}
+
+bool SearchController::setModifierPassFlags(const QVariantList &expected, const QList<bool> &enabled) {
+    if (shuttingDown_ || running_ || stopping_ || extractingReplayInputs_ || evaluatingBase() ||
+        !configuration_.setModifierPassFlags(expected, enabled)) return false;
+    emit modifierPassesChanged();
+    refreshValidation();
+    return true;
+}
+
+bool SearchController::restoreModifierPassWindows(const QVariantList &wanted) {
+    if (shuttingDown_ || running_ || stopping_ || extractingReplayInputs_ || evaluatingBase() ||
+        !configuration_.restoreModifierWindows(wanted)) return false;
+    emit modifierPassesChanged();
+    refreshValidation();
+    return true;
 }
 
 void SearchController::setModifierPassSetting(int index,
@@ -1787,6 +1850,28 @@ void SearchController::propagateWindowChain(const QString &key) {
         }
     }
     propagatingWindowChain_ = false;
+}
+
+QString SearchController::changedSettings(const QString &componentId, const QVariantMap &settings,
+                                          const QStringList &keys, const QVariantMap &labels) const {
+    const std::string id = componentId.toStdString();
+    const OptionSettings *defaults = nullptr;
+    if (const auto *target = FindEvaluationTarget(id)) defaults = &target->defaultSettings;
+    if (const auto *modifier = FindModifier(id)) defaults = &modifier->defaultSettings;
+    if (const auto *algorithm = FindSearchAlgorithm(id)) defaults = &algorithm->defaultSettings;
+    QStringList changed;
+    for (const QString &key : keys) {
+        const auto found = defaults != nullptr ? defaults->find(key.toStdString()) : OptionSettings::const_iterator();
+        const QString fallback = defaults != nullptr && found != defaults->end()
+                ? QString::fromStdString(found->second) : QString();
+        if (settings.value(key, fallback).toString() == fallback) continue;
+        // the form's own short name, else the one the window uses
+        const QString label = labels.value(key).toString();
+        changed.append(!label.isEmpty() ? label : QString::fromStdString(SettingLabel(id, key.toStdString())));
+    }
+    changed.removeAll(QString());
+    changed.removeDuplicates();
+    return changed.join(QStringLiteral(", "));
 }
 
 void SearchController::setEvaluationTargetSetting(const QString &key,
@@ -2068,22 +2153,192 @@ void SearchController::extractReplayInputs() {
     thread->start();
 }
 
-void SearchController::startSearch() {
+QStringList SearchController::resolvedSearchDevices() const {
+    const auto validation = validate();
+    return validation.request ? validation.deviceIds : QStringList{};
+}
+
+void SearchController::startLocalSearch(const QStringList &reviewedDevices) {
+    if (reviewedDevices.isEmpty()) return;
+    for (const QString &id : reviewedDevices) {
+        if (id != QLatin1String("cpu") && id != QLatin1String("cuda") && id != QLatin1String("hip")) return;
+    }
+    startSearchChecked(reviewedDevices);
+}
+
+
+namespace {
+
+bool IsLocalPassWindowValid(int startMs, qint64 endMs, const QString &horizonText, QString &problem) {
+    if (startMs < 0 || endMs <= startMs || startMs % kSearchTickDurationMs || endMs % kSearchTickDurationMs) {
+        problem = QObject::tr("The pass window needs a later end on the 10 ms clock.");
+        return false;
+    }
+    bool ok = false;
+    const auto horizon = horizonText.toLongLong(&ok);
+    if (!ok || endMs > horizon || endMs > std::numeric_limits<int>::max()) {
+        problem = QObject::tr("The pass window ends after the current search horizon.");
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+std::optional<QVariantList> SearchController::previewLocalPassWindows(int minTimeMs, qint64 checkpointMs,
+        QString &problem, const std::optional<QList<int>> &onlyOrdinals) const {
+    // The very same model operation is used for preview and commit, and
+    // this store is never shared with the controller or any search worker.
+    if (running_ || stopping() || evaluatingBase() || extractingReplayInputs_ || shuttingDown_) {
+        problem = tr("Finish the current operation before changing pass windows.");
+        return std::nullopt;
+    }
+    if (!IsLocalPassWindowValid(minTimeMs, checkpointMs, simulationHorizonMs_, problem)) return std::nullopt;
+    SetupStore shadow(setup_->values());
+    SearchConfigurationModel configuration(shadow);
+    return configuration.setEnabledModifierWindows(minTimeMs, static_cast<int>(checkpointMs), problem, onlyOrdinals);
+}
+
+std::optional<QVariantList> SearchController::applyLocalPassWindows(const QVariantList &expected, int minTimeMs,
+        qint64 endMs, QString &problem, const std::optional<QList<int>> &onlyOrdinals) {
+    if (running_ || stopping() || evaluatingBase() || extractingReplayInputs_ || shuttingDown_ ||
+        expected != modifierPasses()) {
+        problem = tr("The pass list or search changed. Nothing applied.");
+        return std::nullopt;
+    }
+    if (!IsLocalPassWindowValid(minTimeMs, endMs, simulationHorizonMs_, problem)) return std::nullopt;
+    const auto changed = configuration_.setEnabledModifierWindows(minTimeMs, static_cast<int>(endMs), problem, onlyOrdinals);
+    if (changed && !changed->isEmpty()) {
+        emit modifierPassesChanged();
+        refreshValidation();
+    }
+    return changed;
+}
+
+std::optional<LocalSpeedSearchSetup> SearchController::prepareLocalSpeedSearch(
+        const LocalSearchPlan &plan, qint64 checkpointMs, QString &problem) const {
+    problem.clear();
+    auto fail = [&](QString why) -> std::optional<LocalSpeedSearchSetup> {
+        problem = std::move(why);
+        return std::nullopt;
+    };
+    if (running_ || stopping() || evaluatingBase() || extractingReplayInputs_ || shuttingDown_)
+        return fail(tr("Finish the current operation before preparing a search."));
+    if (autoRestarts())
+        return fail(tr("Disable autorestarts for a one-search ping rule."));
+    if (!Preferences().cpuThreads())
+        return fail(tr("Choose a valid local CPU worker count."));
+    if (plan.modificationStartMs < 0 || checkpointMs <= plan.modificationStartMs ||
+        plan.modificationStartMs % kSearchTickDurationMs || checkpointMs % kSearchTickDurationMs ||
+        !std::isfinite(plan.improvementKph) || plan.improvementKph <= 0 ||
+        !plan.attemptsLimit || (plan.minimumWorldY && !std::isfinite(*plan.minimumWorldY)))
+        return fail(tr("Check the modification window and ping thresholds."));
+
+    const auto current = validate(true);
+    if (!current.request) return fail(current.error);
+    const auto horizon = current.request->simulationHorizonMs;
+    if (checkpointMs > horizon) return fail(tr("The checkpoint is after the search end."));
+
+    LocalSpeedSearchSetup result;
+    result.before = setup_->values();
+    result.setupRevision = setup_->revision();
+    result.baseRevision = tas_->baseRevision();
+    result.searchSerial = searchSerial_;
+    result.checkpointMs = checkpointMs;
+    result.horizonMs = static_cast<int>(horizon);
+    result.plan = plan;
+    // The benchmark refers to the original base, not an already-constrained
+    // mutation. Keep the existing rules. The new Y rule applies to candidates.
+    // The native total-speed window/horizon and exact engine are identical.
+    result.baseCondition = current.request->condition;
+
+    SetupStore shadow(result.before);
+    SearchConfigurationModel configuration(shadow);
+    configuration.setConditionTriggers(conditionTriggers());
+    configuration.setSearchAlgorithmId(QString::fromLatin1(kBasicBruteForceSearchId));
+    configuration.setEvaluationTargetId(QString::fromLatin1(kVelocityEvaluationId));
+    const auto start = QString::number(plan.modificationStartMs);
+    for (const auto &[name, value] : std::initializer_list<std::pair<QString, QString>>{
+            {QStringLiteral("minTimeMs"), start},
+            {QStringLiteral("maxTimeMs"), QString::number(horizon)},
+            {QStringLiteral("maxTimeMode"), QStringLiteral("fixed")},
+            {QStringLiteral("mode"), QStringLiteral("total")},
+            {QStringLiteral("alignmentEnabled"), QStringLiteral("false")}})
+        configuration.setEvaluationTargetSetting(name, value);
+    const auto windows = configuration.setEnabledModifierWindows(
+            plan.modificationStartMs, static_cast<int>(checkpointMs), problem);
+    if (!windows) return std::nullopt;
+    result.passes = *windows;
+    if (randomizeSeedsOnStart_)
+        configuration.randomizeModifierSeeds(QRandomGenerator::system()->generate());
+
+    QString condition = conditionScript_;
+    if (plan.minimumWorldY) {
+        const auto rule = QStringLiteral("car.position.y >= %1").arg(QString::number(*plan.minimumWorldY, 'g', 14));
+        if (!condition.split(u'\n').contains(rule)) {
+            if (!condition.isEmpty() && !condition.endsWith(u'\n')) condition += u'\n';
+            condition += rule;
+        }
+    }
+    // A previous Point target's symbolic point may not be retained by Speed.
+    const auto compiled = CompileConditionScript(condition.toStdString(), {}, conditionTriggers());
+    if (compiled.error) return fail(QString::fromStdString(*compiled.error));
+    shadow.setValue(QLatin1String(kConditionScriptKey), condition);
+    shadow.setValue(QLatin1String(kSearchDevicesKey), QStringLiteral("cpu"));
+    shadow.setValue(QLatin1String(kCpuEngineKey), QString());
+    shadow.setValue(QLatin1String(kApproximatePhysicsKey), false);
+    const auto validated = configuration.validate(kSearchTickDurationMs, horizon);
+    if (!validated.configuration) return fail(validated.error);
+    result.after = shadow.values();
+    return result;
+}
+
+bool SearchController::startLocalSpeedSearch(const LocalSpeedSearchSetup &prepared, QString &problem) {
+    problem.clear();
+    if (running_ || stopping() || evaluatingBase() || extractingReplayInputs_ || shuttingDown_ ||
+        autoRestarts() || searchSerial_ != prepared.searchSerial || setup_->revision() != prepared.setupRevision ||
+        setup_->values() != prepared.before || tas_->baseRevision() != prepared.baseRevision) {
+        problem = tr("The tab or search settings changed. Nothing applied.");
+        return false;
+    }
+    // One replacement of the actual setup; normal controller signals update
+    // the native controls and record one EditHistory gesture in the caller.
+    setup_->replace(prepared.after);
+    reloadSetup();
+    if (canStart() && !cpuReference_ && !approximatePhysics_ &&
+        resolvedSearchDevices() == QStringList{QStringLiteral("cpu")}) {
+        startSearchChecked({QStringLiteral("cpu")}, LocalSearchWatchSpec{
+            prepared.plan.improvementKph, prepared.plan.attemptsLimit, prepared.baseCondition});
+        if (running_ && searchSerial_ != prepared.searchSerial) return true;
+    }
+    problem = validationMessage();
+    if (problem.isEmpty()) problem = tr("Could not start the validated local CPU search.");
+    if (!running_ && setup_->values() == prepared.after) {
+        setup_->replace(prepared.before);
+        reloadSetup();
+    }
+    return false;
+}
+
+void SearchController::startSearch() { startSearchChecked({}); }
+
+void SearchController::startSearchChecked(const QStringList &requiredDevices,
+                                           std::optional<LocalSearchWatchSpec> watch) {
     if (shuttingDown_ || running_ || extractingReplayInputs_ || evaluatingBase()) {
         return;
     }
 
     ValidationResult validation = validate();
-    if (!validation.request) {
+    if (!validation.request || (!requiredDevices.isEmpty() && validation.deviceIds != requiredDevices)) {
         refreshValidation();
         return;
     }
-    if (randomizeSeedsOnStart_ &&
+    if (!watch && randomizeSeedsOnStart_ &&
         configuration_.randomizeModifierSeeds(
                 QRandomGenerator::system()->generate())) {
         emit modifierPassesChanged();
         validation = validate();
-        if (!validation.request) {
+        if (!validation.request || (!requiredDevices.isEmpty() && validation.deviceIds != requiredDevices)) {
             refreshValidation();
             return;
         }
@@ -2135,6 +2390,18 @@ void SearchController::startSearch() {
             iterationPhase_,
             restartPolicy,
             validation.devices);
+    if (watch) {
+        const auto serial = searchSerial_;
+        worker->watchLocalSearch(std::move(*watch));
+        connect(worker, &SearchWorker::localWatchBaseline, this, [this, serial](const QVariantMap &report) {
+            if (searchSerial_ == serial && running_ && !stopping()) emit localSearchBaseline(report);
+        });
+        connect(worker, &SearchWorker::localWatchTriggered, this, [this, serial](const QVariantMap &report) {
+            if (searchSerial_ != serial || !running_ || stopping()) return;
+            Preferences().playImprovementSound();
+            emit localSearchPing(report);
+        });
+    }
     // the TAS's map, identified from this replay already (as Identify does)
     const bool mapKnown = !tas_->mapKey().isEmpty() && tas_->scenarioPath() == replayPath();
     worker->setTags({tas_->id(), tas_->name(), tabId_, tabName_, 0u, mapKnown ? tas_->mapKey() : QString(),
@@ -2197,9 +2464,21 @@ void SearchController::startSearch() {
     connect(worker, &SearchWorker::baseRevisionChanged, this,
             &SearchController::setSearchBaseRevision);
     connect(worker, &SearchWorker::iterationCountChanged, this,
-            [this](qulonglong count) {
-                if (iterationCount_ == count) return;
+            [this, serial = searchSerial_](qulonglong count) {
+                if (serial != searchSerial_ || iterationCount_ == count) return;
                 iterationCount_ = count;
+                if (localAttemptAlert_ && running_ && !stopping() && count >= localAttemptAlert_) {
+                    // Reports arrive in batches. The first crossing wins,
+                    // and callbacks must already observe the disarmed state.
+                    const auto threshold = localAttemptAlert_;
+                    localAttemptAlert_ = 0;
+                    ++localAttemptAlertRevision_;
+                    Preferences().playImprovementSound();
+                    emit localSearchPing({{QStringLiteral("reason"), QStringLiteral("attempts")},
+                                          {QStringLiteral("attempts"), QString::number(count)},
+                                          {QStringLiteral("threshold"), QString::number(threshold)},
+                                          {QStringLiteral("search_id"), QString::number(qulonglong(serial))}});
+                }
                 emit metricsChanged();
             });
     connect(worker,
@@ -2619,48 +2898,39 @@ double SearchController::evaluationStartMs() const {
 }
 
 void SearchController::refreshSessions() {
+    // The map's sessions are read when asked (listSessions): read here, at
+    // every start and in every tab, a long History kept the window from
+    // opening for a minute.
     historyHasOlder_ = historyHasNewer_ = false;
     historySelectionExplicit_ = false;
     selectedCycleRestart_ = -1;
+    sessionsListed_ = false;
+    sessionOptions_.clear();
+    cycleRows_.clear();
+    selectedSessionDirectory_.clear();
+    selectedInputsText_.clear();
     emit searchSessionReset();
-    if (!QFileInfo(packsDirectory()).isDir() ||
-        !QFileInfo(replayPath()).isFile()) {
+    // a file of a TAS not saved yet: its map, found once
+    if (QFileInfo(packsDirectory()).isDir() && QFileInfo(replayPath()).isFile() && tas_->mapKey().isEmpty())
+        identifyMap();
+    emit historyChanged();
+}
+
+void SearchController::listSessions() {
+    if (sessionsListed_ || running_) return;
+    sessionsListed_ = true;
+    const QString mapKey = tas_->mapKey();
+    if (mapKey.isEmpty()) return;
+    try {
+        sessionOptions_ = SearchSessionStore::SessionsForMap(mapKey);
+    } catch (const std::exception &) {
         sessionOptions_.clear();
-        cycleRows_.clear();
-        selectedSessionDirectory_.clear();
-        selectedInputsText_.clear();
+    }
+    if (sessionOptions_.isEmpty()) {
         emit historyChanged();
         return;
     }
-    try {
-        QString mapKey = tas_->mapKey();
-        if (mapKey.isEmpty()) {
-            // a file of a TAS not saved yet: its map, found once (no
-            // sessions to show until then)
-            identifyMap();
-            sessionOptions_.clear();
-            cycleRows_.clear();
-            selectedSessionDirectory_.clear();
-            selectedInputsText_.clear();
-            emit historyChanged();
-            return;
-        }
-        sessionOptions_ = SearchSessionStore::SessionsForMap(mapKey);
-        if (sessionOptions_.isEmpty()) {
-            selectedSessionDirectory_.clear();
-            cycleRows_.clear();
-            selectedInputsText_.clear();
-            emit historyChanged();
-            return;
-        }
-        selectSession(static_cast<int>(sessionOptions_.size()) - 1);
-    } catch (const std::exception &) {
-        sessionOptions_.clear();
-        cycleRows_.clear();
-        selectedSessionDirectory_.clear();
-        selectedInputsText_.clear();
-        emit historyChanged();
-    }
+    selectSession(static_cast<int>(sessionOptions_.size()) - 1);
 }
 
 void SearchController::identifyMap() {
@@ -2788,12 +3058,26 @@ void SearchController::refreshValidation() {
     }
 }
 
+bool SearchController::changeLocalAttemptAlert(quint64 serial, quint64 revision, quint64 at) {
+    if (!running_ || stopping() || serial != searchSerial_ || revision != localAttemptAlertRevision_ ||
+        runningDeviceIds_.contains(QStringLiteral("remote"))) return false;
+    if (at ? (localAttemptAlert_ || autoRestarts() || at > 999999999 || at <= iterationCount_)
+           : !localAttemptAlert_) return false;
+    localAttemptAlert_ = at;
+    ++localAttemptAlertRevision_;
+    return true;
+}
+
 void SearchController::setRunning(bool value) {
     if (running_ == value) {
         return;
     }
     const bool oldCanStart = canStart();
     running_ = value;
+    if (!value && localAttemptAlert_) {
+        localAttemptAlert_ = 0;
+        ++localAttemptAlertRevision_;
+    }
     if (!value && !deviceSpeeds_.isEmpty()) {
         deviceSpeeds_.clear();
         emit deviceSpeedsChanged();

@@ -103,12 +103,17 @@ QString DockDefaults::state(qreal w, qreal h, qreal m, qreal g, qreal hh) {
             Floating(QStringLiteral("g24"), QStringLiteral("splits"), x1 - 12 - 230,
                      cameraY + cameraHeight + g + telemetryHeight + g, 230, hh + 230),
             Floating(QStringLiteral("g26"), QStringLiteral("manualDrive"), middle - 130,
-                     bottom - 12 - (small ? 0 : playbackHeight + g) - (hh + 36), 260, hh + 36)};
+                     bottom - 12 - (small ? 0 : playbackHeight + g) - (hh + 36), 260, hh + 36),
+            // (closed: the race view's lower right, when asked for)
+            Floating(QStringLiteral("g27"), QStringLiteral("speedometer"), x1 - 12 - 230, y1 - 12 - (hh + 84), 230,
+                     hh + 84),
+            Floating(QStringLiteral("g28"), QStringLiteral("gearRevs"), x1 - 12 - 270,
+                     y1 - 12 - (hh + 84) - g - (hh + 64), 270, hh + 64)};
     if (!small) {
         floating.append(Floating(QStringLiteral("g25"), QStringLiteral("playback"), middle - 215,
                                  y1 - 12 - playbackHeight, 430, playbackHeight));
     }
-    QJsonArray closed{QStringLiteral("liveTas")};
+    QJsonArray closed{QStringLiteral("liveTas"), QStringLiteral("speedometer"), QStringLiteral("gearRevs")};
     if (small) closed.append(QStringLiteral("telemetry"));
     // (the area it was made for: made again for another, or applied once the window's has changed, the
     // floating panels are moved from it as a resize would)

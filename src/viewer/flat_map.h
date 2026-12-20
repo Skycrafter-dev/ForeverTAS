@@ -33,7 +33,7 @@ class FlatMap : public QObject {
     Q_PROPERTY(bool loading READ loading NOTIFY stateChanged)
     // Why the map could not be loaded ("": it was, or it is loading).
     Q_PROPERTY(QString error READ error NOTIFY stateChanged)
-    // [{geometry, translucent, doubleSided}], opaque meshes first.
+    // [{geometry, translucent, doubleSided, planarMinY, planarMaxY}], opaque meshes first.
     Q_PROPERTY(QVariantList meshes READ meshes NOTIFY stateChanged)
 
 public:
@@ -60,6 +60,8 @@ public:
         QByteArray vertices;
         bool translucent = false;
         bool doubleSided = false;
+        bool hasPlane = false;
+        float planarMinY = 0.0f, planarMaxY = 0.0f;
         float boundsMin[3] = {0.0f, 0.0f, 0.0f};
         float boundsMax[3] = {0.0f, 0.0f, 0.0f};
     };

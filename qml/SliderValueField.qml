@@ -1,7 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 
-TextField {
+ThemedTextField {
     id: control
 
     property string value: ""
@@ -33,6 +33,10 @@ TextField {
     horizontalAlignment: TextInput.AlignRight
     selectByMouse: true
     inputMethodHints: Qt.ImhFormattedNumbersOnly
+    validator: RegularExpressionValidator {
+        regularExpression: control.integer ? /^[+-]?[0-9]+$/ :
+                           /^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)$/
+    }
     color: enabled ? fieldTextColor : fieldDisabledTextColor
     font.family: "monospace"
     Accessible.name: accessibleName

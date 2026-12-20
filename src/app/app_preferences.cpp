@@ -1,4 +1,9 @@
 #include "app/app_preferences.h"
+#include "app/voice_feedback_log.h"
+#include "app/voice_understanding.h"
+#include <QClipboard>
+#include <QDateTime>
+#include <QStandardPaths>
 
 #include <thread>
 
@@ -40,8 +45,14 @@ constexpr char kCudaCalibrationEnabledKey[] = "backends/cuda/calibrationEnabled"
 constexpr char kHipCalibrationEnabledKey[] = "backends/hip/calibrationEnabled";
 constexpr char kImprovementSoundKey[] = "search/improvementSound";
 constexpr char kDrawTargetsThroughBlocksKey[] = "viewer/drawTargetsThroughBlocks";
+constexpr char kVoiceFeedbackKey[]="voice/textFeedbackEnabled";
+constexpr char kVoiceConfirmConsequencesKey[] = "voice/confirmConsequences";
+constexpr char kVoiceRunClearCommandsKey[] = "voice/runClearCommands";
 constexpr char kTabGhostsKey[] = "viewer/tabGhosts";
 constexpr char kCheckpointNumbersKey[] = "viewer/checkpointNumbers";
+constexpr char kPanelsLockedKey[] = "ui/panelsLocked";
+constexpr char kPanelGapsKey[] = "ui/panelGaps";
+constexpr char kStadiumSphereKey[] = "viewer/stadiumSphere";
 constexpr char kTogetherCarsKey[] = "viewer/togetherCars";
 constexpr char kTargetMouseEditingLockedKey[] = "viewer/targetMouseEditingLocked";
 constexpr char kViewerVisibleKey[] = "viewer/visible";
@@ -134,8 +145,14 @@ void AppPreferences::reload() {
     if (improvementSound_ != QLatin1String("first") && improvementSound_ != QLatin1String("every"))
         improvementSound_ = QStringLiteral("off");
     drawTargetsThroughBlocks_ = StoredBool(kDrawTargetsThroughBlocksKey, false);
+    voiceFeedbackEnabled_ = StoredBool(kVoiceFeedbackKey,false);
+    voiceConfirmConsequences_ = StoredBool(kVoiceConfirmConsequencesKey, false);
+    voiceRunClearCommands_ = StoredBool(kVoiceRunClearCommandsKey, false);
     tabGhosts_ = StoredBool(kTabGhostsKey, false);
     checkpointNumbers_ = StoredBool(kCheckpointNumbersKey, true);
+    panelsLocked_ = StoredBool(kPanelsLockedKey, false);
+    panelGaps_ = StoredBool(kPanelGapsKey, true);
+    stadiumSphere_ = StoredBool(kStadiumSphereKey, false);
     togetherCars_ = StoredBool(kTogetherCarsKey, true);
     targetMouseEditingLocked_ = StoredBool(kTargetMouseEditingLockedKey, false);
     viewerVisible_ = StoredBool(kViewerVisibleKey, true);
@@ -149,8 +166,14 @@ void AppPreferences::reload() {
     emit hipCalibrationEnabledChanged();
     emit improvementSoundChanged();
     emit drawTargetsThroughBlocksChanged();
+    emit voiceRunClearCommandsChanged();
+    emit voiceFeedbackEnabledChanged();
+    emit voiceConfirmConsequencesChanged();
     emit tabGhostsChanged();
     emit checkpointNumbersChanged();
+    emit panelsLockedChanged();
+    emit panelGapsChanged();
+    emit stadiumSphereChanged();
     emit togetherCarsChanged();
     emit viewerVisibleChanged();
     emit conditionReferenceShownChanged();
@@ -381,6 +404,91 @@ void AppPreferences::setDrawTargetsThroughBlocks(bool value) {
     emit drawTargetsThroughBlocksChanged();
 }
 
+namespace {
+VoiceFeedbackLog feedbackFile(){
+    return VoiceFeedbackLog(QDir(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)).filePath("voice-feedback"));
+}
+// Read, append and clear are ordered by the GUI thread posting to one event
+// queue. No filesystem sync or clipboard aggregation on the recognition path.
+class FeedbackQueue {
+public:
+    FeedbackQueue() {
+        target.moveToThread(&worker);
+        worker.setObjectName("voice-feedback");
+        worker.start();
+        // The shipping app uses _Exit after app.exec(). Flush the accepted
+        // text rows at normal close without relying on static destructors.
+        if(auto *app=QCoreApplication::instance())
+            QObject::connect(app,&QCoreApplication::aboutToQuit,&target,[]{},Qt::BlockingQueuedConnection);
+    }
+    ~FeedbackQueue() {
+        QMetaObject::invokeMethod(&target, []{}, Qt::BlockingQueuedConnection);
+        worker.quit();worker.wait();
+    }
+    QThread worker;
+    QObject target;
+};
+FeedbackQueue &feedbackQueue(){static FeedbackQueue queue;return queue;}
+template<class Fn> void queueFeedback(Fn fn){
+    QMetaObject::invokeMethod(&feedbackQueue().target,std::move(fn),Qt::QueuedConnection);
+}
+}
+void AppPreferences::feedbackNotice(const QString &text){
+    voiceFeedbackNotice_=text;emit voiceFeedbackNoticeChanged();
+}
+void AppPreferences::setVoiceFeedbackEnabled(bool enabled){
+    if(voiceFeedbackEnabled_==enabled)return;
+    voiceFeedbackEnabled_=enabled;
+    AppSettings::Instance().setValue(QLatin1String(kVoiceFeedbackKey),enabled);
+    feedbackNotice({});emit voiceFeedbackEnabledChanged();
+}
+void AppPreferences::beginVoiceFeedback(){ResetAnsweredVoiceVersion();}
+QString AppPreferences::feedbackModuleVersion()const{return AnsweredVoiceVersion();}
+void AppPreferences::recordVoiceFeedback(const QString &source,const QString &engine,const QString &version,
+    const QString &transcript,const QString &command,const QString &status,const QString &message,const QString &configuredVersion){
+    if(!voiceFeedbackEnabled_)return;
+    const auto file=feedbackFile();
+    const auto time=QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
+    queueFeedback([=]{
+        if(!file.append(true,source,engine,version,transcript,command,status,message,time,configuredVersion))
+            QMetaObject::invokeMethod(this,[this]{feedbackNotice(tr("Couldn’t write the local feedback log."));});
+    });
+}
+void AppPreferences::openVoiceFeedbackFolder(){
+    const auto file=feedbackFile();
+    if(!file.exists()){feedbackNotice(tr("No logged commands yet."));return;}
+    if(!QDesktopServices::openUrl(QUrl::fromLocalFile(file.folder()))) feedbackNotice(tr("Couldn’t open the log folder."));
+}
+void AppPreferences::copyFailedVoiceFeedback(){
+    const auto file=feedbackFile();
+    queueFeedback([this,file]{
+        bool readOk=false;const auto text=file.failedText(&readOk);
+        QMetaObject::invokeMethod(this,[this,text,readOk]{
+            if(!readOk){feedbackNotice(tr("Couldn’t read the local feedback log. Try again."));return;}
+            if(text.isEmpty()){feedbackNotice(tr("No failed commands to copy."));return;}
+            QApplication::clipboard()->setText(text);feedbackNotice(tr("Copied unsuccessful commands."));
+        });
+    });
+}
+void AppPreferences::clearVoiceFeedback(){
+    const auto file=feedbackFile();
+    queueFeedback([this,file]{const auto ok=file.clear();
+        QMetaObject::invokeMethod(this,[this,ok]{feedbackNotice(ok?tr("Log cleared."):tr("Couldn’t clear the log."));});
+    });
+}
+void AppPreferences::setVoiceConfirmConsequences(bool value) {
+    if (voiceConfirmConsequences_ == value) return;
+    voiceConfirmConsequences_ = value;
+    AppSettings::Instance().setValue(QLatin1String(kVoiceConfirmConsequencesKey), value);
+    emit voiceConfirmConsequencesChanged();
+}
+void AppPreferences::setVoiceRunClearCommands(bool value) {
+    if (voiceRunClearCommands_ == value) return;
+    voiceRunClearCommands_ = value;
+    AppSettings::Instance().setValue(QLatin1String(kVoiceRunClearCommandsKey), value);
+    emit voiceRunClearCommandsChanged();
+}
+
 bool AppPreferences::ecoMode() const {
     return viewer::EcoMode::Instance().on();
 }
@@ -406,11 +514,32 @@ void AppPreferences::setTabGhosts(bool value) {
     emit tabGhostsChanged();
 }
 
+void AppPreferences::setStadiumSphere(bool value) {
+    if (stadiumSphere_ == value) return;
+    stadiumSphere_ = value;
+    AppSettings::Instance().setValue(QLatin1String(kStadiumSphereKey), value);
+    emit stadiumSphereChanged();
+}
+
 void AppPreferences::setCheckpointNumbers(bool value) {
     if (checkpointNumbers_ == value) return;
     checkpointNumbers_ = value;
     AppSettings::Instance().setValue(QLatin1String(kCheckpointNumbersKey), value);
     emit checkpointNumbersChanged();
+}
+
+void AppPreferences::setPanelsLocked(bool value) {
+    if (panelsLocked_ == value) return;
+    panelsLocked_ = value;
+    AppSettings::Instance().setValue(QLatin1String(kPanelsLockedKey), value);
+    emit panelsLockedChanged();
+}
+
+void AppPreferences::setPanelGaps(bool value) {
+    if (panelGaps_ == value) return;
+    panelGaps_ = value;
+    AppSettings::Instance().setValue(QLatin1String(kPanelGapsKey), value);
+    emit panelGapsChanged();
 }
 
 void AppPreferences::setTogetherCars(bool value) {
@@ -500,6 +629,55 @@ bool AppPreferences::browseForResultsFolder() {
     if (selected.isEmpty()) return false;
     setResultsFolder(selected);
     return true;
+}
+
+QStringList AppPreferences::compactPanels() const {
+    return AppSettings::Instance().value(QStringLiteral("ui/compactPanels")).toStringList();
+}
+
+void AppPreferences::toggleCompactPanel(const QString &panelId) {
+    QStringList panels = compactPanels();
+    if (!panels.removeAll(panelId)) panels.append(panelId);
+    AppSettings::Instance().setValue(QStringLiteral("ui/compactPanels"), panels);
+    emit compactPanelsChanged();
+}
+
+QVariantList AppPreferences::questions() const {
+    const auto choice = [](const QString &label, const QString &value) {
+        return QVariantMap{{QStringLiteral("label"), label}, {QStringLiteral("value"), value}};
+    };
+    const QVariantMap ask = choice(tr("Ask each time"), QStringLiteral("ask"));
+    return {
+            QVariantMap{{QStringLiteral("id"), QStringLiteral("openRun")},
+                        {QStringLiteral("title"), tr("Opening a map or replay while this tab has something")},
+                        {QStringLiteral("choices"),
+                         QVariantList{ask,
+                                      choice(tr("A new TAS, in a new tab"), QStringLiteral("newTas-newTab")),
+                                      choice(tr("A new TAS, in this tab"), QStringLiteral("newTas-thisTab")),
+                                      choice(tr("The TAS it comes from (else a new one), in a new tab"),
+                                             QStringLiteral("suggestedTas-newTab")),
+                                      choice(tr("The TAS it comes from (else a new one), in this tab"),
+                                             QStringLiteral("suggestedTas-thisTab"))}}},
+            QVariantMap{{QStringLiteral("id"), QStringLiteral("replaceBase")},
+                        {QStringLiteral("title"), tr("Extracting a replay's inputs over the base inputs")},
+                        {QStringLiteral("choices"),
+                         QVariantList{ask, choice(tr("Replace them"), QStringLiteral("replace"))}}},
+            QVariantMap{{QStringLiteral("id"), QStringLiteral("closeSearchingTab")},
+                        {QStringLiteral("title"), tr("Closing a tab that is searching")},
+                        {QStringLiteral("choices"),
+                         QVariantList{ask, choice(tr("Close it (its search stops)"), QStringLiteral("close"))}}},
+    };
+}
+
+QString AppPreferences::answer(const QString &question) const {
+    return AppSettings::Instance().value(QStringLiteral("questions/") + question, QStringLiteral("ask")).toString();
+}
+
+void AppPreferences::setAnswer(const QString &question, const QString &choice) {
+    if (answer(question) == choice) return;
+    AppSettings::Instance().setValue(QStringLiteral("questions/") + question, choice);
+    ++answersRevision_;
+    emit answersChanged();
 }
 
 QVariant AppPreferences::uiSetting(const QString &key, const QVariant &fallback) const {

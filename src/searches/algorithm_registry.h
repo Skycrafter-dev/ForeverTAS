@@ -1,6 +1,7 @@
 #ifndef FOREVERTAS_SEARCHES_ALGORITHM_REGISTRY_H
 #define FOREVERTAS_SEARCHES_ALGORITHM_REGISTRY_H
 
+#include "searches/modifier_access.h"
 #include "evaluators/iteration_evaluator.h"
 #include "mutations/input_mutator.h"
 #include "searches/option_configuration.h"
@@ -87,6 +88,12 @@ struct ModifierRegistration {
     std::unique_ptr<InputMutator> create(
             const OptionSettings &settings,
             std::uint32_t tickDurationMs) const;
+
+    // Semantic capability metadata lives with the implementation it
+    // describes. No rules means unknown, never "does not write".
+    std::vector<ModifierRule> accessRules = {};
+    std::optional<bool> accesses(const OptionSettings &settings, ModifierChannel channel,
+                                 ModifierAccess access) const;
 };
 
 struct EvaluationTargetRegistration {

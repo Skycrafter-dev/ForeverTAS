@@ -11,6 +11,7 @@ RowLayout {
     property string helpId: ""
     property bool checked: false
     property bool running: false
+    property alias voiceControl: nativeSwitch
     signal toggled(bool checked)
 
     Layout.fillWidth: true
@@ -22,18 +23,13 @@ RowLayout {
 
         Label {
             Layout.fillWidth: true
-            Layout.maximumWidth: implicitWidth
             text: root.label
             wrapMode: Text.WordWrap
-        }
-
-
-        Item {
-            Layout.fillWidth: true
         }
     }
 
     ThemeControls.ThemedSwitch {
+        id: nativeSwitch
         checked: root.checked
         enabled: !root.running
         onToggled: root.toggled(checked)

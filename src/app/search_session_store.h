@@ -3,10 +3,13 @@
 
 #include "searches/search_runner.h"
 
+#include <QJsonObject>
 #include <QString>
+#include <QStringList>
 #include <QVariantList>
 #include <QVariantMap>
 #include <optional>
+#include <vector>
 
 namespace forevertas::app {
 
@@ -41,6 +44,8 @@ public:
         bool hasNewer = false;
     };
     static QVariantMap Session(const QString &directory);
+    // The same from session.json already read.
+    static QVariantMap SessionOf(const QString &directory, const QJsonObject &metadata);
     static QVariantMap Cycle(const QString &directory, std::uint64_t restart);
     // The running restart's best as a table row (Cycle's keys, plus running,
     // improvements and lastImprovementMs).
@@ -57,8 +62,20 @@ public:
     static QString MapDirectory(const QString &mapKey, const QString &mapName,
                                 const QString &root = {});
     static SearchSessionLocation Identify(const SearchRequest &request);
+    // A map's sessions' folders, oldest first: those in its folder and in
+    // its 0.3 key's. Only folder names are read.
+    static QStringList SessionDirectories(const QString &mapKey, const QString &root = {});
+    // A map's sessions that saved a restart, oldest first (Session's).
     static QVariantList SessionsForMap(const QString &mapKey,
                                        const QString &root = {});
+    // The restarts a session saved, lowest first, from its files' names
+    // (none is read).
+    static std::vector<std::uint64_t> RestartNumbers(const QString &directory);
+    // What History made of a session's restarts (summary.json), {} when it
+    // has none; SaveSummary writes it, quietly when it cannot (History reads
+    // the restarts again next time).
+    static QVariantMap Summary(const QString &directory);
+    static void SaveSummary(const QString &directory, const QVariantMap &summary);
     static QVariantList Cycles(const QString &directory);
     static QString Inputs(const QString &directory,
                           const QString &fileName);

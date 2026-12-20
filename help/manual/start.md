@@ -26,8 +26,14 @@ A search climbs by small improvements: each new best only has to be a little bet
 
 [[diagram:improvement-steps]]
 
-When the base doesn't reach what you want yet, aim for something it can get closer to first (a **Point**, or **Closer to a checkpoint**), then switch to the target you really want.
+When the base doesn't reach what you want yet, aim for something it can get closer to first (a **Point**, or **Distance**), then switch to the target you really want.
 
 ## Many tries {#tries}
 
 A search follows the first improvements it finds and can end up stuck on a run that is only good locally. Several searches from the same base often end in different places: see [Restarts](searching#restarts).
+
+## Voice and typed commands
+
+Press **Ctrl+E** to type a command. To speak, choose the microphone in the tab strip. Push to talk is the default: hold **V**, then release. V still types in a text box. The key works only in the active ForeverTAS window, not in other applications.
+
+**Preferences → Voice** lets you select a microphone, switch between hold and toggle, review transcripts, and choose cursor feedback. **Always listen** is optional: speak, then pause (1 second by default, adjustable from 0.4 to 2 seconds). In this mode V mutes instead; a muted mic is closed. Returning to a saved always-listening profile starts muted. The state, level and current words appear beside the mic. Change the key in **Preferences → Controls**.

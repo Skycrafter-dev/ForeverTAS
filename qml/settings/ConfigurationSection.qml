@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import ".." as ThemeControls
+import ForeverTAS.Viewer 1.0
 
 Rectangle {
     id: root
@@ -10,21 +11,24 @@ Rectangle {
     property string description
     default property alias sectionContent: contentColumn.data
 
+    // compact: no frame, no title or explanation, little room
+    readonly property bool dense: Density.compact
     Layout.fillWidth: true
-    implicitHeight: sectionLayout.implicitHeight + 28
-    radius: 10
-    color: ThemeControls.AppTheme.panelAlternate
-    border.width: 1
+    implicitHeight: sectionLayout.implicitHeight + (dense ? 8 : 28)
+    radius: dense ? 0 : 10
+    color: dense ? "transparent" : ThemeControls.AppTheme.panelAlternate
+    border.width: dense ? 0 : 1
     border.color: ThemeControls.AppTheme.border
 
     ColumnLayout {
         id: sectionLayout
         anchors.fill: parent
-        anchors.margins: 14
-        spacing: 10
+        anchors.margins: root.dense ? 4 : 14
+        spacing: root.dense ? 5 : 10
 
         Label {
             Layout.fillWidth: true
+            visible: !root.dense && text.length > 0
             text: root.title
             color: ThemeControls.AppTheme.text
             font.pixelSize: 16
@@ -33,7 +37,7 @@ Rectangle {
 
         Label {
             Layout.fillWidth: true
-            visible: text.length > 0
+            visible: !root.dense && text.length > 0
             text: root.description
             color: ThemeControls.AppTheme.textMuted
             font.pixelSize: 12
@@ -43,7 +47,7 @@ Rectangle {
         ColumnLayout {
             id: contentColumn
             Layout.fillWidth: true
-            spacing: 8
+            spacing: root.dense ? 5 : 8
         }
     }
 }

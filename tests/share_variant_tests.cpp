@@ -3,6 +3,7 @@
 
 #include "app/remote/remote_codec.h"
 #include "app/share_variant.h"
+#include "conditions/condition_program.h"
 #include "searches/algorithm_registry.h"
 
 #include <cstdio>
@@ -57,6 +58,14 @@ int main() {
     request.validationSeed.reset();
     Check(!app::remote::DecodeRequest(app::remote::EncodeRequest(request), "p", "r").validationSeed,
           "a remote request without a seed");
+    request.condition = CompileConditionScript("kmh(car.speed) > 100\nonce 2-4.5: car.y > 10").program;
+    const SearchRequest carried = app::remote::DecodeRequest(app::remote::EncodeRequest(request), "p", "r");
+    Check(carried.condition && carried.condition->cuda.instructions.size() == request.condition->cuda.instructions.size() &&
+                  carried.condition->cuda.windows.size() == 1u && carried.condition->cuda.windows[0].once &&
+                  carried.condition->cuda.windows[0].fromMs == 2000 && carried.condition->cuda.windows[0].toMs == 4500 &&
+                  carried.condition->cuda.windows[0].instructions.size() ==
+                          request.condition->cuda.windows[0].instructions.size(),
+          "a remote request carries the conditions' once/always rules");
 
     if (failures != 0) return 1;
     std::printf("share variant tests passed\n");

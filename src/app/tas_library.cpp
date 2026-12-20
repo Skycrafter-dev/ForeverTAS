@@ -11,6 +11,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QPointer>
 #include <QSaveFile>
@@ -89,7 +90,8 @@ QString CutInputScript(const QString &script, qint64 atMs) {
 TasLibrary::TasLibrary(QObject *parent) : QObject(parent) {
     saveTimer_.setSingleShot(true);
     saveTimer_.setInterval(300);
-    connect(&saveTimer_, &QTimer::timeout, this, &TasLibrary::flush);
+    // Submit debounced writes; only an explicit flush/shutdown joins the writer.
+    connect(&saveTimer_, &QTimer::timeout, this, &TasLibrary::queuePending);
     // Another results folder: the TASes in use are saved there too; the
     // others are read from there.
     connect(&AppPreferences::Instance(), &AppPreferences::resultsSavingChanged, this,
@@ -112,12 +114,14 @@ QList<Tas *> TasLibrary::tasesForMap(const QString &mapKey) {
         for (const QFileInfo &entry : directory.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot)) {
             // (those in memory are as they are; a deleted one may not be gone from the disk yet)
             if (tases_.contains(entry.fileName()) || removed_.contains(entry.fileName())) continue;
-            const QJsonObject record = ReadJson(entry.absoluteFilePath() + '/' + QLatin1String(kTasFile));
+            auto record = ReadJson(entry.absoluteFilePath() + '/' + QLatin1String(kTasFile));
             if (record.value(QStringLiteral("mapKey")).toString() != mapKey) continue;
             auto *const tas = new Tas(entry.fileName(), this);
             const int revision = record.value(QStringLiteral("baseRevision")).toInt();
-            tas->restore(record.toVariantMap(),
-                         QString::fromUtf8(ReadFile(entry.absoluteFilePath() + '/' + BaseFileName(revision))));
+            const int count = int(record.take(QStringLiteral("lineage")).toArray().size());
+            record.remove(QStringLiteral("defaultSetup"));
+            tas->restoreIndex(record.toVariantMap(), count, entry.absoluteFilePath() + '/' + QLatin1String(kTasFile),
+                              entry.absoluteFilePath() + '/' + BaseFileName(revision));
             tas->setStored(true);
             tases_.insert(tas->id(), tas);
             folders_.insert(tas->id(), entry.absoluteFilePath());
@@ -142,6 +146,7 @@ Tas *TasLibrary::load(const QString &mapKey, const QString &id) {
 }
 
 void TasLibrary::watch(Tas *tas) {
+    connect(tas, &Tas::payloadReadFailed, this, &TasLibrary::saveFailed);
     connect(tas, &Tas::baseChanged, this, [this, tas] {
         if (tas->stored()) writeBases(tas);
     });
@@ -191,14 +196,59 @@ Tas *TasLibrary::branch(Tas *source, qint64 atMs, const QString &name) {
 
 Tas *TasLibrary::fromHistory(const QString &sessionDirectory, qint64 restart, const QString &name,
                              QString *error) {
-    const QJsonObject session = ReadJson(sessionDirectory + QStringLiteral("/session.json"));
-    const QVariantMap row = SearchSessionStore::Cycle(sessionDirectory, static_cast<std::uint64_t>(restart));
-    const QString inputs = row.isEmpty() ? QString()
-            : SearchSessionStore::Inputs(sessionDirectory, row.value(QStringLiteral("inputFile")).toString());
-    if (session.isEmpty() || row.isEmpty() || inputs.isEmpty()) {
-        if (error != nullptr) *error = QStringLiteral("This History row's inputs cannot be read.");
-        return nullptr;
+    auto values = prepareHistoryCopy(sessionDirectory, restart, name, error);
+    return values ? create(*values) : nullptr;
+}
+
+std::optional<TasLibrary::NewTas> TasLibrary::prepareHistoryCopy(
+        const QString &sessionDirectory, qint64 restart, const QString &name,
+        QString *error, const QVariantMap *expectedRecord) const {
+    const auto fail = [&](QString why) -> std::optional<NewTas> {
+        if (error) *error = std::move(why);
+        return std::nullopt;
+    };
+    if (restart < 0 || sessionDirectory.isEmpty()) return fail(QStringLiteral("Choose a saved History result."));
+    constexpr qint64 maxHistoryBytes = 1024 * 1024;
+    const auto directory = QFileInfo(sessionDirectory).canonicalFilePath();
+    const auto sessionPath = sessionDirectory + QStringLiteral("/session.json");
+    const auto cyclePath = sessionDirectory + QStringLiteral("/restart-%1.json").arg(restart, 6, 10, QLatin1Char('0'));
+    const auto containedFile = [&](const QString &path) {
+        const QFileInfo f(path);
+        return f.isFile() && !f.isSymLink() && f.size() > 0 && f.size() <= maxHistoryBytes &&
+               f.canonicalPath() == directory;
+    };
+    if (expectedRecord) {
+        const auto root = QFileInfo(SearchSessionStore::Root()).canonicalFilePath();
+        if (root.isEmpty() || !directory.startsWith(root + QLatin1Char('/')) ||
+            !containedFile(sessionPath) || !containedFile(cyclePath))
+            return fail(QStringLiteral("That result is not available in local History."));
     }
+    const QJsonObject session = ReadJson(sessionPath);
+    const QVariantMap row = SearchSessionStore::Cycle(sessionDirectory, static_cast<std::uint64_t>(restart));
+    if (session.isEmpty() || row.isEmpty())
+        return fail(QStringLiteral("That saved result is no longer available."));
+    const auto fileName = row.value(QStringLiteral("inputFile")).toString();
+    QString inputs;
+    if (expectedRecord) {
+        if (row != *expectedRecord || row.value(QStringLiteral("running")).toBool() ||
+            row.value(QStringLiteral("aborted")).toBool())
+            return fail(QStringLiteral("The saved result changed or is not complete."));
+        const auto filePath = sessionDirectory + QLatin1Char('/') + fileName;
+        if (QFileInfo(fileName).fileName() != fileName || !fileName.endsWith(QStringLiteral(".txt")) ||
+            !containedFile(filePath))
+            return fail(QStringLiteral("The saved inputs are missing or outside local History."));
+        QFile file(filePath);
+        if (!file.open(QIODevice::ReadOnly)) return fail(QStringLiteral("The saved inputs cannot be read."));
+        const auto bytes = file.read(maxHistoryBytes + 1);
+        if (bytes.size() > maxHistoryBytes || !file.atEnd())
+            return fail(QStringLiteral("These saved inputs exceed the local copy limit."));
+        inputs = QString::fromUtf8(bytes);
+        if (inputs.toUtf8() != bytes || inputs.contains(QChar::Null) || !ParseInputScript(inputs.toStdString()))
+            return fail(QStringLiteral("The saved inputs are not a valid native run."));
+    } else {
+        inputs = SearchSessionStore::Inputs(sessionDirectory, fileName);
+    }
+    if (inputs.isEmpty()) return fail(QStringLiteral("This History row’s inputs cannot be read."));
     NewTas values;
     values.mapKey = session.value(QStringLiteral("mapKey")).toString();
     values.mapName = session.value(QStringLiteral("mapName")).toString();
@@ -223,7 +273,7 @@ Tas *TasLibrary::fromHistory(const QString &sessionDirectory, qint64 restart, co
     values.source = origin;
     values.origin = origin;
     if (parent != nullptr) values.defaultSetup = parent->defaultSetup();
-    return create(values);
+    return values;
 }
 
 void TasLibrary::adopt(Tas *tas) {
@@ -246,6 +296,8 @@ bool TasLibrary::remove(const QString &id) {
     tases_.remove(id);
     pending_.remove(id);
     folders_.remove(id);
+    writing_.remove(id);
+    latestSave_.remove(id);
     // (after its writes still to come: they would bring it back)
     if (tas->stored() && !folder.isEmpty()) {
         removed_.insert(id);
@@ -262,8 +314,8 @@ QString TasLibrary::baseAt(const Tas *tas, int revision) const {
     if (revision == tas->baseRevision()) return tas->baseScript();
     QString script;
     if (tas->unwrittenBase(revision, &script)) return script;
-    const auto writing = writing_.constFind(tas->id() + QLatin1Char('/') + QString::number(revision));
-    if (writing != writing_.cend()) return *writing;   // (on its way to the disk)
+    const auto staged = writing_.constFind(tas->id());
+    if (staged != writing_.cend() && staged->contains(revision)) return staged->value(revision);
     return QString::fromUtf8(ReadFile(directory(tas) + '/' + BaseFileName(revision)));
 }
 
@@ -288,60 +340,110 @@ void TasLibrary::scheduleSave(Tas *tas) {
     saveTimer_.start();
 }
 
-void TasLibrary::flush() {
+void TasLibrary::queuePending() {
     saveTimer_.stop();
+    for (auto it = latestSave_.cbegin(); it != latestSave_.cend(); ++it)
+        if (it.value()->load()) pending_.insert(it.key());
     const QSet<QString> pending = std::exchange(pending_, {});
     for (const QString &id : pending) {
         if (Tas *tas = find(id)) save(tas);
     }
+}
+
+void TasLibrary::flush() {
+    queuePending();
     FileWriter::Instance().flush();   // the files are on the disk once flushed
 }
 
-// (the files are written by FileWriter's thread: what goes in them is taken here, on the window's)
 void TasLibrary::writeBases(Tas *tas) {
-    const QString folder = directory(tas);
-    if (folder.isEmpty()) return;
-    folders_.insert(tas->id(), folder);
-    const QMap<int, QString> bases = tas->takeUnwrittenBases();
+    const auto bases = tas->takeUnwrittenBases();
     if (bases.isEmpty()) return;
-    for (auto base = bases.cbegin(); base != bases.cend(); ++base)
-        writing_.insert(tas->id() + QLatin1Char('/') + QString::number(base.key()), base.value());
-    QPointer<TasLibrary> self(this);
-    FileWriter::Instance().run([self, folder, bases, id = tas->id(), name = tas->name()] {
-        if (!QDir().mkpath(folder)) {
-            diagnostics::Log("TAS %s: cannot be saved in %s", qUtf8Printable(name), qUtf8Printable(folder));
-            return;   // (kept in memory, then)
-        }
-        for (auto base = bases.cbegin(); base != bases.cend(); ++base) {
-            if (!WriteFile(folder + '/' + BaseFileName(base.key()), base.value().toUtf8()))
-                diagnostics::Log("TAS %s: base revision %d cannot be saved in %s", qUtf8Printable(name), base.key(),
-                                 qUtf8Printable(folder));
-        }
-        // on the disk now: read from there again
-        QMetaObject::invokeMethod(qApp, [self, id, revisions = bases.keys()] {
-            if (self == nullptr) return;
-            for (const int revision : revisions) self->writing_.remove(id + QLatin1Char('/') + QString::number(revision));
-        }, Qt::QueuedConnection);
+    auto &staged = writing_[tas->id()];
+    staged.insert(bases);
+    const auto folder = directory(tas);
+    // Keep individual revisions usable immediately, even before the debounced metadata
+    // save. Their bytes stay staged so the transaction can retry any failed early write.
+    FileWriter::Instance().run([folder, bases] {
+        if (folder.isEmpty() || !QDir().mkpath(folder)) return;
+        for (auto it = bases.cbegin(); it != bases.cend(); ++it)
+            WriteFile(folder + '/' + BaseFileName(it.key()), it.value().toUtf8());
     });
+    // Consecutive edits coalesce. A queued snapshot has its own immutable copy.
+    const int previous = tas->baseRevision() - 1;
+    const auto lineage = tas->lineage();
+    if (previous > 0 && (lineage.size() < 2 ||
+        lineage.at(lineage.size() - 2).toMap().value(QStringLiteral("revision")).toInt() != previous))
+        staged.remove(previous);
 }
 
 void TasLibrary::save(Tas *tas) {
     writeBases(tas);
-    const QString folder = directory(tas);
+    const auto folder = directory(tas);
     if (folder.isEmpty()) return;
-    // revisions that left the lineage (edits replaced by the next one)
-    QSet<QString> kept{QString::fromLatin1(kTasFile), BaseFileName(tas->baseRevision())};
-    for (const QVariant &entry : tas->lineage())
-        kept.insert(BaseFileName(entry.toMap().value(QStringLiteral("revision")).toInt()));
-    FileWriter::Instance().run([folder, kept, baseFile = folder + '/' + BaseFileName(tas->baseRevision()),
-                                base = tas->baseScript().toUtf8(),
-                                record = QJsonDocument(QJsonObject::fromVariantMap(tas->record())).toJson()] {
-        if (!QFileInfo(folder).isDir()) return;
-        if (!QFileInfo::exists(baseFile)) WriteFile(baseFile, base);
-        for (const QFileInfo &file : QDir(folder).entryInfoList({QStringLiteral("base-*.txt")}, QDir::Files)) {
-            if (!kept.contains(file.fileName())) QFile::remove(file.absoluteFilePath());
-        }
-        WriteFile(folder + '/' + QLatin1String(kTasFile), record);
+    const auto id = tas->id();
+    folders_.insert(id, folder);
+    QSet<int> revisions{tas->baseRevision()};
+    for (const auto &entry : tas->lineage())
+        revisions.insert(entry.toMap().value(QStringLiteral("revision")).toInt());
+    const auto staged = writing_.value(id);
+    auto failed = std::make_shared<std::atomic_bool>(false);
+    latestSave_.insert(id, failed);
+    QPointer<TasLibrary> self(this);
+    const auto snapshot = tas->record();
+    if (snapshot.isEmpty()) {
+        failed->store(true);
+        emit saveFailed(tr("Could not read the previous save for %1. Your edits have not overwritten it.").arg(tas->name()));
+        return;
+    }
+    FileWriter::Instance().run([self, id, folder, revisions, staged, failed, serial = tas->editSerial(),
+                                current = tas->baseRevision(), base = tas->residentBase(),
+                                name = tas->name(),
+                                record = QJsonDocument(QJsonObject::fromVariantMap(snapshot)).toJson()] {
+        // Only the metadata commit makes this new generation visible. If a regular Base file
+        // or the metadata cannot be committed, keep the old generation (including its Base).
+        auto commit = [&] {
+            if (!QDir().mkpath(folder)) return false;
+            QSet<QString> kept;
+            for (const auto revision : revisions) {
+                const auto file = BaseFileName(revision);
+                const auto path = folder + '/' + file;
+                kept.insert(file);
+                if (const auto it = staged.constFind(revision); it != staged.cend()) {
+                    const auto wanted = it.value().toUtf8();
+                    QFile old(path);
+                    const bool stagedOnDisk = QFileInfo(path).isFile() && old.open(QIODevice::ReadOnly) &&
+                                              old.size() == wanted.size() && old.readAll() == wanted &&
+                                              old.error() == QFileDevice::NoError;
+                    old.close();
+                    if (!stagedOnDisk && !WriteFile(path, wanted)) return false;
+                } else if (!QFileInfo(path).isFile()) {
+                    if (revision != current || !base || !WriteFile(path, base->toUtf8())) return false;
+                }
+            }
+            if (!WriteFile(folder + '/' + QLatin1String(kTasFile), record)) return false;
+            for (const auto &f : QDir(folder).entryInfoList({QStringLiteral("base-*.txt")}, QDir::Files))
+                if (!kept.contains(f.fileName())) QFile::remove(f.absoluteFilePath());
+            return true;
+        };
+        const bool ok = commit();
+        failed->store(!ok);
+        if (!ok) diagnostics::Log("TAS %s: autosave failed in %s; previous save retained",
+                                  qUtf8Printable(name), qUtf8Printable(folder));
+        QMetaObject::invokeMethod(qApp, [self, id, staged, failed, name, folder, current, serial, ok] {
+            if (!self || self->latestSave_.value(id) != failed) return;
+            if (!ok) {
+                emit self->saveFailed(tr("Could not save %1. Your edits are still in memory. Check your results folder and free space.").arg(name));
+                return;
+            }
+            self->latestSave_.remove(id);
+            if (auto *tas = self->find(id))
+                tas->markCommitted(serial, folder + '/' + QLatin1String(kTasFile),
+                                   folder + '/' + BaseFileName(current));
+            auto it = self->writing_.find(id);
+            if (it == self->writing_.end()) return;
+            for (auto rev = staged.cbegin(); rev != staged.cend(); ++rev) it->remove(rev.key());
+            if (it->isEmpty()) self->writing_.erase(it);
+        }, Qt::QueuedConnection);
     });
 }
 
@@ -415,7 +517,7 @@ QVariant TasListModel::data(const QModelIndex &index, int role) const {
     case BaseRevisionRole: return tas->baseRevision();
     case CreatedRole: return tas->createdUtc();
     case OriginRole: return tas->origin();
-    case LineageCountRole: return static_cast<int>(tas->lineage().size());
+    case LineageCountRole: return tas->lineageCount();
     default: return {};
     }
 }

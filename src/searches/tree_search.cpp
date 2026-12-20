@@ -1436,6 +1436,10 @@ SearchResult TreeSearch::Run(const SearchExecutionContext &context) const {
         context.approximatePhysics) {
         return BasicBruteForceSearch(settings_).Run(context);
     }
+    if (context.condition != nullptr && context.condition->HasWindows()) {
+        throw std::invalid_argument("always and once rules in the conditions don't work with Tree search on the CPU yet: "
+                                    "use Basic bruteforce, or Tree search on a GPU or with approximate physics");
+    }
     TreeSearchRun run(context, settings_, started);
     return run.Execute();
 }

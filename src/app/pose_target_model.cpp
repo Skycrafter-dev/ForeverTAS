@@ -124,7 +124,15 @@ bool PoseTargetModel::restoreTargets(const QVariantList &snapshot) {
         restored.push_back(Target{id, name, position,
                                   NormalizeDegrees(yaw),
                                   NormalizeDegrees(pitch),
-                                  NormalizeDegrees(roll)});
+                                  NormalizeDegrees(roll), -1, {}});
+        const int wheel = item.value(QStringLiteral("wheel"), -1).toInt();
+        const QVector3D point(item.value(QStringLiteral("wheelX")).toFloat(),
+                              item.value(QStringLiteral("wheelY")).toFloat(),
+                              item.value(QStringLiteral("wheelZ")).toFloat());
+        if (wheel >= 0 && wheel <= 3 && FinitePosition(point)) {
+            restored.back().wheel = wheel;
+            restored.back().wheelPoint = point;
+        }
     }
     targets_ = std::move(restored);
     selectedIndex_ = selected;
@@ -160,7 +168,7 @@ int PoseTargetModel::addTarget(double x,
             position,
             NormalizeDegrees(euler.y()),
             NormalizeDegrees(euler.x()),
-            NormalizeDegrees(euler.z())});
+            NormalizeDegrees(euler.z()), -1, {}});
     editedIndex_ = count() - 1;
     persist();
     emit targetsChanged();
@@ -290,6 +298,7 @@ bool PoseTargetModel::setRotationComponent(
         return false;
     }
     *component = normalized;
+    placeOnWheel(target);
     persist();
     notifyTargetChanged(index);
     return true;
@@ -312,6 +321,8 @@ bool PoseTargetModel::translateSelected(double x, double y, double z) {
         return false;
     }
     target.position = proposed;
+    // (a kept wheel's point goes with it)
+    target.wheelPoint += delta;
     persist();
     notifyTargetChanged(editedIndex_);
     return true;
@@ -346,6 +357,7 @@ bool PoseTargetModel::moveSelectedTo(
     target.yawDegrees = yaw;
     target.pitchDegrees = pitch;
     target.rollDegrees = roll;
+    placeOnWheel(target);
     persist();
     notifyTargetChanged(editedIndex_);
     return true;
@@ -391,9 +403,76 @@ bool PoseTargetModel::rotateSelected(const QString &axis,
         return false;
     }
     *component = proposed;
+    placeOnWheel(target);
     persist();
     notifyTargetChanged(editedIndex_);
     return true;
+}
+
+bool PoseTargetModel::keepWheelOnPoint(int wheel) {
+    if (!editingEnabled_ || editedIndex_ < 0 || editedIndex_ >= count() || wheel < -1 || wheel > 3) return false;
+    Target &target = targets_[static_cast<std::size_t>(editedIndex_)];
+    if (wheel == target.wheel) return false;
+    if (wheel >= 0) {
+        const std::optional<QVector3D> offset = WheelOffset(wheel, Rotation(target));
+        if (!offset) return false;
+        target.wheelPoint = target.position + *offset;
+    }
+    target.wheel = wheel;
+    persist();
+    notifyTargetChanged(editedIndex_);
+    return true;
+}
+
+bool PoseTargetModel::setWheelPointComponent(int index, const QString &axis, const QString &value) {
+    // (x, y, z, or the editor's wheelX, wheelY, wheelZ)
+    const int component = PositionAxisIndex(axis.startsWith(QStringLiteral("wheel")) ? axis.mid(5).toLower() : axis);
+    double parsed = 0.0;
+    if (!editingEnabled_ || index < 0 || index >= count() || component < 0 || !ParseFinite(value, &parsed)) {
+        return false;
+    }
+    Target &target = targets_[static_cast<std::size_t>(index)];
+    if (target.wheel < 0 || qFuzzyCompare(static_cast<double>(target.wheelPoint[component]) + 1.0, parsed + 1.0)) {
+        return false;
+    }
+    target.wheelPoint[component] = static_cast<float>(parsed);
+    placeOnWheel(target);
+    persist();
+    notifyTargetChanged(index);
+    return true;
+}
+
+void PoseTargetModel::setCarShapes(const QVariantList &shapes) {
+    if (shapes == carShapes_) return;
+    carShapes_ = shapes;
+    emit carShapesChanged();
+}
+
+bool PoseTargetModel::wheelsKnown() const {
+    return WheelOffset(0, QQuaternion()).has_value();
+}
+
+std::optional<QVector3D> PoseTargetModel::WheelOffset(int wheel, const QQuaternion &rotation) const {
+    for (const QVariant &item : carShapes_) {
+        const QVariantMap shape = item.toMap();
+        if (shape.value(QStringLiteral("wheel"), -1).toInt() != wheel) continue;
+        const QVector3D radii = shape.value(QStringLiteral("radii")).value<QVector3D>();
+        const QQuaternion world = rotation * shape.value(QStringLiteral("rotation")).value<QQuaternion>();
+        // the ellipsoid's point furthest down: down in its own axes, scaled
+        const QVector3D down = world.inverted().rotatedVector(QVector3D(0.0F, -1.0F, 0.0F));
+        const QVector3D scaled = radii * down;
+        const float length = scaled.length();
+        if (!(length > 0.0F)) return std::nullopt;
+        return rotation.rotatedVector(shape.value(QStringLiteral("position")).value<QVector3D>()) +
+               world.rotatedVector(radii * scaled / length);
+    }
+    return std::nullopt;
+}
+
+void PoseTargetModel::placeOnWheel(Target &target) const {
+    if (target.wheel < 0) return;
+    if (const std::optional<QVector3D> offset = WheelOffset(target.wheel, Rotation(target)))
+        target.position = target.wheelPoint - *offset;
 }
 
 void PoseTargetModel::setEditingEnabled(bool enabled) {
@@ -417,6 +496,10 @@ QVariantMap PoseTargetModel::ToVariantMap(
             {QStringLiteral("yawDegrees"), Number(target.yawDegrees)},
             {QStringLiteral("pitchDegrees"), Number(target.pitchDegrees)},
             {QStringLiteral("rollDegrees"), Number(target.rollDegrees)},
+            {QStringLiteral("wheel"), target.wheel},
+            {QStringLiteral("wheelX"), Number(target.wheelPoint.x())},
+            {QStringLiteral("wheelY"), Number(target.wheelPoint.y())},
+            {QStringLiteral("wheelZ"), Number(target.wheelPoint.z())},
             {QStringLiteral("selected"), selected}};
 }
 
@@ -527,7 +610,19 @@ void PoseTargetModel::load(const QVariantMap &legacySettings) {
                         position,
                         NormalizeDegrees(yaw),
                         NormalizeDegrees(pitch),
-                        NormalizeDegrees(roll)});
+                        NormalizeDegrees(roll), -1, {}});
+                // a wheel kept on a point
+                const QJsonArray pointArray = object.value(QStringLiteral("wheelPoint")).toArray();
+                const int wheel = object.value(QStringLiteral("wheel")).toInt(-1);
+                if (wheel >= 0 && wheel <= 3 && pointArray.size() == 3) {
+                    const QVector3D point(static_cast<float>(pointArray[0].toDouble()),
+                                          static_cast<float>(pointArray[1].toDouble()),
+                                          static_cast<float>(pointArray[2].toDouble()));
+                    if (FinitePosition(point)) {
+                        targets_.back().wheel = wheel;
+                        targets_.back().wheelPoint = point;
+                    }
+                }
                 loadedIds.insert(id);
             }
         }
@@ -557,7 +652,7 @@ void PoseTargetModel::load(const QVariantMap &legacySettings) {
                 NormalizeDegrees(number(
                         QStringLiteral("pitchDegrees"), 0.0)),
                 NormalizeDegrees(number(
-                        QStringLiteral("rollDegrees"), 0.0))});
+                        QStringLiteral("rollDegrees"), 0.0)), -1, {}});
     }
     const auto selected = std::find_if(
             targets_.cbegin(),
@@ -575,7 +670,7 @@ void PoseTargetModel::load(const QVariantMap &legacySettings) {
 void PoseTargetModel::persist() const {
     QJsonArray values;
     for (const Target &target : targets_) {
-        values.push_back(QJsonObject{
+        QJsonObject value{
                 {QStringLiteral("id"), target.id},
                 {QStringLiteral("name"), target.name},
                 {QStringLiteral("position"),
@@ -587,7 +682,13 @@ void PoseTargetModel::persist() const {
                  QJsonArray{
                          target.yawDegrees,
                          target.pitchDegrees,
-                         target.rollDegrees}}});
+                         target.rollDegrees}}};
+        if (target.wheel >= 0) {
+            value.insert(QStringLiteral("wheel"), target.wheel);
+            value.insert(QStringLiteral("wheelPoint"),
+                         QJsonArray{target.wheelPoint.x(), target.wheelPoint.y(), target.wheelPoint.z()});
+        }
+        values.push_back(value);
     }
     store_.setValue(
             QLatin1String(kPoseTargetsKey),

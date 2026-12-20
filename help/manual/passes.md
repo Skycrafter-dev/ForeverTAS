@@ -14,7 +14,7 @@ The window is the most important setting you have. A change in the inputs has co
 
 [[diagram:butterfly]]
 
-So start the window early enough to change what sets the moment up (the entry of a corner, the approach of a jump), but no earlier: every extra second gives the search more to try and less chance of finding what matters. Several passes can each have their own window; **chained** windows (the link button) move together.
+So start the window early enough to change what sets the moment up (the entry of a corner, the approach of a jump), but no earlier: every extra second gives the search more to try and less chance of finding what matters. Several passes can each have their own window; **chained** windows (the link button) move together. A pass's window is set like the target's: see [Setting a window](targets#window).
 
 ## Seeds {#seeds}
 
@@ -22,7 +22,7 @@ Each pass's random choices start from its seed. Start picks new seeds each time 
 
 With the same seeds and settings, a search makes the same attempts again when every attempt starts from the base (**Build on each new best** off), or when it runs on one thread (Reference or CPU Optimized). With **Build on each new best** on and several threads or a graphics card, which best later attempts start from depends on timing, so the attempts differ from one search to the next.
 
-## Input insertion {#insertion}
+## Added inputs {#insertion}
 
 Adds new inputs at random times in the window: a steering value, or a flip of acceleration or brake. Each lasts a random time up to its longest hold, then goes back to what the run had at the end of the hold.
 
@@ -38,7 +38,7 @@ Takes inputs the run already has in the window and changes them: moves them earl
 
 Small shifts and changes refine what the run does. With large shifts and changes, the run can end up on a different line entirely: only its rough shape remains.
 
-## Input deletion {#deletion}
+## Removed inputs {#deletion}
 
 Removes random inputs in the window. Removing a steering input keeps the steering from before it; removing a release keeps the key pressed until the next input. So one deleted line can change the run a lot.
 

@@ -99,7 +99,7 @@ ColumnLayout {
         Item { Layout.fillWidth: true }
     }
 
-    TextArea {
+    ThemedTextArea {
         objectName: root.objectName + "Details"
         Layout.fillWidth: true
         visible: root.detailsShown

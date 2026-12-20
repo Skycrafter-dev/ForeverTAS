@@ -38,6 +38,8 @@ class VideoExportController : public QObject {
     // "av1" (smallest files for the quality) or "h264" (plays on every device)
     Q_PROPERTY(QString format READ format WRITE setFormat NOTIFY settingsChanged)
     Q_PROPERTY(bool running READ running NOTIFY stateChanged)
+    Q_PROPERTY(bool stopping READ stopping NOTIFY stateChanged)
+    Q_PROPERTY(bool canForceStop READ canForceStop NOTIFY stateChanged)
     // 0 to 1 while running.
     Q_PROPERTY(double progress READ progress NOTIFY progressChanged)
     Q_PROPERTY(QString status READ status NOTIFY stateChanged)
@@ -64,6 +66,8 @@ public:
     QString format() const { return format_; }
     void setFormat(const QString &format);
     bool running() const;
+    bool stopping() const { return stopping_; }
+    bool canForceStop() const { return canForceStop_; }
     double progress() const;
     QString status() const;
     QString finishedPath() const;
@@ -72,6 +76,7 @@ public:
     Q_INVOKABLE bool chooseOutput();
     Q_INVOKABLE bool start();
     Q_INVOKABLE void abort();
+    Q_INVOKABLE void forceStop();
     Q_INVOKABLE void showFinished() const;
     // Starts the exporter on a request as start() writes it (tests call it
     // with a request of their own).
@@ -108,14 +113,16 @@ private:
     // The files shared with the exporter.
     std::unique_ptr<QTemporaryDir> exchange_;
     QString exporterLog_;
-    QTimer progressTimer_;
+    QTimer progressTimer_, stopGrace_;
+    std::unique_ptr<QTemporaryDir> outputStage_;
+    QString stagedPath_;
     int framesDone_ = 0;
     int frameCount_ = 0;
     // The frames per second, from the first frame drawn (the map's loading
     // before it doesn't count).
     QElapsedTimer drawingClock_;
     int firstFrameDrawn_ = -1;
-    bool stopping_ = false;
+    bool stopping_ = false, canForceStop_ = false;
 };
 
 }  // namespace forevertas::viewer

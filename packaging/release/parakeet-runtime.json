@@ -1,0 +1,32 @@
+{
+  "version": "2.0.4",
+  "sherpa_commit": "4d40f91e0ddedf4bc7937aee5a2ca5862785a745",
+  "onnxruntime_version": "1.28.2",
+  "header": "584fab7e0a2e5efc2655fcf181f5949bf2fb506fbec0994c042cdf57b3ed277b",
+  "archives": {
+    "linux": {
+      "name": "sherpa-onnx-v2.0.4-linux-x64-shared-no-tts-lib.tar.bz2",
+      "sha256": "dcf27991f0c4becbc631087df6bb7459ebd9a87cbf7d92d5fbd4c77a7ba61293"
+    },
+    "windows": {
+      "name": "sherpa-onnx-v2.0.4-win-x64-shared-MD-Release-no-tts-lib.tar.bz2",
+      "sha256": "ef80beb418fa56d12c5863397848de3b3dd4fac1e61b7f8dc682174f1ea30ae4"
+    }
+  },
+  "linux": {
+    "libsherpa-onnx-c-api.so": "a01f09f095921f3c920d4ab9034d91a8517970741eac6e818fbb8385ce921a3f",
+    "libonnxruntime.so": "4b3607aebd1784b26b6f9b20e4bd974c7ab8287043e4d095cb7d2cb40b5e566e"
+  },
+  "windows": {
+    "sherpa-onnx-c-api.dll": "ea2b0a61d57160b737360d27431921c5b306beb42215684ffe4494c9aee07e72",
+    "onnxruntime.dll": "422d776ab0e3218260f7f628fcb84606aaa5c21116f720c8619a6da5e0b2e0f9",
+    "onnxruntime_providers_shared.dll": "0190137dee4933261c065c5d030c3568a68c7aa43cad942b4726a07011738bc2"
+  },
+  "windows_import_lib": "083bfed40e39b9ba9809c74a0d37101af0727875135624e3af8495a39e333cba",
+  "licenses": {
+    "NOTICE.txt": "3adc7a60de13aee73e95ea021d0f787fa2a3a3e0e91d72a1863b24de8b4ec693",
+    "onnxruntime-MIT.txt": "2f07c72751aed99790b8a4869cf2311df85a860b22ded05fa22803587a48922c",
+    "onnxruntime-ThirdPartyNotices.txt": "0e07b95f3a8d6230037707c5c4a2b554d12c4cb67369669ac255635528ffcee2",
+    "sherpa-onnx-Apache-2.0.txt": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+  }
+}

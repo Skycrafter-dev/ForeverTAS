@@ -15,7 +15,9 @@ ColumnLayout {
     Layout.fillWidth: true
     spacing: 8
 
+    property alias voiceTimeWindow: voiceWindow
     TimeWindowSettings {
+        id: voiceWindow
         chainController: root.chainController
         chainKey: root.windowChainKey
         viewer: root.viewer
@@ -27,7 +29,6 @@ ColumnLayout {
 
     SettingTextField {
         label: qsTr("Seed")
-
         helpId: "random-steering.seed"
         value: root.settings["seed"] ?? ""
         running: root.running

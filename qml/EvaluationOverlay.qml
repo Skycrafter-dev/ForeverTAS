@@ -243,8 +243,12 @@ Item {
     }
 
     function calculateCurrent() {
-        return readout.now(targetRequest(), viewer.carPosition,
-                           viewer.carRotation, viewer.carVelocity)
+        // A live "Now" reading uses this pose and target, not the search
+        // window or any run history. The summary still gets targetRequest()
+        // in full. Constructing it here validated the whole modifier stack
+        // on every movement, even for targets that have no "Now" readout.
+        return readout.now({ targetId: targetId, settings: settings, pose: selectedPose },
+                           viewer.carPosition, viewer.carRotation, viewer.carVelocity)
     }
 
     function projected(position) {
@@ -302,7 +306,9 @@ Item {
 
     function calculateVelocityVisual() {
         const result = { axis: [], arrow: [], cone: [] }
-        if (targetId !== "velocity")
+        // the direction only when the target uses it
+        if (targetId !== "velocity"
+                || (settings.mode !== "projected" && settings.alignmentEnabled !== "true"))
             return result
         const start = viewer.carPosition
         const axis = directionFrom(start)
@@ -322,9 +328,7 @@ Item {
                          Qt.point(b.x - 12 * Math.cos(angle + 0.45),
                                   b.y - 12 * Math.sin(angle + 0.45))]]
         const threshold = Number(settings.minAlignmentPercent)
-        if ((settings.mode !== "projected"
-             && settings.alignmentEnabled !== "true")
-            || threshold <= -100 || threshold >= 100)
+        if (threshold <= -100 || threshold >= 100)
             return result
         const halfAngle = Math.acos(threshold / 100)
         const perpendicularLength = Math.hypot(axis.z, axis.x)
@@ -899,22 +903,22 @@ Item {
     }
 
 
-    // Checkpoint map slots and the finish, over their triggers, while the
-    // Distance target is picked; the targeted one stands out. (Graphics >
-    // Overlays > Checkpoint numbers turns them off.)
+    // Checkpoint map slots and the finish, over their triggers, whatever the
+    // target; the one the Distance or Checkpoint time target aims for stands
+    // out. (Graphics > Overlays > Checkpoint numbers turns them off.)
     Repeater {
-        model: root.targetId === "distance-target" && !root.suppressed && Preferences.checkpointNumbers
-               ? root.viewer.checkpointTriggers : []
+        model: !root.suppressed && Preferences.checkpointNumbers ? root.viewer.checkpointTriggers : []
         Label {
             required property var modelData
             readonly property var point: {
                 root.projectionFrame
                 return root.projected(modelData.top)
             }
-            readonly property bool targeted: modelData.finish
-                ? root.settings.eventType === "finish"
-                : root.settings.eventType !== "finish"
-                  && Number(root.settings.checkpointSlot) === modelData.slot
+            readonly property bool targeted: (root.targetId === "distance-target" || root.targetId === "checkpoint-time")
+                && (modelData.finish
+                    ? root.settings.eventType === "finish"
+                    : root.settings.eventType !== "finish"
+                      && Number(root.settings.checkpointSlot) === modelData.slot)
             visible: point !== null
             x: (point ? point.x : 0) - width / 2
             y: (point ? point.y : 0) - height - 4

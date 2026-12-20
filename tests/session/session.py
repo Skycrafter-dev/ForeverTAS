@@ -793,7 +793,7 @@ class Session:
         self.settle()
         time.sleep(0.3)
         before = self.status()["configuration"]["target"]["id"]
-        labels = ["Velocity", "Finish", "CP time", "Stunts"]
+        labels = ["Speed", "Finish time", "Checkpoint time", "Stunt points"]
         shown = [item for item in self.desk.items() if item["reaches"] and item["text"] in labels
                  and item["enabled"] and item.get("name", "").startswith("evaluationTargetIcon")
                  and not item.get("checked")]

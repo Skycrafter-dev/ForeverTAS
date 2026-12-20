@@ -21,6 +21,9 @@ struct ConditionSymbol {
     // its value comes from the viewer (TelemetryValues), never from a search.
     // Type "text" is shown as written, alone in its braces.
     bool telemetryOnly = false;
+    // car.prev.NAME of a car or wheel value: NAME as the previous tick left
+    // it (the body's have Previous* values of their own).
+    bool previous = false;
 };
 
 struct ConditionFunction {

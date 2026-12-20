@@ -206,6 +206,13 @@ R"json({
  }, "required": ["path"]}
 })json",
 R"json({
+ "name": "list_capabilities",
+ "description": "The action surface (docs/VOICE_MODULES.md): every operation of the app's controllers a voice module may ask for, with argument types, safety class (read, view, review, create, undoable) and undo, the context values, and what is excluded and why. The same document as `ForeverTAS --export-capabilities FILE`. Give prefix (e.g. \"search.\") for a part of it.",
+ "inputSchema": {"type": "object", "properties": {
+   "prefix": {"type": "string", "description": "Only capabilities whose name starts with this."}
+ }}
+})json",
+R"json({
  "name": "list_tabs",
  "description": "The window's tabs (each a window onto a TAS, a named strategy on a map, with its own search settings): id, name, TAS, map, whether it is the tab shown and whether it is searching, with its attempts and attempts per second. Every other tool works on the tab shown unless given a tab.",
  "inputSchema": {"type": "object", "properties": {}}
@@ -263,7 +270,8 @@ QJsonArray McpToolCatalog() {
             QJsonObject tool = ParseObject(definition);
             // every tool but list_tabs works on a tab: the one shown, or
             // the one named
-            if (tool.value(QStringLiteral("name")).toString() != QLatin1String("list_tabs")) {
+            const QString toolName = tool.value(QStringLiteral("name")).toString();
+            if (toolName != QLatin1String("list_tabs") && toolName != QLatin1String("list_capabilities")) {
                 QJsonObject schema = tool.value(QStringLiteral("inputSchema")).toObject();
                 QJsonObject properties = schema.value(QStringLiteral("properties")).toObject();
                 properties.insert(QStringLiteral("tab"),

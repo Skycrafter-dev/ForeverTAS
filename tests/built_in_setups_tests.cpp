@@ -3,7 +3,7 @@
 // (a point, a box, a window near the run) placed from the base run, then
 // searched on the CPU for a few seconds: it must find an improvement.
 //
-//   forevertas-built-in-setups-tests PACKS REPLAY SETUP_ID [SECONDS]
+//   forevertas-built-in-setups-tests PACKS REPLAY SETUP_ID [SECONDS [POINT_SEED]]
 #include "app/app_preferences.h"
 #include "app/app_settings.h"
 #include "app/history_model.h"
@@ -20,6 +20,7 @@
 #include <QThread>
 #include <QTimer>
 
+#include <cmath>
 #include <cstdio>
 #include <functional>
 
@@ -46,7 +47,7 @@ QString Ms(qint64 value) { return QString::number(value / 10 * 10); }
 
 int main(int argc, char **argv) {
     if (argc < 4) {
-        std::fprintf(stderr, "usage: forevertas-built-in-setups-tests PACKS REPLAY SETUP_ID [SECONDS]\n");
+        std::fprintf(stderr, "usage: forevertas-built-in-setups-tests PACKS REPLAY SETUP_ID [SECONDS [POINT_SEED]]\n");
         return 2;
     }
     QGuiApplication application(argc, argv);
@@ -60,6 +61,9 @@ int main(int argc, char **argv) {
     const QString replay = QString::fromLocal8Bit(argv[2]);
     const QString setup = QString::fromLocal8Bit(argv[3]);
     const int seconds = argc > 4 ? std::atoi(argv[4]) : 15;
+    bool validSeed = false;
+    const auto pointSeed = (argc > 5 ? QString::fromLocal8Bit(argv[5]) : QStringLiteral("1179926867")).toUInt(&validSeed);
+    if (!validSeed || argc > 6 || (argc > 5 && setup != QStringLiteral("uberbug"))) return 2;
     AppPreferences::Instance().setPacksDirectory(packs);
     AppPreferences::Instance().setCpuWorkerCount(QString::number(std::max(2, QThread::idealThreadCount())));
 
@@ -77,7 +81,14 @@ int main(int argc, char **argv) {
     // the base run: its finish and where the car is along it
     viewer::RaceViewerController run;
     run.setSimulationHorizonMs(120000);
-    run.setPreviewInputScript(tab->tas()->baseScript());
+    // The Point-based Uberbug preset promises a point search, not an
+    // improvement against an arbitrary already-fast replay. On the real map
+    // take an independent straight reference, then give the search an input
+    // with an intentionally wide turn. The ordinary pass must recover toward
+    // the reference; the test does not supply a winning attempt or score.
+    const bool pointFixture = setup == QLatin1String("uberbug");
+    const QString straight = QStringLiteral("0.00 press up\n1.00 steer 0\n");
+    run.setPreviewInputScript(pointFixture ? straight : tab->tas()->baseScript());
     run.loadMap(packs, replay);
     WaitFor([&] { return run.loaded() && !run.loading() && run.hasTrajectoryForRun(QStringLiteral("preview")); }, 40000);
     run.setSelectedRunId(QStringLiteral("preview"));
@@ -125,14 +136,25 @@ int main(int argc, char **argv) {
         search->setSimulationHorizonMs(QStringLiteral("2000"));
         placed = QStringLiteral("checkpoint 1, judged 1.5 to 2 s");
     } else if (setup == QLatin1String("uberbug")) {
-        // a point a little off the run
-        search->setEvaluationTargetSetting(QStringLiteral("x"), QString::number(there.x() + 3.0));
-        search->setEvaluationTargetSetting(QStringLiteral("y"), QString::number(there.y() + 1.0));
-        search->setEvaluationTargetSetting(QStringLiteral("z"), QString::number(there.z() + 3.0));
-        window(at - 300, at + 300);
-        steering(at - 1500, at - 300);
-        search->setSimulationHorizonMs(Ms(at + 300));
-        placed = QStringLiteral("a point 3 m off the run at %1 ms").arg(at);
+        constexpr qint64 sample = 1800;
+        if (!run.loaded() || !run.hasTrajectoryForRun(QStringLiteral("preview")) || end < sample ||
+            (run.selectedRunPositionAt(sample)-run.selectedRunPositionAt(1000)).length() < 0.1f) {
+            std::fprintf(stderr, "Point fixture requires a moving car in the first 1.8 s\n");
+            return 1;
+        }
+        const QVector3D point = run.selectedRunPositionAt(sample);
+        search->setBaseInputScript(QStringLiteral("0.00 press up\n1.00 steer 65536\n"));
+        search->setEvaluationTargetSetting(QStringLiteral("x"), QString::number(point.x(), 'g', 9));
+        search->setEvaluationTargetSetting(QStringLiteral("y"), QString::number(point.y(), 'g', 9));
+        search->setEvaluationTargetSetting(QStringLiteral("z"), QString::number(point.z(), 'g', 9));
+        window(sample - 10, sample + 10);
+        // Exactly one eligible analog input, unlike a replay-derived window
+        // which may contain no analog steer at all.
+        steering(900, 1100);
+        search->setRandomizeSeedsOnStart(false);
+        search->setModifierPassSetting(0, QStringLiteral("seed"), QString::number(pointSeed));
+        search->setSimulationHorizonMs(Ms(sample + 20));
+        placed = QStringLiteral("the independently driven reference point at 1800 ms");
     } else if (setup == QLatin1String("nose-down")) {
         window(at - 300, at);
         steering(at - 1500, at - 300);
@@ -141,7 +163,8 @@ int main(int argc, char **argv) {
     } else {
         placed = QStringLiteral("nothing (anchored at the start)");
     }
-    search->setSimulationBackendId(QStringLiteral("multi-threaded-cpu"));
+    if (pointFixture) AppPreferences::Instance().setCpuWorkerCount(QStringLiteral("1"));
+    search->setSimulationBackendId(pointFixture ? QStringLiteral("optimized-cpu") : QStringLiteral("multi-threaded-cpu"));
     if (!search->canStart()) {
         std::printf("FAIL %s: the search can't start: %s\n", qPrintable(setup), qPrintable(search->validationMessage()));
         return 1;
@@ -149,6 +172,7 @@ int main(int argc, char **argv) {
     // the base's own score, to compare
     search->evaluateBase();
     WaitFor([&] { return !search->evaluatingBase(); }, 30000);
+    const QVariantMap evaluatedBase = search->baseEvaluationResult();
     const QString baseScore = search->baseEvaluationText().section(QLatin1Char('\n'), 2, 2);
     QElapsedTimer timer;
     timer.start();
@@ -163,6 +187,9 @@ int main(int argc, char **argv) {
     bool runningRowOk = count == 0u;
     if (count > 0u) {
         HistoryModel &history = *tabs.history();
+        // (History reads a search's restarts once it is shown and the search opened)
+        history.setHistoryShown(true);
+        history.setSearch(search->searchSessionDirectory());
         WaitFor([&] {
             return history.indexOf(search->searchSessionDirectory(), row.value(QStringLiteral("restart")).toLongLong()) >= 0;
         }, 5000);
@@ -179,5 +206,17 @@ int main(int argc, char **argv) {
     WaitFor([&] { return !search->running(); }, 20000);
     std::printf("%s %s: %s; %llu improvement(s) in %.1f s, %.0f attempts\n", count > 0u ? "ok  " : "FAIL",
                 qPrintable(setup), qPrintable(placed), count, found, search->attemptCount());
+    if (pointFixture) {
+        // This preset minimizes distance. An improvement counter alone does
+        // not prove the retained winner is closer to our independent point.
+        bool goodBase = false, goodWinner = false;
+        const auto &evaluated = evaluatedBase;
+        const double startDistance = evaluated.value(QStringLiteral("score")).toDouble(&goodBase);
+        const double winner = row.value(QStringLiteral("score")).toDouble(&goodWinner);
+        std::printf("     point seed %u: %.9g -> %.9g m\n", pointSeed, startDistance, winner);
+        if (!evaluated.value(QStringLiteral("eligible")).toBool() || !goodBase || !goodWinner ||
+            !std::isfinite(startDistance) || !std::isfinite(winner) || winner < 0 || !(winner < startDistance))
+            return 1;
+    }
     return count > 0u && runningRowOk ? 0 : 1;
 }

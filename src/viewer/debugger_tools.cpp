@@ -5,7 +5,9 @@
 #include <QFileInfo>
 #include <QProcess>
 #include <QProcessEnvironment>
+#include <QRegularExpression>
 #include <QStandardPaths>
+
 
 namespace forevertas::viewer {
 
@@ -44,24 +46,26 @@ DebuggerTools DiscoverDebuggerTools(const QString &lldbSetting, const QString &t
     const auto terminal = configured("FOREVERTAS_DEBUG_TERMINAL", terminalSetting);
     tools.lldb = ResolveDebuggerExecutable(lldb, platform == DebuggerTerminalPlatform::Windows
             ? QStringLiteral("lldb.exe") : QStringLiteral("lldb"), QCoreApplication::applicationDirPath(), path);
-    tools.terminal = ResolveDebuggerExecutable(terminal, platform == DebuggerTerminalPlatform::Windows
-            ? QStringLiteral("winpty.exe") : QStringLiteral("script"), QCoreApplication::applicationDirPath(), path);
+    if (platform != DebuggerTerminalPlatform::Windows)
+        tools.terminal = ResolveDebuggerExecutable(terminal, QStringLiteral("script"),
+                                                   QCoreApplication::applicationDirPath(), path);
     if (tools.lldb.isEmpty()) {
         tools.error = QStringLiteral("LLDB executable not found or not executable. Select a valid LLDB path in Debugger tools, or install LLVM LLDB on PATH.");
         if (!lldb.isEmpty()) tools.error += QStringLiteral(" Configured path: ") + lldb;
-    } else if (tools.terminal.isEmpty()) {
-        tools.error = platform == DebuggerTerminalPlatform::Windows
-                ? QStringLiteral("Terminal bridge unavailable. Select winpty.exe from a complete MSYS2/Cygwin winpty installation (including its DLLs and agent).")
-                : QStringLiteral("Terminal bridge unavailable. Select the system script executable in Debugger tools or install it on PATH.");
+    } else if (platform != DebuggerTerminalPlatform::Windows && tools.terminal.isEmpty()) {
+        tools.error = QStringLiteral("Terminal bridge unavailable. Select the system script executable in Debugger tools or install it on PATH.");
         if (!terminal.isEmpty()) tools.error += QStringLiteral(" Configured path: ") + terminal;
     }
     return tools;
 }
 
+QString DebuggerProgram(DebuggerTerminalPlatform platform, const DebuggerTools &tools) {
+    return platform == DebuggerTerminalPlatform::Windows ? tools.lldb : tools.terminal;
+}
+
 QStringList DebuggerTerminalArguments(DebuggerTerminalPlatform platform, const QString &lldb,
         const QStringList &arguments) {
-    if (platform == DebuggerTerminalPlatform::Windows)
-        return QStringList{QStringLiteral("-Xallow-non-tty"), QStringLiteral("-Xplain"), lldb} + arguments;
+    if (platform == DebuggerTerminalPlatform::Windows) return arguments;
     if (platform == DebuggerTerminalPlatform::Mac)
         return QStringList{QStringLiteral("-q"), QStringLiteral("/dev/null"), lldb} + arguments;
     const auto quote = [](QString value) {
@@ -85,18 +89,76 @@ QString ProbeDebuggerTools(const DebuggerTools &tools, const QString &worker, in
     const QStringList arguments{QStringLiteral("--no-lldbinit"), QStringLiteral("--no-use-colors"),
             QStringLiteral("--batch"), QStringLiteral("--one-line"),
             QStringLiteral("script import json; print('FOREVERTAS_' + 'DEBUGGER_READY')")};
-    probe.start(tools.terminal, DebuggerTerminalArguments(NativeDebuggerTerminalPlatform(), tools.lldb, arguments));
+    const auto platform = NativeDebuggerTerminalPlatform();
+    probe.start(DebuggerProgram(platform, tools), DebuggerTerminalArguments(platform, tools.lldb, arguments));
     if (!probe.waitForFinished(timeoutMs)) {
         const auto error = probe.errorString();
         probe.kill();
         probe.waitForFinished(1000);
-        return QStringLiteral("Debugger capability probe timed out or could not start: %1. Check the LLDB/terminal paths and runtime dependencies.").arg(error);
+        return QStringLiteral("Debugger capability probe timed out or could not start: %1. Check the LLDB path (and terminal bridge on Linux/macOS) and runtime dependencies.").arg(error);
     }
     const QString output = QString::fromLocal8Bit(probe.readAll()).trimmed();
     if (probe.exitStatus() != QProcess::NormalExit || probe.exitCode() != 0 ||
         !output.contains(QStringLiteral("FOREVERTAS_DEBUGGER_READY")))
-        return QStringLiteral("Debugger capability probe failed. LLDB must start through the terminal bridge with Python support. Check runtime dependencies.\n%1").arg(output.right(2000));
+        return QStringLiteral("Debugger capability probe failed. LLDB must start with Python support. Check runtime dependencies.\n%1").arg(output.right(2000));
     return {};
+}
+
+QString DebuggerPipeSessionScript() {
+    return QStringLiteral(R"PY(import lldb, os
+def _current_context(debugger):
+    # Commands run inside the outer "script" command, whose context has no target: give each one
+    # what is selected now, as at the LLDB prompt.
+    target = debugger.GetSelectedTarget()
+    process = target.GetProcess() if target.IsValid() else lldb.SBProcess()
+    thread = process.GetSelectedThread() if process.IsValid() else lldb.SBThread()
+    frame = thread.GetSelectedFrame() if thread.IsValid() else lldb.SBFrame()
+    for item in (frame, thread, process, target):
+        if item.IsValid():
+            return lldb.SBExecutionContext(item)
+    return lldb.SBExecutionContext()
+
+def _forevertas_lldb_session():
+    debugger = lldb.debugger
+    debugger.SetAsync(False)
+    interpreter = debugger.GetCommandInterpreter()
+    for setting in ('settings set auto-confirm true', 'settings set target.input-path NUL'):
+        interpreter.HandleCommand(setting, lldb.SBCommandReturnObject())
+    def write(text):
+        data = text.encode('utf-8', 'replace')
+        while data:
+            data = data[os.write(1, data):]
+    pending = b''
+    write('(lldb) ')
+    while True:
+        while b'\n' not in pending:
+            chunk = os.read(0, 65536)
+            if not chunk:
+                return
+            pending += chunk
+        line, pending = pending.split(b'\n', 1)
+        command = line.decode('utf-8', 'replace').rstrip('\r')
+        if command.strip() == 'quit':
+            return
+        result = lldb.SBCommandReturnObject()
+        interpreter.HandleCommand(command, _current_context(debugger), result, True)
+        write((result.GetOutput() or '') + (result.GetError() or '') + '(lldb) ')
+_forevertas_lldb_session()
+)PY");
+}
+
+QStringList DebuggerPipeSessionArguments() {
+    // Hex: the script reaches Python whatever quoting the command line uses. -Q: LLDB does not echo it.
+    return {QStringLiteral("--no-lldbinit"), QStringLiteral("--no-use-colors"), QStringLiteral("--batch"),
+            QStringLiteral("-Q"), QStringLiteral("-o"),
+            QStringLiteral("script exec(bytes.fromhex('%1').decode())")
+                    .arg(QString::fromLatin1(DebuggerPipeSessionScript().toUtf8().toHex()))};
+}
+
+std::optional<qint64> DebuggerLaunchedProcessId(const QString &output, std::optional<qint64> previous) {
+    static const QRegularExpression launched(QStringLiteral(R"(Process (\d+) launched)"));
+    for (const auto &match : launched.globalMatch(output)) previous = match.captured(1).toLongLong();
+    return previous;
 }
 
 }

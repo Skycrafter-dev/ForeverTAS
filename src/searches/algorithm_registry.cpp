@@ -20,6 +20,7 @@
 #include "mutations/smooth_steering_mutator.h"
 #include "searches/basic_brute_force_search.h"
 #include "searches/tree_search.h"
+#include "searches/option_settings_utils.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -204,7 +205,40 @@ const std::vector<SearchAlgorithmRegistration> &SearchAlgorithmRegistry() {
     return registrations;
 }
 
+std::optional<bool> ModifierRegistration::accesses(const OptionSettings &settings, ModifierChannel channel,
+                                                    ModifierAccess access) const {
+    if (accessRules.empty()) return std::nullopt;
+    bool matches = false;
+    for (const auto &rule : accessRules) {
+        if (rule.channel != channel) continue;
+        bool active = true;
+        if (rule.enabledKey) {
+            const auto entry = settings.find(rule.enabledKey);
+            if (entry == settings.end()) return std::nullopt;
+            const auto flag = ParseBoolean(entry->second);
+            if (!flag) return std::nullopt;
+            active = *flag;
+        }
+        if (rule.maximumKey) {
+            const auto entry = settings.find(rule.maximumKey);
+            if (entry == settings.end()) return std::nullopt;
+            const auto count = ParseUnsignedDecimal32(entry->second);
+            if (!count) return std::nullopt;
+            if (rule.minimumKey) {
+                const auto lower = settings.find(rule.minimumKey);
+                if (lower == settings.end()) return std::nullopt;
+                const auto minimum = ParseUnsignedDecimal32(lower->second);
+                if (!minimum || *minimum > *count) return std::nullopt;
+            }
+            active = active && *count > 0;
+        }
+        if (active && (access == ModifierAccess::Writes ? rule.writes : rule.reads)) matches = true;
+    }
+    return matches;
+}
+
 const std::vector<ModifierRegistration> &ModifierRegistry() {
+    using C = ModifierChannel;
     static const std::vector<ModifierRegistration> registrations{
             {kRandomSteeringModifierId,
              {},
@@ -215,7 +249,8 @@ const std::vector<ModifierRegistration> &ModifierRegistry() {
               {"maxTimeMs", "search/maxMutateMs"},
               {"seed", "search/mutationSeed"}},
              &ValidateRandomSteeringOptionSettings,
-             &CreateRandomSteeringMutator},
+             &CreateRandomSteeringMutator,
+             {{C::Steering}}},
             {kExistingEventPerturbationModifierId,
              {},
              "Input changes",
@@ -223,31 +258,43 @@ const std::vector<ModifierRegistration> &ModifierRegistry() {
              DefaultExistingEventPerturbationSettings(),
              {},
              &ValidateExistingEventPerturbationSettings,
-             &CreateExistingEventPerturbationMutator},
+             &CreateExistingEventPerturbationMutator,
+             {{C::Steering, nullptr, "maxCount", "minCount"},
+              {C::Accelerate, "toggleAccelerate", "maxCount", "minCount"},
+              {C::Gas, "toggleAccelerate", "maxCount", "minCount"},
+              {C::Brake, "toggleBrake", "maxCount", "minCount"}}},
             {kSmoothSteeringModifierId,
              {},
-             "Smooth steering deformation",
+             "Smooth steering",
              "SmoothSteeringSettings.qml",
              DefaultSmoothSteeringSettings(),
              {},
              &ValidateSmoothSteeringSettings,
-             &CreateSmoothSteeringMutator},
+             &CreateSmoothSteeringMutator,
+             {{C::Steering, nullptr, "deformationCount"}}},
             {kInputInsertionModifierId,
              {},
-             "Input insertion",
+             "Added inputs",
              "InputInsertionSettings.qml",
              DefaultInputInsertionSettings(),
              {},
              &ValidateInputInsertionSettings,
-             &CreateInputInsertionMutator},
+             &CreateInputInsertionMutator,
+             {{C::Steering, "steerEnabled", "steerMaxCount", "steerMinCount"},
+              {C::Accelerate, "accelerateEnabled", "accelerateMaxCount", "accelerateMinCount"},
+              {C::Brake, "brakeEnabled", "brakeMaxCount", "brakeMinCount"}}},
             {kInputDeletionModifierId,
              {},
-             "Input deletion",
+             "Removed inputs",
              "InputDeletionSettings.qml",
              DefaultInputDeletionSettings(),
              {},
              &ValidateInputDeletionSettings,
-             &CreateInputDeletionMutator}};
+             &CreateInputDeletionMutator,
+             {{C::Steering, "steerEnabled", "steerMaxCount"},
+              {C::Accelerate, "accelerateEnabled", "accelerateMaxCount"},
+              {C::Gas, "accelerateEnabled", "accelerateMaxCount"},
+              {C::Brake, "brakeEnabled", "brakeMaxCount"}}}};
     return registrations;
 }
 
@@ -255,7 +302,7 @@ const std::vector<EvaluationTargetRegistration> &EvaluationTargetRegistry() {
     static const std::vector<EvaluationTargetRegistration> registrations{
             {kVelocityEvaluationId,
              {"maximum-speed"},
-             "Velocity",
+             "Speed",
              "VelocityEvaluationSettings.qml",
              DefaultVelocityOptionSettings(),
              {},
@@ -271,7 +318,7 @@ const std::vector<EvaluationTargetRegistration> &EvaluationTargetRegistry() {
              &CreateStuntPointsEvaluator},
             {kPreciseFinishTimeEvaluationId,
              {"finish-time"},
-             "Precise finish time",
+             "Finish time",
              "PreciseFinishTimeEvaluationSettings.qml",
              DefaultPreciseFinishTimeOptionSettings(),
              {},
@@ -279,7 +326,7 @@ const std::vector<EvaluationTargetRegistration> &EvaluationTargetRegistry() {
              &CreatePreciseFinishTimeEvaluator},
             {kVolumeEntryEvaluationId,
              {},
-             "Volume entry time",
+             "Box or shape",
              "VolumeEntryEvaluationSettings.qml",
              DefaultVolumeEntryOptionSettings(),
              {},
@@ -287,7 +334,7 @@ const std::vector<EvaluationTargetRegistration> &EvaluationTargetRegistry() {
              &CreateVolumeEntryEvaluator},
             {kCustomVolumeEntryEvaluationId,
              {},
-             "Custom volume entry time",
+             "Box or shape",
              "VolumeEntryEvaluationSettings.qml",
              DefaultCustomVolumeEntryOptionSettings(),
              {},
@@ -295,7 +342,7 @@ const std::vector<EvaluationTargetRegistration> &EvaluationTargetRegistry() {
              &CreateCustomVolumeEntryEvaluator},
             {kGateEntryEvaluationId,
              {},
-             "Gate entry time",
+             "Gates",
              "GateEntryEvaluationSettings.qml",
              DefaultGateEntryOptionSettings(),
              {},
@@ -303,7 +350,7 @@ const std::vector<EvaluationTargetRegistration> &EvaluationTargetRegistry() {
              &CreateGateEntryEvaluator},
             {kPointTargetEvaluationId,
              {},
-             "Point target",
+             "Point",
              "PointTargetEvaluationSettings.qml",
              DefaultPointTargetOptionSettings(),
              {},
@@ -311,7 +358,7 @@ const std::vector<EvaluationTargetRegistration> &EvaluationTargetRegistry() {
              &CreatePointTargetEvaluator},
             {kPoseTargetEvaluationId,
              {},
-             "Pose target",
+             "Car pose",
              "PoseTargetEvaluationSettings.qml",
              DefaultPoseTargetOptionSettings(),
              {},
@@ -319,7 +366,7 @@ const std::vector<EvaluationTargetRegistration> &EvaluationTargetRegistry() {
              &CreatePoseTargetEvaluator},
             {kScriptedTargetEvaluationId,
              {},
-             "Custom target",
+             "Custom",
              "ScriptedTargetEvaluationSettings.qml",
              DefaultScriptedTargetOptionSettings(),
              {},
@@ -327,7 +374,7 @@ const std::vector<EvaluationTargetRegistration> &EvaluationTargetRegistry() {
              &CreateScriptedTargetEvaluator},
             {kDistanceTargetEvaluationId,
              {},
-             "Distance to checkpoint/finish",
+             "Distance",
              "DistanceTargetEvaluationSettings.qml",
              DefaultDistanceTargetOptionSettings(),
              {},

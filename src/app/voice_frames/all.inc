@@ -1,0 +1,18 @@
+// Every frame file, in one list (see README.md). Included three times by
+// local_frames.cpp with NEUTRAL/LEX/FRAME defined differently.
+#include "app/voice_frames/core.inc"
+#include "app/voice_frames/search.inc"
+#include "app/voice_frames/passes.inc"
+#include "app/voice_frames/tas.inc"
+#include "app/voice_frames/viewer.inc"
+#include "app/voice_frames/app.inc"
+#include "app/voice_frames/analysis.inc"
+#include "app/voice_frames/guide.inc"
+#include "app/voice_frames/history.inc"
+#include "app/voice_frames/map.inc"
+#include "app/voice_frames/notifications.inc"
+#include "app/voice_frames/replay.inc"
+#include "app/voice_frames/results.inc"
+#include "app/voice_frames/settings.inc"
+#include "app/voice_frames/setups.inc"
+#include "app/voice_frames/tabs.inc"

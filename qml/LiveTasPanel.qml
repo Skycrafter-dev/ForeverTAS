@@ -184,7 +184,14 @@ Item {
         function onDataChanged() { root.peopleRevision++ }
         function onCountChanged() { root.peopleRevision++ }
     }
-    onVisibleChanged: if (visible && !inSession) refreshGroupSessions()
+    // A lazily opened panel can already be visible when constructed; there
+    // need not be a false -> true notification. Coalesce both signals to
+    // one refresh and recheck visibility if it closed in the meantime.
+    function refreshVisibleGroups() {
+        if (visible && !inSession) refreshGroupSessions()
+    }
+    onVisibleChanged: if (visible) Qt.callLater(root.refreshVisibleGroups)
+    Component.onCompleted: if (visible) Qt.callLater(root.refreshVisibleGroups)
 
     LiveTasCard {
         id: card
@@ -300,7 +307,7 @@ Item {
                         color: AppTheme.text
                         font.weight: Font.Medium
                     }
-                    TextField {
+                    ThemedTextField {
                         id: nameField
                         objectName: "togetherYourName"
                         Layout.fillWidth: true
@@ -383,7 +390,7 @@ Item {
                           ? qsTr("On this tab's map: %1").arg(root.shownTas.mapName)
                           : qsTr("Open a map in this tab first: the session is on its map.")
                 }
-                TextField {
+                ThemedTextField {
                     id: sessionName
                     objectName: "togetherSessionName"
                     Layout.fillWidth: true
@@ -421,7 +428,7 @@ Item {
                 RowLayout {
                     Layout.fillWidth: true
                     spacing: 8
-                    TextField {
+                    ThemedTextField {
                         id: inviteField
                         objectName: "togetherInvite"
                         Layout.fillWidth: true
@@ -603,7 +610,7 @@ Item {
                 RowLayout {
                     Layout.fillWidth: true
                     spacing: 8
-                    TextField {
+                    ThemedTextField {
                         objectName: "togetherInviteShown"
                         Layout.fillWidth: true
                         readOnly: true

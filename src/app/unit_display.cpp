@@ -2,6 +2,8 @@
 
 #include "app/app_settings.h"
 
+#include <QFont>
+#include <QFontMetricsF>
 #include <QLocale>
 #include <QRegularExpression>
 
@@ -48,7 +50,7 @@ DurationDisplay &DurationDisplay::Instance() {
 }
 
 DurationDisplay::DurationDisplay()
-    : unit_(AppSettings::Instance().value(QStringLiteral("timeDisplay/unit"), QStringLiteral("ms")).toString()) {}
+    : unit_(AppSettings::Instance().value(QStringLiteral("timeDisplay/unit"), QStringLiteral("seconds")).toString()) {}
 
 void DurationDisplay::setUnit(const QString &unit) {
     if (unit == unit_) return;
@@ -125,6 +127,38 @@ QString DurationDisplay::text(double milliseconds, const QString &unit) const {
            (seconds < 10.0 ? QStringLiteral("0") : QString()) + trimmed(seconds);
 }
 
+NumberDisplay &NumberDisplay::Instance() {
+    static NumberDisplay *display = new NumberDisplay();
+    return *display;
+}
+
+QString NumberDisplay::Fit(const QString &text, qreal width,
+                           const std::function<qreal(const QString &)> &measure) {
+    if (width <= 0.0 || measure(text) <= width) return text;
+    // a plain number (and maybe a unit after it): fewer decimals, rounded
+    static const QRegularExpression number(QStringLiteral("^(-?\\d+)[.,](\\d+)(.*)$"));
+    const QRegularExpressionMatch match = number.match(text);
+    if (!match.hasMatch()) return text;
+    const QString separator = text.mid(match.capturedLength(1), 1);
+    bool okay = false;
+    const double value = (match.captured(1) + QLatin1Char('.') + match.captured(2)).toDouble(&okay);
+    if (!okay) return text;
+    const QString suffix = match.captured(3);
+    for (int decimals = static_cast<int>(match.capturedLength(2)) - 1; decimals >= 0; --decimals) {
+        QString shown = QString::number(value, 'f', decimals);
+        if (separator != QStringLiteral(".")) shown.replace(QLatin1Char('.'), separator);
+        if (shown == QStringLiteral("-0")) shown = QStringLiteral("0");
+        shown += suffix;
+        if (measure(shown) <= width || decimals == 0) return shown;
+    }
+    return text;
+}
+
+QString NumberDisplay::fit(const QString &text, qreal width, const QFont &font) const {
+    const QFontMetricsF metrics(font);
+    return Fit(text, width, [&](const QString &shown) { return metrics.horizontalAdvance(shown); });
+}
+
 SteeringDisplay &SteeringDisplay::Instance() {
     static SteeringDisplay *display = new SteeringDisplay();
     return *display;
@@ -132,7 +166,7 @@ SteeringDisplay &SteeringDisplay::Instance() {
 
 SteeringDisplay::SteeringDisplay()
     : unit_(AppSettings::Instance()
-                    .value(QStringLiteral("steeringDisplay/unit"), QStringLiteral("normalized"))
+                    .value(QStringLiteral("steeringDisplay/unit"), QStringLiteral("native"))
                     .toString()) {}
 
 void SteeringDisplay::setUnit(const QString &unit) {

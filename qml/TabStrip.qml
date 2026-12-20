@@ -10,6 +10,10 @@ Item {
     id: strip
     objectName: "tabStrip"
     required property var tabs
+    property real commandWidth: 0
+    readonly property alias commandSlot: commandDock
+    function tabItem(index) { return tabs && index >= 0 ? tabRow.itemAt(index) : null }
+    function activeTabItem() { return tabs ? tabItem(tabs.currentIndex) : null }
     // Where this strip's top-left sits over the race view (race view px).
     property point backdropOrigin: Qt.point(0, 0)
     // The tab whose card shows, the tab under the pointer (-1: none).
@@ -48,7 +52,7 @@ Item {
         id: flick
         anchors.left: parent.left
         anchors.leftMargin: 6
-        anchors.right: newTabButton.left
+        anchors.right: commandDock.left
         anchors.rightMargin: 4
         anchors.top: parent.top
         anchors.bottom: parent.bottom
@@ -151,7 +155,7 @@ Item {
                         font.family: "monospace"
                         color: tab.searching ? AppTheme.success : tab.current ? AppTheme.text : AppTheme.textMuted
                     }
-                    TextField {
+                    ThemedTextField {
                         id: renameField
                         objectName: "tabRenameField"
                         visible: tab.renaming
@@ -252,10 +256,10 @@ Item {
                                              strip.previewIndex = tab.index
                         }
                     }
-                    ToolButton {
+                    ThemedIconButton {
                         id: closeButton
                         objectName: "tabCloseButton"
-                        readonly property bool themedControl: true
+
                         anchors.right: parent.right
                         anchors.rightMargin: 3
                         anchors.verticalCenter: parent.verticalCenter
@@ -282,10 +286,19 @@ Item {
         }
     }
 
-    ToolButton {
+    Item {
+        id: commandDock
+        anchors.right: newTabButton.left
+        anchors.rightMargin: strip.commandWidth > 0 ? 6 : 0
+        anchors.verticalCenter: parent.verticalCenter
+        width: strip.commandWidth
+        height: parent.height
+    }
+
+    ThemedIconButton {
         id: newTabButton
         objectName: "newTabButton"
-        readonly property bool themedControl: true
+
         anchors.right: parent.right
         anchors.rightMargin: 6
         anchors.verticalCenter: parent.verticalCenter

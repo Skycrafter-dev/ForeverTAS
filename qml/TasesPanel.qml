@@ -16,6 +16,12 @@ FocusScope {
     required property var controller
     required property var viewer
     readonly property var history: tabs.history
+    // History is read while the panel shows (each TAS's best and restarts)
+    Binding {
+        target: root.history
+        property: "tasesShown"
+        value: root.visible
+    }
     readonly property var shownTas: tabs.current && tabs.current.tas && tabs.current.tas.stored ? tabs.current.tas : null
     readonly property string mapKey: shownTas ? shownTas.mapKey : ""
     readonly property var tases: mapKey.length > 0 ? tabs.tasList(mapKey) : null
@@ -94,6 +100,7 @@ FocusScope {
             return qsTr("Kept a result")
         }
         case "edit": return qsTr("Edited the inputs")
+        case "restore": return qsTr("Back to revision %1").arg(source.revision)
         case "branch":
             return source.atMs !== undefined
                    ? qsTr("Branched from %1 at %2 (its revision %3)").arg(source.tasName).arg(raceTime(source.atMs)).arg(source.revision)
@@ -253,7 +260,7 @@ FocusScope {
                             font.bold: item.shownHere
                             color: AppTheme.text
                         }
-                        TextField {
+                        ThemedTextField {
                             id: renameField
                             objectName: "tasRenameField"
                             visible: item.renaming
@@ -482,6 +489,7 @@ FocusScope {
                                   + ((change.modelData.tabName ?? "").length > 0 ? qsTr(" · tab %1").arg(change.modelData.tabName) : "")
                         }
                         Label {
+                            visible: !restoreButton.visible
                             text: root.whenText(change.modelData.utc)
                             font.pixelSize: 11
                             color: AppTheme.textMuted
@@ -499,7 +507,20 @@ FocusScope {
                             root.viewer.previewInputScript = inputs
                         }
                     }
-                    ToolTip.visible: changeMouse.containsMouse
+                    // (on the row the pointer is on, but the base's own)
+                    ThemedButton {
+                        id: restoreButton
+                        objectName: "tasRestoreRevision_" + change.modelData.revision
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        implicitHeight: 20
+                        font.pixelSize: 10
+                        text: qsTr("Make it the base")
+                        visible: (changeMouse.containsMouse || hovered) && root.selected
+                                 && change.modelData.revision !== root.selected.baseRevision
+                        onClicked: root.tabs.restoreTasRevision(root.selectedId, change.modelData.revision)
+                    }
+                    ToolTip.visible: changeMouse.containsMouse && !restoreButton.hovered
                     ToolTip.delay: 700
                     ToolTip.text: qsTr("Show revision %1 in the race view").arg(change.modelData.revision)
                 }
@@ -620,7 +641,7 @@ FocusScope {
         }
         contentItem: ColumnLayout {
             spacing: 8
-            TextField {
+            ThemedTextField {
                 id: nameField
                 objectName: "tasNameField"
                 Layout.fillWidth: true

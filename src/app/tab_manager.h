@@ -107,6 +107,9 @@ public:
     // the background when show is false (the tab shown stays).
     Q_INVOKABLE QString newTasFromHistory(const QString &sessionDirectory, qint64 restart,
                                           const QString &name, bool newTab, bool show = true);
+    // Already validated immutable native History data. Always creates a
+    // separate TAS and new tab; never replaces an existing tab or base.
+    TabSession *openHistoryCopy(const TasLibrary::NewTas &checked);
     Q_INVOKABLE bool renameTas(const QString &tasId, const QString &name);
     // The name a new TAS on mapKey wanting name gets ("name 2" when taken).
     Q_INVOKABLE QString freeTasName(const QString &mapKey, const QString &name);
@@ -120,6 +123,9 @@ public:
     Q_INVOKABLE QVariantList historyRows(const QString &sessionDirectory) const;
     // The inputs a TAS's base had at a revision of its lineage.
     Q_INVOKABLE QString tasBaseAt(const QString &tasId, int revision) const;
+    // That revision's inputs made the TAS's base again: a new revision
+    // ("restore"), the later ones kept in its lineage. False when it has none.
+    Q_INVOKABLE bool restoreTasRevision(const QString &tasId, int revision);
 
     // ---- opening a replay or a map ----
     // Reads a replay or challenge (its map, its inputs) off this thread;
@@ -127,6 +133,12 @@ public:
     // mapKey, mapName, name, hasInputs, inputs, tases: [{id, name}],
     // activeTabEmpty, activeTabSearching, activeTasId}.
     Q_INVOKABLE void prepareOpen(const QString &path);
+    // Internal per-request version: never emits the file picker's shared
+    // notifications. The built-in guide does not offer alternative TASes.
+    using FilePlanReady = std::function<void(const QVariantMap &, const QString &)>;
+    void planFileOpen(const QString &path, FilePlanReady ready, bool offerExisting = true);
+    // Open a verified plan as a fresh TAS and tab even from an unsaved draft.
+    int openPreparedNewTab(const QVariantMap &plan);
     // What prepareOpen read, opened: tasChoice "new" (a new TAS) or a TAS's
     // id (its base replaced by the replay's inputs, or just opened when
     // there are none); in a new tab or the active one. The tab's index, -1
@@ -134,6 +146,12 @@ public:
     // kind and source (the lineage entry's; "replay" and {replay: path}
     // otherwise).
     Q_INVOKABLE int openPrepared(const QVariantMap &plan, const QString &tasChoice, bool newTab);
+    // Opened as Preferences' remembered answer says (question "openRun"),
+    // without asking: false when it says to ask.
+    Q_INVOKABLE bool openAsRemembered(const QVariantMap &plan);
+    // The open dialog's choice, remembered: a new TAS or the one the plan
+    // suggests (another TAS cannot be), in a new tab or this one.
+    Q_INVOKABLE void rememberOpenChoice(const QVariantMap &plan, const QString &tasChoice, bool newTab);
     // The same into the tab at tabIndex, which need not be the one shown (an
     // MCP tool's tab): the shown tab stays shown. -1 when that tab cannot
     // take it (it searches).
@@ -208,10 +226,12 @@ private:
     // it (its default setup, else that tab's); a new tab is shown unless
     // show is false.
     int showTas(Tas *tas, bool newTab, TabSession *into = nullptr, bool show = true);
-    int openPlan(const QVariantMap &plan, const QString &tasChoice, bool newTab, TabSession *into);
+    int openPlan(const QVariantMap &plan, const QString &tasChoice, bool newTab, TabSession *into,
+                 bool reuseEmptyTab = true);
     // A tab whose name another tab has: "<name> (2)", the first number free.
     void distinguish(TabSession *session);
     void refreshRow(TabSession *session);
+    void retireClosedTabs();
     void scheduleSave();
     void save();
     void updateRemote();

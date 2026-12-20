@@ -34,6 +34,12 @@ public:
             const QVector3D &boundsMin,
             const QVector3D &boundsMax,
             const std::vector<std::pair<int, int>> &subsets);
+    // Lines between shared points: each point x, y, z and its colour r, g,
+    // b, a (floats); two 32-bit indices a line.
+    void setIndexedLines(QByteArray vertexData,
+                         QByteArray indexData,
+                         const QVector3D &boundsMin,
+                         const QVector3D &boundsMax);
     void clearMesh();
 
 protected:

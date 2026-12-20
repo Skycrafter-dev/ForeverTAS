@@ -1,9 +1,12 @@
+#include "app/action_surface.h"
 #include "app/mcp_bridge.h"
+#include "viewer/scenario_epoch.h"
 
 #include "app/app_settings.h"
 #include "app/mcp_protocol.h"
 #include "diagnostics/diagnostics_log.h"
 #include "app/search_controller.h"
+#include "app/script_editor.h"
 #include "app/app_preferences.h"
 #include "app/tab_manager.h"
 #include "viewer/race_viewer_controller.h"
@@ -201,7 +204,13 @@ struct McpSimulationSnapshot {
     QJsonArray checkpointsBefore;
 };
 
+namespace {
+std::atomic<int> simulationCacheLoads{0};
+}
+int McpSimulationCacheLoads() { return simulationCacheLoads.load(); }
+
 struct McpSimulationCache {
+    std::uint64_t loadedEpoch = 0;
     std::string packs;
     std::string scenario;
     // the race's validation seed (a map rebuilt from a run code); unset:
@@ -252,8 +261,9 @@ struct McpSimulationCache {
                 const std::string &scenarioPath,
                 std::uint32_t requiredHorizonMs,
                 std::optional<std::uint32_t> validationSeed) {
+        const auto epoch = viewer::ScenarioEpoch(QString::fromStdString(scenarioPath));
         const bool sameScenario = sandbox && packs == packsDirectory &&
-                scenario == scenarioPath && seed == validationSeed;
+                scenario == scenarioPath && seed == validationSeed && loadedEpoch == epoch;
         if (sameScenario && requiredHorizonMs <= horizonMs) return;
         const std::uint32_t simulationHorizonMs =
                 std::max(requiredHorizonMs, kDefaultSimulateHorizonMs);
@@ -288,6 +298,7 @@ struct McpSimulationCache {
         fvx::PhysicsSandbox created = Require(
                 fvx::CreatePhysicsSandbox(std::move(source), options),
                 "creating simulation");
+        ++simulationCacheLoads;
         initialView = Require(
                 created.LoadScenario({bytes.data(), bytes.size()}, identity),
                 "loading scenario");
@@ -305,6 +316,7 @@ struct McpSimulationCache {
         sandbox.emplace(std::move(created));
         packs = packsDirectory;
         scenario = scenarioPath;
+        loadedEpoch = epoch;
         seed = validationSeed;
         horizonMs = simulationHorizonMs;
     }
@@ -694,12 +706,11 @@ QJsonArray SimulateBatch(McpSimulationCache &cache,
     return array;
 }
 
-QJsonObject ScenarioInfo(const McpSimulationCache &cache) {
-    const auto &view = cache.initialView;
+QJsonObject ScenarioInfo(const fvx::PhysicsSandboxStateView &view, const std::string &mapName) {
     const Euler euler = ToEuler(view.car.rotationX, view.car.rotationY,
                                 view.car.rotationZ, view.car.rotationW);
     return QJsonObject{
-            {QStringLiteral("map_name"), Q(cache.mapName)},
+            {QStringLiteral("map_name"), Q(mapName)},
             {QStringLiteral("checkpoints"), static_cast<qint64>(view.checkpointsTotal)},
             {QStringLiteral("laps"), static_cast<qint64>(view.totalLaps)},
             {QStringLiteral("environment"), static_cast<int>(view.mapEnvironment)},
@@ -707,6 +718,8 @@ QJsonObject ScenarioInfo(const McpSimulationCache &cache) {
             {QStringLiteral("start_position"), Vec(view.car.position)},
             {QStringLiteral("start_yaw_degrees"), Round(euler.yaw, 2)}};
 }
+
+QJsonObject ScenarioInfo(const McpSimulationCache &cache) { return ScenarioInfo(cache.initialView, cache.mapName); }
 
 fv::Vector3 Transform(const fvx::PhysicsSandboxTransform &transform,
                       float x, float y, float z) {
@@ -860,9 +873,9 @@ McpBridge::McpBridge(TabManager &tabs, QQmlApplicationEngine *engine, bool sessi
     workersIdle_.setSingleShot(true);
     workersIdle_.setInterval(120000);
     connect(&workersIdle_, &QTimer::timeout, this, [this] {
-        if (!simulationPool_) return;
+        if (!simulationLane_.get() || !cache_) return;
         auto cache = cache_;
-        simulationPool_->start([cache] {
+        simulationLane_.get()->start([cache] {
             cache->workers.clear();
             cache->workerInitialStates.clear();
         });
@@ -873,12 +886,7 @@ McpBridge::McpBridge(TabManager &tabs, QQmlApplicationEngine *engine, bool sessi
 McpBridge::~McpBridge() {
     stopListening();
     cancelJobs();
-    if (simulationPool_) {
-        simulationPool_->clear();
-        // a simulation stops at its next tick; never hold the app's exit
-        // on one that does not
-        if (!simulationPool_->waitForDone(3000)) static_cast<void>(simulationPool_.release());
-    }
+    simulationLane_.disable();
 }
 
 void McpBridge::setEnabled(bool enabled) {
@@ -892,12 +900,8 @@ void McpBridge::setEnabled(bool enabled) {
 
 void McpBridge::apply() {
     if (enabled_) {
-        if (!simulationPool_) {
-            simulationPool_ = std::make_unique<QThreadPool>();
-            simulationPool_->setMaxThreadCount(1);
-            simulationPool_->setExpiryTimeout(30000);
-            cache_ = std::make_shared<McpSimulationCache>();
-        }
+        simulationLane_.enable();
+        if (!cache_) cache_ = std::make_shared<McpSimulationCache>();
         Guarded("listening", [this] { startListening(); });
         return;
     }
@@ -905,12 +909,7 @@ void McpBridge::apply() {
     retry_.stop();
     workersIdle_.stop();
     cancelJobs();
-    if (simulationPool_) {
-        // the thread ends with its simulation; nothing is kept while off
-        simulationPool_->clear();
-        if (!simulationPool_->waitForDone(3000)) static_cast<void>(simulationPool_.release());
-        simulationPool_.reset();
-    }
+    simulationLane_.disable();
     cache_.reset();
     jobs_.clear();
     setStatus(tr("Off"));
@@ -1106,6 +1105,7 @@ void McpBridge::callTool(const QString &name, const QJsonObject &arguments, cons
             {QStringLiteral("save_input_script"), &McpBridge::toolSaveInputScript},
             {QStringLiteral("capture_window"), &McpBridge::toolCaptureWindow},
             {QStringLiteral("list_tabs"), &McpBridge::toolListTabs},
+            {QStringLiteral("list_capabilities"), &McpBridge::toolListCapabilities},
             {QStringLiteral("ui_items"), &McpBridge::toolUiItems},
             {QStringLiteral("race_view"), &McpBridge::toolRaceView}};
     const auto handler = handlers.constFind(name);
@@ -1176,7 +1176,7 @@ void McpBridge::waitUntil(std::function<bool()> done, int timeoutMs, std::functi
 }
 
 void McpBridge::runSimulationJob(const QString &requestKey, SimulationWork work, Reply reply) {
-    if (!simulationPool_ || !cache_) {
+    if (!simulationLane_.get() || !cache_) {
         reply(Error(QStringLiteral("MCP is off")), true);
         return;
     }
@@ -1187,7 +1187,7 @@ void McpBridge::runSimulationJob(const QString &requestKey, SimulationWork work,
     jobs_.insert(key, cancelled);
     const QPointer<McpBridge> self(this);
     auto cache = cache_;
-    simulationPool_->start([self, cache, cancelled, key, work = std::move(work), reply = std::move(reply)]() mutable {
+    simulationLane_.get()->start([self, cache, cancelled, key, work = std::move(work), reply = std::move(reply)]() mutable {
         QJsonObject payload;
         bool failed = false;
         try {
@@ -1200,11 +1200,11 @@ void McpBridge::runSimulationJob(const QString &requestKey, SimulationWork work,
             payload = Error(QStringLiteral("Unexpected simulation failure"));
             failed = true;
         }
-        if (!self) return;
+        // A canceled old job cannot remove a new session's job of the same ID.
         QMetaObject::invokeMethod(
-                self.data(),
-                [self, key, reply = std::move(reply), payload = std::move(payload), failed] {
-                    if (!self) return;
+                qApp,
+                [self, key, cancelled, reply = std::move(reply), payload = std::move(payload), failed] {
+                    if (!self || self->jobs_.value(key) != cancelled) return;
                     Guarded("answering a simulation", [&] {
                         self->jobs_.remove(key);
                         self->workersIdle_.start();
@@ -1466,14 +1466,22 @@ void McpBridge::toolLoadScenario(const QJsonObject &arguments, Reply reply) {
     const bool extract = arguments.value(QStringLiteral("extract_inputs")).toBool();
     const QString request = currentRequest_;
     const auto loaded = [this, reply, extract, request] {
-        const auto finish = [this, reply, extract, request](bool timedOut) {
-            if (timedOut) {
-                reply(Error(QStringLiteral("Timed out extracting replay inputs")), true);
-                return;
-            }
-            const std::string packsDirectory = S(controller().packsDirectory());
-            const std::string scenario = S(controller().replayPath());
-            const std::optional<std::uint32_t> seed = controller().validationSeed();
+        // The tab itself can survive a File > Open. Keep the requested scenario across
+        // both asynchronous waits; never answer or simulate using the new document.
+        const QString path = controller().replayPath(), packs = controller().packsDirectory();
+        const auto seed = controller().validationSeed();
+        const auto epoch = viewer::ScenarioEpoch(path);
+        const auto sameScenario = [target = target_, path, packs, seed, epoch] {
+            return target && target->replayPath() == path && target->packsDirectory() == packs &&
+                   target->validationSeed() == seed && viewer::ScenarioEpoch(path) == epoch;
+        };
+        const auto changed = [reply] {
+            reply(Error(QStringLiteral("The scenario changed before loading completed.")), true);
+        };
+        // The scenario through the simulation cache, which also simulates the extracted inputs.
+        const auto viaCache = [this, reply, extract, request, path, packs, seed] {
+            const std::string packsDirectory = S(packs);
+            const std::string scenario = S(path);
             const std::string script = S(controller().baseInputScript());
             const QString extraction = controller().replayInputStatusText();
             const std::uint32_t horizon = std::max(configuredHorizonMs(), kDefaultSimulateHorizonMs);
@@ -1498,6 +1506,53 @@ void McpBridge::toolLoadScenario(const QJsonObject &arguments, Reply reply) {
                     },
                     reply);
         };
+        const auto finish = [this, reply, extract, viaCache, sameScenario, changed, path, packs, seed](bool timedOut) {
+            if (!sameScenario()) { changed(); return; }
+            if (timedOut) {
+                reply(Error(QStringLiteral("Timed out extracting replay inputs")), true);
+                return;
+            }
+            if (extract) {
+                viaCache();
+                return;
+            }
+            // The window loads this scenario anyway: its start answers. The simulation cache (a second whole
+            // sandbox, ~125 MB on a stock map) is then made when a tool simulates, not here.
+            viewer::RaceViewerController *view = nullptr;
+            for (int index = 0; index < tabs_.count(); ++index)
+                if (tabs_.tabAt(index)->controller() == target_) view = tabs_.tabAt(index)->viewer();
+            if (view == nullptr) {
+                viaCache();
+                return;
+            }
+            const QPointer<viewer::RaceViewerController> watched(view);
+            const auto matches = [watched, path, packs, seed] {
+                return watched && watched->isMapLoaded(packs, path) && watched->loadedValidationSeed() == seed &&
+                       watched->loadedStartView().has_value();
+            };
+            // done: loaded here; or a load started and ended without it (failed); or none started within 5 s
+            auto started = std::make_shared<bool>(false);
+            auto clock = std::make_shared<QElapsedTimer>();
+            clock->start();
+            waitUntil([watched, matches, started, clock, sameScenario] {
+                          if (!watched || !sameScenario() || matches()) return true;
+                          if (watched->loading()) *started = true;
+                          return *started ? !watched->loading() : clock->elapsed() > 5000;
+                      },
+                      120000,
+                      [reply, watched, matches, path, packs, viaCache, sameScenario, changed](bool) {
+                          if (!sameScenario()) { changed(); return; }
+                          if (!matches()) {  // not loaded in the window: the cache loads it (and says why not)
+                              viaCache();
+                              return;
+                          }
+                          QJsonObject result = ScenarioInfo(*watched->loadedStartView(), S(watched->loadedMapName()));
+                          result.insert(QStringLiteral("packs_directory"), packs);
+                          result.insert(QStringLiteral("scenario_path"), path);
+                          reply(result, false);
+                      },
+                      reply);
+        };
         if (!extract) {
             finish(false);
             return;
@@ -1509,21 +1564,40 @@ void McpBridge::toolLoadScenario(const QJsonObject &arguments, Reply reply) {
             return;
         }
         controller().extractReplayInputs();
-        waitUntil([this] { return !controller().extractingReplayInputs(); }, 120000, finish, reply);
+        waitUntil([this, sameScenario] { return !sameScenario() || !controller().extractingReplayInputs(); },
+                  120000, finish, reply);
+    };
+    const bool reload = !controller().replayPath().isEmpty() &&
+                        QFileInfo(controller().replayPath()) == QFileInfo(path);
+    if (reload && controller().running()) {
+        reply(Error(QStringLiteral("Stop the search before reloading its scenario.")), true);
+        return;
+    }
+    // load_scenario is an explicit read from disk, including same-name replacements
+    // with an unchanged timestamp. Ordinary layout/simulation queries remain warm.
+    if (reload) viewer::ScenarioEpoch(path, true);
+    const auto refreshViewer = [this, reload, path] {
+        if (!reload) return;
+        for (int i = 0; i < tabs_.count(); ++i) {
+            auto *tab = tabs_.tabAt(i);
+            if (tab->controller() == &controller() && tab->viewer()) {
+                tab->viewer()->setValidationSeed(controller().validationSeed());
+                tab->viewer()->loadMap(controller().packsDirectory(), path);
+                break;
+            }
+        }
     };
     if (!controller().tas()->stored()) {
         controller().setReplayPath(path);
+        refreshViewer();
         loaded();
         return;
     }
-    // the tab's TAS keeps its map: another file is a TAS of its own, in this
-    // tab (the map read off the window's thread)
-    if (QFileInfo(controller().replayPath()) == QFileInfo(path)) {
-        loaded();
-        return;
-    }
+    // Parse the file normally: an overwritten path may now hold another map.
+    // In that case preserve the old stored TAS instead of assigning its edits to the new map.
     tabs_.planRun({path, {}, std::nullopt, {}},
-                  [this, target = target_, path, reply, loaded](const QVariantMap &read, const QString &error) {
+                  [this, target = target_, prior = QPointer<Tas>(controller().tas()), path, reload,
+                   refreshViewer, reply, loaded](const QVariantMap &read, const QString &error) {
                       if (target == nullptr) {
                           reply(Error(QStringLiteral("The tab was closed.")), true);
                           return;
@@ -1531,6 +1605,15 @@ void McpBridge::toolLoadScenario(const QJsonObject &arguments, Reply reply) {
                       target_ = target;
                       if (read.isEmpty()) {
                           reply(Error(QStringLiteral("Cannot open %1: %2").arg(path, error)), true);
+                          return;
+                      }
+                      if (reload && (!prior || target->tas() != prior || target->running())) {
+                          reply(Error(QStringLiteral("The tab changed before the reload completed.")), true);
+                          return;
+                      }
+                      if (reload && prior->mapKey() == read.value(QStringLiteral("mapKey")).toString()) {
+                          refreshViewer();
+                          loaded();
                           return;
                       }
                       QVariantMap plan = read;
@@ -1546,6 +1629,7 @@ void McpBridge::toolLoadScenario(const QJsonObject &arguments, Reply reply) {
                                 true);
                           return;
                       }
+                      refreshViewer();
                       loaded();
                   });
 }
@@ -1570,6 +1654,17 @@ void McpBridge::toolGetMapLayout(const QJsonObject &arguments, Reply reply) {
 }
 
 void McpBridge::toolGetInputScript(const QJsonObject &, Reply reply) {
+    // The native Base editor deliberately keeps keystrokes local until commit.
+    // Read that draft just as Start does, without stealing focus or touching
+    // the shown tab on behalf of a request for a different document.
+    if (tabs_.current() && tabs_.current()->controller() == target_ && engine_) {
+        const auto *window = qobject_cast<QQuickWindow *>(engine_->rootObjects().value(0));
+        const auto *editor = window ? qobject_cast<ScriptEditor *>(window->activeFocusItem()) : nullptr;
+        if (editor && editor->isEnabled() && editor->objectName() == QLatin1String("baseInputScriptTextArea")) {
+            const QString draft = editor->text();
+            if (draft != controller().baseInputScript()) controller().setBaseInputScript(draft);
+        }
+    }
     reply(QJsonObject{{QStringLiteral("script"), controller().baseInputScript()},
                       {QStringLiteral("parse_error"), controller().baseInputScriptError()}},
           false);
@@ -2146,6 +2241,7 @@ void McpBridge::toolGetBestResult(const QJsonObject &arguments, Reply reply) {
 }
 
 void McpBridge::toolGetSearchHistory(const QJsonObject &arguments, Reply reply) {
+    controller().listSessions();
     if (arguments.value(QStringLiteral("session_index")).isDouble()) {
         controller().selectSession(arguments.value(QStringLiteral("session_index")).toInt());
     }
@@ -2190,6 +2286,21 @@ void McpBridge::toolSaveInputScript(const QJsonObject &arguments, Reply reply) {
     reply(QJsonObject{{QStringLiteral("saved"), QDir::toNativeSeparators(path)},
                       {QStringLiteral("lines"), static_cast<int>(script.count('\n') + 1)}},
           false);
+}
+
+void McpBridge::toolListCapabilities(const QJsonObject &arguments, Reply reply) {
+    QJsonObject doc = CapabilitiesDocument(QCoreApplication::applicationVersion());
+    const QString prefix = arguments.value(QStringLiteral("prefix")).toString();
+    if (!prefix.isEmpty()) {
+        QJsonArray some;
+        for (const auto &c : doc.value(QStringLiteral("capabilities")).toArray())
+            if (c.toObject().value(QStringLiteral("name")).toString().startsWith(prefix)) some.append(c);
+        doc.insert(QStringLiteral("capabilities"), some);
+        doc.remove(QStringLiteral("excluded"));
+        doc.remove(QStringLiteral("context"));
+        doc.remove(QStringLiteral("mcp_tools"));
+    }
+    reply(doc, false);
 }
 
 void McpBridge::toolListTabs(const QJsonObject &, Reply reply) {

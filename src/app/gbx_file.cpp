@@ -1,5 +1,9 @@
 #include "app/gbx_file.h"
 
+#include "mutations/input_event_formatter.h"
+
+#include <QFileInfo>
+
 #include <QFile>
 
 #include <array>
@@ -22,9 +26,25 @@ GbxFileKind ReadGbxFileKind(const QString &path) {
     if (classAt < 0 || read < classAt + 4) return GbxFileKind::Other;
     std::uint32_t classId = 0u;
     for (int byte = 3; byte >= 0; --byte) classId = classId << 8u | static_cast<unsigned char>(header[classAt + byte]);
-    if (classId == 0x03093000u) return GbxFileKind::Replay;
+    // Mirror the pinned Validator's IsReplayClassId and WrapClassId.
+    // Otherwise an older replay loads a valid map but silently loses the
+    // input script (and drag/drop rejects the very same file).
+    if (classId == 0x03093000u || classId == 0x2407e000u || classId == 0x2403f000u)
+        return GbxFileKind::Replay;
     if (classId == 0x03043000u) return GbxFileKind::Challenge;
     return GbxFileKind::Other;
+}
+
+QString InputScriptFileMessage(const QString &path) {
+    if (ReadGbxFileKind(path) != GbxFileKind::NotGbx) return {};
+    QFile file(path);
+    // an input script of a long run is well under a megabyte
+    if (!file.open(QIODevice::ReadOnly) || file.size() <= 0 || file.size() > 4 * 1024 * 1024) return {};
+    const QByteArray bytes = file.readAll();
+    const auto parsed = ParseInputScript(std::string_view(bytes.constData(), static_cast<std::size_t>(bytes.size())));
+    if (!parsed || parsed.commands.empty()) return {};
+    return QStringLiteral("%1 is an input script, not a replay or a map. Open its map or replay first, then paste "
+                          "the script into Inputs > Base input script.").arg(QFileInfo(path).fileName());
 }
 
 }  // namespace forevertas::app

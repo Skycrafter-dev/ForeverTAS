@@ -12,6 +12,10 @@ ColumnLayout {
     required property var controller
     // Copy run code: the best with its map (ShareCodes)
     property var shareCodes: null
+    // The real Keep control, for a voice review to present at.
+    readonly property Item voiceKeepControl: keepButton
+    readonly property Item voiceCopyControl: copyButton
+    readonly property Item voiceRunCodeControl: runCodeButton
     property int tabIndex: -1
     readonly property var liveRow: controller.liveRow ?? ({})
     readonly property string script: controller.bestInputsText
@@ -27,12 +31,14 @@ ColumnLayout {
             color: AppTheme.text
         }
         ThemedButton {
+            id: keepButton
             objectName: "keepInputsButton"
             text: qsTr("Keep")
             enabled: root.script.length > 0 && root.script !== root.controller.baseInputScript
             onClicked: root.controller.keepInputs(root.script, { search: "best" })
         }
         ThemedButton {
+            id: runCodeButton
             objectName: "copyRunCodeButton"
             visible: root.shareCodes !== null
             text: qsTr("Share run")
@@ -41,6 +47,7 @@ ColumnLayout {
             onClicked: root.shareCodes.copyRunCodeOfBest(root.tabIndex)
         }
         ThemedButton {
+            id: copyButton
             objectName: "copyBestInputsButton"
             text: qsTr("Copy all")
             enabled: root.script.length > 0
@@ -111,7 +118,7 @@ ColumnLayout {
         clip: true
         ScrollBar.horizontal.policy: ScrollBar.AsNeeded
         ScrollBar.vertical.policy: ScrollBar.AsNeeded
-        TextArea {
+        ThemedTextArea {
             id: bestInputsArea
             objectName: "bestInputsTextArea"
             width: Math.max(bestInputsScroll.availableWidth,

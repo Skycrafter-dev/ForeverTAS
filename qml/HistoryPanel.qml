@@ -3,13 +3,14 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import ForeverTAS.Viewer 1.0
 
-// The History panel (docs/TABS.md): the map's History, every TAS's restarts
-// (tabs.history, a HistoryModel), this TAS's by default. One row per
-// restart: its result and its gain on the base it searched from, its TAS,
-// tab, search and restart, the base revision, the target, attempts, time,
-// when, and whether it was kept. Click a row to see its run in the race
-// view; the right button and the buttons under the table do the rest;
-// resting the pointer on a row shows its card.
+// The History panel (docs/TABS.md): the map's searches (tabs.history's
+// `searches`), this TAS's by default, one row each: when, what it searched,
+// its best, its restarts and gains. A click opens one: its restarts
+// (tabs.history's rows), each with its result and its gain on the base it
+// searched from, the base revision, attempts, time, when, and whether it was
+// kept. Click a restart to see its run in the race view; the right button
+// and the buttons under the table do the rest; resting the pointer on a
+// restart shows its card. Nothing is read until the panel shows.
 FocusScope {
     id: root
     objectName: "historyPanel"
@@ -23,6 +24,19 @@ FocusScope {
     readonly property var tas: tabs.current ? tabs.current.tas : null
     readonly property string tasId: tas && tas.stored ? tas.id : ""
     readonly property bool hasMap: root.history.mapKey.length > 0
+    readonly property var searches: history.searches
+    // a search opened: its restarts show (else the map's searches)
+    readonly property bool opened: history.search.length > 0
+    readonly property var openedSearch: rowsRevision >= 0 ? history.openedSearch : ({})
+    // the search chosen in the list (Enter opens it)
+    property string selectedSearchKey: ""
+    readonly property int selectedSearchIndex: rowsRevision >= 0 ? searches.indexOfKey(selectedSearchKey) : -1
+    // History is read while the panel shows
+    Binding {
+        target: root.history
+        property: "historyShown"
+        value: root.visible
+    }
 
     component ScopeButton: ThemedButton {
         flat: !checked
@@ -114,6 +128,64 @@ FocusScope {
     }
     // the row chosen: a key of the model
     property string selectedKey: ""
+    // The automatic follow mode is not permission to copy a row.
+    property string voiceChosenKey: ""
+    property string voiceChosenTab: ""
+    property int voiceResultRevision: 0
+    readonly property string voiceResultKey: selectedIndex >= 0 && selectedKey === voiceChosenKey
+                                            && voiceChosenTab === root.tabs.current?.id ? selectedKey : ""
+    readonly property alias voiceOpenResultControl: newTasFromRowButton
+    readonly property var voiceHistoryTable: opened ? table : searchTable
+    function voiceEntry(index, group) {
+        if (group === root.opened || index < 0 || index >= voiceHistoryTable.count) return null
+        return voiceHistoryTable.itemAtIndex(index)
+    }
+    function revealVoiceEntry(index, group) {
+        if (group === root.opened || index < 0 || index >= voiceHistoryTable.count) return false
+        voiceHistoryTable.positionViewAtIndex(index, ListView.Contain)
+        return true
+    }
+    function voiceResultRow() {
+        const item = selectedIndex >= 0 ? table.itemAtIndex(selectedIndex) : null
+        return item && voiceResultKey.length && item.row.key === voiceResultKey ? item : null
+    }
+    function revealVoiceResultRow() {
+        if (!voiceResultKey.length || selectedIndex < 0)
+            return false
+        table.positionViewAtIndex(selectedIndex, ListView.Contain)
+        return true
+    }
+    function openVoiceResultMenu() {
+        const item = voiceResultRow()
+        if (!item) return false
+        const menu = readyContextMenus()?.resultPopup
+        if (!menu || menu.visible) return false
+        menu.index = selectedIndex
+        menu.row = history.get(selectedIndex)
+        if (menu.row.key !== voiceResultKey || !menu.saved) return false
+        menu.voiceOwned = true
+        menu.popup(item, Math.min(20, item.width/2), item.height)
+        return true
+    }
+    function voiceResultMenuAction() {
+        const body = contextMenus.item
+        const menu = body?.resultPopup
+        return menu?.voiceOwned && menu.opened && menu.row.key === voiceResultKey
+               && body.copyAction.enabled ? body.copyAction : null
+    }
+    function closeVoiceResultMenu() {
+        const menu = contextMenus.item?.resultPopup
+        if (menu?.voiceOwned) menu.close()
+    }
+    function revokeVoiceResult() {
+        voiceChosenKey = voiceChosenTab = ""
+        ++voiceResultRevision
+    }
+    function markVoiceResult(row) {
+        voiceChosenKey = row.key
+        voiceChosenTab = root.tabs.current?.id ?? ""
+        ++voiceResultRevision
+    }
     readonly property int selectedIndex: rowsRevision >= 0 ? history.indexOfKey(selectedKey) : -1
     readonly property var selected: selectedIndex >= 0 && rowsRevision >= 0 ? history.get(selectedIndex) : null
     property int rowsRevision: 0
@@ -123,9 +195,25 @@ FocusScope {
                                       ? history.runningTab(selectedIndex) : -1
     readonly property var runningController: runningTab >= 0 ? tabs.tabAt(runningTab).controller : null
     readonly property string runningBest: runningController !== null ? runningController.bestInputsText : ""
-    // Shows another TAS's rows (the TASes panel's "Show its History").
+    // Shows another TAS's searches (the TASes panel's "Show its History").
     function showTas(id) {
         scope = id === tasId ? "this" : id
+        history.search = ""
+    }
+    onOpenedChanged: revokeVoiceResult()
+    function openSearch(index) {
+        const search = searches.get(index)
+        if (!search.key)
+            return
+        root.selectedSearchKey = search.key
+        root.selectedKey = ""
+        history.search = search.key
+        table.forceActiveFocus()
+    }
+    function back() {
+        history.search = ""
+        searchTable.positionViewAtIndex(Math.max(0, root.selectedSearchIndex), ListView.Contain)
+        searchTable.forceActiveFocus()
     }
     Binding {
         target: root.history
@@ -135,20 +223,29 @@ FocusScope {
     Connections {
         target: root.history
         function onRowsChanged() { root.rowsRevision++ }
-        function onMapKeyChanged() { root.scope = "this"; root.selectedKey = "" }
+        function onMapKeyChanged() {
+            root.scope = "this"
+            root.selectedKey = ""
+            root.selectedSearchKey = ""
+            root.revokeVoiceResult()
+        }
+        function onFilterChanged() { ++root.voiceResultRevision }
     }
     // the controller's choice (a search running picks its newest restart)
     function followController() {
         const directory = root.controller.selectedSessionDirectory
         const restart = root.controller.selectedCycleRestart
-        if (directory.length > 0 && restart >= 0)
-            root.selectedKey = directory + "#" + restart
+        if (directory.length > 0 && restart >= 0) {
+            const next = directory + "#" + restart
+            if (next !== root.selectedKey) root.revokeVoiceResult()
+            root.selectedKey = next
+        }
     }
     Connections {
         target: root.controller
         function onHistoryChanged() { root.followController() }
     }
-    onControllerChanged: followController()
+    onControllerChanged: { revokeVoiceResult(); followController() }
 
     // A row chosen: its inputs are the History row shown (Keep, Copy all),
     // and its run shows in the race view (preview).
@@ -156,6 +253,7 @@ FocusScope {
         const row = history.get(index)
         if (!row.key)
             return
+        root.revokeVoiceResult()
         root.selectedKey = row.key
         table.positionViewAtIndex(index, ListView.Contain)
         if (!row.local)
@@ -169,6 +267,7 @@ FocusScope {
         if (!root.controller.selectHistoryRow(row.session, row.restart))
             return
         root.selectedKey = row.key
+        root.markVoiceResult(row)
         if (!preview)
             return
         root.previewRun(row, root.controller.selectedInputsText)
@@ -246,9 +345,13 @@ FocusScope {
     FontMetrics { id: numberMetrics; font.family: "monospace"; font.pixelSize: 11 }
     FontMetrics { id: textMetrics; font.pixelSize: 11 }
     FontMetrics { id: headerMetrics; font.pixelSize: 11; font.weight: Font.Medium }
-    // the first result column, when every row shown has the same one
-    readonly property var resultColumn: rowsRevision >= 0 && history.sharedResult.label !== undefined
-                                        ? history.sharedResult : null
+    // the first result column, when every row shown has the same one. (Through
+    // its words: the columns, and every row's cells, are made again only when
+    // they change, not at every refresh of the rows; rows set aside for reuse,
+    // made again with no row, said so in the console.)
+    readonly property string sharedLabel: rowsRevision >= 0 ? (history.sharedResult.label ?? "") : ""
+    readonly property string sharedKind: rowsRevision >= 0 ? (history.sharedResult.kind ?? "") : ""
+    readonly property var resultColumn: sharedLabel.length > 0 ? { label: sharedLabel, kind: sharedKind } : null
     function sample(kind) {
         switch (kind) {
         case "speed": return "888.888888"
@@ -276,32 +379,21 @@ FocusScope {
               tip: qsTr("The change from the base inputs' own result in the same restart; green when better") },
             { id: "raceAt", label: qsTr("At"), sort: "raceAt", numeric: true, width: width("88:88.88 ↓", numberMetrics),
               tip: qsTr("The race time of the result") },
-            { id: "owner", label: qsTr("Owner"), sort: "owner", width: 80, shown: history.ownerShown },
-            { id: "tas", label: qsTr("TAS"), sort: "tas", width: 84, stretch: true,
-              shown: history.severalTases || root.scope === "all" },
-            { id: "tab", label: qsTr("Tab"), sort: "tab", width: 90, stretch: true },
-            { id: "search", label: qsTr("Search"), sort: "search", numeric: true, width: width("Search ↑", headerMetrics),
-              tip: qsTr("Its TAS's searches, counted from the first") },
             { id: "restart", label: qsTr("Restart"), sort: "restart", numeric: true,
               width: width("Restart ↑", headerMetrics) },
             { id: "base", label: qsTr("Base"), sort: "base", numeric: true, width: width("Base ↑", headerMetrics),
               tip: qsTr("The revision of the TAS's base it searched from") },
-            { id: "target", label: qsTr("Target"), sort: "target", width: 96 },
             { id: "attempts", label: qsTr("Attempts"), sort: "attempts", numeric: true, width: width("Attempts ↑", headerMetrics) },
             { id: "elapsed", label: qsTr("Elapsed"), sort: "elapsed", numeric: true, width: width("88:88.8", numberMetrics) },
-            { id: "when", label: qsTr("When"), sort: "when", width: width("88 Mmm 88:88", textMetrics) }
+            { id: "when", label: qsTr("When"), sort: "when", width: width("88 Mmm 88:88", textMetrics), stretch: true }
         ]
-        return all.filter(c => c.shown === undefined || c.shown)
+        return all
     }
     // the columns that fit, the least needed going first; what is left over
     // widens the name columns
     readonly property var layoutColumns: {
         const available = Math.max(0, table.width - 4)
-        // the target matters when the rows have several
-        // (whose a row is goes last: without it someone else's row would look like yours)
-        // (when it ran stays long: it tells the rows apart)
-        const dropOrder = resultColumn ? ["target", "elapsed", "attempts", "base", "tab", "search", "raceAt", "restart", "when", "tas", "owner"]
-                                       : ["elapsed", "attempts", "base", "tab", "search", "target", "raceAt", "restart", "when", "tas", "owner"]
+        const dropOrder = ["elapsed", "attempts", "base", "raceAt", "when", "restart"]
         let shown = columns.slice()
         const total = list => list.reduce((sum, c) => sum + c.width, 0)
         for (const id of dropOrder) {
@@ -320,14 +412,9 @@ FocusScope {
         switch (id) {
         case "result": return root.resultColumn === null ? row.resultCellUnit : row.resultCell
         case "gain": return row.changeCell
-        case "owner": return row.local ? qsTr("You") : row.owner
-        case "tas": return row.tasName + (row.tasKnown ? "" : qsTr(" (deleted)"))
-        case "tab": return row.tabName
-        case "search": return row.searchNumber > 0 ? String(row.searchNumber) : "—"
         case "restart": return row.running ? qsTr("Running") : row.restart >= 0 ? String(row.restart) : "—"
         case "base": return row.baseRevision >= 0 ? "r" + row.baseRevision : "—"
-        case "target": return row.target
-        case "attempts": return row.attemptsText.length > 0 ? row.attemptsText : "—"
+        case "attempts": return (row.attemptsText ?? "").length > 0 ? row.attemptsText : "—"
         case "raceAt": return row.raceAtMs === undefined ? "—" : ResultFormat.format("time", row.raceAtMs, 2)
         case "elapsed": return HistoryFormat.elapsed(row.elapsedMs)
         case "when": return HistoryFormat.when(row.at)
@@ -338,44 +425,137 @@ FocusScope {
         switch (id) {
         case "gain": return row.direction > 0 ? AppTheme.success : row.direction < 0 ? AppTheme.error : AppTheme.textFaint
         case "restart": return row.running ? AppTheme.accent : AppTheme.text
-        case "tab": return row.tabOpen ? AppTheme.text : AppTheme.textMuted
-        case "tas": return row.tasKnown ? AppTheme.text : AppTheme.textMuted
         case "base": return row.tasRevision > row.baseRevision && row.baseRevision >= 0 ? AppTheme.textMuted : AppTheme.text
-        case "raceAt": case "search": case "target": case "attempts": case "elapsed": case "when": case "owner":
+        case "raceAt": case "attempts": case "elapsed": case "when":
             return AppTheme.textMuted
         }
         return AppTheme.text
     }
+    // the searches' columns: the best of each, when every search shown has the same result column
+    // (through words and yes/no values, as for the rows: made again only when they change)
+    readonly property string searchSharedLabel: rowsRevision >= 0 ? (searches.sharedResult.label ?? "") : ""
+    readonly property string searchSharedKind: rowsRevision >= 0 ? (searches.sharedResult.kind ?? "") : ""
+    readonly property var searchResultColumn: searchSharedLabel.length > 0
+                                              ? { label: searchSharedLabel, kind: searchSharedKind } : null
+    readonly property bool ownerColumn: history.ownerShown
+    readonly property bool tasColumn: history.severalTases || root.scope === "all"
+    readonly property var searchColumns: {
+        const kind = searchResultColumn ? searchResultColumn.kind : "speed"
+        const width = (text, metrics) => Math.ceil(metrics.advanceWidth(text)) + 14
+        const bestLabel = searchResultColumn ? qsTr("Best") + " " + ResultFormat.header(searchResultColumn.label, searchResultColumn.kind)
+                                             : qsTr("Best")
+        return [
+            { id: "mark", label: "", width: 18 },
+            { id: "search", label: qsTr("Search"), sort: "search", numeric: true, width: width("Search ↑", headerMetrics),
+              tip: qsTr("Its TAS's searches, counted from the first") },
+            { id: "when", label: qsTr("When"), sort: "when", width: width("88 Mmm 88:88 ↓", textMetrics) },
+            { id: "owner", label: qsTr("Owner"), sort: "owner", width: 80, shown: root.ownerColumn },
+            { id: "tas", label: qsTr("TAS"), sort: "tas", width: 84, stretch: true, shown: root.tasColumn },
+            { id: "target", label: qsTr("Target"), sort: "target", width: 96 },
+            { id: "best", label: bestLabel, sort: "best", numeric: true,
+              width: Math.max(width(searchResultColumn ? sample(kind) : "888.888888 km/h", numberMetrics),
+                              width(searchResultColumn ? "" : sample("finishTime"), numberMetrics),
+                              width(bestLabel + " ↓", headerMetrics)),
+              tip: qsTr("The best result of its restarts") },
+            { id: "restarts", label: qsTr("Restarts"), sort: "restarts", numeric: true, width: width("Restarts ↑", headerMetrics) },
+            { id: "gains", label: qsTr("Gains"), sort: "gains", numeric: true, width: width("Gains ↑", headerMetrics),
+              tip: qsTr("Its restarts better than the base they searched from") },
+            { id: "tab", label: qsTr("Tab"), width: 90, stretch: true },
+            { id: "settings", label: qsTr("Search with"), width: 150, stretch: true,
+              tip: qsTr("The search, its passes, and where it ran") }
+        ].filter(c => c.shown === undefined || c.shown)
+    }
+    readonly property var searchLayoutColumns: {
+        const available = Math.max(0, searchTable.width - 4)
+        // the target matters when the searches have several
+        // (whose a search is goes last: without it someone else's would look like yours)
+        const dropOrder = searchResultColumn ? ["settings", "tab", "target", "restarts", "gains", "when", "tas", "owner"]
+                                             : ["settings", "tab", "restarts", "gains", "when", "target", "tas", "owner"]
+        let shown = searchColumns.slice()
+        const total = list => list.reduce((sum, c) => sum + c.width, 0)
+        for (const id of dropOrder) {
+            if (total(shown) <= available) break
+            shown = shown.filter(c => c.id !== id)
+        }
+        const stretchers = shown.filter(c => c.stretch)
+        const extra = available - total(shown)
+        return shown.map(c => Object.assign({}, c, {
+            width: c.stretch && extra > 0 ? c.width + Math.min(160, extra / stretchers.length) : c.width
+        }))
+    }
+    readonly property real searchRowWidth: searchLayoutColumns.reduce((sum, c) => sum + c.width, 0)
+    function searchCellText(search, id) {
+        switch (id) {
+        case "search": return search.searchNumber > 0 ? String(search.searchNumber) : "—"
+        case "when": return HistoryFormat.when(search.created)
+        case "owner": return search.local ? qsTr("You") : search.owner
+        case "tas": return search.tasName + (search.tasKnown ? "" : qsTr(" (deleted)"))
+        case "target": return search.target
+        case "best": return root.searchResultColumn === null ? search.bestCellUnit : search.bestCell
+        case "restarts": return String(search.restarts)
+        case "gains": return search.gains > 0 ? String(search.gains) : "—"
+        case "tab": return search.tabName
+        case "settings": return search.settings
+        }
+        return ""
+    }
+    function searchCellColor(search, id) {
+        switch (id) {
+        case "gains": return search.gains > 0 ? AppTheme.success : AppTheme.textFaint
+        case "tab": return search.tabOpen ? AppTheme.text : AppTheme.textMuted
+        case "tas": return search.tasKnown ? AppTheme.text : AppTheme.textMuted
+        case "when": case "target": case "owner": case "settings": case "restarts": return AppTheme.textMuted
+        }
+        return AppTheme.text
+    }
+    // the header of the table shown: the search's restarts, or the searches
+    readonly property var headerColumns: opened ? layoutColumns : searchLayoutColumns
+    readonly property string sortKey: opened ? history.sortKey : searches.sortKey
+    readonly property bool sortAscending: opened ? history.sortAscending : searches.sortAscending
     function sortBy(column) {
         if (column.sort === undefined) return
-        if (history.sortKey === column.sort) {
-            history.sortAscending = !history.sortAscending
+        const model = opened ? history : searches
+        if (model.sortKey === column.sort) {
+            model.sortAscending = !model.sortAscending
         } else {
-            history.sortKey = column.sort
+            model.sortKey = column.sort
             // best first, newest first, highest first; names A to Z
-            history.sortAscending = column.sort === "tas" || column.sort === "tab" || column.sort === "owner"
-                                    || column.sort === "target"
+            model.sortAscending = column.sort === "tas" || column.sort === "owner" || column.sort === "target"
         }
     }
 
     // ---- keys ----
     function move(by) {
+        if (!opened) {
+            if (searches.count === 0) return
+            const from = selectedSearchIndex < 0 ? (by > 0 ? -1 : searches.count) : selectedSearchIndex
+            const to = Math.max(0, Math.min(searches.count - 1, from + by))
+            selectedSearchKey = searches.get(to).key
+            searchTable.positionViewAtIndex(to, ListView.Contain)
+            return
+        }
         if (history.count === 0) return
         const from = selectedIndex < 0 ? (by > 0 ? -1 : history.count) : selectedIndex
         choose(Math.max(0, Math.min(history.count - 1, from + by)))
     }
     Keys.onPressed: event => {
         const page = Math.max(1, Math.floor(table.height / 24) - 1)
-        if (event.key === Qt.Key_Down) move(1)
+        const many = opened ? history.count : searches.count
+        if (!opened && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) && selectedSearchIndex >= 0)
+            openSearch(selectedSearchIndex)
+        else if (opened && (event.key === Qt.Key_Backspace
+                            || (event.key === Qt.Key_Left && (event.modifiers & Qt.AltModifier))))
+            back()
+        else if (event.key === Qt.Key_Down) move(1)
         else if (event.key === Qt.Key_Up) move(-1)
         else if (event.key === Qt.Key_PageDown) move(page)
         else if (event.key === Qt.Key_PageUp) move(-page)
-        else if (event.key === Qt.Key_Home) move(-history.count)
-        else if (event.key === Qt.Key_End) move(history.count)
-        else if (event.key === Qt.Key_C && (event.modifiers & Qt.ControlModifier)) copyInputs(selectedIndex)
-        else if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter) && (event.modifiers & Qt.ControlModifier))
+        else if (event.key === Qt.Key_Home) move(-many)
+        else if (event.key === Qt.Key_End) move(many)
+        else if (opened && event.key === Qt.Key_C && (event.modifiers & Qt.ControlModifier)) copyInputs(selectedIndex)
+        else if (opened && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) && (event.modifiers & Qt.ControlModifier))
             keep(selected)
-        else if (event.key === Qt.Key_F && (event.modifiers & Qt.ControlModifier)) filterField.forceActiveFocus()
+        else if (!opened && event.key === Qt.Key_F && (event.modifiers & Qt.ControlModifier)) filterField.forceActiveFocus()
         else return
         event.accepted = true
     }
@@ -385,11 +565,11 @@ FocusScope {
         anchors.margins: 8
         spacing: 6
 
-        // ---- what is shown ----
+        // ---- the searches: which ----
         RowLayout {
             Layout.fillWidth: true
             spacing: 4
-            visible: root.hasMap
+            visible: root.hasMap && !root.opened
 
             ScopeButton {
                 objectName: "historyThisTas"
@@ -410,18 +590,7 @@ FocusScope {
                 text: root.otherTasName + "  ×"
                 onClicked: root.scope = "this"
             }
-            ScopeButton {
-                objectName: "historySearchFilter"
-                visible: root.history.sessionFilter.length > 0
-                checked: true
-                text: {
-                    const search = root.history.sessionFilter.length > 0 && root.rowsRevision >= 0
-                                   ? root.history.searchOf(root.history.sessionFilter) : ({})
-                    return qsTr("Search %1").arg(search.searchNumber ?? "") + "  ×"
-                }
-                onClicked: root.history.sessionFilter = ""
-            }
-            TextField {
+            ThemedTextField {
                 id: filterField
                 objectName: "historyFilter"
                 Layout.fillWidth: true
@@ -438,8 +607,8 @@ FocusScope {
                 selectByMouse: true
                 text: root.history.textFilter
                 onTextEdited: root.history.textFilter = text
-                Keys.onEscapePressed: { text = ""; root.history.textFilter = ""; table.forceActiveFocus() }
-                Keys.onDownPressed: table.forceActiveFocus()
+                Keys.onEscapePressed: { text = ""; root.history.textFilter = ""; searchTable.forceActiveFocus() }
+                Keys.onDownPressed: searchTable.forceActiveFocus()
                 background: Rectangle {
                     radius: 5 * AppTheme.cornerScale
                     color: AppTheme.field
@@ -453,13 +622,45 @@ FocusScope {
                     anchors.rightMargin: 8
                     anchors.verticalCenter: parent.verticalCenter
                     text: root.rowsRevision >= 0
-                          ? (root.history.count === root.history.tasCount
-                             ? String(root.history.count)
-                             : qsTr("%1 of %2").arg(root.history.count).arg(root.history.tasCount))
+                          ? (root.searches.count === root.history.tasSearchCount
+                             ? String(root.searches.count)
+                             : qsTr("%1 of %2").arg(root.searches.count).arg(root.history.tasSearchCount))
                           : ""
                     color: AppTheme.textMuted
                     font.pixelSize: 11
-                    HoverHandler { id: countHover }
+                }
+            }
+        }
+        // ---- the search opened: which, and back to the searches ----
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 6
+            visible: root.hasMap && root.opened
+
+            ThemedButton {
+                objectName: "historyBackButton"
+                text: "← " + qsTr("Searches")
+                flat: true
+                implicitHeight: 26
+                font.pixelSize: 11
+                onClicked: root.back()
+            }
+            Label {
+                objectName: "historySearchTitle"
+                Layout.fillWidth: true
+                elide: Text.ElideRight
+                font.pixelSize: 12
+                font.weight: Font.DemiBold
+                color: AppTheme.text
+                text: {
+                    const search = root.openedSearch
+                    if (search.key === undefined) return qsTr("Search")
+                    const parts = [search.searchNumber > 0 ? qsTr("Search %1").arg(search.searchNumber) : qsTr("Search")]
+                    if (!search.local) parts.push(search.owner)
+                    if (search.tasId !== root.tasId) parts.push(search.tasName)
+                    parts.push(search.target, HistoryFormat.when(search.created))
+                    if (search.running) parts.push(qsTr("running"))
+                    return parts.join(" \u00b7 ")
                 }
             }
             ScopeButton {
@@ -481,10 +682,10 @@ FocusScope {
             Row {
                 id: header
                 objectName: "historyHeader"
-                x: -table.contentX
+                x: -(root.opened ? table.contentX : searchTable.contentX)
                 height: 24
                 Repeater {
-                    model: root.layoutColumns
+                    model: root.headerColumns
                     Item {
                         required property var modelData
                         width: modelData.width
@@ -500,8 +701,8 @@ FocusScope {
                             font.weight: Font.Medium
                             color: headerArea.containsMouse ? AppTheme.text : AppTheme.textMuted
                             text: parent.modelData.label
-                                  + (root.history.sortKey === parent.modelData.sort && parent.modelData.sort !== undefined
-                                     ? (root.history.sortAscending ? " ↑" : " ↓") : "")
+                                  + (root.sortKey === parent.modelData.sort && parent.modelData.sort !== undefined
+                                     ? (root.sortAscending ? " ↑" : " ↓") : "")
                         }
                         MouseArea {
                             id: headerArea
@@ -523,6 +724,133 @@ FocusScope {
                 color: AppTheme.border
             }
 
+            // the map's searches
+            ListView {
+                id: searchTable
+                objectName: "historySearchTable"
+                anchors.top: header.bottom
+                anchors.topMargin: 1
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                visible: !root.opened
+                clip: true
+                focus: !root.opened
+                keyNavigationEnabled: false
+                model: root.searches
+                boundsBehavior: Flickable.StopAtBounds
+                contentWidth: root.searchRowWidth
+                flickableDirection: Flickable.AutoFlickIfNeeded
+                reuseItems: true
+                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                ScrollBar.horizontal: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                delegate: Rectangle {
+                    id: searchLine
+                    required property int index
+                    required property var model
+                    readonly property var search: model
+                    readonly property bool chosen: searchLine.search.key === root.selectedSearchKey
+                    objectName: "historySearch_" + index
+                    width: Math.max(searchTable.width, root.searchRowWidth)
+                    height: 24
+                    color: chosen ? AppTheme.selection
+                         : searchMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.05)
+                         : index % 2 === 1 ? Qt.rgba(1, 1, 1, 0.018) : "transparent"
+
+                    Row {
+                        Repeater {
+                            model: root.searchLayoutColumns
+                            Item {
+                                id: searchCell
+                                required property var modelData
+                                width: modelData.width
+                                height: 24
+                                // the mark: its TAS (bright on the TAS's best search), running
+                                Rectangle {
+                                    visible: searchCell.modelData.id === "mark"
+                                    anchors.left: parent.left
+                                    width: 3
+                                    height: parent.height
+                                    color: root.tabsColor(searchLine.search.tasColor ?? 0)
+                                    opacity: searchLine.search.tasBest === true ? 1 : 0.35
+                                }
+                                Rectangle {
+                                    visible: searchCell.modelData.id === "mark" && searchLine.search.running === true
+                                    anchors.centerIn: parent
+                                    anchors.horizontalCenterOffset: 1.5
+                                    width: 7; height: 7; radius: 3.5
+                                    color: AppTheme.success
+                                }
+                                Label {
+                                    visible: searchCell.modelData.id !== "mark"
+                                    anchors.fill: parent
+                                    leftPadding: 6
+                                    rightPadding: 6
+                                    verticalAlignment: Text.AlignVCenter
+                                    horizontalAlignment: searchCell.modelData.numeric ? Text.AlignRight : Text.AlignLeft
+                                    elide: Text.ElideRight
+                                    font.family: searchCell.modelData.numeric ? "monospace" : Qt.application.font.family
+                                    font.pixelSize: 11
+                                    font.bold: searchCell.modelData.id === "best" && searchLine.search.tasBest === true
+                                    color: root.searchCellColor(searchLine.search, searchCell.modelData.id)
+                                    text: root.searchCellText(searchLine.search, searchCell.modelData.id) ?? ""
+                                }
+                            }
+                        }
+                    }
+                    MouseArea {
+                        id: searchMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        acceptedButtons: Qt.LeftButton | Qt.RightButton
+                        onClicked: mouse => {
+                            root.selectedSearchKey = searchLine.search.key
+                            if (mouse.button === Qt.RightButton)
+                                root.readyContextMenus()?.searchPopup.popupFor(searchLine.index)
+                            else
+                                root.openSearch(searchLine.index)
+                        }
+                    }
+                }
+
+                // nothing shown: why, and where the searches that exist are
+                ColumnLayout {
+                    anchors.centerIn: parent
+                    width: parent.width - 24
+                    visible: root.searches.count === 0
+                    spacing: 8
+                    // searches of other TASes of the map (someone else's too, in TAS together)
+                    readonly property int elsewhere: root.history.searchCount - root.history.tasSearchCount
+                    readonly property bool pointsElsewhere: !root.history.loading && root.history.tasSearchCount === 0
+                                                            && root.scope !== "all" && elsewhere > 0
+                    Label {
+                        objectName: "historyEmptyText"
+                        Layout.fillWidth: true
+                        horizontalAlignment: Text.AlignHCenter
+                        wrapMode: Text.WordWrap
+                        color: AppTheme.textMuted
+                        font.pixelSize: 12
+                        text: root.history.loading ? qsTr("Reading the map's searches…")
+                            : root.history.tasSearchCount > 0 ? qsTr("No search matches the filter.")
+                            : !parent.pointsElsewhere ? qsTr("No search on this map yet.")
+                            : root.history.othersCount > 0
+                              ? (parent.elsewhere === 1 ? qsTr("No search on this TAS yet. The map has 1 search of another TAS (someone else's in the session): All TASes shows it.")
+                                                        : qsTr("No search on this TAS yet. The map has %1 searches of other TASes (someone else's in the session among them): All TASes shows them.").arg(parent.elsewhere))
+                              : (parent.elsewhere === 1 ? qsTr("No search on this TAS yet. The map has 1 search of another TAS: All TASes shows it.")
+                                                        : qsTr("No search on this TAS yet. The map has %1 searches of other TASes: All TASes shows them.").arg(parent.elsewhere))
+                    }
+                    ThemedButton {
+                        objectName: "historyShowAll"
+                        Layout.alignment: Qt.AlignHCenter
+                        visible: parent.pointsElsewhere
+                        text: qsTr("Show all TASes")
+                        onClicked: root.scope = "all"
+                    }
+                }
+            }
+
+            // the restarts of the search opened
             ListView {
                 id: table
                 objectName: "historyTable"
@@ -531,8 +859,9 @@ FocusScope {
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.bottom: parent.bottom
+                visible: root.opened
                 clip: true
-                focus: true
+                focus: root.opened
                 // the panel's keys choose rows (and show them)
                 keyNavigationEnabled: false
                 model: root.history
@@ -618,7 +947,7 @@ FocusScope {
                             table.forceActiveFocus()
                             root.choose(line.index, mouse.button === Qt.LeftButton)
                             if (mouse.button === Qt.RightButton)
-                                rowMenu.popupFor(line.index)
+                                root.readyContextMenus()?.resultPopup.popupFor(line.index)
                         }
                         onContainsMouseChanged: {
                             if (containsMouse) {
@@ -633,38 +962,19 @@ FocusScope {
                     }
                 }
 
-                // nothing shown: why, and where the rows that exist are
-                ColumnLayout {
+                // nothing shown: why
+                Label {
+                    objectName: "historyRowsEmptyText"
                     anchors.centerIn: parent
                     width: parent.width - 24
                     visible: root.history.count === 0
-                    spacing: 8
-                    // rows of other TASes of the map (someone else's too, in TAS together)
-                    readonly property int elsewhere: root.history.totalCount - root.history.tasCount
-                    readonly property bool pointsElsewhere: root.history.tasCount === 0 && root.scope !== "all"
-                                                            && elsewhere > 0
-                    Label {
-                        objectName: "historyEmptyText"
-                        Layout.fillWidth: true
-                        horizontalAlignment: Text.AlignHCenter
-                        wrapMode: Text.WordWrap
-                        color: AppTheme.textMuted
-                        font.pixelSize: 12
-                        text: root.history.tasCount > 0 ? qsTr("No row matches the filter.")
-                            : !parent.pointsElsewhere ? qsTr("No search on this map yet.")
-                            : root.history.othersCount > 0
-                              ? (parent.elsewhere === 1 ? qsTr("No search on this TAS yet. The map has 1 row of another TAS (someone else's in the session): All TASes shows it.")
-                                                        : qsTr("No search on this TAS yet. The map has %1 rows of other TASes (someone else's in the session among them): All TASes shows them.").arg(parent.elsewhere))
-                              : (parent.elsewhere === 1 ? qsTr("No search on this TAS yet. The map has 1 row of another TAS: All TASes shows it.")
-                                                        : qsTr("No search on this TAS yet. The map has %1 rows of other TASes: All TASes shows them.").arg(parent.elsewhere))
-                    }
-                    ThemedButton {
-                        objectName: "historyShowAll"
-                        Layout.alignment: Qt.AlignHCenter
-                        visible: parent.pointsElsewhere
-                        text: qsTr("Show all TASes")
-                        onClicked: root.scope = "all"
-                    }
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.WordWrap
+                    color: AppTheme.textMuted
+                    font.pixelSize: 12
+                    text: root.history.readingRows ? qsTr("Reading its restarts…")
+                        : root.history.totalCount > 0 ? qsTr("None of its restarts did better than its base.")
+                        : qsTr("No restart saved yet.")
                 }
             }
         }
@@ -672,10 +982,10 @@ FocusScope {
         // ---- older restarts not read ----
         RowLayout {
             Layout.fillWidth: true
-            visible: root.hasMap && root.history.truncated
+            visible: root.hasMap && root.opened && root.history.truncated
             Label {
                 Layout.fillWidth: true
-                text: qsTr("The newest 256 restarts of each search are shown.")
+                text: qsTr("The newest 256 restarts are shown.")
                 color: AppTheme.textFaint
                 font.pixelSize: 11
                 elide: Text.ElideRight
@@ -694,7 +1004,7 @@ FocusScope {
         ColumnLayout {
             objectName: "historyDetails"
             Layout.fillWidth: true
-            visible: root.hasMap && root.selected !== null
+            visible: root.hasMap && root.opened && root.selected !== null
             spacing: 2
 
             // the result and its gain
@@ -865,6 +1175,7 @@ FocusScope {
                     onClicked: root.keep(root.selected)
                 }
                 ThemedButton {
+                    id: newTasFromRowButton
                     objectName: "historyNewTasButton"
                     text: qsTr("New TAS")
                     implicitHeight: 26
@@ -894,15 +1205,6 @@ FocusScope {
                         else
                             root.tabs.shareCodes.copyRunCodeOfHistory(root.selected.session, root.selected.restart)
                     }
-                }
-                ThemedButton {
-                    objectName: "historyOnlySearchButton"
-                    text: root.history.sessionFilter.length > 0 ? qsTr("Show every search") : qsTr("Only this search")
-                    implicitHeight: 26
-                    visible: root.selected !== null && (root.selected.session ?? "").length > 0
-                    ToolTip.visible: hovered
-                    ToolTip.text: qsTr("Show only the restarts of the search this row belongs to")
-                    onClicked: root.history.sessionFilter = root.history.sessionFilter.length > 0 ? "" : root.selected.session
                 }
                 ThemedButton {
                     objectName: "previewBaseInputsButton"
@@ -958,7 +1260,7 @@ FocusScope {
                 visible: root.inputsShown && root.selected !== null && root.selected.local
                          && (!root.selected.running || root.runningBest.length > 0)
                 clip: true
-                TextArea {
+                ThemedTextArea {
                     objectName: "historyInputsText"
                     readOnly: true
                     selectByMouse: true
@@ -1002,104 +1304,162 @@ FocusScope {
 
     // ---- the right button ----
     function tabsColor(index) { return AppTheme.runColor(index) }
-    GlassMenu {
-        id: rowMenu
-        objectName: "historyRowMenu"
-        property int index: -1
-        property var row: ({})
-        function popupFor(at) {
-            index = at
-            row = root.history.get(at)
-            popup()
-        }
-        readonly property bool saved: row.local === true && row.running !== true
-        // a running restart: its search's current best
-        readonly property int runningTab: row.running === true ? root.history.runningTab(index) : -1
-        ThemedMenuItem {
-            text: qsTr("Show in the race view")
-            enabled: rowMenu.saved
-            onTriggered: root.choose(rowMenu.index)
-        }
-        ThemedMenuItem {
-            objectName: "historyMenuKeep"
-            text: root.tas ? qsTr("Keep in %1").arg(root.tas.name) : qsTr("Keep")
-            shortcutText: "Ctrl+Enter"
-            enabled: root.canKeep(rowMenu.row)
-            onTriggered: root.keep(rowMenu.row)
-        }
-        ThemedMenuItem {
-            objectName: "historyMenuNewTas"
-            text: qsTr("New TAS from this row")
-            enabled: rowMenu.saved || root.canBranch(rowMenu.row)
-            onTriggered: root.newTas(rowMenu.row, true)
-        }
-        ThemedMenuItem {
-            text: qsTr("New TAS from this row, in this tab")
-            enabled: rowMenu.saved && !root.controller.running
-            onTriggered: root.newTas(rowMenu.row, false)
-        }
-        ThemedMenuItem {
-            text: qsTr("Copy inputs")
-            shortcutText: "Ctrl+C"
-            enabled: rowMenu.saved || rowMenu.runningTab >= 0
-            onTriggered: root.copyInputs(rowMenu.index)
-        }
-        ThemedMenuItem {
-            objectName: "historyMenuCopyRunCode"
-            text: qsTr("Share run")
-            enabled: (rowMenu.saved || rowMenu.runningTab >= 0) && root.tabs.shareCodes !== null
-            onTriggered: {
-                if (rowMenu.runningTab >= 0)
-                    root.tabs.shareCodes.copyRunCodeOfBest(rowMenu.runningTab)
-                else
-                    root.tabs.shareCodes.copyRunCodeOfHistory(rowMenu.row.session, rowMenu.row.restart)
+    // Keep History's model bindings and the native selection/voice identity
+    // alive even when hidden. The heavy contextual menus are visual only.
+    Loader {
+        id: contextMenus
+        anchors.fill: parent
+        z: -1
+        property bool armed: false
+        active: armed
+        asynchronous: true
+        sourceComponent: root.contextMenuBodies
+        Component.onCompleted: if (root.visible) armed = true
+    }
+    Connections {
+        target: root
+        function onVisibleChanged() { if (root.visible) contextMenus.armed = true }
+    }
+    function readyContextMenus() {
+        contextMenus.armed = true
+        // A click can beat incubation on the very first visit.
+        if (!contextMenus.item) contextMenus.asynchronous = false
+        return contextMenus.item
+    }
+    readonly property Component contextMenuBodies: Item {
+        readonly property alias resultPopup: rowMenu
+        readonly property alias searchPopup: searchMenu
+        readonly property alias copyAction: newTasFromRowMenuItem
+        GlassMenu {
+            id: rowMenu
+            objectName: "historyRowMenu"
+            property int index: -1
+            property var row: ({})
+            property bool voiceOwned: false
+            onClosed: voiceOwned = false
+            function popupFor(at) {
+                voiceOwned = false
+                index = at
+                row = root.history.get(at)
+                popup()
+            }
+            readonly property bool saved: row.local === true && row.running !== true
+            // a running restart: its search's current best
+            readonly property int runningTab: row.running === true ? root.history.runningTab(index) : -1
+            ThemedMenuItem {
+                text: qsTr("Show in the race view")
+                enabled: rowMenu.saved
+                onTriggered: root.choose(rowMenu.index)
+            }
+            ThemedMenuItem {
+                objectName: "historyMenuKeep"
+                text: root.tas ? qsTr("Keep in %1").arg(root.tas.name) : qsTr("Keep")
+                shortcutText: "Ctrl+Enter"
+                enabled: root.canKeep(rowMenu.row)
+                onTriggered: root.keep(rowMenu.row)
+            }
+            ThemedMenuItem {
+                id: newTasFromRowMenuItem
+                objectName: "historyMenuNewTas"
+                text: qsTr("New TAS from this row")
+                enabled: rowMenu.saved || root.canBranch(rowMenu.row)
+                onTriggered: root.newTas(rowMenu.row, true)
+            }
+            ThemedMenuItem {
+                text: qsTr("New TAS from this row, in this tab")
+                enabled: rowMenu.saved && !root.controller.running
+                onTriggered: root.newTas(rowMenu.row, false)
+            }
+            ThemedMenuItem {
+                text: qsTr("Copy inputs")
+                shortcutText: "Ctrl+C"
+                enabled: rowMenu.saved || rowMenu.runningTab >= 0
+                onTriggered: root.copyInputs(rowMenu.index)
+            }
+            ThemedMenuItem {
+                objectName: "historyMenuCopyRunCode"
+                text: qsTr("Share run")
+                enabled: (rowMenu.saved || rowMenu.runningTab >= 0) && root.tabs.shareCodes !== null
+                onTriggered: {
+                    if (rowMenu.runningTab >= 0)
+                        root.tabs.shareCodes.copyRunCodeOfBest(rowMenu.runningTab)
+                    else
+                        root.tabs.shareCodes.copyRunCodeOfHistory(rowMenu.row.session, rowMenu.row.restart)
+                }
+            }
+            ThemedMenuItem {
+                text: qsTr("Copy exact attempt count")
+                enabled: (rowMenu.row.attemptsExactText ?? "").length > 0
+                onTriggered: root.copyText(String(rowMenu.row.record ? (rowMenu.row.record.attemptsExact ?? rowMenu.row.attempts) : rowMenu.row.attempts))
+            }
+            MenuSeparator {}
+            SetupMenu {
+                rowIndex: rowMenu.index
+            }
+            BaseMenu {
+                rowIndex: rowMenu.index
+            }
+            MenuSeparator {}
+            ThemedMenuItem {
+                text: qsTr("Open %1 in a new tab").arg(rowMenu.row.tasName ?? "")
+                visible: rowMenu.row.local === true && rowMenu.row.tasKnown === true && rowMenu.row.tasId !== root.tasId
+                height: visible ? implicitHeight : 0
+                onTriggered: root.tabs.openTas(rowMenu.row.tasId, true)
+            }
+            ThemedMenuItem {
+                text: qsTr("Open its folder")
+                enabled: rowMenu.saved
+                onTriggered: {
+                    if (root.controller.selectHistoryRow(rowMenu.row.session, rowMenu.row.restart))
+                        root.controller.openResultsFolder()
+                }
+            }
+            ThemedMenuItem {
+                text: qsTr("Show tab %1").arg(rowMenu.row.tabName ?? "")
+                visible: rowMenu.row.tabOpen === true && root.tabs.current && rowMenu.row.tabId !== root.tabs.current.id
+                height: visible ? implicitHeight : 0
+                onTriggered: root.tabs.currentIndex = root.tabs.indexOf(rowMenu.row.tabId)
             }
         }
-        ThemedMenuItem {
-            text: qsTr("Copy exact attempt count")
-            enabled: (rowMenu.row.attemptsExactText ?? "").length > 0
-            onTriggered: root.copyText(String(rowMenu.row.record ? (rowMenu.row.record.attemptsExact ?? rowMenu.row.attempts) : rowMenu.row.attempts))
-        }
-        MenuSeparator {}
-        SetupMenu {
-            rowIndex: rowMenu.index
-        }
-        BaseMenu {
-            rowIndex: rowMenu.index
-        }
-        MenuSeparator {}
-        ThemedMenuItem {
-            objectName: "historyMenuOnlySearch"
-            text: root.history.sessionFilter.length > 0 ? qsTr("Show every search")
-                                                         : qsTr("Show only search %1").arg(rowMenu.row.searchNumber ?? "")
-            enabled: root.history.sessionFilter.length > 0 || (rowMenu.row.session ?? "").length > 0
-            onTriggered: root.history.sessionFilter = root.history.sessionFilter.length > 0 ? "" : rowMenu.row.session
-        }
-        ThemedMenuItem {
-            text: qsTr("Show only %1").arg(rowMenu.row.tasName ?? "")
-            visible: rowMenu.row.tasId !== undefined && rowMenu.row.tasId !== root.history.tasFilter
-            height: visible ? implicitHeight : 0
-            onTriggered: root.showTas(rowMenu.row.tasId)
-        }
-        ThemedMenuItem {
-            text: qsTr("Open %1 in a new tab").arg(rowMenu.row.tasName ?? "")
-            visible: rowMenu.row.local === true && rowMenu.row.tasKnown === true && rowMenu.row.tasId !== root.tasId
-            height: visible ? implicitHeight : 0
-            onTriggered: root.tabs.openTas(rowMenu.row.tasId, true)
-        }
-        ThemedMenuItem {
-            text: qsTr("Open its folder")
-            enabled: rowMenu.saved
-            onTriggered: {
-                if (root.controller.selectHistoryRow(rowMenu.row.session, rowMenu.row.restart))
-                    root.controller.openResultsFolder()
+
+        // ---- the right button on a search ----
+        GlassMenu {
+            id: searchMenu
+            objectName: "historySearchMenu"
+            property int index: -1
+            property var search: ({})
+            function popupFor(at) {
+                index = at
+                search = root.searches.get(at)
+                popup()
             }
-        }
-        ThemedMenuItem {
-            text: qsTr("Show tab %1").arg(rowMenu.row.tabName ?? "")
-            visible: rowMenu.row.tabOpen === true && root.tabs.current && rowMenu.row.tabId !== root.tabs.current.id
-            height: visible ? implicitHeight : 0
-            onTriggered: root.tabs.currentIndex = root.tabs.indexOf(rowMenu.row.tabId)
+            ThemedMenuItem {
+                text: qsTr("Open")
+                onTriggered: root.openSearch(searchMenu.index)
+            }
+            ThemedMenuItem {
+                text: qsTr("Show only %1").arg(searchMenu.search.tasName ?? "")
+                visible: searchMenu.search.tasId !== undefined && searchMenu.search.tasId !== root.history.tasFilter
+                height: visible ? implicitHeight : 0
+                onTriggered: root.showTas(searchMenu.search.tasId)
+            }
+            ThemedMenuItem {
+                text: qsTr("Open %1 in a new tab").arg(searchMenu.search.tasName ?? "")
+                visible: searchMenu.search.local === true && searchMenu.search.tasKnown === true && searchMenu.search.tasId !== root.tasId
+                height: visible ? implicitHeight : 0
+                onTriggered: root.tabs.openTas(searchMenu.search.tasId, true)
+            }
+            ThemedMenuItem {
+                text: qsTr("Show tab %1").arg(searchMenu.search.tabName ?? "")
+                visible: searchMenu.search.tabOpen === true && root.tabs.current && searchMenu.search.tabId !== root.tabs.current.id
+                height: visible ? implicitHeight : 0
+                onTriggered: root.tabs.currentIndex = root.tabs.indexOf(searchMenu.search.tabId)
+            }
+            ThemedMenuItem {
+                text: qsTr("Open its folder")
+                enabled: searchMenu.search.local === true
+                onTriggered: root.history.openFolder(searchMenu.search.key)
+            }
         }
     }
 

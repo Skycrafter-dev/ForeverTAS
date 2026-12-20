@@ -5,6 +5,7 @@
 
 #include <QElapsedTimer>
 #include <QImage>
+#include <QPointer>
 #include <QQuickItem>
 #include <QTimer>
 #include <QVector3D>
@@ -36,6 +37,7 @@ class ModuleRunPreview : public QQuickItem {
     Q_PROPERTY(double startMs READ startMs WRITE setStartMs NOTIFY sourceChanged)
     // A first picture is shown.
     Q_PROPERTY(bool ready READ ready NOTIFY readyChanged)
+    Q_PROPERTY(bool canRetry READ canRetry NOTIFY failureChanged)
     // What it is doing or why it shows nothing, for the card.
     Q_PROPERTY(QString status READ status NOTIFY statusChanged)
 
@@ -56,6 +58,8 @@ public:
     void setStartMs(double startMs);
     bool ready() const { return ready_; }
     QString status() const { return status_; }
+    bool canRetry() const { return failed_; }
+    Q_INVOKABLE void retry();
 
     // From the drawing thread (queued): a frame, or why there is none.
     void frameDrawn(quint64 request, const QImage &image, const QVector3D &car, double raceTimeMs);
@@ -67,18 +71,23 @@ signals:
     void sourceChanged();
     void runningChanged();
     void readyChanged();
+    void failureChanged();
     void statusChanged();
 
 protected:
     QSGNode *updatePaintNode(QSGNode *node, UpdatePaintNodeData *data) override;
 
 private:
+    void resetSource();
     void tick();
     void requestFrame();
     void setReady(bool ready);
     void setStatus(const QString &status);
 
-    RaceViewerController *viewer_ = nullptr;
+    QPointer<RaceViewerController> viewer_;
+    QString sourceMap_, sourcePath_;
+    bool sourceLoaded_ = false, sourceLoading_ = false;
+    bool failed_ = false;
     QString inputs_;
     bool running_ = false;
     bool ready_ = false;

@@ -1,0 +1,31 @@
+// Frames of the map family (owner: cc-cover). Format: README.md.
+
+LEX("checkpoint", R"(checkpoint|checkpoints|cp|cps|check point|check points|checkpoint list|list of checkpoints|checkpoint gate|checkpoint gates)")
+LEX("nearest", R"(nearest|closest|next closest|nearby|nearest one|closest one|next checkpoint)")
+LEX("distance", R"(how far|how far away|distance|distance to|distance from|how close|how near)")
+LEX("map", R"(map|the map|track|the track|this map|this track|circuit|level)")
+LEX("map_layout", R"(laid out|map layout|track layout|driven line|look like|looks like|geometry|structure|layout of the map)")
+LEX("_", R"(before i plan the route|i plan the route|plan the route|mark a route|i am going to)")
+LEX("map_here", R"(here)")
+LEX("car", R"(car|my car|the car|vehicle)")
+LEX("drawing", R"(drawing|draw|sketch|sketching|scribble|doodle|whiteboard|drawing mode|drawing tool|draw mode|enter drawing mode)")
+LEX("drawings", R"(there we go|drawings|annotations|annotation|marks|markings|scribbles|doodles|drawn|map drawings|whiteboard drawings|my drawings|sketches)")
+LEX("hidden", R"(disappear|out of view|conceal|concealed)")
+LEX("hidden", R"(hidden|invisible|gone|out of sight|hide|hides)")
+LEX("visible", R"(visible|shown|on screen|back on screen|back)")
+
+FRAME("map.checkpoints", "list checkpoints", "checkpoint show|list|available", "all map current many map_here do make", "", "")
+FRAME("map.checkpoints", "list checkpoints", "checkpoint", "all map map_here", "", "")
+FRAME("map.nearest_checkpoint", "how far is the nearest checkpoint", "checkpoint|next_cp nearest|next_cp", "show distance car from until next playback off understand", "", "")
+FRAME("map.inspect_layout", "show the map layout", "map_layout", "show map open describe give layout read", "", "")
+FRAME("map.inspect_layout", "show the map layout", "map layout", "show open describe give", "", "")
+FRAME("map.inspect_layout", "show the map layout", "map describe", "show", "", "")
+
+FRAME("map.whiteboard", "start drawing", "drawing start|open|enable|use|make|+on", "map turn set", "", "")
+FRAME("map.whiteboard", "start drawing", "drawing", "map", "", "")
+// "hide the drawing" hides what is drawn; closing the drawing tool is said with close/shut/exit.
+LEX("close_tool", R"(close|shut|dismiss|exit)")
+FRAME("map.whiteboard", "stop drawing", "drawing stop|close_tool|disable|off", "map turn set", "", "")
+FRAME("map.drawings_visible", "hide the drawings", "drawing hidden", "map make set turn", "", "")
+FRAME("map.drawings_visible", "hide the drawings", "drawings close|hidden|disable|remove|off", "map make set turn", "", "")
+FRAME("map.drawings_visible", "show the drawings", "drawings show|visible|enable|+on|redo", "map make set turn move earlier again", "", "")

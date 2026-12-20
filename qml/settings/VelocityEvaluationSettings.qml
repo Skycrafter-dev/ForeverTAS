@@ -3,6 +3,9 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import ".." as ThemeControls
 
+// Speed: the highest speed in the window, all of it or along a direction.
+// The direction shows only when something uses it; heading that way is
+// under More.
 ColumnLayout {
     id: root
     objectName: "velocityEvaluationSettings"
@@ -10,6 +13,9 @@ ColumnLayout {
     property var viewer
     property var viewport
     readonly property var settings: controller.evaluationTargetSettings
+    readonly property bool alongDirection: (settings["mode"] ?? "total") === "projected"
+    readonly property bool aligned: (settings["alignmentEnabled"] ?? "false") === "true"
+    readonly property bool usesDirection: alongDirection || aligned
     readonly property bool towardsPoint:
         (settings["directionMode"] ?? "fixed") === "point"
 
@@ -19,142 +25,169 @@ ColumnLayout {
     TimeWindowSettings {
         chainController: root.controller
         chainKey: "target"
-        settings: parent.settings
+        settings: root.settings
         updateSetting: (key, value) => controller.setEvaluationTargetSetting(key, value)
         running: controller.running
         viewer: root.viewer
     }
 
-    SettingCombo {
-
+    ChoiceStrip {
         helpId: "velocity.mode"
-        comboObjectName: "velocityModeCombo"
-        label: qsTr("Velocity objective")
+        stripObjectName: "velocityModeCombo"
+        label: qsTr("Measure")
         options: [
             { label: qsTr("Total speed"), value: "total" },
-            { label: qsTr("Projected direction"), value: "projected" }
+            { label: qsTr("Along a direction"), value: "projected" }
         ]
-        value: parent.settings["mode"] ?? "total"
+        value: root.settings["mode"] ?? "total"
         running: controller.running
-        onSelected: value =>
-            controller.setEvaluationTargetSetting("mode", value)
+        onSelected: value => controller.setEvaluationTargetSetting("mode", value)
     }
 
-    SettingSwitch {
-
-        helpId: "velocity.alignmentEnabled"
-        label: qsTr("Require direction alignment")
-        checked: (parent.settings["alignmentEnabled"] ?? "false")
-                 === "true"
-        running: controller.running
-        onToggled: checked =>
-            controller.setEvaluationTargetSetting(
-                "alignmentEnabled", checked ? "true" : "false")
-    }
-
-    SettingCombo {
-
-        helpId: "velocity.directionMode"
-        comboObjectName: "velocityDirectionModeCombo"
-        label: qsTr("Direction")
-        options: [
-            { label: qsTr("Fixed"), value: "fixed" },
-            { label: qsTr("Towards a point"), value: "point" }
-        ]
-        value: parent.settings["directionMode"] ?? "fixed"
-        running: controller.running
-        onSelected: value =>
-            controller.setEvaluationTargetSetting("directionMode", value)
-    }
-
-    Vector3Settings {
-        objectName: "velocityPointSettings"
-        visible: root.towardsPoint
-        title: qsTr("Point")
-        settings: parent.settings
-        updateSetting: (key, value) => controller.setEvaluationTargetSetting(key, value)
-        running: controller.running
-    }
-
-    RowLayout {
+    ColumnLayout {
+        objectName: "velocityDirection"
         Layout.fillWidth: true
-        visible: root.towardsPoint
+        visible: root.usesDirection
+        spacing: 8
 
-        Label { text: qsTr("Move to") }
-        ThemeControls.ThemedButton {
-            Layout.fillWidth: true
-            text: qsTr("Car")
-            enabled: !root.controller.running && root.viewer
-                     && root.viewer.loaded
-            onClicked: root.setPoint(root.viewer.carPosition)
-        }
-        ThemeControls.ThemedButton {
-            Layout.fillWidth: true
-            text: qsTr("Camera")
-            enabled: !root.controller.running && root.viewport
-            onClicked: root.setPoint(root.viewport.sceneCameraPosition)
-        }
-        ThemeControls.ThemedButton {
-            objectName: "velocityPointPickButton"
-            Layout.fillWidth: true
-            text: qsTr("Pick in race")
-            checkable: true
-            checked: root.viewport && root.viewport.pointPlacementActive
-            enabled: !root.controller.running && root.viewport
-            onClicked: root.viewport.pointPlacementActive = checked
-        }
-    }
-
-    Vector3Settings {
-        visible: !root.towardsPoint
-        title: qsTr("Direction vector")
-        settings: parent.settings
-        updateSetting: (key, value) => controller.setEvaluationTargetSetting(key, value)
-        running: controller.running
-        xKey: "directionX"
-        yKey: "directionY"
-        zKey: "directionZ"
-    }
-
-    RowLayout {
-        Layout.fillWidth: true
-        visible: !root.towardsPoint
-        ThemeControls.ThemedButton {
-            objectName: "velocityCopyTravelButton"
-            Layout.fillWidth: true
-            text: qsTr("Car travel")
-            enabled: !root.controller.running && root.viewer
-                     && root.viewer.carVelocity.length() > 0.000001
-            onClicked: root.setDirection(root.viewer.carVelocity)
-        }
-        ThemeControls.ThemedButton {
-            objectName: "velocityCopyHeadingButton"
-            Layout.fillWidth: true
-            text: qsTr("Car heading")
-            enabled: !root.controller.running && root.viewer
-                     && root.viewer.loaded
-            onClicked: root.setDirection(root.viewer.carHeading)
-        }
-    }
-
-    RowLayout {
-        Layout.fillWidth: true
-        visible: !root.towardsPoint
-        Repeater {
-            model: [
-                { label: qsTr("+X"), x: 1, y: 0, z: 0 },
-                { label: qsTr("-X"), x: -1, y: 0, z: 0 },
-                { label: qsTr("+Z"), x: 0, y: 0, z: 1 },
-                { label: qsTr("-Z"), x: 0, y: 0, z: -1 }
+        ChoiceStrip {
+            helpId: "velocity.directionMode"
+            stripObjectName: "velocityDirectionModeCombo"
+            label: qsTr("Direction")
+            options: [
+                { label: qsTr("Fixed"), value: "fixed" },
+                { label: qsTr("Towards a point"), value: "point" }
             ]
-            delegate: ThemeControls.ThemedButton {
-                required property var modelData
+            value: root.settings["directionMode"] ?? "fixed"
+            running: controller.running
+            onSelected: value => controller.setEvaluationTargetSetting("directionMode", value)
+        }
+
+        Vector3Settings {
+            objectName: "velocityPointSettings"
+            visible: root.towardsPoint
+            title: qsTr("Point")
+            settings: root.settings
+            updateSetting: (key, value) => controller.setEvaluationTargetSetting(key, value)
+            running: controller.running
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+            visible: root.towardsPoint
+
+            Label { text: qsTr("Move to") }
+            ThemeControls.ThemedButton {
                 Layout.fillWidth: true
-                text: modelData.label
-                enabled: !root.controller.running
-                onClicked: root.setDirection(Qt.vector3d(
-                    modelData.x, modelData.y, modelData.z))
+                text: qsTr("Car")
+                enabled: !root.controller.running && root.viewer
+                         && root.viewer.loaded
+                onClicked: root.setPoint(root.viewer.carPosition)
             }
+            ThemeControls.ThemedButton {
+                Layout.fillWidth: true
+                text: qsTr("Camera")
+                enabled: !root.controller.running && root.viewport
+                onClicked: root.setPoint(root.viewport.sceneCameraPosition)
+            }
+            ThemeControls.ThemedButton {
+                objectName: "velocityPointPickButton"
+                Layout.fillWidth: true
+                text: qsTr("Pick in race")
+                checkable: true
+                checked: root.viewport && root.viewport.pointPlacementActive
+                enabled: !root.controller.running && root.viewport
+                onClicked: root.viewport.pointPlacementActive = checked
+            }
+        }
+
+        Vector3Settings {
+            visible: !root.towardsPoint
+            title: qsTr("Direction vector")
+            settings: root.settings
+            updateSetting: (key, value) => controller.setEvaluationTargetSetting(key, value)
+            running: controller.running
+            xKey: "directionX"
+            yKey: "directionY"
+            zKey: "directionZ"
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+            visible: !root.towardsPoint
+
+            Label { text: qsTr("The car's") }
+            ThemeControls.ThemedButton {
+                objectName: "velocityCopyTravelButton"
+                Layout.fillWidth: true
+                text: qsTr("Travel")
+                enabled: !root.controller.running && root.viewer
+                         && root.viewer.carVelocity.length() > 0.000001
+                onClicked: root.setDirection(root.viewer.carVelocity)
+            }
+            ThemeControls.ThemedButton {
+                objectName: "velocityCopyHeadingButton"
+                Layout.fillWidth: true
+                text: qsTr("Heading")
+                enabled: !root.controller.running && root.viewer
+                         && root.viewer.loaded
+                onClicked: root.setDirection(root.viewer.carHeading)
+            }
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+            visible: !root.towardsPoint
+            Repeater {
+                model: [
+                    { label: qsTr("+X"), x: 1, y: 0, z: 0 },
+                    { label: qsTr("-X"), x: -1, y: 0, z: 0 },
+                    { label: qsTr("+Z"), x: 0, y: 0, z: 1 },
+                    { label: qsTr("-Z"), x: 0, y: 0, z: -1 }
+                ]
+                delegate: ThemeControls.ThemedButton {
+                    required property var modelData
+                    Layout.fillWidth: true
+                    text: modelData.label
+                    enabled: !root.controller.running
+                    onClicked: root.setDirection(Qt.vector3d(
+                        modelData.x, modelData.y, modelData.z))
+                }
+            }
+        }
+    }
+
+    MoreFold {
+        foldObjectName: "velocityMore"
+        summary: root.controller.changedSettings(
+                     "velocity", root.settings ?? ({}), ["alignmentEnabled", "minAlignmentPercent"],
+                     { alignmentEnabled: qsTr("only when heading that way"),
+                       minAlignmentPercent: qsTr("how closely") })
+
+        SettingSwitch {
+            helpId: "velocity.alignmentEnabled"
+            label: qsTr("Only when heading that way")
+            checked: root.aligned
+            running: controller.running
+            onToggled: checked =>
+                controller.setEvaluationTargetSetting(
+                    "alignmentEnabled", checked ? "true" : "false")
+        }
+
+        SettingSlider {
+            helpId: "velocity.minAlignmentPercent"
+            sliderObjectName: "minimumAlignmentSlider"
+            visible: root.aligned
+            label: qsTr("How closely (%)")
+            value: root.settings["minAlignmentPercent"] ?? ""
+            running: controller.running
+            from: -100
+            to: 100
+            stepSize: 1
+            suffix: "%"
+            onEdited: value =>
+                controller.setEvaluationTargetSetting(
+                    "minAlignmentPercent", value)
         }
     }
 
@@ -174,21 +207,5 @@ ColumnLayout {
             "directionY", String(direction.y / length))
         controller.setEvaluationTargetSetting(
             "directionZ", String(direction.z / length))
-    }
-
-    SettingSlider {
-
-        helpId: "velocity.minAlignmentPercent"
-        sliderObjectName: "minimumAlignmentSlider"
-        label: qsTr("Minimum alignment (%)")
-        value: parent.settings["minAlignmentPercent"] ?? ""
-        running: controller.running
-        from: -100
-        to: 100
-        stepSize: 1
-        suffix: "%"
-        onEdited: value =>
-            controller.setEvaluationTargetSetting(
-                "minAlignmentPercent", value)
     }
 }

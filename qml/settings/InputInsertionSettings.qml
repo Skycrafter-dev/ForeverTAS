@@ -4,6 +4,8 @@ import QtQuick.Layouts
 import ".." as ThemeControls
 import ForeverTAS.Viewer 1.0
 
+// Added inputs: new steering, accelerate or brake inputs at random times in
+// the window, a card per input.
 ColumnLayout {
     id: root
     objectName: "inputInsertionSettings"
@@ -18,7 +20,9 @@ ColumnLayout {
     Layout.fillWidth: true
     spacing: 6
 
+    property alias voiceTimeWindow: voiceWindow
     TimeWindowSettings {
+        id: voiceWindow
         chainController: root.chainController
         chainKey: root.windowChainKey
         viewer: root.viewer
@@ -27,6 +31,138 @@ ColumnLayout {
         running: root.running
         helpId: "pass.window"
     }
+    ChannelCard {
+        title: qsTr("Steering")
+        channelColor: ThemeControls.AppTheme.info
+        helpId: "input-insertion.steerEnabled"
+        switchObjectName: "insertionSteeringSwitch"
+        checked: (root.settings["steerEnabled"] ?? "false") === "true"
+        running: root.running
+        onToggled: checked => root.updateSetting("steerEnabled", checked ? "true" : "false")
+
+        RangeRow {
+            label: qsTr("Added per attempt")
+            helpId: "input-insertion.steerMinCount"
+            lowValue: root.settings["steerMinCount"] ?? ""
+            highValue: root.settings["steerMaxCount"] ?? ""
+            running: root.running
+            minimum: 0
+            onLowEdited: value => root.updateSetting("steerMinCount", value)
+            onHighEdited: value => root.updateSetting("steerMaxCount", value)
+        }
+        DurationField {
+            label: qsTr("Held up to")
+            helpId: "input-insertion.steerMaxHoldMs"
+            value: root.settings["steerMaxHoldMs"] ?? ""
+            running: root.running
+            dragStep: 10
+            minimum: 0
+            onEdited: value => root.updateSetting("steerMaxHoldMs", value)
+        }
+        ChoiceStrip {
+            stripObjectName: "insertionSteeringModeCombo"
+            label: qsTr("Value")
+            helpId: "input-insertion.steerMode"
+            options: [
+                { label: qsTr("Change by"), value: "offset" },
+                { label: qsTr("Set to"), value: "absolute" }
+            ]
+            value: root.settings["steerMode"] ?? "offset"
+            running: root.running
+            onSelected: value => root.updateSetting("steerMode", value)
+        }
+        RangeRow {
+            visible: (root.settings["steerMode"] ?? "offset") !== "absolute"
+            label: qsTr("Change by")
+            helpId: "input-insertion.steerOffsetMin"
+            lowValue: SteeringDisplay.displayValue(root.settings["steerOffsetMin"] ?? "", SteeringDisplay.unit)
+            highValue: SteeringDisplay.displayValue(root.settings["steerOffsetMax"] ?? "", SteeringDisplay.unit)
+            running: root.running
+            integer: SteeringDisplay.nativeUnits
+            decimals: SteeringDisplay.nativeUnits ? 0 : 3
+            dragStep: SteeringDisplay.nativeUnits ? 1 : 0.01
+            minimum: SteeringDisplay.nativeUnits ? -65536 : -1
+            maximum: SteeringDisplay.nativeUnits ? 65536 : 1
+            onLowEdited: value => root.updateSetting("steerOffsetMin", SteeringDisplay.storedValue(value, SteeringDisplay.unit))
+            onHighEdited: value => root.updateSetting("steerOffsetMax", SteeringDisplay.storedValue(value, SteeringDisplay.unit))
+        }
+        RangeRow {
+            visible: (root.settings["steerMode"] ?? "offset") === "absolute"
+            label: qsTr("Set to")
+            helpId: "input-insertion.steerAbsoluteMin"
+            lowObjectName: "insertionAbsoluteMinimumField"
+            highObjectName: "insertionAbsoluteMaximumField"
+            lowValue: SteeringDisplay.displayValue(root.settings["steerAbsoluteMin"] ?? "", SteeringDisplay.unit)
+            highValue: SteeringDisplay.displayValue(root.settings["steerAbsoluteMax"] ?? "", SteeringDisplay.unit)
+            running: root.running
+            integer: SteeringDisplay.nativeUnits
+            decimals: SteeringDisplay.nativeUnits ? 0 : 3
+            dragStep: SteeringDisplay.nativeUnits ? 1 : 0.01
+            minimum: SteeringDisplay.nativeUnits ? -65536 : -1
+            maximum: SteeringDisplay.nativeUnits ? 65536 : 1
+            onLowEdited: value => root.updateSetting("steerAbsoluteMin", SteeringDisplay.storedValue(value, SteeringDisplay.unit))
+            onHighEdited: value => root.updateSetting("steerAbsoluteMax", SteeringDisplay.storedValue(value, SteeringDisplay.unit))
+        }
+    }
+    ChannelCard {
+        title: qsTr("Accelerate")
+        channelColor: ThemeControls.AppTheme.accent
+        helpId: "input-insertion.accelerateEnabled"
+        switchObjectName: "insertionAccelerateSwitch"
+        checked: (root.settings["accelerateEnabled"] ?? "false") === "true"
+        running: root.running
+        onToggled: checked => root.updateSetting("accelerateEnabled", checked ? "true" : "false")
+
+        RangeRow {
+            label: qsTr("Added per attempt")
+            helpId: "input-insertion.accelerateMinCount"
+            lowValue: root.settings["accelerateMinCount"] ?? ""
+            highValue: root.settings["accelerateMaxCount"] ?? ""
+            running: root.running
+            minimum: 0
+            onLowEdited: value => root.updateSetting("accelerateMinCount", value)
+            onHighEdited: value => root.updateSetting("accelerateMaxCount", value)
+        }
+        DurationField {
+            label: qsTr("Held up to")
+            helpId: "input-insertion.accelerateMaxHoldMs"
+            value: root.settings["accelerateMaxHoldMs"] ?? ""
+            running: root.running
+            dragStep: 10
+            minimum: 0
+            onEdited: value => root.updateSetting("accelerateMaxHoldMs", value)
+        }
+    }
+    ChannelCard {
+        title: qsTr("Brake")
+        channelColor: ThemeControls.AppTheme.error
+        helpId: "input-insertion.brakeEnabled"
+        switchObjectName: "insertionBrakeSwitch"
+        checked: (root.settings["brakeEnabled"] ?? "false") === "true"
+        running: root.running
+        onToggled: checked => root.updateSetting("brakeEnabled", checked ? "true" : "false")
+
+        RangeRow {
+            label: qsTr("Added per attempt")
+            helpId: "input-insertion.brakeMinCount"
+            lowValue: root.settings["brakeMinCount"] ?? ""
+            highValue: root.settings["brakeMaxCount"] ?? ""
+            running: root.running
+            minimum: 0
+            onLowEdited: value => root.updateSetting("brakeMinCount", value)
+            onHighEdited: value => root.updateSetting("brakeMaxCount", value)
+        }
+        DurationField {
+            label: qsTr("Held up to")
+            helpId: "input-insertion.brakeMaxHoldMs"
+            value: root.settings["brakeMaxHoldMs"] ?? ""
+            running: root.running
+            dragStep: 10
+            minimum: 0
+            onEdited: value => root.updateSetting("brakeMaxHoldMs", value)
+        }
+    }
+
     SettingTextField {
         label: qsTr("Seed")
         helpId: "input-insertion.seed"
@@ -34,170 +170,5 @@ ColumnLayout {
         running: root.running
         minimum: 0
         onEdited: value => root.updateSetting("seed", value)
-    }
-
-    Label { text: qsTr("Steering"); font.weight: Font.Medium }
-    SettingSwitch {
-        helpId: "input-insertion.steerEnabled"
-        label: qsTr("Enable steering insertion")
-        checked: (root.settings["steerEnabled"] ?? "false") === "true"
-        running: root.running
-        onToggled: checked =>
-            root.updateSetting("steerEnabled", checked ? "true" : "false")
-    }
-    SettingCombo {
-        comboObjectName: "insertionSteeringModeCombo"
-        label: qsTr("Steering value mode")
-        helpId: "input-insertion.steerMode"
-        options: [
-            { label: qsTr("Change by"), value: "offset" },
-            { label: qsTr("Set to"), value: "absolute" }
-        ]
-        value: root.settings["steerMode"] ?? "offset"
-        running: root.running
-        onSelected: value => root.updateSetting("steerMode", value)
-    }
-    SettingTextField {
-        label: qsTr("Minimum steering insertions")
-        helpId: "input-insertion.steerMinCount"
-        value: root.settings["steerMinCount"] ?? ""
-        running: root.running
-        minimum: 0
-        onEdited: value => root.updateSetting("steerMinCount", value)
-    }
-    SettingTextField {
-        label: qsTr("Maximum steering insertions")
-        helpId: "input-insertion.steerMaxCount"
-        value: root.settings["steerMaxCount"] ?? ""
-        running: root.running
-        minimum: 0
-        onEdited: value => root.updateSetting("steerMaxCount", value)
-    }
-    DurationField {
-        label: qsTr("Maximum steering hold")
-        helpId: "input-insertion.steerMaxHoldMs"
-        value: root.settings["steerMaxHoldMs"] ?? ""
-        running: root.running
-        dragStep: 10
-        minimum: 0
-        onEdited: value => root.updateSetting("steerMaxHoldMs", value)
-    }
-    SettingSlider {
-        sliderObjectName: "insertionAbsoluteMinimumSlider"
-        label: qsTr("Lowest steering value")
-        helpId: "input-insertion.steerAbsoluteMin"
-        value: SteeringDisplay.displayValue(root.settings["steerAbsoluteMin"] ?? "", SteeringDisplay.unit)
-        running: root.running
-        from: SteeringDisplay.nativeUnits ? -65536 : -1
-        to: SteeringDisplay.nativeUnits ? 65536 : 1
-        stepSize: SteeringDisplay.nativeUnits ? 1 : 0.01
-        decimals: SteeringDisplay.nativeUnits ? 0 : 2
-        onEdited: value => root.updateSetting("steerAbsoluteMin", SteeringDisplay.storedValue(value, SteeringDisplay.unit))
-    }
-    SettingSlider {
-        sliderObjectName: "insertionAbsoluteMaximumSlider"
-        label: qsTr("Highest steering value")
-        helpId: "input-insertion.steerAbsoluteMax"
-        value: SteeringDisplay.displayValue(root.settings["steerAbsoluteMax"] ?? "", SteeringDisplay.unit)
-        running: root.running
-        from: SteeringDisplay.nativeUnits ? -65536 : -1
-        to: SteeringDisplay.nativeUnits ? 65536 : 1
-        stepSize: SteeringDisplay.nativeUnits ? 1 : 0.01
-        decimals: SteeringDisplay.nativeUnits ? 0 : 2
-        onEdited: value => root.updateSetting("steerAbsoluteMax", SteeringDisplay.storedValue(value, SteeringDisplay.unit))
-    }
-    SettingTextField {
-        label: qsTr("Smallest steering change")
-        helpId: "input-insertion.steerOffsetMin"
-        value: SteeringDisplay.displayValue(root.settings["steerOffsetMin"] ?? "", SteeringDisplay.unit)
-        running: root.running
-        integer: SteeringDisplay.nativeUnits
-        decimals: SteeringDisplay.nativeUnits ? 0 : 3
-        dragStep: SteeringDisplay.nativeUnits ? 1 : 0.01
-        minimum: SteeringDisplay.nativeUnits ? -65536 : -1
-        maximum: SteeringDisplay.nativeUnits ? 65536 : 1
-        onEdited: value => root.updateSetting("steerOffsetMin", SteeringDisplay.storedValue(value, SteeringDisplay.unit))
-    }
-    SettingTextField {
-        label: qsTr("Largest steering change")
-        helpId: "input-insertion.steerOffsetMax"
-        value: SteeringDisplay.displayValue(root.settings["steerOffsetMax"] ?? "", SteeringDisplay.unit)
-        running: root.running
-        integer: SteeringDisplay.nativeUnits
-        decimals: SteeringDisplay.nativeUnits ? 0 : 3
-        dragStep: SteeringDisplay.nativeUnits ? 1 : 0.01
-        minimum: SteeringDisplay.nativeUnits ? -65536 : -1
-        maximum: SteeringDisplay.nativeUnits ? 65536 : 1
-        onEdited: value => root.updateSetting("steerOffsetMax", SteeringDisplay.storedValue(value, SteeringDisplay.unit))
-    }
-
-    Label { text: qsTr("Accelerate"); font.weight: Font.Medium }
-    SettingSwitch {
-        helpId: "input-insertion.accelerateEnabled"
-        label: qsTr("Enable accelerate insertion")
-        checked: (root.settings["accelerateEnabled"] ?? "false") === "true"
-        running: root.running
-        onToggled: checked =>
-            root.updateSetting("accelerateEnabled", checked ? "true" : "false")
-    }
-    SettingTextField {
-        label: qsTr("Minimum accelerate insertions")
-        helpId: "input-insertion.accelerateMinCount"
-        value: root.settings["accelerateMinCount"] ?? ""
-        running: root.running
-        minimum: 0
-        onEdited: value => root.updateSetting("accelerateMinCount", value)
-    }
-    SettingTextField {
-        label: qsTr("Maximum accelerate insertions")
-        helpId: "input-insertion.accelerateMaxCount"
-        value: root.settings["accelerateMaxCount"] ?? ""
-        running: root.running
-        minimum: 0
-        onEdited: value => root.updateSetting("accelerateMaxCount", value)
-    }
-    DurationField {
-        label: qsTr("Maximum accelerate hold")
-        helpId: "input-insertion.accelerateMaxHoldMs"
-        value: root.settings["accelerateMaxHoldMs"] ?? ""
-        running: root.running
-        dragStep: 10
-        minimum: 0
-        onEdited: value => root.updateSetting("accelerateMaxHoldMs", value)
-    }
-
-    Label { text: qsTr("Brake"); font.weight: Font.Medium }
-    SettingSwitch {
-        helpId: "input-insertion.brakeEnabled"
-        label: qsTr("Enable brake insertion")
-        checked: (root.settings["brakeEnabled"] ?? "false") === "true"
-        running: root.running
-        onToggled: checked =>
-            root.updateSetting("brakeEnabled", checked ? "true" : "false")
-    }
-    SettingTextField {
-        label: qsTr("Minimum brake insertions")
-        helpId: "input-insertion.brakeMinCount"
-        value: root.settings["brakeMinCount"] ?? ""
-        running: root.running
-        minimum: 0
-        onEdited: value => root.updateSetting("brakeMinCount", value)
-    }
-    SettingTextField {
-        label: qsTr("Maximum brake insertions")
-        helpId: "input-insertion.brakeMaxCount"
-        value: root.settings["brakeMaxCount"] ?? ""
-        running: root.running
-        minimum: 0
-        onEdited: value => root.updateSetting("brakeMaxCount", value)
-    }
-    DurationField {
-        label: qsTr("Maximum brake hold")
-        helpId: "input-insertion.brakeMaxHoldMs"
-        value: root.settings["brakeMaxHoldMs"] ?? ""
-        running: root.running
-        dragStep: 10
-        minimum: 0
-        onEdited: value => root.updateSetting("brakeMaxHoldMs", value)
     }
 }

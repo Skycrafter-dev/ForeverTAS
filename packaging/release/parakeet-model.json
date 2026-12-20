@@ -1,0 +1,35 @@
+{
+  "schema": 1,
+  "id": "parakeet-ultra-int8-3282a6e",
+  "official": "moondream/parakeet-ultra@73175eb7aeb0d82f1e2a6b53b3aabc10a90bcd0b",
+  "official_safetensors_sha256": "c9608f36d0ab956c14bfcc525479b0746b3b42a56f6949ec85c14eb7466717dc",
+  "candidate": "mldecode/parakeet-ultra-onnx-int8@3282a6e32885b431c1543d58c7710e6e3412eac0",
+  "weight_license": "CC-BY-4.0",
+  "total_size": 629512715,
+  "files": [
+    {
+      "name": "encoder.int8.onnx",
+      "url": "https://github.com/Skycrafter-dev/ForeverTAS-Voice/releases/download/speech-parakeet-ultra-3282a6e/encoder.int8.onnx",
+      "size": 611879344,
+      "sha256": "181382735a719c75076d13658dc4418de4b566aef39935ca0f8f55da16928f4e"
+    },
+    {
+      "name": "decoder.int8.onnx",
+      "url": "https://github.com/Skycrafter-dev/ForeverTAS-Voice/releases/download/speech-parakeet-ultra-3282a6e/decoder.int8.onnx",
+      "size": 12257685,
+      "sha256": "0ba8ace2de04bb2d9a6b20ed2d67138c23df4a385f268438df0ff200502de77a"
+    },
+    {
+      "name": "joiner.int8.onnx",
+      "url": "https://github.com/Skycrafter-dev/ForeverTAS-Voice/releases/download/speech-parakeet-ultra-3282a6e/joiner.int8.onnx",
+      "size": 5281747,
+      "sha256": "20ae4350c2484ba607d94f08ef25ae3ead762d8aaf70753758ffcc504e255ebb"
+    },
+    {
+      "name": "tokens.txt",
+      "url": "https://github.com/Skycrafter-dev/ForeverTAS-Voice/releases/download/speech-parakeet-ultra-3282a6e/tokens.txt",
+      "size": 93939,
+      "sha256": "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d"
+    }
+  ]
+}

@@ -90,9 +90,17 @@ public:
     // A new TAS's map (or a scratch TAS's, before it is saved); an existing
     // TAS keeps its map.
     void setMap(const QString &scenarioPath, const QString &mapKey, const QString &mapName);
-    QString baseScript() const { return baseScript_; }
+    QString baseScript() const;
+    const std::optional<QString> &residentBase() const { return baseScript_; }
+    void pinPayload();
+    void unpinPayload();
+    quint64 editSerial() const { return editSerial_; }
+    void markCommitted(quint64 serial, const QString &recordFile, const QString &baseFile);
+    // Keep only display/index fields when listing an unopened disk entry.
+    void restoreIndex(const QVariantMap &index, int lineageCount, const QString &recordFile, const QString &baseFile);
     int baseRevision() const { return baseRevision_; }
-    QVariantList lineage() const { return lineage_; }
+    QVariantList lineage() const;
+    int lineageCount() const { return detailsReady_ ? int(lineage_.size()) : lineageCount_; }
     QVariantMap origin() const { return origin_; }
     std::optional<std::uint32_t> validationSeed() const { return validationSeed_; }
     qint64 validationSeedValue() const { return validationSeed_ ? static_cast<qint64>(*validationSeed_) : -1; }
@@ -100,7 +108,7 @@ public:
     QString createdUtc() const { return createdUtc_; }
     bool stored() const { return stored_; }
     void setStored(bool value);
-    QVariantMap defaultSetup() const { return defaultSetup_; }
+    QVariantMap defaultSetup() const;
     void setDefaultSetup(const QVariantMap &setup);
 
     // The base becomes script: a new revision. An edit right after an edit
@@ -113,7 +121,7 @@ public:
     // among them. unwrittenBase: one of them ("" and false when it is not).
     QMap<int, QString> takeUnwrittenBases() { return std::exchange(unwritten_, {}); }
     bool unwrittenBase(int revision, QString *script) const;
-    std::shared_ptr<TasBaseFeed> feed() const { return feed_; }
+    std::shared_ptr<TasBaseFeed> feed() const;
 
     // Saved form (TasLibrary): everything but the base revisions' inputs,
     // which are files of their own.
@@ -124,6 +132,7 @@ public:
     void initialize(const QString &name, const QVariantMap &origin);
 
 signals:
+    void payloadReadFailed(const QString &reason);
     void nameChanged();
     void mapChanged();
     // revision: the new one; tabId: the tab that changed it.
@@ -139,17 +148,25 @@ private:
     QString mapKey_;
     QString mapName_;
     QString scenarioPath_;
-    QString baseScript_;
+    mutable std::optional<QString> baseScript_{QString{}};
+    QString recordFile_, baseFile_;
+    mutable bool detailsReady_ = true;
+    int readers_ = 0;
+    mutable int lineageCount_ = 0;
+    quint64 editSerial_ = 0, committedSerial_ = 0;
+    bool readDetails() const;
+    void releaseCleanPayload();
+    void releaseCleanDetails() const;
     int baseRevision_ = 0;
-    QVariantList lineage_;
+    mutable QVariantList lineage_;
     QVariantMap origin_;
     std::optional<std::uint32_t> validationSeed_;
     QString createdUtc_;
-    QVariantMap defaultSetup_;
+    mutable QVariantMap defaultSetup_;
     bool stored_ = false;
     int searchedRevision_ = -1;
     QMap<int, QString> unwritten_;
-    std::shared_ptr<TasBaseFeed> feed_ = std::make_shared<TasBaseFeed>();
+    mutable std::weak_ptr<TasBaseFeed> feed_;
 };
 
 }  // namespace forevertas::app
