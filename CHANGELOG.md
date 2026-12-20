@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.1
+
+### Fixed
+
+- AMD graphics cards: searches with conditions ignored them, and stopped with "The GPU and the CPU got different
+  results".
+
 ## 0.5.0
 
 ### New and improved

@@ -5,7 +5,7 @@ if(CMAKE_HOST_APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Darwin")
 endif()
 
 project(ForeverTAS
-    VERSION 0.5.0
+    VERSION 0.5.1
     DESCRIPTION "Native TrackMania Nations Forever tool-assisted search tool"
     HOMEPAGE_URL "https://github.com/Skycrafter-dev/ForeverTAS"
     LANGUAGES CXX)
@@ -250,7 +250,7 @@ else()
     FetchContent_Declare(
         ForeverValidator
         GIT_REPOSITORY ${FOREVERTAS_VALIDATOR_REPOSITORY}
-        GIT_TAG 42d9689d08dc43ac2f5b2de299a05bb21b56b96c
+        GIT_TAG 278ee6925d57d7c64fb2170b404d03da77ef07d7
         GIT_SHALLOW FALSE)
     FetchContent_MakeAvailable(ForeverValidator)
     # The pinned twin search test stable-sorts 16-byte-aligned records.
