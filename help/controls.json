@@ -527,7 +527,7 @@
  },
  "cuboidSizeSettings": {
   "manual": "targets#volumes",
-  "text": "The box's width, height and length in metres. You can also drag its handles in the race view.",
+  "text": "The box's width, height and length in metres. You can also drag the cubes at its centre in the race view.",
   "title": "Box size"
  },
  "cudaCalibrationCheckBox": {

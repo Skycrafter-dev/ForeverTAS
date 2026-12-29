@@ -928,6 +928,7 @@ qt_add_qml_module(forevertas_qml
     QML_FILES
         qml/AutoRestartSettings.qml
         qml/BoxEdge.qml
+        qml/BoxGizmo.qml
         qml/CarGauges.qml
         qml/ConditionRuleEditor.qml
         qml/ConditionReference.qml
@@ -1838,6 +1839,22 @@ if(BUILD_TESTING)
              COMMAND forevertas --qml-smoke-test)
     set_tests_properties(forevertas-qml-smoke PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QSG_RHI_BACKEND=software")
+
+    # The box's handles in the race view, with no map.
+    add_executable(forevertas-box-gizmo-tests tests/box_gizmo_tests.cpp)
+    add_dependencies(forevertas-box-gizmo-tests forevertas_qml)
+    target_compile_definitions(forevertas-box-gizmo-tests PRIVATE
+        FOREVERTAS_QML_IMPORT_DIR="${CMAKE_CURRENT_BINARY_DIR}/bin/qml")
+    target_link_libraries(forevertas-box-gizmo-tests PRIVATE
+        forevertas_gui Qt6::Gui Qt6::Qml Qt6::Quick Qt6::Quick3D Qt6::Widgets)
+    if(FOREVERTAS_WARNING_OPTIONS)
+        target_compile_options(forevertas-box-gizmo-tests PRIVATE
+            ${FOREVERTAS_WARNING_OPTIONS})
+    endif()
+    add_test(NAME forevertas-box-gizmo COMMAND forevertas-box-gizmo-tests)
+    set_tests_properties(forevertas-box-gizmo PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QSG_RHI_BACKEND=software"
+        TIMEOUT 60)
 
     # Linux installs take Qt from the system (the AppImage bundles it): the
     # installed app runs on the Qt this build used.

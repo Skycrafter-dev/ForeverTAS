@@ -41,7 +41,7 @@ Triggers are boxes, shapes and car poses you place on the map. The **Box or shap
 They live in the **Triggers** panel (View > Triggers, next to Target), which lists every trigger on the map. Each row shows a trigger's name, where it is, and the name conditions use for it.
 
 - **Add box**, **Add shape** and **Add car pose** put a new one where the car is at the time shown on the timeline (a new pose isn't turned yet: use **Rotation from** Car).
-- Click a row to edit that trigger under the list. While the panel is shown, you can also move it in the race view: drag a box's arrows to move it and its handles to resize it, or drag a pose.
+- Click a row to edit that trigger under the list. While the panel is shown, you can also move it in the race view: drag a box's arrows to move it, the squares between them to slide it in a plane and the cubes to resize it (the white one: all sides at once), or drag a pose.
 - The Target panel can edit the trigger its target uses: **Edit** beside the box, shape or pose list shows the same editor there (and the handles in the race view), for the one chosen.
 - A **box** has a centre and a size in metres. Its faces always line up with the map.
 - A **shape** is an outline drawn on a plane and given a depth. Pick the plane (the ground for most, an upright plane for walls and gates), click **Draw polygon**, click its corners in the race view, then **Finish polygon**. The corners are listed underneath, where you can change or remove any of them.

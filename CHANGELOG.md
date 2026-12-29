@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### New and improved
+
+- **Handles of a box in the race view:** all at its center, the same size on
+  screen near and far, and never behind the map or the box: arrows move it,
+  the squares between two arrows slide it in their plane, the cubes on the
+  arrows resize it (the white one in the middle, all sides at once). The
+  handle under the pointer lights up, and a drag follows the pointer exactly.
+
 ## 0.5.1
 
 ### Fixed

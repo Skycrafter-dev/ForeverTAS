@@ -135,8 +135,11 @@ selected cuboid is the active brute-force target; the evaluation panel can add,
 duplicate, remove, rename, and directly edit every cuboid or focus the viewer
 camera on it. Camera and car placement buttons move the selected target to the
 current rendered camera or simulated car position. Every cuboid is visible in
-both viewer renderers, and the selected one exposes color-coded 3D axis bars
-for movement plus endpoint handles for resizing. Targets are occluded by map
+both viewer renderers, and the edited one has handles at its center, the same
+size on screen at any distance and never hidden by the map: arrows move it
+along an axis, the flat squares between them move it in a plane, the cubes on
+the arrows resize it along an axis and the white cube resizes it whole, its
+center staying in place. The handle under the pointer lights up. Targets are occluded by map
 geometry by default; the global draw-through toggle makes them visible through
 blocks when desired.
 Custom polygon volumes share the same shape-target menu. A target stores a

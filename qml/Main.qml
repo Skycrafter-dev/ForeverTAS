@@ -2656,7 +2656,7 @@ ApplicationWindow {
                     !window.targetController.running && !Preferences.targetMouseEditingLocked
                 onTargetMouseEditingAllowedChanged: {
                     if (!targetMouseEditingAllowed) {
-                        endCuboidInteraction()
+                        boxGizmo.endDrag()
                         endCustomInteraction()
                         endPoseInteraction()
                         pointPlacementActive = false
@@ -2769,10 +2769,8 @@ ApplicationWindow {
                 property real viewRotationTargetYaw: orbitYaw
                 property real viewRotationTargetPitch: orbitPitch
                 property bool viewRotationSmoothing: false
-                property bool cuboidDragActive: false
+                readonly property bool cuboidDragActive: boxGizmo.dragged !== ""
                 property bool cuboidPointerCaptured: false
-                property string cuboidDragKind: ""
-                property string cuboidDragAxis: ""
                 property real cuboidDragX: 0
                 property real cuboidDragY: 0
                 property bool customVertexDragActive: false
@@ -3472,48 +3470,6 @@ ApplicationWindow {
                     return (dx * sx + dy * sy) / lengthSquared
                 }
 
-                function beginCuboidInteraction(kind, axis, x, y) {
-                    if (!targetMouseEditingAllowed)
-                        return false
-                    cuboidDragKind = kind
-                    cuboidDragAxis = axis
-                    cuboidDragX = x
-                    cuboidDragY = y
-                    cuboidDragActive = kind === "move"
-                                       || kind === "resize"
-                    return cuboidDragActive
-                }
-
-                function updateCuboidInteraction(x, y) {
-                    if (!cuboidDragActive || !targetMouseEditingAllowed)
-                        return
-                    const dx = x - cuboidDragX
-                    const dy = y - cuboidDragY
-                    const target = window.targetController.cuboidTargets.editedTarget
-                    const amount = axisDragAmount(target.center, cuboidDragAxis, dx, dy)
-                    if (cuboidDragKind === "resize") {
-                        window.targetController.cuboidTargets.resizeSelected(
-                            cuboidDragAxis, amount)
-                    } else if (cuboidDragAxis === "x") {
-                        window.targetController.cuboidTargets.translateSelected(
-                            amount, 0, 0)
-                    } else if (cuboidDragAxis === "y") {
-                        window.targetController.cuboidTargets.translateSelected(
-                            0, amount, 0)
-                    } else {
-                        window.targetController.cuboidTargets.translateSelected(
-                            0, 0, amount)
-                    }
-                    cuboidDragX = x
-                    cuboidDragY = y
-                }
-
-                function endCuboidInteraction() {
-                    cuboidDragActive = false
-                    cuboidDragKind = ""
-                    cuboidDragAxis = ""
-                }
-
                 function customPlanePoint(x, y) {
                     const target =
                         window.targetController.customVolumeTargets.editedTarget
@@ -3684,139 +3640,6 @@ ApplicationWindow {
                                         ? Math.min(1, cuboidRoot.layerStyle.opacity * 2.08)
                                         : cuboidRoot.layerStyle.opacity
                                     cullMode: Material.NoCulling
-                                }
-                            }
-
-                            Node {
-                                visible: cuboidRoot.targetActive
-                                         && !window.targetController.running
-                                readonly property real barLength:
-                                    Math.max(1.6,
-                                             viewport.orbitDistance * 0.055)
-                                readonly property real thickness:
-                                    Math.max(0.12,
-                                             viewport.orbitDistance * 0.005)
-                                readonly property real handleSize:
-                                    Math.max(0.34,
-                                             viewport.orbitDistance * 0.014)
-
-                                Model {
-                                    property int targetIndex:
-                                        cuboidRoot.targetIndex
-                                    property string editorKind: "move"
-                                    property string editorAxis: "x"
-                                    source: "#Cube"
-                                    x: cuboidRoot.targetSize.x / 2
-                                       + parent.barLength / 2
-                                    scale: Qt.vector3d(
-                                        parent.barLength / 100,
-                                        parent.thickness / 100,
-                                        parent.thickness / 100)
-                                    pickable: cuboidScene.interactive
-                                    materials: DefaultMaterial {
-                                        lighting:
-                                            DefaultMaterial.NoLighting
-                                        diffuseColor: "#e55353"
-                                    }
-                                }
-                                Model {
-                                    property int targetIndex:
-                                        cuboidRoot.targetIndex
-                                    property string editorKind: "move"
-                                    property string editorAxis: "y"
-                                    source: "#Cube"
-                                    y: cuboidRoot.targetSize.y / 2
-                                       + parent.barLength / 2
-                                    scale: Qt.vector3d(
-                                        parent.thickness / 100,
-                                        parent.barLength / 100,
-                                        parent.thickness / 100)
-                                    pickable: cuboidScene.interactive
-                                    materials: DefaultMaterial {
-                                        lighting:
-                                            DefaultMaterial.NoLighting
-                                        diffuseColor: "#62c96b"
-                                    }
-                                }
-                                Model {
-                                    property int targetIndex:
-                                        cuboidRoot.targetIndex
-                                    property string editorKind: "move"
-                                    property string editorAxis: "z"
-                                    source: "#Cube"
-                                    z: cuboidRoot.targetSize.z / 2
-                                       + parent.barLength / 2
-                                    scale: Qt.vector3d(
-                                        parent.thickness / 100,
-                                        parent.thickness / 100,
-                                        parent.barLength / 100)
-                                    pickable: cuboidScene.interactive
-                                    materials: DefaultMaterial {
-                                        lighting:
-                                            DefaultMaterial.NoLighting
-                                        diffuseColor: "#4c86e8"
-                                    }
-                                }
-
-                                Model {
-                                    objectName: "cuboidResizeHandleX"
-                                    property int targetIndex:
-                                        cuboidRoot.targetIndex
-                                    property string editorKind: "resize"
-                                    property string editorAxis: "x"
-                                    source: "#Cube"
-                                    x: cuboidRoot.targetSize.x / 2
-                                       + parent.barLength
-                                    scale: Qt.vector3d(
-                                        parent.handleSize / 100,
-                                        parent.handleSize / 100,
-                                        parent.handleSize / 100)
-                                    pickable: cuboidScene.interactive
-                                    materials: DefaultMaterial {
-                                        lighting:
-                                            DefaultMaterial.NoLighting
-                                        diffuseColor: "#ff7770"
-                                    }
-                                }
-                                Model {
-                                    objectName: "cuboidResizeHandleY"
-                                    property int targetIndex:
-                                        cuboidRoot.targetIndex
-                                    property string editorKind: "resize"
-                                    property string editorAxis: "y"
-                                    source: "#Cube"
-                                    y: cuboidRoot.targetSize.y / 2
-                                       + parent.barLength
-                                    scale: Qt.vector3d(
-                                        parent.handleSize / 100,
-                                        parent.handleSize / 100,
-                                        parent.handleSize / 100)
-                                    pickable: cuboidScene.interactive
-                                    materials: DefaultMaterial {
-                                        lighting:
-                                            DefaultMaterial.NoLighting
-                                        diffuseColor: "#87e58e"
-                                    }
-                                }
-                                Model {
-                                    objectName: "cuboidResizeHandleZ"
-                                    property int targetIndex:
-                                        cuboidRoot.targetIndex
-                                    property string editorKind: "resize"
-                                    property string editorAxis: "z"
-                                    source: "#Cube"
-                                    z: cuboidRoot.targetSize.z / 2
-                                       + parent.barLength
-                                    scale: Qt.vector3d(
-                                        parent.handleSize / 100,
-                                        parent.handleSize / 100,
-                                        parent.handleSize / 100)
-                                    pickable: cuboidScene.interactive
-                                    materials: DefaultMaterial {
-                                        lighting:
-                                            DefaultMaterial.NoLighting
-                                        diffuseColor: "#78a6ff"
-                                    }
                                 }
                             }
                         }
@@ -5222,6 +5045,31 @@ ApplicationWindow {
                     }
                 }
 
+                BoxGizmo {
+                    id: boxGizmo
+                    objectName: "boxGizmo"
+                    anchors.fill: parent
+                    z: 1.6
+                    readonly property var boxes: window.targetController.cuboidTargets
+                    readonly property var box: boxes.editedTarget
+                    sourceCamera: viewCamera
+                    boxCenter: box.center ?? Qt.vector3d(0, 0, 0)
+                    boxSize: box.size ?? Qt.vector3d(1, 1, 1)
+                    active: window.viewer.loaded && viewport.triggersEditing
+                            && viewport.targetMouseEditingAllowed
+                            && boxes.editedIndex >= 0 && box.center !== undefined
+                            && window.visualStyle("target:cuboid:" + box.id,
+                                                  { color: "#55a7d8", opacity: 0.13,
+                                                    throughBlocks: false }).visible
+                    onMoved: center => boxes.moveSelectedTo(center.x, center.y, center.z)
+                    onResized: size => {
+                        for (const axis of ["x", "y", "z"]) {
+                            if (size[axis] !== boxSize[axis])
+                                boxes.resizeSelected(axis, size[axis] - boxSize[axis])
+                        }
+                    }
+                }
+
                 WhiteboardPlanes {
                     id: whiteboardPlaneView
                     anchors.fill: parent
@@ -5410,6 +5258,11 @@ ApplicationWindow {
                             viewport.cuboidPointerCaptured = true
                             return
                         }
+                        // the box's handles are in front of everything
+                        if (boxGizmo.beginDrag(mouse.x, mouse.y)) {
+                            viewport.cuboidPointerCaptured = true
+                            return
+                        }
                         const hit = viewport.editorPick(view, mouse.x, mouse.y)
                         if (hit && hit.targetIndex !== undefined
                             && viewport.targetMouseEditingAllowed) {
@@ -5444,14 +5297,6 @@ ApplicationWindow {
                                 window.targetController.editTrigger(
                                     "box", hit.targetIndex)
                             }
-                            if (hit.editorKind === "move"
-                                || hit.editorKind === "resize") {
-                                viewport.beginCuboidInteraction(
-                                    hit.editorKind,
-                                    hit.editorAxis,
-                                    mouse.x,
-                                    mouse.y)
-                            }
                             return
                         }
                     }
@@ -5471,7 +5316,7 @@ ApplicationWindow {
                     }
                     function moveTo(x, y) {
                         if (viewport.cuboidDragActive) {
-                            viewport.updateCuboidInteraction(x, y)
+                            boxGizmo.dragTo(x, y)
                             previousX = x
                             previousY = y
                             return
@@ -5499,10 +5344,15 @@ ApplicationWindow {
                     onPositionChanged: mouse => {
                         if (mouse.buttons & Qt.LeftButton)
                             pendingMove = Qt.point(mouse.x, mouse.y)
+                        else
+                            boxGizmo.hover(mouse.x, mouse.y)
                     }
+                    onExited: boxGizmo.hovered = ""
+                    cursorShape: boxGizmo.lit !== "" ? Qt.PointingHandCursor
+                                                     : Qt.ArrowCursor
                     onReleased: {
                         applyPendingMove()
-                        viewport.endCuboidInteraction()
+                        boxGizmo.endDrag()
                         viewport.endCustomInteraction()
                         viewport.endPoseInteraction()
                         viewport.cuboidPointerCaptured = false
@@ -5514,7 +5364,7 @@ ApplicationWindow {
                     }
                     onCanceled: {
                         pendingMove = null
-                        viewport.endCuboidInteraction()
+                        boxGizmo.endDrag()
                         viewport.endCustomInteraction()
                         viewport.endPoseInteraction()
                         viewport.cuboidPointerCaptured = false
