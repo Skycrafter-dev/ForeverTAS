@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+### New and improved
+
+- **Handles of a box in the race view:** all at its center, the same size on
+  screen near and far, and never behind the map or the box: arrows move it,
+  the squares between two arrows slide it in their plane, the cubes on the
+  arrows resize it (the white one in the middle, all sides at once). The
+  handle under the pointer lights up, and a drag follows the pointer exactly.
+- **Boxes turn:** drag a circle around a box's handles to turn it about one of
+  its axes (hold Ctrl for steps of 15 degrees; the white circle turns it about
+  the line of sight), or type its **Rotation** in the Triggers panel. The box
+  target, inside(box1), distance(car.position, box1) and settings codes use the
+  turned box. Turned about one axis, it searches on every device; turned about
+  several, on this computer's CPU with exact physics.
+- **A car pose has the same handles as a box** in the race view: arrows and
+  squares move it, circles turn it (Ctrl for steps of 15 degrees). They
+  replace its bars and balls, and show for the trigger being edited.
+- While a circle is dragged, the angle turned so far is written beside it,
+  from 0.
+- Boxes are easier to see: more solid, with their edges drawn.
+
 ## 0.5.1
 
 ### Fixed

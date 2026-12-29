@@ -5,6 +5,7 @@
 
 #include <QAbstractListModel>
 #include <QDeadlineTimer>
+#include <QQuaternion>
 #include <QString>
 #include <QTimer>
 #include <QVariantList>
@@ -47,6 +48,7 @@ public:
         SizeYRole,
         SizeZRole,
         SelectedRole,
+        RotationRole,
     };
 
     explicit CuboidTargetModel(
@@ -91,6 +93,9 @@ public:
     Q_INVOKABLE bool translateSelected(double x, double y, double z);
     Q_INVOKABLE bool moveSelectedTo(double x, double y, double z);
     Q_INVOKABLE bool resizeSelected(const QString &axis, double delta);
+    // Its yaw, pitch or roll in degrees, as a car pose's.
+    Q_INVOKABLE bool setAngle(int index, const QString &angle, const QString &degrees);
+    Q_INVOKABLE bool rotateSelectedTo(const QQuaternion &rotation);
     Q_INVOKABLE bool restoreTargets(const QVariantList &snapshot);
     void setEditingEnabled(bool enabled);
 
@@ -106,10 +111,15 @@ private:
         QString name;
         QVector3D center;
         QVector3D size;
+        // degrees
+        double yaw = 0.0;
+        double pitch = 0.0;
+        double roll = 0.0;
     };
 
     static QVariantMap ToVariantMap(const Target &target, bool selected);
     static bool ParseFinite(const QString &value, double *result);
+    static QQuaternion Rotation(const Target &target);
     static int AxisIndex(const QString &axis);
     QString nextDefaultName() const;
     void load(const QVariantMap &legacySettings);

@@ -525,9 +525,14 @@
   "text": "Where the box's centre is, in map coordinates (metres). You can also drag its arrows in the race view.",
   "title": "Box centre"
  },
+ "cuboidRotationSettings": {
+  "manual": "targets#volumes",
+  "text": "How the box is turned, in degrees: its pitch about x, its yaw about y and its roll about z. You can also drag the circles around it in the race view (Ctrl: 15° steps).",
+  "title": "Box rotation"
+ },
  "cuboidSizeSettings": {
   "manual": "targets#volumes",
-  "text": "The box's width, height and length in metres. You can also drag its handles in the race view.",
+  "text": "The box's width, height and length in metres. You can also drag the cubes at its centre in the race view.",
   "title": "Box size"
  },
  "cudaCalibrationCheckBox": {

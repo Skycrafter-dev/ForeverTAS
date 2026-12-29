@@ -31,7 +31,8 @@ constexpr std::array kScalarNames{"replayPath", "baseInputScript", "searchDevice
 constexpr std::array kPreferenceNames{"packsDirectory", "cpuWorkerCount", "cudaParallelSampleCount",
                                       "cudaCalibrationEnabled", "hipParallelSampleCount", "hipCalibrationEnabled",
                                       "drawTargetsThroughBlocks"};
-constexpr std::array kCuboidKeys{"id", "name", "centerX", "centerY", "centerZ", "sizeX", "sizeY", "sizeZ", "selected"};
+constexpr std::array kCuboidKeys{"id", "name", "centerX", "centerY", "centerZ", "sizeX", "sizeY", "sizeZ",
+                                 "yawDegrees", "pitchDegrees", "rollDegrees", "selected"};
 constexpr std::array kVolumeKeys{"id", "name", "plane", "originX", "originY", "originZ", "depth", "polygon",
                                  "selected"};
 constexpr std::array kPoseKeys{"id", "name", "x", "y", "z", "yawDegrees", "pitchDegrees", "rollDegrees", "selected"};

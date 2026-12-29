@@ -271,7 +271,7 @@ QVariantList VisualLayers::build(int tab) const {
             const QVariantMap target = value.toMap();
             result.push_back(Layer(QStringLiteral("target:cuboid:") + target.value(QStringLiteral("id")).toString(),
                                    target.value(QStringLiteral("name")).toString(), QStringLiteral("target"),
-                                   QStringLiteral("#55a7d8"), 2.0, through, -1.0, -1.0, QString(), 0.13));
+                                   QStringLiteral("#55a7d8"), 2.0, through, -1.0, -1.0, QString(), 0.3));
         }
         const QVariantList volumes = controller_->customVolumeTargets()->targets();
         for (qsizetype index = 0; index < volumes.size(); ++index) {

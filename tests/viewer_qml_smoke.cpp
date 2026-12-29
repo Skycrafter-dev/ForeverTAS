@@ -940,11 +940,7 @@ int main(int argc, char **argv) {
         QObject *rtCamera = root->findChild<QObject *>(QStringLiteral("throughBlocksCamera"));
         if (cameraViewport && rasterCamera && rtCamera) {
             for (const auto &[method, kind, axis] : {
-                 std::tuple{"beginCuboidInteraction", "move", "x"},
-                 {"beginCuboidInteraction", "resize", "y"},
-                 {"beginPoseInteraction", "pose-move", "z"},
-                 {"beginPoseInteraction", "pose-rotate", "yaw"},
-                 {"beginCustomInteraction", "custom-depth", "0"},
+                 std::tuple{"beginCustomInteraction", "custom-depth", "0"},
                  {"beginCustomInteraction", "custom-vertex", "0"}}) {
                 for (bool locked : {false, true}) {
                     forevertas::app::AppPreferences::Instance().setTargetMouseEditingLocked(locked);
@@ -4834,8 +4830,7 @@ int main(int argc, char **argv) {
                                     ->selectedTarget()
                                     .value(QStringLiteral("yawDegrees"))
                                     .toDouble();
-                    QVariant beganPoseMove;
-                    QVariant beganPoseRotation;
+                    QObject *const poseGizmo = root->findChild<QObject *>(QStringLiteral("poseGizmo"));
                     bool poseSliderValid =
                             rotationWeightSlider != nullptr &&
                             rotationWeightField != nullptr &&
@@ -4863,59 +4858,13 @@ int main(int argc, char **argv) {
                             poseSelector->property("currentIndex").toInt() ==
                                     1 &&
                             poseModels >= 2 &&
-                            QMetaObject::invokeMethod(
-                                    viewport,
-                                    "beginPoseInteraction",
-                                    Q_RETURN_ARG(
-                                            QVariant, beganPoseMove),
-                                    Q_ARG(
-                                            QVariant,
-                                            QVariant(
-                                                    QStringLiteral(
-                                                            "pose-move"))),
-                                    Q_ARG(
-                                            QVariant,
-                                            QVariant(
-                                                    QStringLiteral("x"))),
-                                    Q_ARG(QVariant, QVariant(100.0)),
-                                    Q_ARG(QVariant, QVariant(100.0))) &&
-                            beganPoseMove.toBool() &&
-                            QMetaObject::invokeMethod(
-                                    viewport,
-                                    "updatePoseInteraction",
-                                    Q_ARG(QVariant, QVariant(140.0)),
-                                    Q_ARG(QVariant, QVariant(100.0))) &&
-                            QMetaObject::invokeMethod(
-                                    viewport, "endPoseInteraction") &&
-                            QMetaObject::invokeMethod(
-                                    viewport,
-                                    "beginPoseInteraction",
-                                    Q_RETURN_ARG(
-                                            QVariant,
-                                            beganPoseRotation),
-                                    Q_ARG(
-                                            QVariant,
-                                            QVariant(
-                                                    QStringLiteral(
-                                                            "pose-rotate"))),
-                                    Q_ARG(
-                                            QVariant,
-                                            QVariant(
-                                                    QStringLiteral("yaw"))),
-                                    Q_ARG(QVariant, QVariant(100.0)),
-                                    Q_ARG(QVariant, QVariant(100.0))) &&
-                            beganPoseRotation.toBool() &&
-                            QMetaObject::invokeMethod(
-                                    viewport,
-                                    "updatePoseInteraction",
-                                    Q_ARG(QVariant, QVariant(140.0)),
-                                    Q_ARG(QVariant, QVariant(100.0))) &&
-                            QMetaObject::invokeMethod(
-                                    viewport, "endPoseInteraction");
+                            // (its handles' drags: tests/box_gizmo_tests.cpp)
+                            poseGizmo != nullptr &&
+                            QMetaObject::invokeMethod(poseGizmo, "moved", Q_ARG(QVector3D, QVector3D(9.0F, 3.0F, -4.0F))) &&
+                            QMetaObject::invokeMethod(poseGizmo, "turned",
+                                    Q_ARG(QQuaternion, QQuaternion::fromEulerAngles(10.0F, 40.0F, 30.0F)));
                     controller.focusSelectedPoseTarget();
                     QCoreApplication::processEvents();
-                    // a drag moves the pose along x the way the camera shows
-                    // the axis: changed, either way
                     poseSliderValid &=
                             controller.poseTargets()
                                             ->selectedTarget()
@@ -4938,15 +4887,7 @@ int main(int argc, char **argv) {
                                             .value(
                                                     QStringLiteral(
                                                             "position"))
-                                            .value<QVector3D>() &&
-                            root->findChildren<QObject *>(
-                                        QStringLiteral(
-                                                "poseTargetMoveHandle"))
-                                            .size() >= 6 &&
-                            root->findChildren<QObject *>(
-                                        QStringLiteral(
-                                                "poseTargetRotationHandle"))
-                                            .size() >= 6;
+                                            .value<QVector3D>();
                     poseSliderValid &=
                             InvokeSliderValueCommit(
                                     rotationWeightField,
@@ -5190,10 +5131,6 @@ int main(int argc, char **argv) {
                                   << ", yaw " << initialPoseYaw << " -> "
                                   << controller.poseTargets()->selectedTarget().value(QStringLiteral("yawDegrees")).toDouble()
                                   << ", focused " << viewport->property("cuboidFocused").toBool()
-                                  << ", handles "
-                                  << root->findChildren<QObject *>(QStringLiteral("poseTargetMoveHandle")).size()
-                                  << "/"
-                                  << root->findChildren<QObject *>(QStringLiteral("poseTargetRotationHandle")).size()
                                   << '\n';
                         std::cerr
                                 << "pose slider editor: field="
@@ -5266,7 +5203,6 @@ int main(int argc, char **argv) {
                                     ->selectedTarget()
                                     .value(QStringLiteral("sizeX"))
                                     .toDouble();
-                    QVariant beganResize;
                     bool cuboidEditorValid =
                             cuboidEditor != nullptr &&
                             cuboidSelector != nullptr &&
@@ -5289,6 +5225,7 @@ int main(int argc, char **argv) {
                             removeCuboidButton->property("enabled").toBool();
                     controller.focusSelectedCuboid();
                     QCoreApplication::processEvents();
+                    QObject *const boxGizmo = root->findChild<QObject *>(QStringLiteral("boxGizmo"));
                     QElapsedTimer cuboidStressTimer;
                     cuboidStressTimer.start();
                     for (int edit = 0; edit < 1000; ++edit) {
@@ -5307,24 +5244,10 @@ int main(int argc, char **argv) {
                             viewport->property("cameraTarget")
                                             .value<QVector3D>() ==
                                     QVector3D(14.0F, 3.0F, -2.0F) &&
-                            QMetaObject::invokeMethod(
-                                    viewport,
-                                    "beginCuboidInteraction",
-                                    Q_RETURN_ARG(QVariant, beganResize),
-                                    Q_ARG(QVariant,
-                                          QVariant(QStringLiteral("resize"))),
-                                    Q_ARG(QVariant,
-                                          QVariant(QStringLiteral("x"))),
-                                    Q_ARG(QVariant, QVariant(100.0)),
-                                    Q_ARG(QVariant, QVariant(100.0))) &&
-                            beganResize.toBool() &&
-                            QMetaObject::invokeMethod(
-                                    viewport,
-                                    "updateCuboidInteraction",
-                                    Q_ARG(QVariant, QVariant(140.0)),
-                                    Q_ARG(QVariant, QVariant(100.0))) &&
-                            QMetaObject::invokeMethod(
-                                    viewport, "endCuboidInteraction");
+                            boxGizmo != nullptr &&
+                            QMetaObject::invokeMethod(boxGizmo, "resized", Q_ARG(QVector3D,
+                                    controller.cuboidTargets()->selectedTarget().value(QStringLiteral("size"))
+                                                    .value<QVector3D>() + QVector3D(2.0F, 0.0F, 0.0F)));
                     QCoreApplication::processEvents();
                     cuboidEditorValid &=
                             controller.cuboidTargets()
@@ -5390,7 +5313,6 @@ int main(int argc, char **argv) {
                                 << ", focus="
                                 << (viewport != nullptr &&
                                     viewport->property("cuboidFocused").toBool())
-                                << ", begin=" << beganResize.toBool()
                                 << ", size="
                                 << controller.cuboidTargets()
                                            ->selectedTarget()

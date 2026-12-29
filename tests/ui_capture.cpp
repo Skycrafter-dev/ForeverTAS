@@ -303,8 +303,7 @@ int main(int argc, char **argv) {
                       << (viewportItem ? viewportItem->property("cuboidDragActive").toBool() : false)
                       << ", pointer captured "
                       << (viewportItem ? viewportItem->property("cuboidPointerCaptured").toBool() : false)
-                      << ", handle visible " << handle->property("visible").toBool() << " pickable "
-                      << handle->property("pickable").toBool() << '\n';
+                      << ", handle visible " << handle->property("visible").toBool() << '\n';
             for (int step = 1; step <= 8; ++step) {
                 Wait(30);
                 send(QEvent::MouseMove, start + QPointF(10.0 * step, 0), Qt::LeftButton);

@@ -1,15 +1,19 @@
 #include "searches/cuda_search_configuration.h"
 
 #include "input_timeline_time.h"
+#include "evaluators/box_axes.h"
 #include "evaluators/custom_volume_entry_evaluator.h"
+#include "evaluators/volume_entry_evaluator.h"
 #include "searches/algorithm_registry.h"
 #include "evaluators/scripted_target_evaluator.h"
 #include "evaluators/time_evaluator.h"
 #include "searches/option_settings_utils.h"
 
+#include <array>
 #include <cmath>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace forevertas {
 namespace {
@@ -69,7 +73,45 @@ PhysicsSandboxCudaVector3 Vector(const OptionSettings &settings,
             Number(settings, z)};
 }
 
+// A turned box one of whose sides still runs along an axis of the map, as the
+// prism the kernel knows: its outline seen along that axis, that deep.
+std::optional<PhysicsSandboxCudaCustomVolumeEntryEvaluator> TurnedBoxPrism(
+        const OptionSettings &settings, const BoxAngles &angles) {
+    const BoxAxes axes = BoxAxesFromDegrees(angles.yaw, angles.pitch, angles.roll);
+    const std::array<double, 3> center{Number(settings, "centerX"), Number(settings, "centerY"),
+                                       Number(settings, "centerZ")};
+    const std::array<double, 3> half{Number(settings, "sizeX") * 0.5, Number(settings, "sizeY") * 0.5,
+                                     Number(settings, "sizeZ") * 0.5};
+    using Prism = PhysicsSandboxCudaCustomVolumeEntryEvaluator;
+    for (std::size_t side = 0u; side < 3u; ++side) {
+        for (std::size_t along = 0u; along < 3u; ++along) {
+            const std::size_t u = along == 0u ? 1u : 0u;
+            const std::size_t v = along == 2u ? 1u : 2u;
+            if (std::abs(axes[side][u]) > 1e-12 || std::abs(axes[side][v]) > 1e-12) continue;
+            Prism prism;
+            prism.plane = along == 0u ? Prism::Plane::YZ : along == 1u ? Prism::Plane::XZ : Prism::Plane::XY;
+            std::array<double, 3> origin = center;
+            origin[along] -= half[side];
+            prism.origin = {origin[0], origin[1], origin[2]};
+            prism.depth = 2.0 * half[side];
+            const std::size_t a = (side + 1u) % 3u;
+            const std::size_t b = (side + 2u) % 3u;
+            for (const auto &[toA, toB] : {std::pair{-1.0, -1.0}, {1.0, -1.0}, {1.0, 1.0}, {-1.0, 1.0}}) {
+                prism.polygon.push_back({toA * half[a] * axes[a][u] + toB * half[b] * axes[b][u],
+                                         toA * half[a] * axes[a][v] + toB * half[b] * axes[b][v], 0.0});
+            }
+            return prism;
+        }
+    }
+    return std::nullopt;
+}
+
 }  // namespace
+
+bool BoxFitsGpu(const OptionSettings &settings) {
+    const auto angles = ReadBoxAngles(settings);
+    return angles && (!angles->turned() || TurnedBoxPrism(settings, *angles));
+}
 
 std::vector<PhysicsSandboxCudaModifier> BuildCudaModifiers(
         const std::vector<OptionConfiguration> &modifiers,
@@ -242,6 +284,17 @@ std::optional<PhysicsSandboxCudaEvaluator> BuildCudaEvaluator(
                   Number(settings, "weightRoll") / 100.0}}};
     }
     if (configuration.id == kVolumeEntryEvaluationId) {
+        const auto angles = ReadBoxAngles(settings);
+        if (!angles) throw std::invalid_argument("the box's angles must be numbers");
+        if (angles->turned()) {
+            auto prism = TurnedBoxPrism(settings, *angles);
+            if (!prism) {
+                throw std::invalid_argument(
+                        "a box turned about more than one axis is scored on the CPU only");
+            }
+            prism->entrySpeed = setting("measure", "time") == "speed";
+            return *prism;
+        }
         const double centerX = Number(settings, "centerX");
         const double centerY = Number(settings, "centerY");
         const double centerZ = Number(settings, "centerZ");

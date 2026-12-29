@@ -122,54 +122,24 @@ std::string GizmoDragProblem(QQuickWindow *window, forevertas::app::SearchContro
                                   Q_ARG(QString, QString::fromLatin1(axis)), Q_ARG(QString, QStringLiteral("2")));
     controller.setEvaluationTargetId(QStringLiteral("volume-entry-time"));
     Settle(800);
-    // targets drawn through blocks are in the overlay view, which the app picks in then
-    const bool through = controller.property("drawTargetsThroughBlocks").toBool();
-    QQuickItem *const view = window->findChild<QQuickItem *>(
-            through ? QStringLiteral("throughBlocksOverlay") : QStringLiteral("rasterMapView"));
-    QObject *const scene = window->findChild<QObject *>(
-            through ? QStringLiteral("throughCuboidEditorScene") : QStringLiteral("rasterCuboidEditorScene"));
-    QObject *arrow = nullptr;
-    for (QObject *object : scene != nullptr ? scene->findChildren<QObject *>() : QList<QObject *>{})
-        if (object->property("editorKind").toString() == QStringLiteral("move") &&
-            object->property("editorAxis").toString() == QStringLiteral("x") &&
-            object->property("targetIndex").toInt() == index)
-            arrow = object;
-    if (view == nullptr || arrow == nullptr)
+    // (its handles show while the Triggers panel does, or with Edit in the Target panel)
+    QMetaObject::invokeMethod(&controller, "editTrigger", Q_ARG(QString, QStringLiteral("box")), Q_ARG(int, index));
+    QObject *const layout = window->findChild<QObject *>(QStringLiteral("dockSpace"))
+                                    ->property("layout").value<QObject *>();
+    QMetaObject::invokeMethod(layout, "setOpen", Q_ARG(QString, QStringLiteral("triggers")), Q_ARG(bool, true));
+    Settle(300);
+    QQuickItem *const view = window->findChild<QQuickItem *>(QStringLiteral("boxGizmo"));
+    QObject *const arrow = window->findChild<QObject *>(QStringLiteral("cuboidMoveHandleX"));
+    if (view == nullptr || arrow == nullptr || !view->isVisible())
         return "no race view or no X arrow on the new box";
-    // a point of the arrow off its middle, away from the box (Qt's own pick,
-    // without the camera's framing, took it for the resize handle)
-    const qreal barLength = arrow->parent() != nullptr ? arrow->parent()->property("barLength").toReal() : 0;
-    const QVector3D onArrow = arrow->property("scenePosition").value<QVector3D>() +
-                              QVector3D(float(0.35 * barLength), 0, 0);
+    // where the camera's projection draws the arrow's head
     QVector3D onScreen;
     QMetaObject::invokeMethod(view, "mapFrom3DScene", Q_RETURN_ARG(QVector3D, onScreen),
-                              Q_ARG(QVector3D, onArrow));
+                              Q_ARG(QVector3D, arrow->property("scenePosition").value<QVector3D>()));
     if (onScreen.z() < 0 || onScreen.x() < 0 || onScreen.y() < 0 || onScreen.x() > view->width() ||
         onScreen.y() > view->height())
         return "the X arrow is not in the race view";
-    // where the camera's projection draws that point
     const QPointF at = view->mapToScene(QPointF(onScreen.x(), onScreen.y()));
-    if (qEnvironmentVariableIsSet("FTAS_GIZMO_PROBE")) {
-        // along the X arrow's row: drawn red or not, and what the pick finds
-        const QImage picture = window->grabWindow();
-        const qreal ratio = picture.width() / qreal(window->width());
-        std::string drawnRow, pickedRow;
-        for (int x = 300; x < 900; x += 4) {
-            const QPointF scene(x, at.y());
-            const QColor c = picture.pixelColor(int(scene.x() * ratio), int(scene.y() * ratio));
-            drawnRow += c.red() > 170 && c.green() < 130 && c.blue() < 130 ? 'R' : '.';
-            const QPointF local = view->mapFromScene(scene);
-            QQmlExpression probe(qmlContext(view), view, QStringLiteral(
-                    "(function(){ const h = viewport.editorPick(%3, %1, %2);"
-                    " return h ? String(h.editorKind) + ':' + String(h.editorAxis) : '' })()")
-                    .arg(local.x()).arg(local.y()).arg(view->objectName()));
-            const QString hit = probe.evaluate().toString();
-            pickedRow += hit == QStringLiteral("move:x") ? 'M' : hit == QStringLiteral("resize:x") ? 'S'
-                       : hit.isEmpty() ? '.' : 'o';
-        }
-        std::cout << "x 300..900 step 4 at y " << at.y() << "\n  drawn  " << drawnRow << "\n  picked " << pickedRow
-                  << '\n';
-    }
     const QVariantMap before = boxes->property("selectedTarget").toMap();
     Drag(window, at, at + QPointF(80, 0));
     const QVariantMap after = boxes->property("selectedTarget").toMap();

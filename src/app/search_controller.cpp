@@ -22,6 +22,7 @@
 #include "conditions/condition_catalog.h"
 #include "mutations/input_event_formatter.h"
 #include "mutations/replay_input_script.h"
+#include "searches/cuda_search_configuration.h"
 #include "searches/algorithm_registry.h"
 #include "searches/setting_labels.h"
 #include "searches/option_settings_utils.h"
@@ -914,6 +915,9 @@ ConditionTriggers SearchController::conditionTriggers() const {
         box.sizeX = number(item, "sizeX");
         box.sizeY = number(item, "sizeY");
         box.sizeZ = number(item, "sizeZ");
+        box.yawDegrees = number(item, "yawDegrees");
+        box.pitchDegrees = number(item, "pitchDegrees");
+        box.rollDegrees = number(item, "rollDegrees");
         triggers.push_back(std::move(box));
     }
     for (const QVariant &value : customVolumeTargets_.targets()) {
@@ -1910,7 +1914,8 @@ void SearchController::synchronizeSelectedCuboid() {
     const QVariantMap target = cuboidTargets_.selectedTarget();
     bool changed = false;
     constexpr const char *keys[] = {
-            "centerX", "centerY", "centerZ", "sizeX", "sizeY", "sizeZ"};
+            "centerX", "centerY", "centerZ", "sizeX", "sizeY", "sizeZ",
+            "yawDegrees", "pitchDegrees", "rollDegrees"};
     for (const char *const key : keys) {
         const QString qKey = QString::fromLatin1(key);
         changed |= configuration_.setEvaluationTargetSetting(
@@ -1937,6 +1942,8 @@ void SearchController::synchronizeCuboidSetting(const QString &key,
         cuboidTargets_.setSizeComponent(index, QStringLiteral("y"), value);
     } else if (key == QStringLiteral("sizeZ")) {
         cuboidTargets_.setSizeComponent(index, QStringLiteral("z"), value);
+    } else if (key.endsWith(QStringLiteral("Degrees"))) {
+        cuboidTargets_.setAngle(index, key.chopped(7), value);
     }
 }
 
@@ -2780,6 +2787,13 @@ SearchController::ValidationResult SearchController::validate(bool baselineOnly)
         if (configuration.evaluationTarget.id == kGateEntryEvaluationId && (pool || gpu || approximate)) {
             return {{}, tr("The Gates target runs on this computer's CPU with exact physics: untick the "
                            "graphics cards and the other computers, and choose Exact physics.")};
+        }
+        // A turned box on the GPU path: as a prism along an axis of the map.
+        if (configuration.evaluationTarget.id == kVolumeEntryEvaluationId && (pool || gpu || approximate) &&
+            !BoxFitsGpu(configuration.evaluationTarget.settings)) {
+            return {{}, tr("A box turned about more than one axis runs on this computer's CPU with exact physics: "
+                           "untick the graphics cards and the other computers, and choose Exact physics. Or turn it "
+                           "about one axis only: just its yaw, its pitch or its roll.")};
         }
         // A custom target's lines on the GPU path: 256 operations at most, all lines together.
         if ((pool || gpu) && configuration.evaluationTarget.id == kScriptedTargetEvaluationId) {
