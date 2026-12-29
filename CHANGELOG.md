@@ -15,6 +15,11 @@
   target, inside(box1), distance(car.position, box1) and settings codes use the
   turned box. Turned about one axis, it searches on every device; turned about
   several, on this computer's CPU with exact physics.
+- **A car pose has the same handles as a box** in the race view: arrows and
+  squares move it, circles turn it (Ctrl for steps of 15 degrees). They
+  replace its bars and balls, and show for the trigger being edited.
+- While a circle is dragged, the angle turned so far is written beside it,
+  from 0.
 - Boxes are easier to see: more solid, with their edges drawn.
 
 ## 0.5.1

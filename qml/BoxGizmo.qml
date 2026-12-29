@@ -2,12 +2,14 @@ import QtQuick
 import QtQuick.Shapes
 import QtQuick3D
 
-// The handles of the box being edited, over the race view: at the box's
+// The handles of the box or car pose being edited, over the race view: at its
 // center, always the same size on screen and in front of everything.
 //   arrows   move it along an axis
 //   squares  between two arrows: move it in their plane
 //   cubes    on the arrows: resize it along an axis; in the middle: resize it whole
-//   circles  turn it about an axis; the white one: about the line of sight
+//            (not a car pose's)
+//   circles  turn it about an axis; the white one: about the line of sight.
+//            The angle turned so far, from 0, is written beside them.
 // They follow the box's own axes, turned with it. Resizing and turning keep
 // the center where it is. The handles are found by their
 // geometry (handleAt), not by picking models: a few pixels beside one still
@@ -21,6 +23,8 @@ View3D {
     property vector3d boxSize
     property quaternion boxRotation: Qt.quaternion(1, 0, 0, 0)
     property bool active: false
+    // A car pose has no size to change.
+    property bool resizable: true
 
     signal moved(vector3d center)
     signal resized(vector3d size)
@@ -49,6 +53,8 @@ View3D {
     readonly property bool shown: active && arm > 0
 
     property var dragStart: null
+    // The angle of the turn under way, from 0 where it began; "" without one.
+    property string turnText: ""
 
     visible: shown
     camera: gizmoCamera
@@ -221,19 +227,25 @@ View3D {
                 / Math.max(1, turn.dx * turn.dx + turn.dy * turn.dy) * 180 / Math.PI
         }
         const degrees = snap ? Math.round(turn.degrees / snapDegrees) * snapDegrees : turn.degrees
+        sayTurn(degrees)
         turned(Quaternion.fromAxisAndAngle(turn.axis, degrees).times(dragStart.rotation).normalized())
+    }
+
+    function sayTurn(degrees) {
+        // (+ 0: never "-0.0")
+        turnText = (Math.round(degrees * 10) / 10 + 0).toFixed(1) + "°"
     }
 
     function handleAt(x, y) {
         if (!shown)
             return ""
         const ray = rayAt(x, y)
-        if (missOf(ray, boxCenter) < 0.09)
+        if (resizable && missOf(ray, boxCenter) < 0.09)
             return "resize:all"
         let best = ""
         let bestMiss = 0.09
         for (const axis of ["x", "y", "z"]) {
-            if (!axisUsable(axis))
+            if (!resizable || !axisUsable(axis))
                 continue
             const miss = missOf(ray, boxCenter.plus(axisVector(axis).times(0.5 * arm)))
             if (miss < bestMiss) {
@@ -287,6 +299,8 @@ View3D {
                       turn: turning ? beginTurn(x, y, ringAt(x, y)) : null,
                       grabbed: turning ? null : grabPoint(handle, x, y, boxCenter) }
         dragged = handle
+        if (turning)
+            sayTurn(0)
         return true
     }
 
@@ -341,6 +355,7 @@ View3D {
     function endDrag() {
         dragged = ""
         dragStart = null
+        turnText = ""
     }
 
     component HandleMaterial: DefaultMaterial {
@@ -378,6 +393,22 @@ View3D {
         Ring { ring: "z"; base: "#559dff" }
     }
 
+    // above the circles, to the right, as far as the view goes
+    Text {
+        objectName: "gizmoTurnText"
+        readonly property point center: gizmo.shown ? gizmo.pixelOf(gizmo.boxCenter) ?? Qt.point(0, 0)
+                                                    : Qt.point(0, 0)
+        readonly property real reach: gizmo.viewRingRadius * gizmo.armPixels
+        visible: text !== ""
+        text: gizmo.turnText
+        x: Math.max(4, Math.min(gizmo.width - width - 4, center.x + 0.3 * reach))
+        y: Math.max(4, Math.min(gizmo.height - height - 4, center.y - reach - height))
+        color: "#f4f4f4"
+        style: Text.Outline
+        styleColor: "#a0000000"
+        font.pixelSize: 24
+    }
+
     CustomCamera {
         id: gizmoCamera
         position: gizmo.sourceCamera.scenePosition
@@ -393,6 +424,7 @@ View3D {
 
         Model {
             objectName: "cuboidResizeHandleAll"
+            visible: gizmo.resizable
             readonly property bool grown: gizmo.lit === "resize:all"
             source: "#Cube"
             scale: grown ? Qt.vector3d(0.13, 0.13, 0.13) : Qt.vector3d(0.1, 0.1, 0.1)
@@ -429,6 +461,7 @@ View3D {
                 }
                 Model {
                     objectName: "cuboidResizeHandle" + arrow.modelData.axis.toUpperCase()
+                    visible: gizmo.resizable
                     readonly property real side: gizmo.lit === arrow.resize ? 0.14 : 0.11
                     source: "#Cube"
                     y: 50

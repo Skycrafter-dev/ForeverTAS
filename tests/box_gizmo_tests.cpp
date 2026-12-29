@@ -4,7 +4,8 @@
 //
 // FTAS_PICTURE=FILE: the gizmo saved as a picture (needs a platform that
 // draws the 3D view: not offscreen). FTAS_TURNED="0, 30, 0": of a box turned so;
-// FTAS_HOVER=move:x: with the pointer on that handle.
+// FTAS_HOVER=move:x: with the pointer on that handle; FTAS_TURNING=y: while that
+// circle is dragged; FTAS_POSE=1: as a car pose's, without cubes.
 #include <QApplication>
 #include <QElapsedTimer>
 #include <QImage>
@@ -36,6 +37,9 @@ Window {
     property real shift: 0.2
     property vector3d eye: Qt.vector3d(11, 8, 13)
     property alias gizmo: gizmo
+    // what the last turn said as it began, and just before it ended
+    property string saidFirst: ""
+    property string saidLast: ""
 
     function matrix() {
         const f = 1 / Math.tan(35 * Math.PI / 180), near = 0.1, far = 1000
@@ -64,15 +68,18 @@ Window {
         return true
     }
     // a ring taken some way along what is drawn of it and turned by degrees, in steps
-    function turn(ring, degrees, snap, along) {
+    function turn(ring, degrees, snap, along, held) {
         const points = gizmo.ringPoints(ring), from = points[Math.floor(points.length * (along ?? 0.5))]
         const axis = gizmo.ringAxis(ring), a = pixel(from)
         if (gizmo.handleAt(a.x, a.y) !== "rotate:" + ring || !gizmo.beginDrag(a.x, a.y)) return false
+        saidFirst = gizmo.turnText
         for (let step = 1; step <= 10; ++step) {
             const to = pixel(center.plus(Quaternion.fromAxisAndAngle(axis, degrees * step / 10).times(from.minus(center))))
             gizmo.dragTo(to.x, to.y, snap)
         }
-        gizmo.endDrag()
+        saidLast = gizmo.turnText
+        if (held !== true)
+            gizmo.endDrag()
         return true
     }
     // how far the box is from being turned about axis by degrees, in degrees
@@ -222,6 +229,21 @@ int main(int argc, char **argv) {
               qPrintable(QStringLiteral("the %1 circle turns by %2 (taken %3, off by %4)")
                                  .arg(QLatin1String(turn.ring)).arg(turn.degrees).arg(taken).arg(off)));
     }
+    // the angle said counts from where the drag began, whatever the box's own;
+    // nothing is said without a turn
+    evaluate(QStringLiteral("reset()"));
+    evaluate(QStringLiteral("turned = Quaternion.fromEulerAngles(0, 90, 0)"));
+    evaluate(QStringLiteral("turn('y', -40, true)"));
+    check(evaluate(QStringLiteral("saidFirst")).toString() == QStringLiteral("0.0°") &&
+                  evaluate(QStringLiteral("saidLast")).toString() == QStringLiteral("-45.0°"),
+          "a turn is said from 0");
+    evaluate(QStringLiteral("turn('y', 200, false)"));
+    check(evaluate(QStringLiteral("saidFirst")).toString() == QStringLiteral("0.0°") &&
+                  std::abs(evaluate(QStringLiteral("parseFloat(saidLast)")).toDouble() - 200) < 0.3,
+          "the next turn is said from 0 again, past half a turn too");
+    evaluate(QStringLiteral("turn('y', -0.02, false)"));
+    check(evaluate(QStringLiteral("saidLast")).toString() == QStringLiteral("0.0°"), "no turn is 0, not -0");
+    check(evaluate(QStringLiteral("gizmo.turnText")).toString().isEmpty(), "no angle is said without a turn");
     // seen edge-on, a circle still turns the box along its line
     evaluate(QStringLiteral("reset()"));
     evaluate(QStringLiteral("eye = Qt.vector3d(3.5, 8, 13)"));
@@ -245,6 +267,16 @@ int main(int argc, char **argv) {
     check(evaluate(QStringLiteral("2 * Math.acos(Math.min(1, Math.abs(Quaternion.fromEulerAngles(0, 90, 0)"
                                   ".times(Quaternion.fromEulerAngles(30, 0, 0)).dotProduct(turned)))) < 0.01")).toBool(),
           "a turned box turns about its own axis");
+    evaluate(QStringLiteral("reset()"));
+
+    // of a car pose, which has no size: no cubes, their places the arrows'
+    evaluate(QStringLiteral("gizmo.resizable = false"));
+    check(evaluate(QStringLiteral("found(0, 0, 0)")).toString().isEmpty() &&
+                  evaluate(QStringLiteral("found(0.5, 0, 0)")).toString() == QStringLiteral("move:x") &&
+                  evaluate(QStringLiteral("found(0.28, 0, 0.28)")).toString() == QStringLiteral("move:xz") &&
+                  evaluate(QStringLiteral("turn('z', 25, false)")).toBool(),
+          "a car pose is moved and turned, not resized");
+    evaluate(QStringLiteral("gizmo.resizable = true"));
     evaluate(QStringLiteral("reset()"));
 
     // the same size on screen near and far; not there when no box is edited
@@ -271,6 +303,11 @@ int main(int argc, char **argv) {
             evaluate(QStringLiteral("turned = Quaternion.fromEulerAngles(%1)").arg(qEnvironmentVariable("FTAS_TURNED")));
         if (qEnvironmentVariableIsSet("FTAS_HOVER"))
             root->property("gizmo").value<QObject *>()->setProperty("hovered", qEnvironmentVariable("FTAS_HOVER"));
+        if (qEnvironmentVariableIsSet("FTAS_POSE"))
+            evaluate(QStringLiteral("gizmo.resizable = false"));
+        // FTAS_TURNING=y: a turn of 15.5 degrees under way
+        if (qEnvironmentVariableIsSet("FTAS_TURNING"))
+            evaluate(QStringLiteral("turn('%1', -15.5, false, 0.5, true)").arg(qEnvironmentVariable("FTAS_TURNING")));
         Settle(1500);
         if (!qobject_cast<QQuickWindow *>(root.get())->grabWindow().save(qEnvironmentVariable("FTAS_PICTURE")))
             ++failures;

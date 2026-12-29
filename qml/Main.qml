@@ -2656,9 +2656,8 @@ ApplicationWindow {
                     !window.targetController.running && !Preferences.targetMouseEditingLocked
                 onTargetMouseEditingAllowedChanged: {
                     if (!targetMouseEditingAllowed) {
-                        boxGizmo.endDrag()
+                        viewport.gizmo.endDrag()
                         endCustomInteraction()
-                        endPoseInteraction()
                         pointPlacementActive = false
                         cuboidPointerCaptured = false
                         editHistory.endGesture()
@@ -2769,16 +2768,16 @@ ApplicationWindow {
                 property real viewRotationTargetYaw: orbitYaw
                 property real viewRotationTargetPitch: orbitPitch
                 property bool viewRotationSmoothing: false
-                readonly property bool cuboidDragActive: boxGizmo.dragged !== ""
+                // the handles of the trigger being edited: a car pose's, or a box's
+                readonly property BoxGizmo gizmo:
+                    window.targetController.editedTriggerKind === "pose" ? poseGizmo : boxGizmo
+                readonly property bool cuboidDragActive: gizmo.dragged !== ""
                 property bool cuboidPointerCaptured: false
                 property real cuboidDragX: 0
                 property real cuboidDragY: 0
                 property bool customVertexDragActive: false
                 property int customVertexDragIndex: -1
                 property bool customDepthDragActive: false
-                property bool poseDragActive: false
-                property string poseDragKind: ""
-                property string poseDragAxis: ""
                 property bool exportingWhiteboardImage: false
                 property url whiteboardImageExportUrl: ""
 
@@ -3539,51 +3538,6 @@ ApplicationWindow {
                     customVertexDragIndex = -1
                 }
 
-                function beginPoseInteraction(kind, axis, x, y) {
-                    if (!targetMouseEditingAllowed)
-                        return false
-                    poseDragKind = kind
-                    poseDragAxis = axis
-                    cuboidDragX = x
-                    cuboidDragY = y
-                    poseDragActive = kind === "pose-move"
-                                     || kind === "pose-rotate"
-                    return poseDragActive
-                }
-
-                function updatePoseInteraction(x, y) {
-                    if (!poseDragActive || !targetMouseEditingAllowed)
-                        return
-                    const dx = x - cuboidDragX
-                    const dy = y - cuboidDragY
-                    if (poseDragKind === "pose-rotate") {
-                        let degrees = 0
-                        if (poseDragAxis === "yaw")
-                            degrees = dx * 0.5
-                        else if (poseDragAxis === "pitch")
-                            degrees = -dy * 0.5
-                        else
-                            degrees = (dx - dy) * 0.35
-                        window.targetController.poseTargets.rotateSelected(
-                            poseDragAxis, degrees)
-                    } else {
-                        const target = window.targetController.poseTargets.editedTarget
-                        const amount = axisDragAmount(target.position, poseDragAxis, dx, dy)
-                        window.targetController.poseTargets.translateSelected(
-                            poseDragAxis === "x" ? amount : 0,
-                            poseDragAxis === "y" ? amount : 0,
-                            poseDragAxis === "z" ? amount : 0)
-                    }
-                    cuboidDragX = x
-                    cuboidDragY = y
-                }
-
-                function endPoseInteraction() {
-                    poseDragActive = false
-                    poseDragKind = ""
-                    poseDragAxis = ""
-                }
-
                 component CuboidEditorScene: Node {
                     id: cuboidScene
                     property bool interactive: false
@@ -4043,162 +3997,6 @@ ApplicationWindow {
                                 }
                             }
 
-                            Node {
-                                id: poseHandleRoot
-
-                                visible: poseRoot.targetActive
-                                         && !window.targetController.running
-                                readonly property real barLength:
-                                    Math.max(
-                                        1.8,
-                                        viewport.orbitDistance * 0.05)
-                                readonly property real thickness:
-                                    Math.max(
-                                        0.12,
-                                        viewport.orbitDistance * 0.004)
-                                readonly property real rotationHandleSize:
-                                    Math.max(
-                                        0.5,
-                                        viewport.orbitDistance * 0.018)
-
-                                Repeater3D {
-                                    model: [
-                                        {
-                                            "axis": "x",
-                                            "position":
-                                                Qt.vector3d(
-                                                    1.6
-                                                    + poseHandleRoot
-                                                          .barLength
-                                                      / 2,
-                                                    0,
-                                                    0),
-                                            "scale": Qt.vector3d(
-                                                poseHandleRoot.barLength
-                                                / 100,
-                                                poseHandleRoot.thickness
-                                                / 100,
-                                                poseHandleRoot.thickness
-                                                / 100),
-                                            "color": "#e36d6d"
-                                        },
-                                        {
-                                            "axis": "y",
-                                            "position":
-                                                Qt.vector3d(
-                                                    0,
-                                                    1.1
-                                                    + poseHandleRoot
-                                                          .barLength
-                                                      / 2,
-                                                    0),
-                                            "scale": Qt.vector3d(
-                                                poseHandleRoot.thickness
-                                                / 100,
-                                                poseHandleRoot.barLength
-                                                / 100,
-                                                poseHandleRoot.thickness
-                                                / 100),
-                                            "color": "#6ed47b"
-                                        },
-                                        {
-                                            "axis": "z",
-                                            "position":
-                                                Qt.vector3d(
-                                                    0,
-                                                    0,
-                                                    3.2
-                                                    + poseHandleRoot
-                                                          .barLength
-                                                      / 2),
-                                            "scale": Qt.vector3d(
-                                                poseHandleRoot.thickness
-                                                / 100,
-                                                poseHandleRoot.thickness
-                                                / 100,
-                                                poseHandleRoot.barLength
-                                                / 100),
-                                            "color": "#669cf0"
-                                        }
-                                    ]
-
-                                    delegate: Model {
-                                        required property var modelData
-                                        objectName:
-                                            "poseTargetMoveHandle"
-                                        property int targetIndex:
-                                            poseRoot.targetIndex
-                                        property string editorKind:
-                                            "pose-move"
-                                        property string editorAxis:
-                                            modelData.axis
-                                        position: modelData.position
-                                        scale: modelData.scale
-                                        source: "#Cube"
-                                        pickable:
-                                            poseScene.interactive
-                                        materials: DefaultMaterial {
-                                            lighting:
-                                                DefaultMaterial.NoLighting
-                                            diffuseColor: modelData.color
-                                        }
-                                    }
-                                }
-
-                                Repeater3D {
-                                    model: [
-                                        {
-                                            "axis": "pitch",
-                                            "position":
-                                                Qt.vector3d(-2.3, 0, 0),
-                                            "color": "#ffadad"
-                                        },
-                                        {
-                                            "axis": "yaw",
-                                            "position":
-                                                Qt.vector3d(0, -1.8, 0),
-                                            "color": "#a9efb2"
-                                        },
-                                        {
-                                            "axis": "roll",
-                                            "position":
-                                                Qt.vector3d(0, 0, -3.9),
-                                            "color": "#a8c7ff"
-                                        }
-                                    ]
-
-                                    delegate: Model {
-                                        required property var modelData
-                                        objectName:
-                                            "poseTargetRotationHandle"
-                                        property int targetIndex:
-                                            poseRoot.targetIndex
-                                        property string editorKind:
-                                            "pose-rotate"
-                                        property string editorAxis:
-                                            modelData.axis
-                                        position: modelData.position
-                                        scale: Qt.vector3d(
-                                            poseHandleRoot
-                                                  .rotationHandleSize
-                                            / 100,
-                                            poseHandleRoot
-                                                  .rotationHandleSize
-                                            / 100,
-                                            poseHandleRoot
-                                                  .rotationHandleSize
-                                            / 100)
-                                        source: "#Sphere"
-                                        pickable:
-                                            poseScene.interactive
-                                        materials: DefaultMaterial {
-                                            lighting:
-                                                DefaultMaterial.NoLighting
-                                            diffuseColor: modelData.color
-                                        }
-                                    }
-                                }
-                            }
                         }
                     }
                 }
@@ -5066,7 +4864,8 @@ ApplicationWindow {
                     boxCenter: box.center ?? Qt.vector3d(0, 0, 0)
                     boxSize: box.size ?? Qt.vector3d(1, 1, 1)
                     boxRotation: box.rotation ?? Qt.quaternion(1, 0, 0, 0)
-                    active: window.viewer.loaded && viewport.triggersEditing
+                    active: viewport.gizmo === boxGizmo
+                            && window.viewer.loaded && viewport.triggersEditing
                             && viewport.targetMouseEditingAllowed
                             && boxes.editedIndex >= 0 && box.center !== undefined
                             && window.visualStyle("target:cuboid:" + box.id,
@@ -5080,6 +4879,31 @@ ApplicationWindow {
                                 boxes.resizeSelected(axis, size[axis] - boxSize[axis])
                         }
                     }
+                }
+
+                BoxGizmo {
+                    id: poseGizmo
+                    objectName: "poseGizmo"
+                    anchors.fill: parent
+                    z: 1.6
+                    readonly property var poses: window.targetController.poseTargets
+                    readonly property var pose: poses.editedTarget
+                    resizable: false
+                    sourceCamera: viewCamera
+                    boxCenter: pose.position ?? Qt.vector3d(0, 0, 0)
+                    boxRotation: pose.rotation ?? Qt.quaternion(1, 0, 0, 0)
+                    active: viewport.gizmo === poseGizmo
+                            && window.viewer.loaded && viewport.triggersEditing
+                            && viewport.targetMouseEditingAllowed
+                            && poses.editedIndex >= 0 && pose.position !== undefined
+                            && window.visualStyle("target:pose:" + pose.id,
+                                                  { color: "#65a7d8", opacity: 0.36,
+                                                    throughBlocks: false }).visible
+                    // (by how far: a locked wheel's point goes along)
+                    onMoved: center => poses.translateSelected(center.x - boxCenter.x,
+                                                               center.y - boxCenter.y,
+                                                               center.z - boxCenter.z)
+                    onTurned: rotation => poses.turnSelectedTo(rotation)
                 }
 
                 WhiteboardPlanes {
@@ -5270,8 +5094,8 @@ ApplicationWindow {
                             viewport.cuboidPointerCaptured = true
                             return
                         }
-                        // the box's handles are in front of everything
-                        if (boxGizmo.beginDrag(mouse.x, mouse.y)) {
+                        // the box's or pose's handles are in front of everything
+                        if (viewport.gizmo.beginDrag(mouse.x, mouse.y)) {
                             viewport.cuboidPointerCaptured = true
                             return
                         }
@@ -5284,11 +5108,6 @@ ApplicationWindow {
                                    === 0) {
                                 window.targetController.editTrigger(
                                     "pose", hit.targetIndex)
-                                viewport.beginPoseInteraction(
-                                    hit.editorKind,
-                                    hit.editorAxis,
-                                    mouse.x,
-                                    mouse.y)
                             } else if (hit.editorKind
                                 && hit.editorKind.indexOf("custom-")
                                    === 0) {
@@ -5328,7 +5147,7 @@ ApplicationWindow {
                     }
                     function moveTo(x, y, snap) {
                         if (viewport.cuboidDragActive) {
-                            boxGizmo.dragTo(x, y, snap)
+                            viewport.gizmo.dragTo(x, y, snap)
                             previousX = x
                             previousY = y
                             return
@@ -5336,12 +5155,6 @@ ApplicationWindow {
                         if (viewport.customVertexDragActive
                             || viewport.customDepthDragActive) {
                             viewport.updateCustomInteraction(x, y)
-                            previousX = x
-                            previousY = y
-                            return
-                        }
-                        if (viewport.poseDragActive) {
-                            viewport.updatePoseInteraction(x, y)
                             previousX = x
                             previousY = y
                             return
@@ -5355,20 +5168,19 @@ ApplicationWindow {
                     }
                     onPositionChanged: mouse => {
                         if (mouse.buttons & Qt.LeftButton)
-                            // (Ctrl: a box turns in steps)
+                            // (Ctrl: a box or pose turns in steps)
                             pendingMove = { x: mouse.x, y: mouse.y,
                                             snap: (mouse.modifiers & Qt.ControlModifier) !== 0 }
                         else
-                            boxGizmo.hover(mouse.x, mouse.y)
+                            viewport.gizmo.hover(mouse.x, mouse.y)
                     }
-                    onExited: boxGizmo.hovered = ""
-                    cursorShape: boxGizmo.lit !== "" ? Qt.PointingHandCursor
+                    onExited: viewport.gizmo.hovered = ""
+                    cursorShape: viewport.gizmo.lit !== "" ? Qt.PointingHandCursor
                                                      : Qt.ArrowCursor
                     onReleased: {
                         applyPendingMove()
-                        boxGizmo.endDrag()
+                        viewport.gizmo.endDrag()
                         viewport.endCustomInteraction()
-                        viewport.endPoseInteraction()
                         viewport.cuboidPointerCaptured = false
                         if (window.viewer.manualDriving
                             || window.viewer.takeOverOnInput
@@ -5378,9 +5190,8 @@ ApplicationWindow {
                     }
                     onCanceled: {
                         pendingMove = null
-                        boxGizmo.endDrag()
+                        viewport.gizmo.endDrag()
                         viewport.endCustomInteraction()
-                        viewport.endPoseInteraction()
                         viewport.cuboidPointerCaptured = false
                         editHistory.endGesture()
                     }
