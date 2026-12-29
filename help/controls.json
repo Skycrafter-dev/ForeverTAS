@@ -937,6 +937,11 @@
   "text": "Fewer savestate slots (each has a load and a save key).",
   "title": "Fewer savestates"
  },
+ "fixValidationButton": {
+  "manual": "searching#end",
+  "text": "Shown beside a warning with one clear answer, and does it: extends the search end to where the target ends, chooses Exact physics, or searches on this computer's CPU alone. Its tooltip says which.",
+  "title": "Fix"
+ },
  "focusCarButton": {
   "manual": "viewer#camera",
   "text": "Behind the car, as the game's far chase camera.",

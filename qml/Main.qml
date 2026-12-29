@@ -7741,15 +7741,44 @@ ApplicationWindow {
                                 Layout.preferredHeight: 12
                             }
 
-                            Label {
+                            RowLayout {
                                 Layout.fillWidth: true
                                 Layout.leftMargin: 20
                                 Layout.rightMargin: 20
-                                visible: text.length > 0 && !window.controller.running
-                                text: window.controller.validationMessage
-                                color: AppTheme.error
-                                wrapMode: Text.WordWrap
-                                font.pixelSize: 12
+                                spacing: 8
+                                visible: validationLabel.text.length > 0 && !window.controller.running
+
+                                // a warning with one clear answer
+                                ThemedButton {
+                                    objectName: "fixValidationButton"
+                                    readonly property var fix: window.controller.validationFix
+                                    visible: Object.keys(fix).length > 0
+                                    implicitHeight: 28
+                                    leftPadding: 8
+                                    rightPadding: 8
+                                    text: qsTr("Fix")
+                                    font.pixelSize: 12
+                                    ToolTip.visible: hovered
+                                    ToolTip.delay: 400
+                                    ToolTip.text: (fix.horizonMs ?? 0) > 0
+                                        ? qsTr("Extend the search end to %1, where the target ends").arg(
+                                              DurationDisplay.text(fix.horizonMs, DurationDisplay.unit))
+                                        : fix.onlyCpu && fix.exactPhysics
+                                          ? qsTr("Search on this computer's CPU alone, with exact physics")
+                                          : fix.onlyCpu ? qsTr("Search on this computer's CPU alone")
+                                                        : qsTr("Choose Exact physics")
+                                    onClicked: window.controller.applyValidationFix()
+                                }
+
+                                Label {
+                                    id: validationLabel
+                                    objectName: "validationLabel"
+                                    Layout.fillWidth: true
+                                    text: window.controller.validationMessage
+                                    color: AppTheme.error
+                                    wrapMode: Text.WordWrap
+                                    font.pixelSize: 12
+                                }
                             }
 
                             RowLayout {

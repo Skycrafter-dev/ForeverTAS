@@ -23,6 +23,8 @@ struct SearchComponentConfiguration {
 struct SearchConfigurationValidation {
     std::optional<SearchComponentConfiguration> configuration;
     QString error;
+    // the search end that fixes the error (the target ends past it), else 0
+    std::int64_t fixingHorizonMs = 0;
 };
 
 class SetupStore;

@@ -180,6 +180,10 @@ class SearchController final : public QObject {
     Q_PROPERTY(double progressValue READ progressValue NOTIFY progressChanged)
     Q_PROPERTY(QString validationMessage READ validationMessage NOTIFY
                        validationChanged)
+    // What applyValidationFix changes to answer validationMessage, for the
+    // messages with one clear answer (else empty): horizonMs, the search end;
+    // exactPhysics; onlyCpu, this computer's CPU the only device.
+    Q_PROPERTY(QVariantMap validationFix READ validationFix NOTIFY validationChanged)
     Q_PROPERTY(QString statusText READ statusText NOTIFY statusChanged)
     Q_PROPERTY(bool liveMetricsVisible READ liveMetricsVisible NOTIFY
                        metricsChanged)
@@ -389,6 +393,8 @@ public:
     bool progressIndeterminate() const;
     double progressValue() const;
     QString validationMessage() const;
+    QVariantMap validationFix() const { return validationFix_; }
+    Q_INVOKABLE bool applyValidationFix();
     QVariantList conditionReference() const;
     QString statusText() const;
     QVariantMap failureDiagnostic() const { return failureDiagnostic_; }
@@ -614,6 +620,8 @@ private:
         QStringList deviceIds = {};
         // the names the Conditions may read besides the car's (the point target's)
         ConditionVariables conditionVariables = {};
+        // what fixes the error, when one change clearly does (validationFix)
+        QVariantMap fix = {};
     };
     // The ticked devices (the tab's, or else the default: the graphics cards
     // that can search here, or the CPU).
@@ -718,6 +726,7 @@ private:
     CustomVolumeTargetModel customVolumeTargets_;
     PoseTargetModel poseTargets_;
     QString validationMessage_;
+    QVariantMap validationFix_;
     QString statusText_ = QStringLiteral("Ready");
     QVariantMap failureDiagnostic_;
     QString iterationCountText_;
