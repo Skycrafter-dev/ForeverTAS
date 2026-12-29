@@ -108,10 +108,10 @@ ColumnLayout {
             updateSetting: (key, value) => {
                 if (root.customActive)
                     root.controller.customVolumeTargets.setOriginComponent(
-                        root.controller.customVolumeTargets.selectedIndex, key.slice(-1).toLowerCase(), value)
+                        root.controller.customVolumeTargets.editedIndex, key.slice(-1).toLowerCase(), value)
                 else
                     root.controller.cuboidTargets.setCenterComponent(
-                        root.controller.cuboidTargets.selectedIndex, key.slice(-1).toLowerCase(), value)
+                        root.controller.cuboidTargets.editedIndex, key.slice(-1).toLowerCase(), value)
             }
         }
         IconButton {
@@ -154,7 +154,7 @@ ColumnLayout {
         minimum: 0.001
         updateSetting: (key, value) => {
             root.controller.cuboidTargets.setSizeComponent(
-                root.controller.cuboidTargets.selectedIndex,
+                root.controller.cuboidTargets.editedIndex,
                 key.slice(-1).toLowerCase(),
                 value)
         }
@@ -179,7 +179,7 @@ ColumnLayout {
                      || root.controller.customVolumeDrawing
             onSelected: value =>
                 root.controller.customVolumeTargets.setPlane(
-                    root.controller.customVolumeTargets.selectedIndex,
+                    root.controller.customVolumeTargets.editedIndex,
                     value)
         }
 
@@ -201,7 +201,7 @@ ColumnLayout {
                 maximum: 10000000
                 onEdited: value =>
                     root.controller.customVolumeTargets.setDepth(
-                        root.controller.customVolumeTargets.selectedIndex,
+                        root.controller.customVolumeTargets.editedIndex,
                         value)
             }
         }
@@ -288,7 +288,7 @@ ColumnLayout {
                         maximum: 10000000
                         onEdited: value =>
                             root.controller.customVolumeTargets.setVertex(
-                                root.controller.customVolumeTargets.selectedIndex,
+                                root.controller.customVolumeTargets.editedIndex,
                                 modelData.index,
                                 "u",
                                 value)
@@ -308,7 +308,7 @@ ColumnLayout {
                         maximum: 10000000
                         onEdited: value =>
                             root.controller.customVolumeTargets.setVertex(
-                                root.controller.customVolumeTargets.selectedIndex,
+                                root.controller.customVolumeTargets.editedIndex,
                                 modelData.index,
                                 "v",
                                 value)
@@ -320,7 +320,7 @@ ColumnLayout {
                                  && root.selected.vertexCount > 3
                         onClicked:
                             root.controller.customVolumeTargets.removeVertex(
-                                root.controller.customVolumeTargets.selectedIndex,
+                                root.controller.customVolumeTargets.editedIndex,
                                 modelData.index)
                         ToolTip.visible: hovered
                         ToolTip.text: qsTr("Remove vertex")

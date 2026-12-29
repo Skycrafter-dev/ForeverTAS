@@ -1018,6 +1018,59 @@ int main(int argc, char **argv) {
         }
         std::cout << "box target settings dropped with a box list change pending\n";
     }
+    // The Triggers panel's fields change the trigger it shows, not the one the target uses.
+    if (!drawn) {
+        auto *const boxes = controller.cuboidTargets();
+        auto *const shapes = controller.customVolumeTargets();
+        const int usedBox = boxes->addTarget(1.0, 1.0, 1.0), editedBox = boxes->addTarget(2.0, 2.0, 2.0);
+        const QString ground = QStringLiteral("xz");
+        const int usedShape = shapes->addTarget(ground, 1.0, 1.0, 1.0), editedShape = shapes->addTarget(ground, 2.0, 2.0, 2.0);
+        boxes->selectTarget(usedBox);
+        shapes->selectTarget(usedShape);
+        boxes->editTarget(editedBox);
+        shapes->editTarget(editedShape);
+        const QVariantMap boxUsed = boxes->selectedTarget(), shapeUsed = shapes->selectedTarget();
+        for (const char *kind : {"box", "shape"}) {
+            QQmlComponent component(&engine);
+            component.setData("import QtQuick\nimport \"" +
+                                      QUrl::fromLocalFile(QStringLiteral(FOREVERTAS_QML_IMPORT_DIR) +
+                                                          QStringLiteral("/ForeverTAS/qml")).toString().toUtf8() +
+                                      "\"\nTriggerShapeEditor {}",
+                              QUrl());
+            auto *const editor = qobject_cast<QQuickItem *>(component.createWithInitialProperties(
+                    {{QStringLiteral("controller"), QVariant::fromValue(static_cast<QObject *>(&controller))},
+                     {QStringLiteral("viewer"), QVariant::fromValue(static_cast<QObject *>(&viewer))},
+                     {QStringLiteral("viewport"), QVariant::fromValue(static_cast<QObject *>(window->contentItem()))},
+                     {QStringLiteral("kind"), QString::fromLatin1(kind)}}));
+            if (editor == nullptr) {
+                std::cerr << "no trigger editor: " << component.errorString().toStdString() << '\n';
+                return 1;
+            }
+            // (its fields say what was typed: edited)
+            const auto type = [editor](const char *settings, const char *value) {
+                QObject *const row = editor->findChild<QObject *>(QString::fromLatin1(settings));
+                for (QQuickItem *field : row != nullptr ? row->findChildren<QQuickItem *>() : QList<QQuickItem *>{})
+                    if (field->property("scrubbable").isValid() && field->property("axis").toString() != QStringLiteral("y"))
+                        QMetaObject::invokeMethod(field, "edited", Q_ARG(QString, QString::fromLatin1(value)));
+            };
+            const bool shape = qstrcmp(kind, "shape") == 0;
+            type(shape ? "customVolumeOriginSettings" : "cuboidCenterSettings", "7");
+            if (shape) type("customVolumeDepthSetting", "9");
+            else type("cuboidSizeSettings", "9");
+            const QVariantMap edited = shape ? shapes->editedTarget() : boxes->editedTarget();
+            const bool changed = edited.value(shape ? "originX" : "centerX").toDouble() == 7.0 &&
+                    edited.value(shape ? "originZ" : "centerZ").toDouble() == 7.0 &&
+                    edited.value(shape ? "depth" : "sizeX").toDouble() == 9.0;
+            const bool kept = shape ? shapes->selectedTarget() == shapeUsed : boxes->selectedTarget() == boxUsed;
+            delete editor;
+            if (!changed || !kept) {
+                std::cerr << "a value typed for the " << kind << " shown "
+                          << (kept ? "did not reach it" : "changed the one the target uses") << '\n';
+                return 1;
+            }
+        }
+        std::cout << "values typed in the Triggers panel change the trigger shown\n";
+    }
     // The mic follows the saved execution choice (Preferences > Voice), both ways.
     {
         auto *const bar = window->findChild<QObject *>(QStringLiteral("localVoiceControl"));
