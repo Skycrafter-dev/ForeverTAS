@@ -820,6 +820,17 @@ bool SearchController::extendSimulationHorizon() {
     return true;
 }
 
+bool SearchController::applyValidationFix() {
+    if (running_ || validationFix_.isEmpty()) return false;
+    // (each change validates again, and this fix with it)
+    const QVariantMap fix = validationFix_;
+    if (fix.value(QStringLiteral("onlyCpu")).toBool()) setSearchDeviceIds(QStringLiteral("cpu"));
+    if (fix.value(QStringLiteral("exactPhysics")).toBool()) setApproximatePhysics(false);
+    if (const qint64 horizonMs = fix.value(QStringLiteral("horizonMs")).toLongLong(); horizonMs > 0)
+        setSimulationHorizonMs(QString::number(horizonMs));
+    return true;
+}
+
 void SearchController::previewBaseInputs() {
     // Leaving the history: no restart stays highlighted, and new restarts
     // saved by a running search are not selected behind the base preview.
@@ -1580,6 +1591,7 @@ void SearchController::setApproximatePhysics(bool value) {
     diagnostics::Log("settings: %s physics", value ? "approximate" : "exact");
     persist(kApproximatePhysicsKey, value);
     emit approximatePhysicsChanged();
+    refreshValidation();
 }
 
 void SearchController::noteSearchActivity() {
@@ -2634,6 +2646,11 @@ void SearchController::stopSearch() {
 }
 
 SearchController::ValidationResult SearchController::validate(bool baselineOnly) const {
+    const auto fixable = [](const QString &error, const QVariantMap &fix) {
+        ValidationResult result{{}, error};
+        result.fix = fix;
+        return result;
+    };
     if (!baselineOnly && autoRestartTimeEnabled_ && !ParseRestartDuration(autoRestartDuration_)) {
         return {{}, QStringLiteral(
                 "Autorestart duration must be HH:MM:SS and greater than zero.")};
@@ -2692,7 +2709,7 @@ SearchController::ValidationResult SearchController::validate(bool baselineOnly)
         return {
                 {},
                 QStringLiteral(
-                        "Simulation horizon must be a whole number of "
+                        "The search end must be a whole number of "
                         "milliseconds between 10 and %1, aligned to 10 ms.")
                         .arg(kMaximumSimulationHorizonMs)};
     }
@@ -2704,9 +2721,9 @@ SearchController::ValidationResult SearchController::validate(bool baselineOnly)
                     kSearchTickDurationMs,
                     simulationHorizonMs, baselineOnly);
     if (!configurationValidation.configuration) {
-        ValidationResult result{{}, configurationValidation.error};
-        result.fixingHorizonMs = configurationValidation.fixingHorizonMs;
-        return result;
+        const qint64 horizonMs = configurationValidation.fixingHorizonMs;
+        return fixable(configurationValidation.error,
+                       horizonMs > 0 ? QVariantMap{{QStringLiteral("horizonMs"), horizonMs}} : QVariantMap{});
     }
     const SearchComponentConfiguration &configuration =
             *configurationValidation.configuration;
@@ -2765,7 +2782,8 @@ SearchController::ValidationResult SearchController::validate(bool baselineOnly)
             for (const QString &id : used) {
                 if (!deviceAvailable(id)) continue;
                 if (const QString blocker = approximateBlocker(id); !blocker.isEmpty())
-                    return {{}, tr("%1 Untick it, or choose Exact physics.").arg(blocker)};
+                    return fixable(tr("%1 Untick it, or choose Exact physics.").arg(blocker),
+                                   {{QStringLiteral("exactPhysics"), true}});
             }
         }
         // several devices search through the GPU path, as a graphics card does
@@ -2780,8 +2798,9 @@ SearchController::ValidationResult SearchController::validate(bool baselineOnly)
         }
         // The Gates target has no GPU or twin version.
         if (configuration.evaluationTarget.id == kGateEntryEvaluationId && (pool || gpu || approximate)) {
-            return {{}, tr("The Gates target runs on this computer's CPU with exact physics: untick the "
-                           "graphics cards and the other computers, and choose Exact physics.")};
+            return fixable(tr("The Gates target runs on this computer's CPU with exact physics: untick the "
+                              "graphics cards and the other computers, and choose Exact physics."),
+                           {{QStringLiteral("onlyCpu"), true}, {QStringLiteral("exactPhysics"), true}});
         }
         // A custom target's lines on the GPU path: 256 operations at most, all lines together.
         if ((pool || gpu) && configuration.evaluationTarget.id == kScriptedTargetEvaluationId) {
@@ -2790,11 +2809,12 @@ SearchController::ValidationResult SearchController::validate(bool baselineOnly)
                  BuildCudaScriptedTargetEvaluator(configuration.evaluationTarget.settings, kSearchTickDurationMs).objectives)
                 operations += objective.instructions.size();
             if (operations > kGpuCustomTargetOperations) {
-                return {{}, tr("This custom target is too long for a graphics card or several devices: %1 operations, "
-                               "%2 at most (a shape's distance takes about 100 per corner). Search on this "
-                               "computer's CPU alone, or use fewer lines or a box.")
-                                    .arg(operations)
-                                    .arg(kGpuCustomTargetOperations)};
+                return fixable(tr("This custom target is too long for a graphics card or several devices: %1 operations, "
+                                  "%2 at most (a shape's distance takes about 100 per corner). Search on this "
+                                  "computer's CPU alone, or use fewer lines or a box.")
+                                       .arg(operations)
+                                       .arg(kGpuCustomTargetOperations),
+                               {{QStringLiteral("onlyCpu"), true}});
             }
         }
     }
@@ -3053,7 +3073,7 @@ void SearchController::refreshValidation() {
     const bool messageChanged = validationMessage_ != newMessage;
     valid_ = newValid;
     validationMessage_ = newMessage;
-    validationHorizonMs_ = validation.fixingHorizonMs;
+    validationFix_ = validation.fix;
     if (messageChanged) {
         emit validationChanged();
     }

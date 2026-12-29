@@ -664,8 +664,8 @@ SearchConfigurationValidation SearchConfigurationModel::validate(
         const std::int64_t fixingHorizonMs = (plan.endTimeMs + tick - 1) / tick * tick;
         return {{},
                 QStringLiteral(
-                        "The target goes on until %1 ms, past the simulation horizon "
-                        "(%2 ms). Lengthen the horizon or end the target earlier.")
+                        "The target goes on until %1 ms, past the search end (%2 ms). "
+                        "Extend the search end or end the target earlier.")
                         .arg(plan.endTimeMs)
                         .arg(simulationHorizonMs),
                 fixingHorizonMs <= kMaximumSimulationHorizonMs ? fixingHorizonMs : 0};

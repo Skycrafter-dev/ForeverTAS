@@ -263,6 +263,7 @@
 {QStringLiteral("ScriptBank::item"), {LocalEffect::Read, "none"}},
 {QStringLiteral("ScriptBank::remove"), {LocalEffect::Review, "none"}},
 {QStringLiteral("SearchController::addModifierPass"), {LocalEffect::Review, "step"}},
+{QStringLiteral("SearchController::applyValidationFix"), {LocalEffect::Review, "none"}},
 {QStringLiteral("SearchController::approximatePhysics"), {LocalEffect::Review, "step"}},
 {QStringLiteral("SearchController::autoRestartAttempts"), {LocalEffect::Review, "step"}},
 {QStringLiteral("SearchController::autoRestartAttemptsEnabled"), {LocalEffect::Review, "step"}},

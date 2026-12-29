@@ -1548,7 +1548,7 @@ bool TestRegistryAndValidation(const QString &packsDirectory,
     controller.setSimulationHorizonMs(QStringLiteral("5999"));
     okay &= Check(!controller.canStart() &&
                           controller.validationMessage().contains(
-                                  QStringLiteral("Simulation horizon")),
+                                  QStringLiteral("search end must be")),
                   "unaligned Simulation horizon enabled Start");
     controller.setSimulationHorizonMs(QStringLiteral("6000"));
     controller.setModifierPassSetting(
@@ -1562,14 +1562,13 @@ bool TestRegistryAndValidation(const QString &packsDirectory,
     controller.setSimulationHorizonMs(QStringLiteral("5000"));
     okay &= Check(!controller.canStart() &&
                           controller.validationMessage().contains(
-                                  QStringLiteral("past the simulation horizon")),
+                                  QStringLiteral("past the search end")),
                   "evaluation window beyond the Simulation horizon was accepted");
-    okay &= Check(controller.validationHorizonMs() ==
-                          controller.evaluationTargetSettings().value(QStringLiteral("maxTimeMs")).toLongLong(),
-                  "the horizon that fixes the target's end was not its end");
-    controller.setSimulationHorizonMs(QString::number(controller.validationHorizonMs()));
-    okay &= Check(controller.canStart() && controller.validationHorizonMs() == 0,
-                  "the horizon that fixes the target's end did not enable Start");
+    okay &= Check(controller.applyValidationFix() && controller.canStart() && controller.validationFix().isEmpty() &&
+                          controller.simulationHorizonMs() ==
+                                  controller.evaluationTargetSettings().value(QStringLiteral("maxTimeMs")).toString(),
+                  "the target's end past the search end was not fixed by extending the search end to it");
+    okay &= Check(!controller.applyValidationFix(), "a setup without a warning had a fix");
     controller.setSimulationHorizonMs(QStringLiteral("6010"));
     okay &= Check(controller.canStart(),
                   "valid Simulation horizon did not enable Start");
@@ -1752,6 +1751,24 @@ bool TestRegistryAndValidation(const QString &packsDirectory,
     Prefs().setCpuWorkerCount(QStringLiteral("2"));
     okay &= Check(controller.canStart(),
                   "valid CPU worker count did not enable Start");
+    // the Gates target with Approximate physics: Exact physics chosen by hand, then with the warning's fix
+    if (controller.approximateOffered()) {
+        const QString devices = controller.searchDeviceIds();
+        controller.setEvaluationTargetId(QStringLiteral("gate-entry"));
+        controller.setApproximatePhysics(true);
+        const bool refused = !controller.canStart() &&
+                controller.validationMessage().contains(QStringLiteral("Gates target"));
+        controller.setApproximatePhysics(false);
+        okay &= Check(refused && !controller.validationMessage().contains(QStringLiteral("Gates target")),
+                      "choosing Exact physics left the Gates target's warning");
+        controller.setApproximatePhysics(true);
+        okay &= Check(controller.applyValidationFix() && !controller.approximatePhysics() &&
+                              controller.searchDeviceIds() == QStringLiteral("cpu") &&
+                              !controller.validationMessage().contains(QStringLiteral("Gates target")),
+                      "the Gates target's warning was not fixed");
+        controller.setSearchDeviceIds(devices);
+        controller.setEvaluationTargetId(previousTarget);
+    }
     controller.setSimulationBackendId(QStringLiteral("optimized-cpu"));
 #if FOREVERVALIDATOR_HAS_CUDA
     controller.setSimulationBackendId(QStringLiteral("cuda"));

@@ -7748,10 +7748,11 @@ ApplicationWindow {
                                 spacing: 8
                                 visible: validationLabel.text.length > 0 && !window.controller.running
 
-                                // the target ends past the search end
+                                // a warning with one clear answer
                                 ThemedButton {
-                                    objectName: "fixSearchHorizonButton"
-                                    visible: window.controller.validationHorizonMs > 0
+                                    objectName: "fixValidationButton"
+                                    readonly property var fix: window.controller.validationFix
+                                    visible: Object.keys(fix).length > 0
                                     implicitHeight: 28
                                     leftPadding: 8
                                     rightPadding: 8
@@ -7759,10 +7760,14 @@ ApplicationWindow {
                                     font.pixelSize: 12
                                     ToolTip.visible: hovered
                                     ToolTip.delay: 400
-                                    ToolTip.text: qsTr("Extend the search end to %1, where the target ends").arg(
-                                        DurationDisplay.text(window.controller.validationHorizonMs, DurationDisplay.unit))
-                                    onClicked: window.controller.simulationHorizonMs =
-                                        String(window.controller.validationHorizonMs)
+                                    ToolTip.text: (fix.horizonMs ?? 0) > 0
+                                        ? qsTr("Extend the search end to %1, where the target ends").arg(
+                                              DurationDisplay.text(fix.horizonMs, DurationDisplay.unit))
+                                        : fix.onlyCpu && fix.exactPhysics
+                                          ? qsTr("Search on this computer's CPU alone, with exact physics")
+                                          : fix.onlyCpu ? qsTr("Search on this computer's CPU alone")
+                                                        : qsTr("Choose Exact physics")
+                                    onClicked: window.controller.applyValidationFix()
                                 }
 
                                 Label {
