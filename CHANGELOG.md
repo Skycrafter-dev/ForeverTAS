@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- When the target goes on past the search end, a **Fix** button beside the warning extends the search end to it.
+
 ## 0.5.1
 
 ### Fixed

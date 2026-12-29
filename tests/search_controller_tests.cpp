@@ -1564,6 +1564,12 @@ bool TestRegistryAndValidation(const QString &packsDirectory,
                           controller.validationMessage().contains(
                                   QStringLiteral("past the simulation horizon")),
                   "evaluation window beyond the Simulation horizon was accepted");
+    okay &= Check(controller.validationHorizonMs() ==
+                          controller.evaluationTargetSettings().value(QStringLiteral("maxTimeMs")).toLongLong(),
+                  "the horizon that fixes the target's end was not its end");
+    controller.setSimulationHorizonMs(QString::number(controller.validationHorizonMs()));
+    okay &= Check(controller.canStart() && controller.validationHorizonMs() == 0,
+                  "the horizon that fixes the target's end did not enable Start");
     controller.setSimulationHorizonMs(QStringLiteral("6010"));
     okay &= Check(controller.canStart(),
                   "valid Simulation horizon did not enable Start");

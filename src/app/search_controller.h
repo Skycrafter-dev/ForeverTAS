@@ -180,6 +180,9 @@ class SearchController final : public QObject {
     Q_PROPERTY(double progressValue READ progressValue NOTIFY progressChanged)
     Q_PROPERTY(QString validationMessage READ validationMessage NOTIFY
                        validationChanged)
+    // The search end that fixes validationMessage (the target ends past the
+    // search end), else 0.
+    Q_PROPERTY(qint64 validationHorizonMs READ validationHorizonMs NOTIFY validationChanged)
     Q_PROPERTY(QString statusText READ statusText NOTIFY statusChanged)
     Q_PROPERTY(bool liveMetricsVisible READ liveMetricsVisible NOTIFY
                        metricsChanged)
@@ -389,6 +392,7 @@ public:
     bool progressIndeterminate() const;
     double progressValue() const;
     QString validationMessage() const;
+    qint64 validationHorizonMs() const { return validationHorizonMs_; }
     QVariantList conditionReference() const;
     QString statusText() const;
     QVariantMap failureDiagnostic() const { return failureDiagnostic_; }
@@ -614,6 +618,8 @@ private:
         QStringList deviceIds = {};
         // the names the Conditions may read besides the car's (the point target's)
         ConditionVariables conditionVariables = {};
+        // the search end that fixes the error, else 0
+        qint64 fixingHorizonMs = 0;
     };
     // The ticked devices (the tab's, or else the default: the graphics cards
     // that can search here, or the CPU).
@@ -718,6 +724,7 @@ private:
     CustomVolumeTargetModel customVolumeTargets_;
     PoseTargetModel poseTargets_;
     QString validationMessage_;
+    qint64 validationHorizonMs_ = 0;
     QString statusText_ = QStringLiteral("Ready");
     QVariantMap failureDiagnostic_;
     QString iterationCountText_;

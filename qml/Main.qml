@@ -7741,15 +7741,39 @@ ApplicationWindow {
                                 Layout.preferredHeight: 12
                             }
 
-                            Label {
+                            RowLayout {
                                 Layout.fillWidth: true
                                 Layout.leftMargin: 20
                                 Layout.rightMargin: 20
-                                visible: text.length > 0 && !window.controller.running
-                                text: window.controller.validationMessage
-                                color: AppTheme.error
-                                wrapMode: Text.WordWrap
-                                font.pixelSize: 12
+                                spacing: 8
+                                visible: validationLabel.text.length > 0 && !window.controller.running
+
+                                // the target ends past the search end
+                                ThemedButton {
+                                    objectName: "fixSearchHorizonButton"
+                                    visible: window.controller.validationHorizonMs > 0
+                                    implicitHeight: 28
+                                    leftPadding: 8
+                                    rightPadding: 8
+                                    text: qsTr("Fix")
+                                    font.pixelSize: 12
+                                    ToolTip.visible: hovered
+                                    ToolTip.delay: 400
+                                    ToolTip.text: qsTr("Extend the search end to %1, where the target ends").arg(
+                                        DurationDisplay.text(window.controller.validationHorizonMs, DurationDisplay.unit))
+                                    onClicked: window.controller.simulationHorizonMs =
+                                        String(window.controller.validationHorizonMs)
+                                }
+
+                                Label {
+                                    id: validationLabel
+                                    objectName: "validationLabel"
+                                    Layout.fillWidth: true
+                                    text: window.controller.validationMessage
+                                    color: AppTheme.error
+                                    wrapMode: Text.WordWrap
+                                    font.pixelSize: 12
+                                }
                             }
 
                             RowLayout {

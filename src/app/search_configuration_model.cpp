@@ -4,6 +4,7 @@
 
 #include "input_timeline_time.h"
 #include "searches/algorithm_registry.h"
+#include "searches/search_runner.h"
 
 #include <QByteArray>
 #include <QJsonArray>
@@ -659,12 +660,15 @@ SearchConfigurationValidation SearchConfigurationModel::validate(
                             "The target's time window ends before it starts.")};
     }
     if (plan.endTimeMs > simulationHorizonMs) {
+        const std::int64_t tick = tickDurationMs;
+        const std::int64_t fixingHorizonMs = (plan.endTimeMs + tick - 1) / tick * tick;
         return {{},
                 QStringLiteral(
                         "The target goes on until %1 ms, past the simulation horizon "
                         "(%2 ms). Lengthen the horizon or end the target earlier.")
                         .arg(plan.endTimeMs)
-                        .arg(simulationHorizonMs)};
+                        .arg(simulationHorizonMs),
+                fixingHorizonMs <= kMaximumSimulationHorizonMs ? fixingHorizonMs : 0};
     }
 
     return {SearchComponentConfiguration{

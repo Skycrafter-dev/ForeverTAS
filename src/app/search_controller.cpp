@@ -2704,7 +2704,9 @@ SearchController::ValidationResult SearchController::validate(bool baselineOnly)
                     kSearchTickDurationMs,
                     simulationHorizonMs, baselineOnly);
     if (!configurationValidation.configuration) {
-        return {{}, configurationValidation.error};
+        ValidationResult result{{}, configurationValidation.error};
+        result.fixingHorizonMs = configurationValidation.fixingHorizonMs;
+        return result;
     }
     const SearchComponentConfiguration &configuration =
             *configurationValidation.configuration;
@@ -3044,12 +3046,14 @@ void SearchController::refreshValidation() {
         baseEvaluationText_ = QStringLiteral("Settings changed; evaluate base inputs again.");
     }
     emit baseEvaluationChanged();
-    const QString newMessage = validate().error;
+    const ValidationResult validation = validate();
+    const QString newMessage = validation.error;
     const bool newValid = newMessage.isEmpty();
     const bool oldCanStart = canStart();
     const bool messageChanged = validationMessage_ != newMessage;
     valid_ = newValid;
     validationMessage_ = newMessage;
+    validationHorizonMs_ = validation.fixingHorizonMs;
     if (messageChanged) {
         emit validationChanged();
     }

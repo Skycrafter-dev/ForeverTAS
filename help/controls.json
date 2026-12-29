@@ -937,6 +937,11 @@
   "text": "Fewer savestate slots (each has a load and a save key).",
   "title": "Fewer savestates"
  },
+ "fixSearchHorizonButton": {
+  "manual": "searching#end",
+  "text": "Shown beside the warning when the target goes on past the search end: raises the search end to where the target ends.",
+  "title": "Fix"
+ },
  "focusCarButton": {
   "manual": "viewer#camera",
   "text": "Behind the car, as the game's far chase camera.",
