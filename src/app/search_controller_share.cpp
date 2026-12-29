@@ -149,10 +149,16 @@ bool SearchController::applyShareSettings(const share::ShareSettings &settings) 
         const QString target = QString::fromStdString(settings.target->id);
         setEvaluationTargetId(target);
         const QString shape = QString::fromStdString(settings.targetShapeName);
+        OptionSettings targetSettings = settings.target->settings;
+        // a box from before boxes could turn: a straight one
+        if (target == QLatin1String(kVolumeEntryEvaluationId) && targetSettings.count("centerX") != 0u) {
+            for (const char *const angle : {"yawDegrees", "pitchDegrees", "rollDegrees"}) targetSettings.emplace(angle, "0");
+        }
         if (!shape.isEmpty()) {
             if (target == QLatin1String(kVolumeEntryEvaluationId)) {
-                ChooseShape(cuboidTargets_, shape, settings.target->settings,
-                            {"centerX", "centerY", "centerZ", "sizeX", "sizeY", "sizeZ"},
+                ChooseShape(cuboidTargets_, shape, targetSettings,
+                            {"centerX", "centerY", "centerZ", "sizeX", "sizeY", "sizeZ",
+                             "yawDegrees", "pitchDegrees", "rollDegrees"},
                             [this] { return cuboidTargets_.addTarget(0.0, 0.0, 0.0); });
             } else if (target == QLatin1String(kCustomVolumeEntryEvaluationId)) {
                 const auto plane = settings.target->settings.find("plane");
@@ -168,7 +174,7 @@ bool SearchController::applyShareSettings(const share::ShareSettings &settings) 
                             [this] { return poseTargets_.addTarget(0.0, 0.0, 0.0, QQuaternion()); });
             }
         }
-        for (const auto &[key, value] : settings.target->settings)
+        for (const auto &[key, value] : targetSettings)
             setEvaluationTargetSetting(QString::fromStdString(key), QString::fromStdString(value));
     }
     if (settings.conditionScript) setConditionScript(QString::fromStdString(*settings.conditionScript));

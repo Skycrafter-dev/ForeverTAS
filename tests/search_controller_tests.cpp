@@ -937,6 +937,89 @@ bool TestPastedTriggerNeverOverwrites() {
     return okay;
 }
 
+// A box turned by its angles or by a rotation: kept, copied, undone, given to
+// the target and the conditions, and in settings codes.
+bool TestTurnedBox() {
+    ClearSettings();
+    SearchController controller(&Setup(), &TestTas());
+    controller.setEvaluationTargetId(QStringLiteral("volume-entry-time"));
+    CuboidTargetModel *const boxes = controller.cuboidTargets();
+    const auto angles = [&](int index) {
+        const QVariantMap box = boxes->targets().at(index).toMap();
+        return QVector3D(box.value(QStringLiteral("yawDegrees")).toFloat(), box.value(QStringLiteral("pitchDegrees")).toFloat(),
+                         box.value(QStringLiteral("rollDegrees")).toFloat());
+    };
+    boxes->setName(0, QStringLiteral("Box 1"));
+    boxes->moveSelectedTo(1, 2, 3);
+    bool okay = Check(boxes->setAngle(0, QStringLiteral("yaw"), QStringLiteral("30")) &&
+                              boxes->setAngle(0, QStringLiteral("roll"), QStringLiteral("-190")) &&
+                              angles(0) == QVector3D(30, 0, 170),
+                      "a box's typed angles were not kept, from -180 to 180");
+    okay &= Check(!boxes->setAngle(0, QStringLiteral("yaw"), QStringLiteral("nan")) &&
+                          !boxes->setAngle(0, QStringLiteral("x"), QStringLiteral("5")) &&
+                          !boxes->rotateSelectedTo(QQuaternion(0, 0, 0, 0)) && angles(0) == QVector3D(30, 0, 170),
+                  "a box took an angle that is none");
+    // each step of 15 degrees comes back as typed, straight up included
+    for (int yaw = -165; yaw <= 180; yaw += 15) {
+        for (int pitch = -90; pitch <= 90; pitch += 15) {
+            boxes->rotateSelectedTo(QQuaternion::fromEulerAngles(pitch, yaw, 0));
+            if (angles(0) != QVector3D(yaw, pitch, 0)) {
+                std::cerr << "yaw " << yaw << " pitch " << pitch << " became " << angles(0).x() << ' ' << angles(0).y() << ' '
+                          << angles(0).z() << '\n';
+                okay = Check(false, "a box turned in steps has crooked angles");
+            }
+        }
+    }
+    const QQuaternion turned = QQuaternion::fromEulerAngles(20, 40, 60);
+    boxes->rotateSelectedTo(turned);
+    okay &= Check(angles(0) == QVector3D(40, 20, 60) &&
+                          std::abs(QQuaternion::dotProduct(boxes->editedTarget().value(QStringLiteral("rotation")).value<QQuaternion>(),
+                                                           turned)) > 0.99999F,
+                  "a box turned by a rotation has the wrong angles");
+    okay &= Check(controller.evaluationTargetSettings().value(QStringLiteral("pitchDegrees")).toString() == QStringLiteral("20"),
+                  "the target did not get the box's angles");
+    const forevertas::ConditionTriggers triggers = controller.conditionTriggers();
+    okay &= Check(triggers.front().yawDegrees == 40.0 && triggers.front().pitchDegrees == 20.0 && triggers.front().rollDegrees == 60.0,
+                  "the conditions did not get the box's angles");
+    controller.setEvaluationTargetSetting(QStringLiteral("rollDegrees"), QStringLiteral("10"));
+    okay &= Check(angles(0) == QVector3D(40, 20, 10), "the target's angle did not reach its box");
+
+    // as an undo puts it back
+    const QVariantList before = boxes->targets();
+    boxes->rotateSelectedTo(QQuaternion());
+    okay &= Check(angles(0).isNull() && boxes->restoreTargets(before) && angles(0) == QVector3D(40, 20, 10),
+                  "a box's angles were not restored");
+
+    // a code's box: its angles come with it, and the map's box stays
+    const forevertas::share::ShareSettings code = controller.shareSettings();
+    boxes->setAngle(0, QStringLiteral("yaw"), QStringLiteral("0"));
+    controller.applyShareSettings(code);
+    okay &= Check(boxes->count() == 2 && angles(0) == QVector3D(0, 20, 10) && angles(1) == QVector3D(40, 20, 10),
+                  "a code's turned box was taken for the map's, or lost its angles");
+    // a code from before boxes could turn: a straight one
+    forevertas::share::ShareSettings old = code;
+    for (const char *key : {"yawDegrees", "pitchDegrees", "rollDegrees"}) old.target->settings.erase(key);
+    controller.applyShareSettings(old);
+    okay &= Check(boxes->count() == 3 && angles(2).isNull(), "an older code's straight box was taken for a turned one");
+
+    // kept in the map's list
+    const QString key = QStringLiteral("map-for-turned-box");
+    forevertas::app::SetupStore tab;
+    CuboidTargetModel saved(tab);
+    saved.useMap(forevertas::app::MapTriggers::Store(key), {});
+    saved.setAngle(0, QStringLiteral("pitch"), QStringLiteral("12.5"));
+    saved.duplicateSelected();
+    CuboidTargetModel reopened(tab);
+    reopened.useMap(forevertas::app::MapTriggers::Store(key), {});
+    const auto pitch = [&](int index) {
+        return reopened.targets().at(index).toMap().value(QStringLiteral("pitchDegrees")).toString();
+    };
+    okay &= Check(reopened.count() == 2 && pitch(0) == QStringLiteral("12.5") && pitch(1) == QStringLiteral("12.5") &&
+                          forevertas::app::MapTriggers::ForConditions(key).front().pitchDegrees == 12.5,
+                  "a turned box was not saved with its angles");
+    return okay;
+}
+
 bool TestCuboidControllerSynchronization() {
     ClearSettings();
     SearchController controller(&Setup(), &TestTas());
@@ -3631,6 +3714,7 @@ int main(int argc, char **argv) {
             TestMapTriggersForConditions() &&
             TestConditionTriggersFollowEdits() &&
             TestPastedTriggerNeverOverwrites() &&
+            TestTurnedBox() &&
             TestCuboidControllerSynchronization() &&
             TestCustomVolumeTargets() &&
             TestPoseTargets() &&

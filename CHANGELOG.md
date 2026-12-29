@@ -9,6 +9,13 @@
   the squares between two arrows slide it in their plane, the cubes on the
   arrows resize it (the white one in the middle, all sides at once). The
   handle under the pointer lights up, and a drag follows the pointer exactly.
+- **Boxes turn:** drag a circle around a box's handles to turn it about one of
+  its axes (hold Ctrl for steps of 15 degrees; the white circle turns it about
+  the line of sight), or type its **Rotation** in the Triggers panel. The box
+  target, inside(box1), distance(car.position, box1) and settings codes use the
+  turned box. Turned about one axis, it searches on every device; turned about
+  several, on this computer's CPU with exact physics.
+- Boxes are easier to see: more solid, with their edges drawn.
 
 ## 0.5.1
 

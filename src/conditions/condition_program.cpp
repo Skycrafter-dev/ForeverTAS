@@ -1,5 +1,6 @@
 #include "conditions/condition_program.h"
 #include "conditions/condition_catalog.h"
+#include "evaluators/box_axes.h"
 
 #include <forevervalidator/experimental/ellipsoid_distance.h>
 
@@ -587,6 +588,27 @@ private:
         Emit(PhysicsSandboxCudaConditionOpcode::LogicalAnd);
     }
 
+    static bool Turned(const ConditionTrigger &box) {
+        return box.yawDegrees != 0.0 || box.pitchDegrees != 0.0 || box.rollDegrees != 0.0;
+    }
+
+    // How far the point is from a turned box's center along one of its sides
+    void EmitFromCenter(const std::vector<PhysicsSandboxCudaConditionInstruction> &point, const ConditionTrigger &box,
+                        const std::array<double, 3> &side) {
+        bool first = true;
+        for (int axis = 0; axis < 3; ++axis) {
+            if (side[static_cast<std::size_t>(axis)] == 0.0) continue;
+            EmitComponent(point, axis);
+            EmitConstant(side[static_cast<std::size_t>(axis)]);
+            Emit(PhysicsSandboxCudaConditionOpcode::Multiply);
+            if (!first) Emit(PhysicsSandboxCudaConditionOpcode::Add);
+            first = false;
+        }
+        EmitConstant(AlongAxis(side, box.x, box.y, box.z));
+        Emit(PhysicsSandboxCudaConditionOpcode::Subtract);
+        Emit(PhysicsSandboxCudaConditionOpcode::Absolute);
+    }
+
     bool EmitInside(const ConditionTrigger &trigger, std::string *error) {
         const std::vector<PhysicsSandboxCudaConditionInstruction> car{
                 {PhysicsSandboxCudaConditionOpcode::Vector, PhysicsSandboxCudaConditionValue::Position}};
@@ -594,6 +616,16 @@ private:
             return Fail(error, "inside() takes a box or a shape; '" + trigger.name + "' is a car pose");
         if (trigger.kind == ConditionTrigger::Kind::Box) {
             const double half[3] = {trigger.sizeX / 2.0, trigger.sizeY / 2.0, trigger.sizeZ / 2.0};
+            if (Turned(trigger)) {
+                const BoxAxes sides = BoxAxesFromDegrees(trigger.yawDegrees, trigger.pitchDegrees, trigger.rollDegrees);
+                for (std::size_t side = 0u; side < 3u; ++side) {
+                    EmitFromCenter(car, trigger, sides[side]);
+                    EmitConstant(half[side]);
+                    Emit(PhysicsSandboxCudaConditionOpcode::LessOrEqual);
+                    if (side != 0u) Emit(PhysicsSandboxCudaConditionOpcode::LogicalAnd);
+                }
+                return true;
+            }
             for (int axis = 0; axis < 3; ++axis) {
                 EmitBetween(car, axis, Origin(trigger, axis) - half[axis], Origin(trigger, axis) + half[axis]);
                 if (axis != 0) Emit(PhysicsSandboxCudaConditionOpcode::LogicalAnd);
@@ -688,8 +720,21 @@ private:
         };
         if (trigger.kind == ConditionTrigger::Kind::Box) {
             const double half[3] = {trigger.sizeX / 2.0, trigger.sizeY / 2.0, trigger.sizeZ / 2.0};
+            const bool turned = Turned(trigger);
+            const BoxAxes sides = BoxAxesFromDegrees(trigger.yawDegrees, trigger.pitchDegrees, trigger.rollDegrees);
             for (int axis = 0; axis < 3; ++axis) {
-                squared(axis, Origin(trigger, axis) - half[axis], Origin(trigger, axis) + half[axis]);
+                if (turned) {
+                    for (int twice = 0; twice < 2; ++twice) {
+                        EmitFromCenter(point, trigger, sides[static_cast<std::size_t>(axis)]);
+                        EmitConstant(half[axis]);
+                        Emit(PhysicsSandboxCudaConditionOpcode::Subtract);
+                        EmitConstant(0.0);
+                        Emit(PhysicsSandboxCudaConditionOpcode::Maximum);
+                    }
+                    Emit(PhysicsSandboxCudaConditionOpcode::Multiply);
+                } else {
+                    squared(axis, Origin(trigger, axis) - half[axis], Origin(trigger, axis) + half[axis]);
+                }
                 if (axis != 0) Emit(PhysicsSandboxCudaConditionOpcode::Add);
             }
         } else {
@@ -1401,7 +1446,12 @@ std::string EncodeConditionTriggers(const ConditionTriggers &triggers) {
         std::replace_if(name.begin(), name.end(), [](char c) { return c == '\t' || c == '\n' || c == '\r'; }, ' ');
         text << (trigger.kind == ConditionTrigger::Kind::Box ? "box" : trigger.kind == ConditionTrigger::Kind::Shape ? "shape" : "pose")
              << '\t' << name << '\t' << trigger.x << ' ' << trigger.y << ' ' << trigger.z;
-        if (trigger.kind == ConditionTrigger::Kind::Box) text << ' ' << trigger.sizeX << ' ' << trigger.sizeY << ' ' << trigger.sizeZ;
+        if (trigger.kind == ConditionTrigger::Kind::Box) {
+            text << ' ' << trigger.sizeX << ' ' << trigger.sizeY << ' ' << trigger.sizeZ;
+            // (only a turned box has angles)
+            if (trigger.yawDegrees != 0.0 || trigger.pitchDegrees != 0.0 || trigger.rollDegrees != 0.0)
+                text << ' ' << trigger.yawDegrees << ' ' << trigger.pitchDegrees << ' ' << trigger.rollDegrees;
+        }
         if (trigger.kind == ConditionTrigger::Kind::Shape) {
             text << ' ' << trigger.plane << ' ' << trigger.depth;
             for (const auto &[u, v] : trigger.polygon) text << ' ' << u << ' ' << v;
@@ -1429,6 +1479,9 @@ ConditionTriggers DecodeConditionTriggers(std::string_view text) {
         numbers.imbue(std::locale::classic());
         if (!(numbers >> trigger.x >> trigger.y >> trigger.z)) continue;
         if (trigger.kind == ConditionTrigger::Kind::Box && !(numbers >> trigger.sizeX >> trigger.sizeY >> trigger.sizeZ)) continue;
+        if (trigger.kind == ConditionTrigger::Kind::Box &&
+            !(numbers >> trigger.yawDegrees >> trigger.pitchDegrees >> trigger.rollDegrees))
+            trigger.yawDegrees = trigger.pitchDegrees = trigger.rollDegrees = 0.0;
         if (trigger.kind == ConditionTrigger::Kind::Shape) {
             if (!(numbers >> trigger.plane >> trigger.depth)) continue;
             double u = 0.0, v = 0.0;

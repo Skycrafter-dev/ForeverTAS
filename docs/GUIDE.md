@@ -139,7 +139,8 @@ both viewer renderers, and the edited one has handles at its center, the same
 size on screen at any distance and never hidden by the map: arrows move it
 along an axis, the flat squares between them move it in a plane, the cubes on
 the arrows resize it along an axis and the white cube resizes it whole, its
-center staying in place. The handle under the pointer lights up. Targets are occluded by map
+center staying in place. The circles around them turn it, freely or, with Ctrl
+held, in steps of 15 degrees; the handles follow the box's own axes. The handle under the pointer lights up. Targets are occluded by map
 geometry by default; the global draw-through toggle makes them visible through
 blocks when desired.
 Custom polygon volumes share the same shape-target menu. A target stores a

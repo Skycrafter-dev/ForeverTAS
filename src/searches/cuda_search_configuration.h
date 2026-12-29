@@ -17,6 +17,10 @@ BuildCudaModifiers(
         const std::vector<OptionConfiguration> &modifiers,
         std::uint32_t tickDurationMs);
 
+// Whether a graphics card can score this box: one that isn't turned, or is
+// turned so that one of its sides still runs along an axis of the map.
+bool BoxFitsGpu(const OptionSettings &boxSettings);
+
 std::optional<
         forevervalidator::experimental::PhysicsSandboxCudaEvaluator>
 BuildCudaEvaluator(

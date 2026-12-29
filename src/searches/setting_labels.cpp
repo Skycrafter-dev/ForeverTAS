@@ -129,6 +129,9 @@ const std::map<std::string, Labels> &AllLabels() {
              {"sizeX", "Size X"},
              {"sizeY", "Size Y"},
              {"sizeZ", "Size Z"},
+             {"yawDegrees", "Yaw"},
+             {"pitchDegrees", "Pitch"},
+             {"rollDegrees", "Roll"},
              {"measure", "Measure"}}},
             {kCustomVolumeEntryEvaluationId,
             {

@@ -3600,18 +3600,22 @@ ApplicationWindow {
                             required property string targetId
                             required property vector3d targetCenter
                             required property vector3d targetSize
+                            required property quaternion targetRotation
                             required property bool targetSelected
                             readonly property int targetIndex: index
                             readonly property var layerStyle:
                                 window.visualStyle("target:cuboid:" + targetId,
                                                    { color: "#55a7d8",
-                                                     opacity: 0.13,
+                                                     opacity: 0.3,
                                                      throughBlocks:
                                                          Preferences.drawTargetsThroughBlocks })
                             readonly property bool targetActive:
                                 viewport.triggersEditing
                                 && targetIndex === window.targetController.cuboidTargets.editedIndex
+                            readonly property color shownColor: targetActive
+                                ? Qt.lighter(layerStyle.color, 1.25) : layerStyle.color
                             position: targetCenter
+                            rotation: targetRotation
                             visible: layerStyle.visible
                                      && (cuboidScene.throughPass
                                          ? layerStyle.throughBlocks
@@ -3633,14 +3637,20 @@ ApplicationWindow {
                                 receivesShadows: false
                                 materials: DefaultMaterial {
                                     lighting: DefaultMaterial.NoLighting
-                                    diffuseColor: cuboidRoot.targetActive
-                                        ? Qt.lighter(cuboidRoot.layerStyle.color, 1.25)
-                                        : cuboidRoot.layerStyle.color
+                                    diffuseColor: cuboidRoot.shownColor
                                     opacity: cuboidRoot.targetActive
-                                        ? Math.min(1, cuboidRoot.layerStyle.opacity * 2.08)
+                                        ? Math.min(1, cuboidRoot.layerStyle.opacity * 1.7)
                                         : cuboidRoot.layerStyle.opacity
                                     cullMode: Material.NoCulling
                                 }
+                            }
+                            // as thick on screen near and far, never most of a thin box
+                            BoxEdges {
+                                size: cuboidRoot.targetSize
+                                thickness: Math.min(
+                                    0.0025 * viewCamera.scenePosition.minus(cuboidRoot.targetCenter).length(),
+                                    0.1 * Math.min(size.x, size.y, size.z))
+                                color: Qt.lighter(cuboidRoot.shownColor, 1.35)
                             }
                         }
                     }
@@ -5055,13 +5065,15 @@ ApplicationWindow {
                     sourceCamera: viewCamera
                     boxCenter: box.center ?? Qt.vector3d(0, 0, 0)
                     boxSize: box.size ?? Qt.vector3d(1, 1, 1)
+                    boxRotation: box.rotation ?? Qt.quaternion(1, 0, 0, 0)
                     active: window.viewer.loaded && viewport.triggersEditing
                             && viewport.targetMouseEditingAllowed
                             && boxes.editedIndex >= 0 && box.center !== undefined
                             && window.visualStyle("target:cuboid:" + box.id,
-                                                  { color: "#55a7d8", opacity: 0.13,
+                                                  { color: "#55a7d8", opacity: 0.3,
                                                     throughBlocks: false }).visible
                     onMoved: center => boxes.moveSelectedTo(center.x, center.y, center.z)
+                    onTurned: rotation => boxes.rotateSelectedTo(rotation)
                     onResized: size => {
                         for (const axis of ["x", "y", "z"]) {
                             if (size[axis] !== boxSize[axis])
@@ -5312,11 +5324,11 @@ ApplicationWindow {
                         const move = pendingMove
                         pendingMove = null
                         if (move)
-                            moveTo(move.x, move.y)
+                            moveTo(move.x, move.y, move.snap)
                     }
-                    function moveTo(x, y) {
+                    function moveTo(x, y, snap) {
                         if (viewport.cuboidDragActive) {
-                            boxGizmo.dragTo(x, y)
+                            boxGizmo.dragTo(x, y, snap)
                             previousX = x
                             previousY = y
                             return
@@ -5343,7 +5355,9 @@ ApplicationWindow {
                     }
                     onPositionChanged: mouse => {
                         if (mouse.buttons & Qt.LeftButton)
-                            pendingMove = Qt.point(mouse.x, mouse.y)
+                            // (Ctrl: a box turns in steps)
+                            pendingMove = { x: mouse.x, y: mouse.y,
+                                            snap: (mouse.modifiers & Qt.ControlModifier) !== 0 }
                         else
                             boxGizmo.hover(mouse.x, mouse.y)
                     }

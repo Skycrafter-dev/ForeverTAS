@@ -160,6 +160,28 @@ ColumnLayout {
         }
     }
 
+    // and how it is turned, about x (pitch), y (yaw) and z (roll)
+    Vector3Settings {
+        objectName: "cuboidRotationSettings"
+        visible: !root.customActive
+        title: qsTr("Rotation")
+        decimals: 2
+        dragStep: 1
+        settings: root.selected
+        running: root.controller.running
+        xKey: "pitchDegrees"
+        yKey: "yawDegrees"
+        zKey: "rollDegrees"
+        minimum: -180
+        maximum: 180
+        updateSetting: (key, value) => {
+            root.controller.cuboidTargets.setAngle(
+                root.controller.cuboidTargets.editedIndex,
+                key.replace("Degrees", ""),
+                value)
+        }
+    }
+
     // a shape: its plane, depth and outline
     ColumnLayout {
         Layout.fillWidth: true

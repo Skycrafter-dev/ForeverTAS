@@ -280,6 +280,7 @@ add_library(forevertas_core STATIC
     src/evaluators/custom_volume_entry_evaluator.h
     src/evaluators/gate_entry_evaluator.cpp
     src/evaluators/gate_entry_evaluator.h
+    src/evaluators/box_axes.h
     src/evaluators/evaluator_utils.h
     src/evaluators/precise_finish_time_evaluator.cpp
     src/evaluators/precise_finish_time_evaluator.h
@@ -928,6 +929,7 @@ qt_add_qml_module(forevertas_qml
     QML_FILES
         qml/AutoRestartSettings.qml
         qml/BoxEdge.qml
+        qml/BoxEdges.qml
         qml/BoxGizmo.qml
         qml/CarGauges.qml
         qml/ConditionRuleEditor.qml

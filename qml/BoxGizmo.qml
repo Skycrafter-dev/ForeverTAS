@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Shapes
 import QtQuick3D
 
 // The handles of the box being edited, over the race view: at the box's
@@ -6,7 +7,9 @@ import QtQuick3D
 //   arrows   move it along an axis
 //   squares  between two arrows: move it in their plane
 //   cubes    on the arrows: resize it along an axis; in the middle: resize it whole
-// Resizing keeps the center where it is. The handles are found by their
+//   circles  turn it about an axis; the white one: about the line of sight
+// They follow the box's own axes, turned with it. Resizing and turning keep
+// the center where it is. The handles are found by their
 // geometry (handleAt), not by picking models: a few pixels beside one still
 // grabs it. A drag is worked out from where it began, so it never drifts.
 View3D {
@@ -16,18 +19,24 @@ View3D {
     required property var sourceCamera
     property vector3d boxCenter
     property vector3d boxSize
+    property quaternion boxRotation: Qt.quaternion(1, 0, 0, 0)
     property bool active: false
 
     signal moved(vector3d center)
     signal resized(vector3d size)
+    signal turned(quaternion rotation)
 
     // The length of an arrow, in pixels.
     property real armPixels: 110
+    // The circles' radius, in arrow lengths; a turn's step with snap, in degrees.
+    readonly property real ringRadius: 1.12
+    readonly property real viewRingRadius: 1.3
+    readonly property real snapDegrees: 15
     // The smallest side a drag makes, in metres.
     readonly property real minimumSide: 0.01
 
     // The handle under the pointer, and the one dragged: "move:x",
-    // "move:xz", "resize:y", "resize:all", or "".
+    // "move:xz", "resize:y", "resize:all", "rotate:z", "rotate:view", or "".
     property string hovered: ""
     property string dragged: ""
     readonly property string lit: dragged !== "" ? dragged : hovered
@@ -56,8 +65,10 @@ View3D {
         }
     }
 
+    // the box's own axis, as it is turned
     function axisVector(axis) {
-        return Qt.vector3d(axis === "x" ? 1 : 0, axis === "y" ? 1 : 0, axis === "z" ? 1 : 0)
+        const own = Qt.vector3d(axis === "x" ? 1 : 0, axis === "y" ? 1 : 0, axis === "z" ? 1 : 0)
+        return boxRotation.times(own)
     }
     function normalOf(plane) {
         return axisVector(plane === "xy" ? "z" : plane === "yz" ? "x" : "y")
@@ -106,6 +117,113 @@ View3D {
         return point.minus(ray.origin).crossProduct(ray.direction).length() / arm
     }
 
+    // The pixel a place on the map is drawn at, or null behind the camera.
+    function pixelOf(point) {
+        const from = point.minus(gizmoCamera.position)
+        const away = from.dotProduct(gizmoCamera.forward)
+        if (away < 1e-4)
+            return null
+        const p = gizmoCamera.projection
+        const nx = p.m11 * from.dotProduct(gizmoCamera.right) / away - p.m13
+        const ny = p.m22 * from.dotProduct(gizmoCamera.up) / away - p.m23
+        return Qt.point((nx + 1) / 2 * width, (1 - ny) / 2 * height)
+    }
+
+    function ringAxis(ring) {
+        return ring === "view" ? toCenter.normalized() : axisVector(ring)
+    }
+    // The part of a circle that is drawn, as places on the map: the half
+    // nearer the camera, or all of it when it is seen (nearly) flat.
+    function ringPoints(ring) {
+        const axis = ringAxis(ring)
+        const radius = (ring === "view" ? viewRingRadius : ringRadius) * arm
+        const near = toCenter.normalized().times(-1)
+        let u = near.minus(axis.times(near.dotProduct(axis)))
+        const whole = u.length() < 0.25
+        if (u.length() < 1e-3)
+            u = gizmoCamera.up.minus(axis.times(gizmoCamera.up.dotProduct(axis)))
+        u = u.normalized().times(radius)
+        const v = axis.crossProduct(u)
+        const steps = whole ? 64 : 32
+        const from = whole ? -Math.PI : -Math.PI / 2
+        const points = []
+        for (let step = 0; step <= steps; ++step) {
+            const angle = from - 2 * from * step / steps
+            points.push(boxCenter.plus(u.times(Math.cos(angle))).plus(v.times(Math.sin(angle))))
+        }
+        return points
+    }
+    function ringPixels(ring) {
+        return shown ? ringPoints(ring).map(pixelOf).filter(at => at !== null) : []
+    }
+    // The circle within a few pixels of (x, y), and the place on it.
+    function ringAt(x, y) {
+        let best = null
+        let bestMiss = 7
+        for (const ring of ["x", "y", "z", "view"]) {
+            const points = ringPoints(ring)
+            for (let i = 1; i < points.length; ++i) {
+                const a = pixelOf(points[i - 1]), b = pixelOf(points[i])
+                if (a === null || b === null)
+                    continue
+                const dx = b.x - a.x, dy = b.y - a.y
+                const along = Math.max(0, Math.min(1,
+                    ((x - a.x) * dx + (y - a.y) * dy) / Math.max(1e-6, dx * dx + dy * dy)))
+                const miss = Math.hypot(x - a.x - along * dx, y - a.y - along * dy)
+                if (miss < bestMiss) {
+                    bestMiss = miss
+                    best = { ring: ring,
+                             point: points[i - 1].plus(points[i].minus(points[i - 1]).times(along)) }
+                }
+            }
+        }
+        return best
+    }
+
+    // How a drag of a circle reads the pointer: by its angle in the circle's
+    // plane, or how far it goes along the circle where that is seen edge-on.
+    function beginTurn(x, y, taken) {
+        const axis = ringAxis(taken.ring)
+        const turn = { axis: axis, degrees: 0, last: 0, x: x, y: y }
+        const arm = taken.point.minus(boxCenter)
+        if (Math.abs(axis.dotProduct(toCenter.normalized())) > 0.3) {
+            turn.u = arm.normalized()
+            turn.v = axis.crossProduct(turn.u)
+            turn.last = angleAt(turn, x, y, boxCenter)
+        } else {
+            // its nearest place goes this way, as far as its radius a radian
+            const ahead = axis.crossProduct(toCenter.normalized().times(-0.01 * arm.length()))
+            const from = pixelOf(boxCenter.minus(ahead)), to = pixelOf(boxCenter.plus(ahead))
+            // pixels for one radian
+            turn.dx = (to.x - from.x) / 0.02
+            turn.dy = (to.y - from.y) / 0.02
+        }
+        return turn
+    }
+    function angleAt(turn, x, y, center) {
+        const at = onPlane(rayAt(x, y), center, turn.axis)
+        if (at === null)
+            return NaN
+        const from = at.minus(center)
+        return Math.atan2(from.dotProduct(turn.v), from.dotProduct(turn.u)) * 180 / Math.PI
+    }
+    function turnTo(x, y, snap) {
+        const turn = dragStart.turn
+        if (turn.u !== undefined) {
+            const angle = angleAt(turn, x, y, dragStart.center)
+            if (isNaN(angle))
+                return
+            // the short way round from the last move: past half a turn too
+            turn.degrees += (angle - turn.last + 540) % 360 - 180
+            turn.last = angle
+        } else {
+            turn.degrees = ((x - turn.x) * turn.dx + (y - turn.y) * turn.dy)
+                / Math.max(1, turn.dx * turn.dx + turn.dy * turn.dy) * 180 / Math.PI
+        }
+        const degrees = snap ? Math.round(turn.degrees / snapDegrees) * snapDegrees : turn.degrees
+        turned(Quaternion.fromAxisAndAngle(turn.axis, degrees).times(dragStart.rotation).normalized())
+    }
+
     function handleAt(x, y) {
         if (!shown)
             return ""
@@ -130,8 +248,8 @@ View3D {
             if (point === null)
                 continue
             const at = point.minus(boxCenter).times(1 / arm)
-            const u = plane === "yz" ? at.y : at.x
-            const v = plane === "xy" ? at.y : at.z
+            const u = at.dotProduct(axisVector(plane[0]))
+            const v = at.dotProduct(axisVector(plane[1]))
             if (u > 0.19 && u < 0.37 && v > 0.19 && v < 0.37)
                 return "move:" + plane
         }
@@ -146,7 +264,10 @@ View3D {
                 best = "move:" + axis
             }
         }
-        return best
+        if (best !== "")
+            return best
+        const taken = ringAt(x, y)
+        return taken !== null ? "rotate:" + taken.ring : ""
     }
 
     function hover(x, y) {
@@ -160,8 +281,11 @@ View3D {
         if (handle === "")
             return false
         // (copies: a vector kept as it is reads its property again later)
+        const turning = handle.startsWith("rotate:")
         dragStart = { center: boxCenter.times(1), size: boxSize.times(1), arm: arm,
-                      grabbed: grabPoint(handle, x, y, boxCenter) }
+                      rotation: boxRotation.times(Qt.quaternion(1, 0, 0, 0)),
+                      turn: turning ? beginTurn(x, y, ringAt(x, y)) : null,
+                      grabbed: turning ? null : grabPoint(handle, x, y, boxCenter) }
         dragged = handle
         return true
     }
@@ -176,9 +300,14 @@ View3D {
         return onPlane(ray, center, axis === "all" ? gizmoCamera.forward : normalOf(axis))
     }
 
-    function dragTo(x, y) {
+    // snap: a turn goes in steps of snapDegrees
+    function dragTo(x, y, snap) {
         if (dragged === "" || dragStart === null)
             return
+        if (dragStart.turn !== null) {
+            turnTo(x, y, snap === true)
+            return
+        }
         const [kind, axis] = dragged.split(":")
         const from = dragStart.grabbed
         const to = grabPoint(dragged, x, y, dragStart.center)
@@ -223,6 +352,32 @@ View3D {
         opacity: gizmo.lit === handle || gizmo.dragged === "" ? 1 : 0.35
     }
 
+    // the circles, drawn as lines behind the other handles
+    component Ring: ShapePath {
+        id: line
+        required property string ring
+        required property color base
+        readonly property string handle: "rotate:" + ring
+        readonly property bool on: gizmo.lit === handle
+        strokeColor: on ? Qt.lighter(base, 1.3)
+                        : Qt.rgba(base.r, base.g, base.b, gizmo.dragged === "" ? 0.9 : 0.3)
+        strokeWidth: on ? 4 : 2.5
+        fillColor: "transparent"
+        capStyle: ShapePath.RoundCap
+        joinStyle: ShapePath.RoundJoin
+        PathPolyline { path: gizmo.ringPixels(line.ring) }
+    }
+    Shape {
+        objectName: "cuboidRotateHandles"
+        anchors.fill: parent
+        z: -1
+        preferredRendererType: Shape.CurveRenderer
+        Ring { ring: "view"; base: "#f4f4f4" }
+        Ring { ring: "x"; base: "#ff5555" }
+        Ring { ring: "y"; base: "#7ee81a" }
+        Ring { ring: "z"; base: "#559dff" }
+    }
+
     CustomCamera {
         id: gizmoCamera
         position: gizmo.sourceCamera.scenePosition
@@ -232,6 +387,7 @@ View3D {
 
     Node {
         position: gizmo.boxCenter
+        rotation: gizmo.boxRotation
         // (built 100 long, as Qt's own meshes are)
         scale: Qt.vector3d(gizmo.arm / 100, gizmo.arm / 100, gizmo.arm / 100)
 

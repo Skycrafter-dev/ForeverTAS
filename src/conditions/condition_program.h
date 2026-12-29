@@ -37,6 +37,10 @@ struct ConditionTrigger {
     double sizeX = 0.0;
     double sizeY = 0.0;
     double sizeZ = 0.0;
+    // box: how it is turned, in degrees (BoxAxesFromDegrees)
+    double yawDegrees = 0.0;
+    double pitchDegrees = 0.0;
+    double rollDegrees = 0.0;
     // shape: its plane (0 xy, 1 xz, 2 yz), its depth along the plane's
     // normal from the origin, and its corners in the plane from the origin
     int plane = 0;

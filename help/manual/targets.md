@@ -41,9 +41,9 @@ Triggers are boxes, shapes and car poses you place on the map. The **Box or shap
 They live in the **Triggers** panel (View > Triggers, next to Target), which lists every trigger on the map. Each row shows a trigger's name, where it is, and the name conditions use for it.
 
 - **Add box**, **Add shape** and **Add car pose** put a new one where the car is at the time shown on the timeline (a new pose isn't turned yet: use **Rotation from** Car).
-- Click a row to edit that trigger under the list. While the panel is shown, you can also move it in the race view: drag a box's arrows to move it, the squares between them to slide it in a plane and the cubes to resize it (the white one: all sides at once), or drag a pose.
+- Click a row to edit that trigger under the list. While the panel is shown, you can also move it in the race view: drag a box's arrows to move it, the squares between them to slide it in a plane, the cubes to resize it (the white one: all sides at once) and the circles to turn it (hold Ctrl for 15° steps; the white one turns it about your line of sight), or drag a pose.
 - The Target panel can edit the trigger its target uses: **Edit** beside the box, shape or pose list shows the same editor there (and the handles in the race view), for the one chosen.
-- A **box** has a centre and a size in metres. Its faces always line up with the map.
+- A **box** has a centre and a size in metres, and a **Rotation** in degrees about x (pitch), y (yaw) and z (roll). A box turned about one axis only runs everywhere; one turned about several runs on this computer's CPU with exact physics.
 - A **shape** is an outline drawn on a plane and given a depth. Pick the plane (the ground for most, an upright plane for walls and gates), click **Draw polygon**, click its corners in the race view, then **Finish polygon**. The corners are listed underneath, where you can change or remove any of them.
 - A **car pose** is a position and a rotation (yaw, pitch and roll). **Position from** and **Rotation from** copy them from the car at the time shown, or from the camera. **Down to the ground** lowers the pose until the car rests on what's under it (a wheel touching it), keeping x, z and the rotation: then adjusting x and z by hand keeps it on the ground. **Lock wheel** is an aid for editing (the target never uses it): click a wheel of the little car to keep its lowest point where it is (or on a point you type, such as a corner where many triangles meet): turning the pose then turns the car about that point, so the wheel stays on it. Click it again to unlock. With **The car buttons also set the time window** on, the Car buttons also move the Car pose target's window to that moment.
 - **Move to** puts a box or shape at the car or the camera. **Duplicate**, **Focus** and **Remove** work on the trigger you're editing; Undo brings a removed one back.
@@ -71,11 +71,11 @@ When the car first enters a box (or a shape you draw), or how fast it enters. Th
 
 A box gives the search nothing to climb until an attempt enters it: if the base doesn't enter it yet, aim with a Point first.
 
-A box's faces are aligned with the map. When the run crosses a face at an angle, two runs equally far along can enter it at different times, depending on where they hit it: improvements along the line can go unnoticed.
+A new box's faces are aligned with the map. When the run crosses a face at an angle, two runs equally far along can enter it at different times, depending on where they hit it: improvements along the line can go unnoticed.
 
 [[diagram:box-diagonal]]
 
-A shape drawn on a plane at the right angle, or a point target, avoids this.
+Turning the box until the run crosses its face straight on (its yaw is enough on flat ground), a shape drawn on a plane at the right angle, or a point target avoids this.
 
 ## Gates {#gates}
 

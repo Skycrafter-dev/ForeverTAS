@@ -46,6 +46,16 @@ QString Number(double value) {
     return QString::number(value, 'g', 15);
 }
 
+// -180 (left out) to 180
+double NormalizeDegrees(double degrees) {
+    const double turned = std::remainder(degrees, 360.0);
+    return turned <= -180.0 ? 180.0 : turned + 0.0;
+}
+
+double AngleSetting(const QVariantMap &settings, const char *key) {
+    return NormalizeDegrees(SettingNumber(settings, QLatin1String(key), 0.0));
+}
+
 }  // namespace
 
 CuboidTargetModel::CuboidTargetModel(SetupStore &store, const QVariantMap &legacySettings,
@@ -102,6 +112,7 @@ QVariant CuboidTargetModel::data(const QModelIndex &index, int role) const {
     case SizeXRole: return Number(target.size.x());
     case SizeYRole: return Number(target.size.y());
     case SizeZRole: return Number(target.size.z());
+    case RotationRole: return Rotation(target);
     case SelectedRole: return index.row() == selectedIndex_;
     default: return {};
     }
@@ -118,6 +129,7 @@ QHash<int, QByteArray> CuboidTargetModel::roleNames() const {
             {SizeXRole, "targetSizeX"},
             {SizeYRole, "targetSizeY"},
             {SizeZRole, "targetSizeZ"},
+            {RotationRole, "targetRotation"},
             {SelectedRole, "targetSelected"}};
 }
 
@@ -177,7 +189,10 @@ bool CuboidTargetModel::restoreTargets(const QVariantList &snapshot) {
             !HasPositiveComponents(size)) return false;
         if (item.value(QStringLiteral("selected")).toBool())
             selected = static_cast<int>(restored.size());
-        restored.push_back(Target{id, name, center, size});
+        restored.push_back(Target{id, name, center, size,
+                                  AngleSetting(item, "yawDegrees"),
+                                  AngleSetting(item, "pitchDegrees"),
+                                  AngleSetting(item, "rollDegrees")});
     }
     beginResetModel();
     targets_ = std::move(restored);
@@ -208,7 +223,8 @@ int CuboidTargetModel::addTarget(double centerX,
             QUuid::createUuid().toString(QUuid::WithoutBraces),
             nextDefaultName(),
             center,
-            QVector3D(10.0F, 10.0F, 10.0F)});
+            QVector3D(10.0F, 10.0F, 10.0F),
+            0.0, 0.0, 0.0});
     endInsertRows();
     const int previousSelection = editedIndex_;
     editedIndex_ = count() - 1;
@@ -413,6 +429,62 @@ bool CuboidTargetModel::resizeSelected(const QString &axis, double delta) {
     return true;
 }
 
+bool CuboidTargetModel::setAngle(int index, const QString &angle, const QString &degrees) {
+    if (!editingEnabled_ || index < 0 || index >= count()) return false;
+    Target &target = targets_[static_cast<std::size_t>(index)];
+    double *const component = angle == QStringLiteral("yaw") ? &target.yaw
+                            : angle == QStringLiteral("pitch") ? &target.pitch
+                            : angle == QStringLiteral("roll") ? &target.roll : nullptr;
+    double parsed = 0.0;
+    if (component == nullptr || !ParseFinite(degrees, &parsed)) return false;
+    parsed = NormalizeDegrees(parsed);
+    if (*component == parsed) return false;
+    *component = parsed;
+    schedulePersist();
+    notifyTargetChanged(index);
+    return true;
+}
+
+bool CuboidTargetModel::rotateSelectedTo(const QQuaternion &rotation) {
+    const double length = std::sqrt(static_cast<double>(rotation.lengthSquared()));
+    if (!editingEnabled_ || editedIndex_ < 0 || editedIndex_ >= count() ||
+        !std::isfinite(length) || length < 1e-6) {
+        return false;
+    }
+    const double w = rotation.scalar() / length, x = rotation.x() / length;
+    const double y = rotation.y() / length, z = rotation.z() / length;
+    constexpr double kDegrees = 180.0 / 3.14159265358979323846;
+    // to a thousandth of a degree: a rotation's floats hold no more
+    const auto degrees = [](double radians) {
+        return NormalizeDegrees(std::round(radians * kDegrees * 1000.0) / 1000.0);
+    };
+    const double sine = 2.0 * (w * x - y * z);
+    double yaw, pitch, roll;
+    if (std::abs(sine) > 1.0 - 1e-6) {
+        // straight up or down, a yaw is a roll too: all of it in the yaw
+        pitch = std::copysign(90.0, sine);
+        yaw = degrees(std::atan2(2.0 * (w * y - x * z), 1.0 - 2.0 * (y * y + z * z)));
+        roll = 0.0;
+    } else {
+        pitch = degrees(std::asin(sine));
+        yaw = degrees(std::atan2(2.0 * (w * y + x * z), 1.0 - 2.0 * (x * x + y * y)));
+        roll = degrees(std::atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (x * x + z * z)));
+    }
+    Target &target = targets_[static_cast<std::size_t>(editedIndex_)];
+    if (target.yaw == yaw && target.pitch == pitch && target.roll == roll) return false;
+    target.yaw = yaw;
+    target.pitch = pitch;
+    target.roll = roll;
+    schedulePersist();
+    notifyTargetChanged(editedIndex_);
+    return true;
+}
+
+QQuaternion CuboidTargetModel::Rotation(const Target &target) {
+    return QQuaternion::fromEulerAngles(static_cast<float>(target.pitch), static_cast<float>(target.yaw),
+                                        static_cast<float>(target.roll)).normalized();
+}
+
 void CuboidTargetModel::setEditingEnabled(bool enabled) {
     if (editingEnabled_ == enabled) return;
     editingEnabled_ = enabled;
@@ -432,6 +504,10 @@ QVariantMap CuboidTargetModel::ToVariantMap(const Target &target,
             {QStringLiteral("sizeX"), Number(target.size.x())},
             {QStringLiteral("sizeY"), Number(target.size.y())},
             {QStringLiteral("sizeZ"), Number(target.size.z())},
+            {QStringLiteral("rotation"), Rotation(target)},
+            {QStringLiteral("yawDegrees"), Number(target.yaw)},
+            {QStringLiteral("pitchDegrees"), Number(target.pitch)},
+            {QStringLiteral("rollDegrees"), Number(target.roll)},
             {QStringLiteral("selected"), selected}};
 }
 
@@ -522,7 +598,12 @@ void CuboidTargetModel::load(const QVariantMap &legacySettings) {
                         });
                 if (!duplicateId && IsFinite(center) &&
                     HasPositiveComponents(size)) {
-                    targets_.push_back(Target{id, name, center, size});
+                    // (none from before boxes could turn)
+                    const QJsonArray angles = object.value(QStringLiteral("angles")).toArray();
+                    targets_.push_back(Target{id, name, center, size,
+                                              NormalizeDegrees(angles.at(0).toDouble()),
+                                              NormalizeDegrees(angles.at(1).toDouble()),
+                                              NormalizeDegrees(angles.at(2).toDouble())});
                 }
             }
         }
@@ -560,7 +641,10 @@ void CuboidTargetModel::load(const QVariantMap &legacySettings) {
                                 legacySettings,
                                 QStringLiteral("sizeZ"),
                                 10.0,
-                                true)))});
+                                true))),
+                AngleSetting(legacySettings, "yawDegrees"),
+                AngleSetting(legacySettings, "pitchDegrees"),
+                AngleSetting(legacySettings, "rollDegrees")});
     }
     const auto selected = std::find_if(
             targets_.cbegin(),
@@ -591,7 +675,9 @@ void CuboidTargetModel::persist() {
                  QJsonArray{
                          target.size.x(),
                          target.size.y(),
-                         target.size.z()}}});
+                         target.size.z()}},
+                {QStringLiteral("angles"),
+                 QJsonArray{target.yaw, target.pitch, target.roll}}});
     }
     const QString selectedId =
             selectedIndex_ >= 0 && selectedIndex_ < count()

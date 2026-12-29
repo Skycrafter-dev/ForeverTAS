@@ -69,6 +69,7 @@ ConditionTriggers MapTriggers::ForConditions(const QString &mapKey) {
         box.name = value[QStringLiteral("name")].toString().toStdString();
         three(value[QStringLiteral("center")], &box.x, &box.y, &box.z);
         three(value[QStringLiteral("size")], &box.sizeX, &box.sizeY, &box.sizeZ);
+        three(value[QStringLiteral("angles")], &box.yawDegrees, &box.pitchDegrees, &box.rollDegrees);
         triggers.push_back(std::move(box));
     }
     for (const QJsonValue &value : list("targets/customVolumes")) {

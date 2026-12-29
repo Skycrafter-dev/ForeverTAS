@@ -103,10 +103,15 @@ PoseError PoseErrorOf(const QVariantMap &settings, const QVariantMap &pose, cons
     return error;
 }
 
-// Where along a -> b the car enters a box (0 to 1; -1: it does not).
-double CuboidEntry(const QVector3D &a, const QVector3D &b, const QVariantMap &box) {
+// Where along from -> to the car enters a box (0 to 1; -1: it does not).
+double CuboidEntry(const QVector3D &from, const QVector3D &to, const QVariantMap &box) {
     if (!box.contains(QStringLiteral("center")) || !box.contains(QStringLiteral("size"))) return -1.0;
     const QVector3D center = box.value(QStringLiteral("center")).value<QVector3D>();
+    // a turned box's own axes
+    const QQuaternion turn = box.value(QStringLiteral("rotation"), QQuaternion()).value<QQuaternion>().conjugated();
+    const bool turned = !turn.isIdentity();
+    const QVector3D a = turned ? center + turn.rotatedVector(from - center) : from;
+    const QVector3D b = turned ? center + turn.rotatedVector(to - center) : to;
     const QVector3D size = box.value(QStringLiteral("size")).value<QVector3D>();
     double enter = 0.0;
     double leave = 1.0;

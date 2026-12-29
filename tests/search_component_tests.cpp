@@ -2618,6 +2618,166 @@ bool TestConditionLanguageParity() {
     return okay;
 }
 
+// A box turned by yaw, pitch and roll: where it is entered, inside() and
+// distance() against the car's place turned back into the box, and the prism
+// a graphics card gets for a box turned about one axis of the map.
+bool TestTurnedBoxes() {
+    using Point = std::array<double, 3>;
+    struct Turn { double yaw, pitch, roll; };
+    const Point center{3.0, 2.0, -4.0};
+    const Point half{2.0, 1.0, 3.0};
+    // the yaw undone about y, then the pitch about x, then the roll about z
+    const auto inBox = [&](const Turn &turn, Point p) {
+        const auto undo = [](double degrees, double *a, double *b) {
+            const double angle = -degrees * 3.14159265358979323846 / 180.0;
+            const double c = std::cos(angle), s = std::sin(angle);
+            const double first = c * *a - s * *b;
+            *b = s * *a + c * *b;
+            *a = first;
+        };
+        for (int axis = 0; axis < 3; ++axis) p[axis] -= center[axis];
+        undo(turn.yaw, &p[2], &p[0]);
+        undo(turn.pitch, &p[1], &p[2]);
+        undo(turn.roll, &p[0], &p[1]);
+        return p;
+    };
+    const auto inside = [&](const Turn &turn, const Point &p) {
+        const Point local = inBox(turn, p);
+        return std::abs(local[0]) <= half[0] && std::abs(local[1]) <= half[1] && std::abs(local[2]) <= half[2];
+    };
+    const auto distance = [&](const Turn &turn, const Point &p) {
+        const Point local = inBox(turn, p);
+        return std::hypot(std::max(std::abs(local[0]) - half[0], 0.0), std::max(std::abs(local[1]) - half[1], 0.0),
+                          std::max(std::abs(local[2]) - half[2], 0.0));
+    };
+    const auto settingsOf = [&](const Turn &turn) {
+        OptionSettings settings =
+                forevertas::FindEvaluationTarget(forevertas::kVolumeEntryEvaluationId)->defaultSettings;
+        settings["centerX"] = "3"; settings["centerY"] = "2"; settings["centerZ"] = "-4";
+        settings["sizeX"] = "4"; settings["sizeY"] = "2"; settings["sizeZ"] = "6";
+        settings["yawDegrees"] = std::to_string(turn.yaw);
+        settings["pitchDegrees"] = std::to_string(turn.pitch);
+        settings["rollDegrees"] = std::to_string(turn.roll);
+        return settings;
+    };
+    bool okay = true;
+
+    {
+        // 2 m wide and turned 45 degrees, its corner is met sqrt(2) m before its center
+        OptionSettings settings =
+                forevertas::FindEvaluationTarget(forevertas::kVolumeEntryEvaluationId)->defaultSettings;
+        settings["sizeX"] = settings["sizeY"] = settings["sizeZ"] = "2";
+        settings["yawDegrees"] = "45";
+        auto session = Evaluator(forevertas::kVolumeEntryEvaluationId, &settings)->CreateSession();
+        PhysicsSandboxStateView previous;
+        previous.timeMs = 100u;
+        previous.car.position = {-10.0f, 0.0f, 0.0f};
+        PhysicsSandboxStateView current = previous;
+        current.timeMs = 110u;
+        current.car.position = {0.0f, 0.0f, 0.0f};
+        const auto sample = session->Observe(previous, current);
+        okay &= Check(sample && std::abs(sample->timeMs - (110.0 - std::sqrt(2.0))) < 1e-6,
+                      "a box turned 45 degrees was not entered at its corner");
+        // settings from before boxes could turn
+        for (const char *key : {"yawDegrees", "pitchDegrees", "rollDegrees"}) settings.erase(key);
+        okay &= Check(!forevertas::FindEvaluationTarget(forevertas::kVolumeEntryEvaluationId)
+                               ->validateSettings(settings, 10u),
+                      "a box without angles was refused");
+        settings["yawDegrees"] = "much";
+        okay &= Check(forevertas::FindEvaluationTarget(forevertas::kVolumeEntryEvaluationId)
+                              ->validateSettings(settings, 10u).has_value(),
+                      "a box's angle that is no number was accepted");
+    }
+
+    const auto near = [](std::optional<double> value, double expected) {
+        return value && std::abs(*value - expected) < 1e-6;
+    };
+    std::mt19937 random(11u);
+    std::uniform_real_distribution<float> offset(-5.0f, 5.0f);
+    const auto somewhere = [&] {
+        PhysicsSandboxStateView state;
+        state.car.position = {3.0f + offset(random), 2.0f + offset(random), -4.0f + offset(random)};
+        return state;
+    };
+    const auto pointOf = [](const PhysicsSandboxStateView &state) {
+        return Point{state.car.position.x, state.car.position.y, state.car.position.z};
+    };
+    for (const Turn &turn : {Turn{30, 0, 0}, Turn{0, -50, 0}, Turn{0, 0, 75}, Turn{90, 30, 0}, Turn{20, 35, -60}}) {
+        const std::string name = std::to_string(turn.yaw) + " " + std::to_string(turn.pitch) + " " + std::to_string(turn.roll);
+        forevertas::ConditionTrigger box;
+        box.name = "Box 1";
+        box.x = center[0]; box.y = center[1]; box.z = center[2];
+        box.sizeX = 4.0; box.sizeY = 2.0; box.sizeZ = 6.0;
+        box.yawDegrees = turn.yaw; box.pitchDegrees = turn.pitch; box.rollDegrees = turn.roll;
+        // (through their text, as a custom target gets them)
+        const auto triggers = forevertas::DecodeConditionTriggers(forevertas::EncodeConditionTriggers({box}));
+        const auto in = forevertas::CompileConditionScript("inside(box1)", {}, triggers);
+        const auto to = forevertas::CompileScalarExpression("distance(car.position, box1)", {}, triggers);
+        if (!Check(in.program && to.program, "conditions on a turned box did not compile")) return false;
+        OptionSettings settings = settingsOf(turn);
+        const auto evaluator = Evaluator(forevertas::kVolumeEntryEvaluationId, &settings);
+        int mismatches = 0, insides = 0;
+        for (int sample = 0; sample < 1000; ++sample) {
+            const PhysicsSandboxStateView state = somewhere();
+            const Point p = pointOf(state);
+            const bool expected = inside(turn, p);
+            insides += expected;
+            if (in.program->Evaluate(state, state, {}) != expected || !near(to.program->Evaluate(state, state, {}), distance(turn, p)) ||
+                evaluator->CreateSession()->Observe(std::nullopt, state).has_value() != expected)
+                ++mismatches;
+        }
+        okay &= Check(mismatches == 0 && insides > 10,
+                      ("a turned box disagrees with its geometry at " + std::to_string(mismatches) + " of 1000 places: " + name).c_str());
+
+        // on a graphics card
+        const forevertas::OptionConfiguration target{forevertas::kVolumeEntryEvaluationId, settings};
+        const bool oneAxis = turn.yaw != 20.0;
+        okay &= Check(forevertas::BoxFitsGpu(settings) == oneAxis, ("the wrong boxes run on a graphics card: " + name).c_str());
+        if (!oneAxis) {
+            try {
+                static_cast<void>(forevertas::BuildCudaEvaluator(target, 10u));
+                okay &= Check(false, "a box turned about two axes was given to a graphics card");
+            } catch (const std::invalid_argument &) {
+            }
+            continue;
+        }
+        const auto gpu = forevertas::BuildCudaEvaluator(target, 10u);
+        const auto *prism = gpu ? std::get_if<forevervalidator::experimental::PhysicsSandboxCudaCustomVolumeEntryEvaluator>(&*gpu) : nullptr;
+        if (!Check(prism != nullptr && prism->polygon.size() == 4u, "a turned box is no prism on a graphics card")) return false;
+        // the same prism as a shape on the CPU, checked against the box
+        OptionSettings shape =
+                forevertas::FindEvaluationTarget(forevertas::kCustomVolumeEntryEvaluationId)->defaultSettings;
+        const auto text = [](double value) { std::ostringstream out; out.precision(17); out << value; return out.str(); };
+        shape["plane"] = prism->plane == decltype(prism->plane)::XY ? "xy" : prism->plane == decltype(prism->plane)::XZ ? "xz" : "yz";
+        shape["originX"] = text(prism->origin.x); shape["originY"] = text(prism->origin.y); shape["originZ"] = text(prism->origin.z);
+        shape["depth"] = text(prism->depth);
+        shape["polygon"].clear();
+        for (const auto &corner : prism->polygon)
+            shape["polygon"] += (shape["polygon"].empty() ? "" : ";") + text(corner.x) + "," + text(corner.y);
+        const auto prismEvaluator = Evaluator(forevertas::kCustomVolumeEntryEvaluationId, &shape);
+        int different = 0, crossings = 0;
+        for (int sample = 0; sample < 1000; ++sample) {
+            PhysicsSandboxStateView from = somewhere(), into = somewhere();
+            from.timeMs = 100u; into.timeMs = 110u;
+            const auto a = evaluator->CreateSession()->Observe(from, into);
+            const auto b = prismEvaluator->CreateSession()->Observe(from, into);
+            crossings += a.has_value();
+            if (a.has_value() != b.has_value() || (a && std::abs(a->timeMs - b->timeMs) > 1e-6)) ++different;
+        }
+        okay &= Check(different == 0 && crossings > 10,
+                      ("a graphics card's prism is not the box at " + std::to_string(different) + " of 1000 moves: " + name).c_str());
+    }
+    // a box that isn't turned stays what it was, on a graphics card and as text
+    const auto plain = forevertas::BuildCudaEvaluator({forevertas::kVolumeEntryEvaluationId, settingsOf({0, 0, 0})}, 10u);
+    okay &= Check(plain && std::holds_alternative<forevervalidator::experimental::PhysicsSandboxCudaVolumeEntryEvaluator>(*plain),
+                  "a box that isn't turned became a prism");
+    forevertas::ConditionTrigger straight;
+    straight.name = "b"; straight.sizeX = straight.sizeY = straight.sizeZ = 1.0;
+    okay &= Check(forevertas::EncodeConditionTriggers({straight}) == "box\tb\t0 0 0 1 1 1\n",
+                  "a box that isn't turned is written differently");
+    return okay;
+}
+
 // inside(...) and distance(..., trigger) against the geometry itself: a box,
 // a convex shape, an L-shaped one (cut into triangles) and a pose.
 bool TestTriggerConditions() {
@@ -3563,6 +3723,7 @@ int main(int argc, char **argv) {
             TestConditionLanguageParity() &&
             TestBooleanConditions() &&
             TestTriggerConditions() &&
+            TestTurnedBoxes() &&
             TestScriptedTarget() &&
             TestReplayPathRobustness();
     return okay ? 0 : 1;
