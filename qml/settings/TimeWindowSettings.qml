@@ -46,7 +46,7 @@ ColumnLayout {
         ? String(Math.floor(viewer.durationMs / viewer.tickDurationMs) * viewer.tickDurationMs) : ""
 
     // the title above the times when both don't fit on one line
-    readonly property bool narrow: width < rowTitle.implicitWidth + 2 * 92 + chainButton.implicitWidth
+    readonly property bool narrow: width < rowTitle.implicitWidth + 2 * 104 + chainButton.implicitWidth
                                            + dash.implicitWidth + menuButton.Layout.preferredWidth + 5 * timesRow.spacing
 
     Layout.fillWidth: true
