@@ -19,6 +19,7 @@
 #include <forevervalidator/experimental/physics_sandbox.h>
 
 namespace forevertas {
+struct WindowClockEvidence;
 
 enum class SearchWinnerSource : std::uint8_t {
     Baseline,
@@ -44,12 +45,15 @@ enum class SearchProgressStage : std::uint8_t {
     Mutations,
     FinalSamplingSetup,
     FinalSampling,
-    // Approximate physics: the last best rebuilt on exact physics.
+    // (a computer of an older version may report it: approximate physics' last best simulated again)
     ExactRebuild,
     // A group's search: no computer of the group searches for it yet.
     WaitingForGroupMachines,
     // A group's search: its computers search (completedWork: how many).
     SearchingOnGroup,
+    // Other programs left no room for one attempt in the graphics card's
+    // memory: the search goes on once there is some (or ends when stopped).
+    WaitingForGpuMemory,
 };
 
 struct SearchProgress {
@@ -92,16 +96,6 @@ struct SearchTimelineFrame {
     std::optional<std::uint32_t> stuntsScore = std::nullopt;
 };
 
-// Approximate physics: what the twin (the faster copy of the physics the
-// candidates ran on) scored for the best, before the bridge rebuilt it on exact
-// physics, and how far the exact run strayed from the twin's path.
-struct ApproximateResult {
-    double score = 0.0;
-    std::string description;
-    // Unset for the baseline: its inputs are not rebuilt.
-    std::optional<double> driftMeters;
-};
-
 struct SearchLiveUpdate {
     SearchWinnerSource winnerSource = SearchWinnerSource::Baseline;
     std::optional<std::uint64_t> winningIterationIndex;
@@ -121,12 +115,36 @@ struct SearchLiveUpdate {
     std::vector<SearchTimelineFrame> bestTimeline;
     std::vector<double> objectiveScores;
     std::vector<double> metricValues;
-    std::optional<ApproximateResult> approximate;
+    // Produced at the actual scoring tick, before any remote transfer. Only
+    // populated when submitting an ordered last-improvement attempt.
+    std::shared_ptr<const std::vector<NativeConditionReading>> orderedReadings = nullptr;
+    // The per-candidate evidence must follow the actual lane winner if the
+    // multithreaded scripted judge chooses a different provisional result.
+    std::shared_ptr<const WindowClockEvidence> windowClock = nullptr;
 };
 
 struct SearchStatisticsUpdate {
     std::uint64_t iterations = 0u;
     std::chrono::steady_clock::duration elapsed{};
+};
+
+// An exact CPU worker may evaluate a leased suffix in parallel, but it
+// cannot publish a reference. The coordinator admits the IDs in order.
+struct OrderedCpuAttempt {
+    std::uint64_t id = 0u;
+    std::uint64_t epoch = 0u;
+    std::shared_ptr<const SearchLiveUpdate> accepted;
+    double acceptedAtSeconds = 0.0;
+    // What the attempt changes when the search builds on its best: the
+    // accepted run, or an earlier one while improvements are collected
+    // (searches/attempt_collections.h), accepted in baseEpoch.
+    std::shared_ptr<const std::vector<SandboxInputEvent>> collectedBase = nullptr;
+    std::uint64_t baseEpoch = 0u;
+
+    const std::vector<SandboxInputEvent> &BaseInputs() const {
+        return collectedBase ? *collectedBase : accepted->bestInputs;
+    }
+    std::uint64_t BaseEpoch() const noexcept { return collectedBase ? baseEpoch : epoch; }
 };
 
 struct SearchRunControl {
@@ -142,12 +160,31 @@ struct SearchRunControl {
     // Every CPU attempt is reported, including incomparable Pareto samples.
     std::function<void(std::optional<std::uint64_t>,
                        std::optional<SearchLiveUpdate>)> attemptCompleted;
+    // Set by a pool that only keeps the best of those attempts: whether one
+    // with this sample and this many inputs could still be it. One that could
+    // not is reported without its sample (it could not later either).
+    std::function<bool(const EvaluationSample &, std::size_t)> mayBecomeBest;
+    // The coordinator owns the candidate ordinals and accepted reference.
+    // The worker must submit an attempt (or no score) before asking again.
+    std::function<std::optional<OrderedCpuAttempt>()> leaseOrderedCpuAttempt;
+    // Replay concrete winner inputs under the *original* lease, not under
+    // the newer reference that the winning attempt itself established.
+    std::optional<OrderedCpuAttempt> verifyOrderedAttempt;
     std::function<void(const SearchLiveUpdate &)>
             improvementTimelineSampled;
     std::function<void(std::uint32_t)> cudaBatchSizeChanged;
     std::function<void()> cudaWinnerResolved;
     std::function<std::optional<std::vector<SandboxInputEvent>>()>
             promotedBaselineInputs;
+    // Another number whenever promotedBaselineInputs may give other inputs
+    // than before: asked for before each attempt, without a lock.
+    std::function<std::uint64_t()> promotedBaselineRevision;
+    // Threads that change their base together (CollectingThreads::Enter in
+    // searches/attempt_collections.h): asked before a thread's first attempt
+    // of a collection, with its own best, and once more at its end.
+    std::function<std::optional<std::vector<SandboxInputEvent>>(
+            std::uint64_t collection, std::optional<SearchLiveUpdate> best)>
+            collectedBase;
     // Several GPUs on one search: the first of the next that many candidates
     // (a GPU claims a block of its batches at a time), so no two GPUs try the
     // same candidate.
@@ -165,8 +202,7 @@ struct SearchRunControl {
     // before each attempt on a CPU thread (worker: the thread's index among
     // the search's, cpuWorkerIndex), true when it may run, false when it did
     // not get its turn within wait (the caller checks stop and cancellation,
-    // then asks again). deviceTurn: before each batch on a device (a GPU, or
-    // the CPU threads Approximate physics runs a batch on), the same way;
+    // then asks again). deviceTurn: before each batch on a device (a GPU), the same way;
     // deviceTurnDone after the batch, run or not.
     std::function<bool(std::uint32_t worker, std::chrono::milliseconds wait)> cpuTurn;
     std::function<bool(forevervalidator::SimulationBackend device, std::chrono::milliseconds wait)>
@@ -180,6 +216,11 @@ struct SearchRunControl {
     bool sampleImprovementTimelines = true;
     bool sampleBestTimeline = true;
     bool reuseLoadedSandbox = false;
+    // Exact replay of a remotely qualified candidate: replay the same inputs
+    // without mutating again, under its known search ordinal (baseline is 0).
+    std::optional<std::uint64_t> verifyWindowOrdinal = std::nullopt;
+    bool recordWindowClock = false;
+    std::shared_ptr<const WindowClockEvidence> verifyWindowClock = nullptr;
 };
 
 class SearchCancelled final : public std::exception {
@@ -194,9 +235,16 @@ public:
 // the inputs the GPU found (they are kept: the CPU's run of them is real).
 inline constexpr char kParityErrorInputsLine[] = "Inputs the GPU found:";
 
+// What a search (or a pool's worker) without a result had run.
+struct AttemptWindowCounts {
+    std::uint64_t iterations, evaluatorCalls, mutations;
+};
+
 class NoEligibleEvaluation final : public std::runtime_error {
 public:
-    NoEligibleEvaluation() : std::runtime_error("no iteration satisfied the selected evaluation target") {}
+    explicit NoEligibleEvaluation(std::optional<AttemptWindowCounts> counts = std::nullopt)
+        : std::runtime_error("no iteration satisfied the selected evaluation target"), attemptWindow(counts) {}
+    const std::optional<AttemptWindowCounts> attemptWindow;
 };
 
 struct SearchExecutionContext {
@@ -228,34 +276,16 @@ struct SearchExecutionContext {
     std::uint32_t simulationHorizonMs = 6000u;
     const ConditionProgram *condition = nullptr;
     double searchStartedTimeSeconds = 0.0;
-    // Approximate physics: the sandbox is optimized CPU, the candidates run on
-    // the twin and each new best is rebuilt on exact physics. The twin runs on
-    // its GPU engine (CUDA, or HIP in builds without CUDA), or, with
-    // approximateCpuThreads, on that many CPU threads (the rebuild on one
-    // more: the multi-threaded CPU backend's last worker).
-    bool approximatePhysics = false;
-    std::uint32_t approximateCpuThreads = 0u;
     // The device and setup a calibrated batch size holds for (empty: none
     // is remembered): a search started again on them starts at the size
     // calibration chose last time.
     std::string calibrationKey = {};
-    // Approximate: how far (percent) its score of the base run may be from
-    // exact physics' before the search stops; 0 = it never stops.
-    std::uint32_t approximateTolerancePercent = 1u;
 };
 
 // The backend the search's candidates run on.
 inline forevervalidator::SimulationBackend CandidateBackend(
         const SearchExecutionContext &context) noexcept {
-#if FOREVERVALIDATOR_HAS_CUDA
-    constexpr auto twinBackend = forevervalidator::SimulationBackend::Cuda;
-#else
-    constexpr auto twinBackend = forevervalidator::SimulationBackend::Hip;
-#endif
-    if (!context.approximatePhysics) return context.sandbox.Backend();
-    return context.approximateCpuThreads != 0u
-            ? forevervalidator::SimulationBackend::OptimizedCpu
-            : twinBackend;
+    return context.sandbox.Backend();
 }
 
 struct SearchResult {
@@ -278,7 +308,10 @@ struct SearchResult {
     forevervalidator::experimental::PhysicsSandboxState bestSnapshot;
     std::vector<double> objectiveScores;
     std::vector<double> metricValues;
-    std::optional<ApproximateResult> approximate;
+    std::shared_ptr<const WindowClockEvidence> windowClock = nullptr;
+    // The batches of attempts a GPU really simulated here (0: a CPU did all
+    // of them, whatever device the search asked for).
+    std::uint64_t deviceBatches = 0u;
 };
 
 class SearchAlgorithm {

@@ -1,6 +1,7 @@
 #include "app/attempt_preview.h"
 
 #include "app/app_settings.h"
+#include "app/background_threads.h"
 #include "app/cuboid_target_model.h"
 #include "app/custom_volume_target_model.h"
 #include "app/pose_target_model.h"
@@ -101,7 +102,14 @@ void AttemptPreview::setEnabled(bool enabled) {
     schedule();
 }
 
+void AttemptPreview::requestShutdown() {
+    shuttingDown_ = true;
+    delay_.stop();
+    if (cancelled_) cancelled_->store(true);
+}
+
 void AttemptPreview::schedule() {
+    if (shuttingDown_) return;
     // the one being worked out is out of date
     if (cancelled_) cancelled_->store(true);
     delay_.start();
@@ -137,7 +145,8 @@ void AttemptPreview::start() {
     working_ = true;
     emit resultChanged();
     QPointer<AttemptPreview> self(this);
-    QThread *const thread = QThread::create([self, request = std::move(*request), cancelled, generation] {
+    QThread *const thread = NewBackgroundThread("previewing attempts",
+                                                 [self, request = std::move(*request), cancelled, generation] {
         auto preview = std::make_shared<AttemptsPreview>();
         QString error;
         try {
@@ -180,7 +189,6 @@ void AttemptPreview::start() {
         }, Qt::QueuedConnection);
     });
     thread->setStackSize(static_cast<uint>(kSearchThreadStackBytes));
-    connect(thread, &QThread::finished, thread, &QObject::deleteLater);
     threads_.removeAll(nullptr);
     threads_.append(thread);
     thread->start();

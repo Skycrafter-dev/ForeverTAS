@@ -2,6 +2,7 @@
 
 #include "app/app_settings.h"
 #include "app/compute_modules.h"
+#include "app/remote/peer_text.h"
 #include "app/remote/remote_groups.h"
 #include "app/remote/remote_worker.h"
 #include "diagnostics/diagnostics_log.h"
@@ -18,6 +19,7 @@
 #include <QSysInfo>
 
 #include <algorithm>
+#include <memory>
 #include <mutex>
 #include <thread>
 
@@ -99,20 +101,9 @@ RemoteSearch::RemoteSearch(QObject *parent) : QObject(parent) {
         emit changed();
         emit devicesChanged();
     });
+    sessionHub_.setChecksLiveBests(true);   // (its machines are other people's)
     connect(&sessionHub_, &RemoteHub::roomChanged, this, [this](const QString &code) {
-        if (code.isEmpty()) {
-            if (sessionClosing_) {
-                // closed on purpose: a new room if one is wanted by now (a new code: the old one no longer works)
-                sessionClosing_ = false;
-                if (sessionOpen_) sessionHub_.openRoom();
-            } else {
-                sessionOpen_ = false;   // (it ended by itself: TogetherSession opens another)
-            }
-        } else if (!sessionOpen_) {
-            // (opened while it was no longer wanted)
-            sessionClosing_ = true;
-            sessionHub_.closeRoom();
-        }
+        if (code.isEmpty()) sessionOpen_ = false;   // (it ended by itself: TogetherSession opens another)
         emit sessionRoomChanged();
         emit devicesChanged();
     });
@@ -132,11 +123,18 @@ RemoteSearch::RemoteSearch(QObject *parent) : QObject(parent) {
     });
 }
 
-RemoteSearch::~RemoteSearch() {
-    if (QProcess *const process = lender_) {
-        stopLender();
-        process->waitForFinished(2000);
-    }
+// ForeverTAS closes: the lending process goes with it, and none starts any more.
+void RemoteSearch::endLending() {
+    lendingOver_ = true;
+    stopLender();
+}
+
+RemoteSearch::~RemoteSearch() { shutDown(); }
+
+void RemoteSearch::shutDown() {
+    endLending();
+    // (killed: each ends at once)
+    for (QProcess *const process : findChildren<QProcess *>()) process->waitForFinished(2000);
     // (before the application: their sockets are its objects)
     std::lock_guard<std::mutex> guard(groupHubsLock);
     groupHubs.clear();
@@ -149,8 +147,8 @@ void RemoteSearch::setOpen(bool open) {
         status_ = tr("Opening a room...");
         hub_.openRoom();
     } else {
-        hub_.closeRoom();
         status_.clear();
+        hub_.closeRoom();
     }
     emit changed();
 }
@@ -158,16 +156,11 @@ void RemoteSearch::setOpen(bool open) {
 void RemoteSearch::setSessionRoomOpen(bool open) {
     if (open == sessionOpen_) return;
     sessionOpen_ = open;
-    if (!open) {
-        if (sessionHub_.roomActive() && !sessionHub_.roomCode().isEmpty()) {
-            sessionClosing_ = true;
-            sessionHub_.closeRoom();
-        }
-        // (one still opening closes once open)
-    } else if (!sessionHub_.roomActive()) {
-        sessionHub_.openRoom();
+    if (open) {
+        sessionHub_.openRoom();   // (a new code each time: an old one no longer works)
+    } else {
+        sessionHub_.closeRoom();
     }
-    // (else it opens once the one closing has closed)
     emit sessionRoomChanged();
 }
 
@@ -185,14 +178,14 @@ QVariantList RemoteSearch::workers() const {
         for (const QJsonValue &value : hello.value("gpus").toArray()) {
             const QJsonObject gpu = value.toObject();
             const QString key = id + QLatin1Char('/') + gpu.value("backend").toString();
-            list.append(QVariantMap{{"id", id}, {"key", key}, {"name", gpu.value("name").toString()},
+            list.append(QVariantMap{{"id", id}, {"key", key}, {"name", PeerText(gpu.value("name").toString(), 100)},
                                     {"backend", gpu.value("backend").toString()}, {"threads", 0},
                                     {"used", !unused_.contains(key)}});
         }
         const QJsonObject cpu = hello.value("cpu").toObject();
         if (cpu.value("threads").toInt() > 0) {
             const QString key = id + QStringLiteral("/cpu");
-            list.append(QVariantMap{{"id", id}, {"key", key}, {"name", cpu.value("name").toString()},
+            list.append(QVariantMap{{"id", id}, {"key", key}, {"name", PeerText(cpu.value("name").toString(), 100)},
                                     {"backend", QStringLiteral("cpu")}, {"threads", cpu.value("threads").toInt()},
                                     {"used", !unused_.contains(key)}});
         }
@@ -259,7 +252,7 @@ QString RemoteSearch::deviceMachineName(const QString &device) const {
     const bool session = device.startsWith(kSessionDevice);
     const QJsonObject hello = session ? sessionHub_.workerHello(device.mid(kSessionDevice.size()))
                                       : hub_.workerHello(device);
-    const QString machine = hello.value("machine").toString();
+    const QString machine = PeerText(hello.value("machine").toString(), 100);
     return machine.isEmpty() ? device : machine;
 }
 
@@ -278,7 +271,7 @@ void RemoteSearch::load() {
         Joined group;
         group.id = object.value("id").toString();
         if (group.id.isEmpty()) continue;
-        group.name = object.value("name").toString();
+        group.name = PeerText(object.value("name").toString(), 100);
         group.invite = object.value("invite").toString();
         group.owner = object.value("owner").toBool();
         group.lend = object.value("lend").toBool();
@@ -292,7 +285,7 @@ void RemoteSearch::save() const {
     for (const auto &[id, group] : groups_)
         saved.append(QJsonObject{{"id", id}, {"name", group.name}, {"invite", group.invite},
                                  {"owner", group.owner}, {"lend", group.lend}, {"search", group.search}});
-    AppSettings::Instance().setValue(QStringLiteral("remote/groups"),
+    AppSettings::Instance().setShared(QStringLiteral("remote/groups"),
                                      QJsonDocument(saved).toJson(QJsonDocument::Compact));
 }
 
@@ -319,7 +312,11 @@ QVariantList RemoteSearch::groups() const {
     for (const auto &[id, group] : groups_) {
         const RemoteHub *const hub = GroupHub(id, false);
         QVariantList credits;
-        for (const QJsonValue &value : group.status.value("credits").toArray()) credits.append(value.toObject().toVariantMap());
+        for (const QJsonValue &value : group.status.value("credits").toArray()) {
+            QVariantMap credit = value.toObject().toVariantMap();
+            credit.insert(QStringLiteral("name"), PeerText(credit.value(QStringLiteral("name")).toString(), 100));
+            credits.append(credit);
+        }
         list.append(QVariantMap{{"id", id},
                                 {"name", group.name},
                                 {"invite", id == QLatin1String("public") ? QString() : group.invite},
@@ -343,7 +340,7 @@ void RemoteSearch::joined(const QJsonObject &answer, const QString &invite, bool
     const QString id = answer.value("id").toString();
     Joined &group = groups_[id];
     group.id = id;
-    group.name = answer.value("name").toString();
+    group.name = PeerText(answer.value("name").toString(), 100);
     if (!invite.isEmpty()) group.invite = invite;
     group.owner = group.owner || owner;
     save();
@@ -445,7 +442,8 @@ void RemoteSearch::refreshGroups() {
                          if (found == groups_.end()) return;
                          if (error.isEmpty()) {
                              found->second.status = answer;
-                             if (!answer.value("name").toString().isEmpty()) found->second.name = answer.value("name").toString();
+                             const QString name = PeerText(answer.value("name").toString(), 100);
+                             if (!name.isEmpty()) found->second.name = name;
                          }
                          emit groupsChanged();
                      });
@@ -506,7 +504,7 @@ QVariantList RemoteSearch::roomMachines() const {
                 {"used", entry.value("used")}});
     }
     for (auto &[id, list] : parts) {
-        const QString name = hub_.workerHello(id).value("machine").toString();
+        const QString name = PeerText(hub_.workerHello(id).value("machine").toString(), 100);
         machines.append(QVariantMap{{"id", id}, {"name", name.isEmpty() ? id : name}, {"parts", list}});
     }
     return machines;
@@ -573,7 +571,7 @@ void RemoteSearch::updateGroup(Joined &group) {
                 });
             });
         }
-        if (!hub->groupOpen()) hub->openGroup(GroupUrl(group.id, QStringLiteral("client"), CurrentMember()));
+        if (!hub->roomActive()) hub->openGroup(GroupUrl(group.id, QStringLiteral("client"), CurrentMember()));
     } else if (RemoteHub *const hub = GroupHub(group.id, false)) {
         hub->closeRoom();
     }
@@ -612,7 +610,7 @@ QString RemoteSearch::SessionDevice(const QString &worker) {
 
 void RemoteSearch::updateLending() {
     QStringList wanted;
-    if (!localGpuBusy_ && lendingPaused().isEmpty()) {
+    if (!lendingOver_ && !localGpuBusy_ && lendingPaused().isEmpty()) {
         for (const QString &code : lendRooms_) wanted << kRoomLending + code;   // (rooms first: as a machine's own)
         for (const auto &[id, group] : groups_)
             if (group.lend && id != QLatin1String("public")) wanted << id;
@@ -660,10 +658,20 @@ void RemoteSearch::startLender(const QStringList &ids) {
              qEnvironmentVariable("APPDIR", QCoreApplication::applicationDirPath())},
             {QStringLiteral("--lend"), lendGpu() ? QStringLiteral("gpu,cpu") : QStringLiteral("cpu"),
              QStringLiteral("--cpu-threads"), QString::number(lendCpuThreads())});
-    connect(process, &QProcess::readyRead, this, [this, process] {
+    // What it printed last, and whether the worker itself has spoken: a sandbox that refuses to start it says why
+    // in a line of its own.
+    struct Said {
+        bool worker = false;
+        QByteArray last;
+    };
+    const auto said = std::make_shared<Said>();
+    connect(process, &QProcess::readyRead, this, [this, process, said] {
         while (process->canReadLine()) {
             const QByteArray line = process->readLine().trimmed();
             diagnostics::Log("lent: %s", line.constData());
+            if (line.contains("worker:")) said->worker = true;
+            else if (!line.isEmpty()) said->last = line.left(300);
+            if (lender_ != process) continue;
             static const QByteArray kProblem = "worker: problem: ";
             if (const qsizetype at = line.indexOf(kProblem); at >= 0) {
                 lenderProblem_ = QString::fromUtf8(line.mid(at + kProblem.size()));
@@ -671,11 +679,13 @@ void RemoteSearch::startLender(const QStringList &ids) {
             }
         }
     });
-    connect(process, &QProcess::finished, this, [this, process](int code) {
-        diagnostics::Log("lent: the worker ended (%d)", code);
+    const auto over = [this, process, said](const QString &why) {
         process->deleteLater();
         if (lender_ != process) return;
         lender_ = nullptr;
+        if (lenderProblem_.isEmpty() && !said->worker)
+            lenderProblem_ = tr("Lending could not start: %1")
+                                     .arg(said->last.isEmpty() ? why : QString::fromUtf8(said->last));
         // the rooms it lent to have ended (a room ends with its window)
         for (const QString &id : lentTo_)
             if (id.startsWith(kRoomLending)) lendRooms_.removeAll(id.mid(kRoomLending.size()));
@@ -683,6 +693,16 @@ void RemoteSearch::startLender(const QStringList &ids) {
         emit groupsChanged();
         // it ended by itself (the relay, the network): again a little later
         QTimer::singleShot(30 * 1000, this, [this] { updateLending(); });
+    };
+    connect(process, &QProcess::finished, this, [over](int code) {
+        diagnostics::Log("lent: the worker ended (%d)", code);
+        over(tr("the lending process ended at once (%1)").arg(code));
+    });
+    // (a program that cannot be started never finishes)
+    connect(process, &QProcess::errorOccurred, this, [over, process](QProcess::ProcessError error) {
+        if (error != QProcess::FailedToStart) return;
+        diagnostics::Log("lent: the worker did not start (%s)", qUtf8Printable(process->errorString()));
+        over(process->errorString());
     });
     lender_ = process;
     lentTo_ = ids;
@@ -701,6 +721,7 @@ void RemoteSearch::startLender(const QStringList &ids) {
 #endif
     diagnostics::Log("lending to %s (%s)", qUtf8Printable(ids.join(QStringLiteral(", "))),
                      sandboxed ? "in a sandbox" : "no sandbox");
+    EndWithThisProcess(process);
     process->start(command.program, command.arguments);
     emit groupsChanged();
 }

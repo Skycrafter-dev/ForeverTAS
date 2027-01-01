@@ -76,9 +76,6 @@ cmake_args=(
 if command -v sccache >/dev/null 2>&1; then
     cmake_args+=(-DCMAKE_CXX_COMPILER_LAUNCHER=sccache)
 fi
-if [[ -n "${FOREVERTAS_ENABLE_TWIN:-}" ]]; then
-    cmake_args+=("-DFOREVERTAS_ENABLE_TWIN=${FOREVERTAS_ENABLE_TWIN}")
-fi
 if [[ -n "${FOREVERTAS_VALIDATOR_SOURCE:-}" ]]; then
     cmake_args+=(
         "-DFETCHCONTENT_SOURCE_DIR_FOREVERVALIDATOR=${FOREVERTAS_VALIDATOR_SOURCE}"

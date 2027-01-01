@@ -27,12 +27,10 @@ public:
     Participant(ComputeShares &shares) : shares(shares) {}
     ~Participant() {
         if (cpu) shares.remove(Resource::Cpu, cpu);
-        if (cpuBatch) shares.remove(Resource::Cpu, cpuBatch);
         for (auto &[resource, consumer] : devices) shares.remove(resource, consumer);
     }
     ComputeShares &shares;
     std::shared_ptr<Consumer> cpu;
-    std::shared_ptr<Consumer> cpuBatch;
     std::map<Resource, std::shared_ptr<Consumer>> devices;
 };
 
@@ -281,11 +279,9 @@ void ComputeShares::batchDone(Resource resource, const std::shared_ptr<Consumer>
 
 std::shared_ptr<ComputeShares::Participant> ComputeShares::join(std::uint64_t searchId,
                                                                 std::uint32_t cpuThreads,
-                                                                std::uint32_t cpuBatchThreads,
                                                                 std::vector<Resource> devices) {
     auto participant = std::make_shared<Participant>(*this);
     if (cpuThreads > 0u) participant->cpu = add(Resource::Cpu, searchId, cpuThreads, false);
-    if (cpuBatchThreads > 0u) participant->cpuBatch = add(Resource::Cpu, searchId, cpuBatchThreads, true);
     for (const Resource device : devices) {
         if (device == Resource::Cpu || participant->devices.count(device) != 0u) continue;
         participant->devices.emplace(device, add(device, searchId, 1u, true));
@@ -297,19 +293,11 @@ std::shared_ptr<ComputeShares::Participant> ComputeShares::join(std::uint64_t se
                                                                 const SearchRequest &request,
                                                                 const std::vector<SearchDevice> &devices) {
     std::uint32_t cpuThreads = 0u;
-    std::uint32_t cpuBatchThreads = 0u;
     std::vector<Resource> gpus;
     const auto addDevice = [&](PhysicsBackend backend, std::uint32_t threads) {
         if (backend == PhysicsBackend::Cuda) gpus.push_back(Resource::Cuda);
         else if (backend == PhysicsBackend::Hip) gpus.push_back(Resource::Hip);
-        else if (backend == PhysicsBackend::MultiThreadedCpu) {
-            if (request.approximatePhysics && threads >= 2u)
-                cpuBatchThreads = threads - 1u;
-            else
-                cpuThreads = std::max(cpuThreads, threads);
-        } else {
-            cpuThreads = std::max(cpuThreads, 1u);
-        }
+        else cpuThreads = std::max(cpuThreads, backend == PhysicsBackend::MultiThreadedCpu ? threads : 1u);
     };
     if (devices.empty()) {
         addDevice(request.backend, request.parallelSampleCount);
@@ -318,7 +306,7 @@ std::shared_ptr<ComputeShares::Participant> ComputeShares::join(std::uint64_t se
         for (const SearchDevice &device : devices)
             if (device.remote.empty()) addDevice(device.backend, device.parallelSampleCount);
     }
-    return join(searchId, cpuThreads, cpuBatchThreads, std::move(gpus));
+    return join(searchId, cpuThreads, std::move(gpus));
 }
 
 void ComputeShares::Install(const std::shared_ptr<Participant> &participant, SearchRunControl &control) {
@@ -339,7 +327,7 @@ void ComputeShares::Install(const std::shared_ptr<Participant> &participant, Sea
     const auto consumerOf = [participant, resourceOf](forevervalidator::SimulationBackend backend)
             -> std::shared_ptr<Consumer> {
         const Resource resource = resourceOf(backend);
-        if (resource == Resource::Cpu) return participant->cpuBatch;
+        if (resource == Resource::Cpu) return nullptr;   // (shared out by thread: cpuTurn)
         const auto found = participant->devices.find(resource);
         return found == participant->devices.end() ? nullptr : found->second;
     };

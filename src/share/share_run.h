@@ -48,13 +48,16 @@ struct MadeRunCode {
     std::string text;
     RunCode run;
     std::string error;  // empty on success; a sentence for the UI
+    bool canceled = false;
 };
 
 // The run code of an input script on a scenario: the scenario's map, the
 // seed (the replay's, or `scenario.validationSeed` for a map), the script's
-// commands and the result they reach within `simulationHorizonMs`.
+// commands and the result they reach within `simulationHorizonMs`
+// (kMaximumRunCodeTimeMs at most). `cancelled` ends it (canceled, with an error).
 MadeRunCode MakeRunCode(const RunScenario &scenario, std::string_view inputScript,
-                        std::uint32_t simulationHorizonMs);
+                        std::uint32_t simulationHorizonMs,
+                        const std::atomic<bool> *cancelled = nullptr);
 
 struct RebuiltMap {
     std::string path;
@@ -106,6 +109,12 @@ RunCheck CheckRun(const RunCode &run, const std::string &packDirectory, const Ru
 // result. Ready: open scenarioPath with validationSeed and inputScript.
 AppliedRun ApplyRunCode(const RunCode &run, const std::string &packDirectory,
                         const std::string &mapsDirectory);
+
+// A run code that only shares its map (a TAS together session's): refused when it holds a run, which would be
+// simulated here for as long as it says. Checked as CheckRun does (`cancelled` ends it), then the map is written.
+constexpr std::uint32_t kMapCodeLongestMs = 5000u;
+AppliedRun ApplyMapCode(const RunCode &run, const std::string &packDirectory, const std::string &mapsDirectory,
+                        const std::atomic<bool> *cancelled = nullptr);
 
 }  // namespace forevertas::share
 

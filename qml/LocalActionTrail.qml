@@ -151,6 +151,9 @@ Item {
         }
         refresh()
     }
+    // What the last step opened is still moving into place (a folded group
+    // unfolds): the next step's control is not where it will be yet.
+    function stillOpening() { return waitingEffectPaint && !!step?.opening && step.opening() }
     function refresh() {
         if (!active || !step || applying)
             return
@@ -160,6 +163,8 @@ Item {
         }
         const rect = liveRect(step.anchor())
         if (!rect.width) {
+            if (stillOpening())
+                return
             if (flying || waitingPaint || ++waited > 20)
                 clear()
             return
@@ -256,8 +261,12 @@ Item {
         onTriggered: {
             if (!trail.active || !trail.waitingEffectPaint)
                 return
-            trail.waitingEffectPaint = false
             frameDeadline.stop()
+            if (trail.stillOpening()) {
+                restart()
+                return
+            }
+            trail.waitingEffectPaint = false
             trail.nextStep()
         }
     }

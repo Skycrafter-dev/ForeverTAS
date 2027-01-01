@@ -16,6 +16,7 @@ RowLayout {
     property real dragStep: 1
     property bool liveScrub: true
     property var valueParser: null
+    property var expressionValueParser: null
     property var inputPattern: null
     property var valueFormatter: null
     property int decimals: 0
@@ -64,6 +65,7 @@ RowLayout {
         dragStep: root.dragStep
         liveScrub: root.liveScrub
         valueParser: root.valueParser
+        expressionValueParser: root.expressionValueParser
         inputPattern: root.inputPattern
         valueFormatter: root.valueFormatter
         decimals: root.decimals

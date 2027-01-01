@@ -34,6 +34,7 @@ ColumnLayout {
         value: root.settings["deformationCount"] ?? ""
         running: root.running
         minimum: 1
+        maximum: 10000
         onEdited: value => root.updateSetting("deformationCount", value)
     }
     DurationField {
@@ -54,8 +55,8 @@ ColumnLayout {
         integer: SteeringDisplay.nativeUnits
         decimals: SteeringDisplay.nativeUnits ? 0 : 3
         dragStep: SteeringDisplay.nativeUnits ? 1 : 0.01
-        minimum: SteeringDisplay.nativeUnits ? -65536 : -1
-        maximum: SteeringDisplay.nativeUnits ? 65536 : 1
+        minimum: SteeringDisplay.nativeUnits ? -131072 : -2
+        maximum: SteeringDisplay.nativeUnits ? 131072 : 2
         onLowEdited: value => root.updateSetting("amplitudeMin", SteeringDisplay.storedValue(value, SteeringDisplay.unit))
         onHighEdited: value => root.updateSetting("amplitudeMax", SteeringDisplay.storedValue(value, SteeringDisplay.unit))
     }

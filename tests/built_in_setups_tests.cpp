@@ -2,8 +2,12 @@
 // tab on a replay's TAS like a pasted settings code, its map-specific part
 // (a point, a box, a window near the run) placed from the base run, then
 // searched on the CPU for a few seconds: it must find an improvement.
+// speed-box searches from a fixed seed within an attempt budget instead
+// (SECONDS is then only a guard against a hang), so a loaded computer that
+// runs fewer attempts per second cannot fail it.
 //
-//   forevertas-built-in-setups-tests PACKS REPLAY SETUP_ID [SECONDS [POINT_SEED]]
+//   forevertas-built-in-setups-tests PACKS REPLAY SETUP_ID [SECONDS [SEED]]
+//   (SEED: uberbug's point seed or speed-box's steering seed)
 #include "app/app_preferences.h"
 #include "app/app_settings.h"
 #include "app/history_model.h"
@@ -47,7 +51,7 @@ QString Ms(qint64 value) { return QString::number(value / 10 * 10); }
 
 int main(int argc, char **argv) {
     if (argc < 4) {
-        std::fprintf(stderr, "usage: forevertas-built-in-setups-tests PACKS REPLAY SETUP_ID [SECONDS [POINT_SEED]]\n");
+        std::fprintf(stderr, "usage: forevertas-built-in-setups-tests PACKS REPLAY SETUP_ID [SECONDS [SEED]]\n");
         return 2;
     }
     QGuiApplication application(argc, argv);
@@ -61,9 +65,14 @@ int main(int argc, char **argv) {
     const QString replay = QString::fromLocal8Bit(argv[2]);
     const QString setup = QString::fromLocal8Bit(argv[3]);
     const int seconds = argc > 4 ? std::atoi(argv[4]) : 15;
+    const bool speedBox = setup == QLatin1String("speed-box");
+    // speed-box: seed 18 finds its first improvement (score 66.30 -> 66.74 into the box on primary.Replay.Gbx) within
+    // about 250..400 attempts on every run and every load; the budget leaves room for eight times that
+    constexpr double kSpeedBoxAttempts = 3000;
     bool validSeed = false;
-    const auto pointSeed = (argc > 5 ? QString::fromLocal8Bit(argv[5]) : QStringLiteral("1179926867")).toUInt(&validSeed);
-    if (!validSeed || argc > 6 || (argc > 5 && setup != QStringLiteral("uberbug"))) return 2;
+    const auto pointSeed = (argc > 5 ? QString::fromLocal8Bit(argv[5])
+                                     : speedBox ? QStringLiteral("18") : QStringLiteral("1179926867")).toUInt(&validSeed);
+    if (!validSeed || argc > 6 || (argc > 5 && setup != QStringLiteral("uberbug") && !speedBox)) return 2;
     AppPreferences::Instance().setPacksDirectory(packs);
     AppPreferences::Instance().setCpuWorkerCount(QString::number(std::max(2, QThread::idealThreadCount())));
 
@@ -127,10 +136,14 @@ int main(int argc, char **argv) {
         search->setEvaluationTargetSetting(QStringLiteral("centerY"), QString::number(there.y()));
         search->setEvaluationTargetSetting(QStringLiteral("centerZ"), QString::number(there.z()));
         steering(at - 2000, at - 300);
+        search->setRandomizeSeedsOnStart(false);
+        search->setModifierPassSetting(0, QStringLiteral("seed"), QString::number(pointSeed));
         search->setSimulationHorizonMs(Ms(at + 1500));
-        placed = QStringLiteral("a box on the run at %1 ms").arg(at);
+        placed = QStringLiteral("a box on the run at %1 ms, seed %2").arg(at).arg(pointSeed);
     } else if (setup == QLatin1String("checkpoint-distance")) {
         search->setEvaluationTargetSetting(QStringLiteral("checkpointIndex"), QStringLiteral("1"));
+        // (a replay may not steer in its first 1.5 s: random steering then has nothing to alter)
+        search->setBaseInputScript(QStringLiteral("0.00 press up\n0.50 steer 30000\n1.00 steer 0\n"));
         window(1500, 2000);
         steering(0, 1500);
         search->setSimulationHorizonMs(QStringLiteral("2000"));
@@ -178,7 +191,10 @@ int main(int argc, char **argv) {
     timer.start();
     search->startSearch();
     const auto improvements = [&] { return search->liveRow().value(QStringLiteral("improvements")).toULongLong(); };
-    WaitFor([&] { return improvements() > 0u; }, seconds * 1000);
+    if (speedBox)
+        WaitFor([&] { return improvements() > 0u || search->attemptCount() >= kSpeedBoxAttempts; }, std::max(seconds, 240) * 1000);
+    else
+        WaitFor([&] { return improvements() > 0u; }, seconds * 1000);
     const double found = timer.elapsed() / 1000.0;
     const qulonglong count = improvements();
     // the best as History shows it (its first column: the target's value)

@@ -41,8 +41,9 @@ enum class ShareCodeKind : std::uint8_t { Run, Settings };
 
 // --- run codes --------------------------------------------------------------
 
-enum class ShareInputAction : std::uint8_t { Up, Down, Left, Right, Enter, Steer, Gas };
-inline constexpr std::size_t kShareInputActionCount = 7u;
+// Horn and the keys are read by the scripts of TMUnlimiter maps.
+enum class ShareInputAction : std::uint8_t { Up, Down, Left, Right, Enter, Steer, Gas, Horn, Key1, Key2 };
+inline constexpr std::size_t kShareInputActionCount = 10u;
 
 // One input-script command (the script's own time, 10 ms aligned): a switch
 // press or release, or an analog value.
@@ -54,6 +55,10 @@ struct ShareInput {
 };
 
 bool operator==(const ShareInput &a, const ShareInput &b);
+
+// The longest run a code holds. Checking one takes memory for every tick up
+// to its result's time (about 80 bytes each), before the first is simulated.
+inline constexpr std::uint32_t kMaximumRunCodeTimeMs = 3u * 60u * 60u * 1000u;
 
 // What the run reaches on exact physics: the finish, or the state at
 // `timeMs` when it does not finish by then.
@@ -159,6 +164,16 @@ struct DecodedShareCode {
 };
 
 DecodedShareCode DecodeShareCode(std::string_view text);
+
+// A settings code leaves out the settings that have their default. Which
+// default is part of the format (share_code_defaults.inc), not the one the
+// registry has today: changing that one must not change the codes people
+// already have. `category` is "search", "pass" or "target".
+std::optional<std::string_view> SettingsCodeDefault(std::string_view category, std::string_view id,
+                                                    std::string_view key);
+// The registry's defaults with the values a code means by leaving them out.
+OptionSettings SettingsCodeDefaults(std::string_view category, std::string_view id,
+                                    OptionSettings registryDefaults);
 
 // --- what a paste shows before anything changes -------------------------------
 

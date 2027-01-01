@@ -10,6 +10,8 @@ Popup {
     objectName: "shareCodeNotice"
     property string text: ""
     property bool warning: false
+    // shown until it is closed
+    property bool stays: false
     // a run code being made: shown until it is done
     property bool busy: false
 
@@ -17,7 +19,8 @@ Popup {
         text = message
         warning = isWarning === true
         open()
-        hideTimer.restart()
+        if (stays) hideTimer.stop()
+        else hideTimer.restart()
     }
 
     modal: false

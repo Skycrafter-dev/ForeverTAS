@@ -64,6 +64,8 @@ class SimulationDebuggerModel final : public QObject {
     bool shutdownReady() const { return debugger_.state() == QProcess::NotRunning; }
     bool preparing() const;
     bool active() const;
+    // a session is asked for and starts once the one before it has ended
+    bool startPending() const { return pendingStart_; }
     bool running() const;
     bool stepping() const;
     bool compiling() const;
@@ -295,7 +297,13 @@ class SimulationDebuggerModel final : public QObject {
     void failSession(const QString &message);
     void setRunning(bool value);
     void beginPendingSession();
-    void stopSessionProcess(bool keepPendingStart);
+    void stopSessionProcess(bool keepPendingStart, const QString &status = {});
+    void dropPendingStart();
+    void handleWorkerExit(const ProcessedDebuggerOutput &output, int exitCode);
+    void settlePendingPause();
+    // Whether LLDB's answer to the command can move or stop the simulation
+    // (those answers settle a pause asked for on their own).
+    static bool MovesSimulation(CommandKind kind);
 
     std::vector<SourceFile> sources_;
     std::vector<Variable> variables_;

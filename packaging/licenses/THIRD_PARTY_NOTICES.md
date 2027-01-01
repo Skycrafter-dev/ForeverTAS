@@ -20,8 +20,9 @@ The AMD HIP Linux AppImage bundles the HIP runtime, ROCr HSA runtime,
 rocprofiler-register, and libdrm-amdgpu. Their license notices are included
 beside this file in that bundle.
 
-Release builds also ship the In-game render mode and the libraries it uses;
-their licenses are in the `render-module` folder beside this file.
+Builds with the In-game render mode (releases, and source builds unless it is
+turned off) also ship the libraries it uses; their licenses are in the
+`render-module` folder beside this file.
 
 Voice control uses mse, ForeverTAS's own speech engine; its notices (and the
 MinGW-w64 runtime licence of the Windows build) are in the `voice` folder beside

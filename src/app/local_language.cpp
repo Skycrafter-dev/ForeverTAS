@@ -25,7 +25,9 @@ const Pattern patterns[] = {
 {R"((?:what can i say about|which commands work (?:on|with)) (passes|inputs|search|tabs|viewer|map|settings|results)(?: (?:by|using|with) voice)?)","what can i say about %1"},
 
 {R"((?:go|take me|jump|move|step) back(?: in time)?|back to (?:where i was|the previous position)|return to (?:my |the )?(?:last|previous) (?:position|jump))","navigation back"},
-{R"((?:go|jump|move|skip|scrub|take me|navigate|bring me|set (?:the )?(?:playhead|clock|timeline)|seek) (?:to |at |back to )?(?:time |timestamp )?([0-9]+(?:\.[0-9]+)?) ?(?:seconds?|secs?|s)?)","go to %1 seconds"},
+// A time to go to. "Skip 5 seconds" and "jump 5 seconds" are amounts, not places: they go forward (below).
+{R"((?:(?:go|jump|move|skip|scrub|take me|navigate|bring me|set (?:the )?(?:playhead|clock|timeline)|seek) (?:(?:to |at |back to )(?:time |timestamp )?|time |timestamp )|(?:go|take me|navigate|bring me|set (?:the )?(?:playhead|clock|timeline)|seek) )([0-9]+(?:\.[0-9]+)?) ?(?:seconds?|secs?|s)?)","go to %1 seconds"},
+{R"((?:jump|move|scrub) ([0-9]+(?:\.[0-9]+)?))","go to %1 seconds"},
 {R"((?:jump|skip|move|go|step|take (?:me|it)|wind) (?:back|backwards|backward) (?:by )?([0-9]+(?:\.[0-9]+)?) ?(?:seconds?|secs?|s))","rewind %1 seconds"},
 {R"((?:go|jump|move|skip|take me|seek|scrub|navigate|bring me) (?:to |at |back to )?(?:the )?(?:beginning|start|very start|beginning of (?:this|the) (?:race|replay|run)))","go to 0 seconds"},
 {R"((?:go|jump|move|skip|take me|seek|scrub|navigate|bring me) (?:to |at )?(?:the )?(end|finish)(?: (?:of (?:the |this )?(?:race|replay|run)|line))?)","go to the end"},
@@ -78,6 +80,11 @@ const Pattern patterns[] = {
 // A relative seek forward ("go forward 3 seconds"): the viewer's Go to reads "+3".
 {R"((?:fast forward|(?:go|skip|jump|move|scrub|seek|head) (?:forward|forwards|ahead|on)|forward|forwards)(?: by)? ([0-9]+(?:\.[0-9]+)?) ?(?:seconds?|secs?|s))","go to +%1 seconds"},
 {R"((?:go|skip|jump|move|scrub|fast forward) ([0-9]+(?:\.[0-9]+)?) ?(?:seconds?|secs?|s) (?:forward|forwards|ahead|on|later))","go to +%1 seconds"},
+// An amount with no direction is forward; only "back" and "rewind" go back.
+{R"(skip (?:by )?([0-9]+(?:\.[0-9]+)?) ?(?:seconds?|secs?|s)?)","go to +%1 seconds"},
+{R"((?:jump|move|scrub) (?:by )?([0-9]+(?:\.[0-9]+)?) ?(?:seconds?|secs?|s))","go to +%1 seconds"},
+{R"((?:go|seek) by ([0-9]+(?:\.[0-9]+)?) ?(?:seconds?|secs?|s))","go to +%1 seconds"},
+{R"((?:go|skip|jump|move|scrub) (?:the |my )?(?:timeline|replay|race|playhead) (?:forward |forwards |ahead )?(?:by )?([0-9]+(?:\.[0-9]+)?) ?(?:seconds?|secs?|s))","go to +%1 seconds"},
 // Where every pass may change inputs, said as one bound: from a time on, or until a time.
 {R"((?:change|set|make|let|have)? ?(?:all |the |my )*(?:input )?(?:passes|pass|mutations|modifications|modifiers|input changes|changes)(?: window)? (?:to )?(?:start|begin) (?:from|at) ([0-9]+(?:\.[0-9]+)?) ?(?:seconds?|secs?|s))","set input modification window from %1 seconds until the finish"},
 {R"((?:change|set|make|let|have)? ?(?:all |the |my )*(?:input )?(?:passes|pass|mutations|modifications|modifiers|input changes|changes)(?: window)? (?:to )?(?:stop|end|finish) (?:from|at|after|by) ([0-9]+(?:\.[0-9]+)?) ?(?:seconds?|secs?|s))","set input modification window from 0 seconds until %1 seconds"},

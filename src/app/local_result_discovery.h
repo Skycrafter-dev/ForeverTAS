@@ -67,7 +67,7 @@ struct LocalDiscoveredResult {
     std::optional<int> searchedBaseRevision;
     std::optional<qint64> observedSaveUtcMs; // No durable save time for the live row.
     bool fromOlderBase=false;
-    bool live=false, approximateComparison=false;
+    bool live=false;
     bool savedInputDeclared=false; // Metadata only; not a file existence check.
     std::optional<LocalResultWinner> nativeWinner; // Present only in the live cache, not saved History.
 };

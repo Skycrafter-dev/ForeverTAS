@@ -6,6 +6,7 @@
 #include "viewer/race_viewer_controller.h"
 #include "mutations/input_event_utils.h"
 #include "viewer/render_module_library.h"
+#include "viewer/viewer_shutdown.h"
 
 #include <QMetaObject>
 #include <QPointer>
@@ -53,6 +54,10 @@ public:
         quint64 serial = 0;
         QString packs;
         QString map;
+        // the map's look (loadedLookKey): the file may be saved again with another
+        QString look;
+        int mapWorld = FTRM_WORLD_GAME;
+        RecordedFrames recordedFrames;
         std::vector<FtrmControl> controls;
         quint64 controlsRevision = 0;
         QSize size;
@@ -89,21 +94,26 @@ private:
             fail(QObject::tr("The In-game renderer is unavailable."));
             return;
         }
-        if (module_ == nullptr || packs_ != request.packs || map_ != request.map) {
+        if (module_ == nullptr || packs_ != request.packs || map_ != request.map ||
+            look_ != request.look) {
             QMetaObject::invokeMethod(request.item.data(), [item = request.item, serial = request.serial] {
                 if (item) item->loading(serial);
             }, Qt::QueuedConnection);
             release();
+            if (ViewerClosing()) return;
+            const ViewerMapLoad counted;
             // (the first race on this graphics driver: drawn in a process of its own first)
             if (CheckRaceDrawing(request.packs, request.map) == RaceDrawing::Fails) {
                 fail(QObject::tr("This graphics driver can't draw the run. Update it."));
                 return;
             }
+            if (ViewerClosing()) return;   // (the check above ended for it)
             module_ = library.create(request.packs.toUtf8().constData(),
                                      RenderModuleCacheDirectory().toUtf8().constData(), error.data(),
                                      static_cast<int>(error.size()));
-            if (module_ == nullptr || !library.prepare(module_, request.map.toUtf8().constData(), 0, error.data(),
-                                                       static_cast<int>(error.size())) ||
+            if (module_ == nullptr || !PrepareModuleMap(library, module_, request.map.toUtf8().constData(),
+                                                        request.mapWorld, request.recordedFrames, error.data(),
+                                                        static_cast<int>(error.size())) ||
                 !library.upload(module_, error.data(), static_cast<int>(error.size()))) {
                 diagnostics::Log("run preview: the map could not be loaded: %s", error.data());
                 release();
@@ -112,6 +122,7 @@ private:
             }
             packs_ = request.packs;
             map_ = request.map;
+            look_ = request.look;
             generation_ = RenderModuleDeviceGeneration();
             diagnostics::Log("run preview: map loaded for the cards (%s)", qUtf8Printable(map_));
             controlsRevision_ = ~quint64(0);
@@ -157,11 +168,12 @@ private:
         module_ = nullptr;
         packs_.clear();
         map_.clear();
+        look_.clear();
         diagnostics::Log("run preview: map let go");
     }
 
     FtrmModule *module_ = nullptr;
-    QString packs_, map_;
+    QString packs_, map_, look_;
     // RenderModuleDeviceGeneration when module_ was made
     int generation_ = 0;
     // The controls sent: whose and which.
@@ -201,14 +213,14 @@ void ModuleRunPreview::setViewer(QObject *viewer) {
     if (viewer_) disconnect(viewer_, nullptr, this, nullptr);
     viewer_ = controller;
     sourcePath_ = controller ? controller->loadedReplayPath() : QString();
-    sourceMap_ = controller ? controller->loadedMapKey() : QString();
+    sourceMap_ = controller ? controller->loadedLookKey() : QString();
     sourceLoaded_ = controller && controller->loaded();
     sourceLoading_ = controller && controller->loading();
     if (controller) {
         connect(controller, &RaceViewerController::stateChanged, this, [this] {
             if (!viewer_) return;
             const auto path = viewer_->loadedReplayPath();
-            const auto map = viewer_->loadedMapKey();
+            const auto map = viewer_->loadedLookKey();
             const bool loaded = viewer_->loaded(), loading = viewer_->loading();
             if (sourcePath_ == path && sourceMap_ == map && sourceLoaded_ == loaded && sourceLoading_ == loading) return;
             sourcePath_ = path; sourceMap_ = map; sourceLoaded_ = loaded; sourceLoading_ = loading;
@@ -299,7 +311,10 @@ void ModuleRunPreview::requestFrame() {
     request.item = this;
     request.serial = ++request_;
     request.packs = viewer_->loadedPacksDirectory();
-    request.map = viewer_->loadedReplayPath();
+    request.map = viewer_->mapFile();
+    request.look = viewer_->loadedLookKey();
+    request.mapWorld = viewer_->mapWorld();
+    request.recordedFrames = viewer_->recordedFrames();
     request.controls = controls_;
     request.controlsRevision = controlsRevision_;
     const qreal ratio = window()->effectiveDevicePixelRatio();

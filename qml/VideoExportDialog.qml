@@ -74,7 +74,7 @@ GlassDialog {
                         { text: qsTr("Camera 3"), value: 3 }]
                 textRole: "text"
                 valueRole: "value"
-                currentIndex: indexOfValue(exporter.camera)
+                selectedValue: exporter.camera
                 onActivated: exporter.camera = currentValue
             }
 
@@ -85,7 +85,7 @@ GlassDialog {
                 enabled: !exporter.running
                 model: root.sizes
                 textRole: "text"
-                currentIndex: {
+                selectedIndex: {
                     for (let i = 0; i < root.sizes.length; ++i) {
                         if (root.sizes[i].width === exporter.videoWidth
                                 && root.sizes[i].height === exporter.videoHeight)
@@ -109,7 +109,7 @@ GlassDialog {
                         { text: "120 fps", value: 120 }]
                 textRole: "text"
                 valueRole: "value"
-                currentIndex: indexOfValue(exporter.framesPerSecond)
+                selectedValue: exporter.framesPerSecond
                 onActivated: exporter.framesPerSecond = currentValue
             }
 
@@ -122,7 +122,7 @@ GlassDialog {
                         { text: qsTr("H.264: plays on every device"), value: "h264" }]
                 textRole: "text"
                 valueRole: "value"
-                currentIndex: indexOfValue(exporter.format)
+                selectedValue: exporter.format
                 onActivated: exporter.format = currentValue
                 helpTip: qsTr("AV1 files are about 40% smaller for the same picture and play in browsers, Discord on a computer, VLC and Windows 11. Some phones and older PCs can't play them: pick H.264 for those.")
             }
@@ -153,6 +153,23 @@ GlassDialog {
             wrapMode: Text.Wrap
             color: AppTheme.textMuted
             font.pixelSize: 11
+        }
+
+        // (the status above asks)
+        RowLayout {
+            Layout.fillWidth: true
+            visible: exporter.asksToReplace
+            spacing: 6
+            ThemedButton {
+                objectName: "videoExportReplace"
+                text: qsTr("Replace")
+                onClicked: exporter.replaceAndStart()
+            }
+            ThemedButton {
+                objectName: "videoExportOtherFile"
+                text: qsTr("Save under another name...")
+                onClicked: if (exporter.chooseOutput()) exporter.start()
+            }
         }
 
         RowLayout {

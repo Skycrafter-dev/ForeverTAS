@@ -7,7 +7,9 @@
 // the GUI thread, the speech recognizer asks about partials on its own thread.
 
 #include "app/local_voice_decision.h"
+#include "app/voice_index.h"
 
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QString>
 #include <QStringList>
@@ -16,6 +18,12 @@
 #include <optional>
 
 namespace forevertas::app {
+
+// The longest text one command may have, typed or heard: a longer one is refused at once instead of using up the
+// module's fuel first. The interface names no limit; this is the longest text the module
+// reads as one whole search plan (single commands end at 256, programs at 600, plans at 620 without the words around them).
+inline constexpr qsizetype kMaxVoiceText = 750;
+QString VoiceTextTooLong();  // what the user is told then
 
 using VoiceUnderstanding = std::function<QJsonObject(const QJsonObject &request)>;
 void SetVoiceUnderstanding(VoiceUnderstanding understanding);
@@ -26,12 +34,14 @@ QString AnsweredVoiceVersion();
 // Adds interface, id, context_revision, final and context to `fields` and asks; {} = no answer.
 QJsonObject AskVoiceUnderstanding(QJsonObject fields, bool final);
 
-// Answers every request with these modules (VoiceModules::chain(): selected, previous, bundled; each
-// already checked with its self-test), loaded on a background thread; a request that arrives first
-// waits for them. A fault falls through to the next module (VoiceModuleChain); no module answering
-// = no action. No paths, or none loads: voice control is off.
+// Answers every request with these modules (VoiceModules::chainFiles(): selected, previous, bundled; each
+// already checked with its self-test), loaded on a background thread. What answered before goes on
+// answering until they are loaded; without anything before, a request that arrives first waits for them.
+// A file whose bytes are not the ones that were checked (SHA-256) is not used. A fault falls through to
+// the next module (VoiceModuleChain); no module answering = no action. No files, or none loads: voice
+// control is off. The newest call wins, whichever loads first.
 // Completion may run on its loader thread. It reports whether a checked module was actually loaded.
-void InstallVoiceModuleChain(const QStringList &paths, const QString &appVersion, std::function<void(bool)> ready = {});
+void InstallVoiceModuleChain(const QList<VoiceModuleFile> &files, const QString &appVersion, std::function<void(bool)> ready = {});
 
 // Binding a reading's intent to the current run (LocalControl::bindSpeechCandidate): read-only.
 using VoiceBinder = std::function<std::optional<LocalIntent>(const LocalIntent &)>;
@@ -51,7 +61,8 @@ void SetVoiceRequestObserver(VoiceRequestObserver observer);
 
 // `context`: the request's context object (e.g. {"pending_choice": true}); empty = {}.
 std::optional<LocalVoiceDecision> UnderstandVoiceText(const LocalVoiceInput &input, QString *error,
-                                                     const QJsonObject &context = {});
+                                                     const QJsonObject &context = {}, const QJsonArray &alternatives = {});
+// A partial over kMaxVoiceText has no prefix (the module is not asked).
 std::optional<LocalSearchPrefix> UnderstandVoicePrefix(const QString &partial);
 
 }  // namespace forevertas::app

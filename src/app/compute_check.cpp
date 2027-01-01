@@ -48,7 +48,8 @@ std::vector<ParsedInputCommand> BaseInputs(const char *packs, const char *replay
     return parsed.commands;
 }
 
-SearchResult Search(PhysicsBackend backend, const char *packs, const char *replay, bool heavy) {
+SearchResult Search(const app::ComputeModules &modules, PhysicsBackend backend, const char *packs,
+                    const char *replay, bool heavy) {
     SearchRequest request{packs, replay};
     request.baseInputCommands = BaseInputs(packs, replay);
     request.backend = backend;
@@ -77,7 +78,7 @@ SearchResult Search(PhysicsBackend backend, const char *packs, const char *repla
     request.searchAlgorithm.settings["autoPromoteBest"] = "false";
     SearchRunControl control;
     control.iterationLimit = 32u;
-    return app::ComputeModules::Instance().RunSearch(request, &control);
+    return modules.RunSearch(request, &control);
 }
 
 }  // namespace
@@ -100,6 +101,11 @@ int CheckComputeModule(int argc, char **argv) {
     ++argv;
     --argc;
     QTemporaryDir root;
+    if (!root.isValid()) {
+        std::cerr << "cannot create the compute check's staging directory: "
+                  << root.errorString().toStdString() << '\n';
+        return 1;
+    }
     const QString folder = root.filePath(QStringLiteral("module"));
     QString error;
     if (!ExtractComputeArchive(QString::fromLocal8Bit(argv[1]), folder, &error)) {
@@ -118,21 +124,21 @@ int CheckComputeModule(int argc, char **argv) {
         std::cerr << "this checker has the backend built in; build it without CUDA/HIP\n";
         return 2;
     }
-    qputenv("FOREVERTAS_COMPUTE_DIR", root.path().toLocal8Bit());
-    ComputeModules &modules = ComputeModules::Instance();
+    // The checker loads only its archive. Declared after root so the DLL
+    // (and its adjacent runtime DLLs) are released before Windows removes it.
+    ComputeModules modules(root.path());
     if (!modules.Has(backend)) {
         std::cerr << "the module did not load (see the log: interface key or library)\n";
         return 1;
     }
     const compute::GpuStatus status = modules.Status(backend);
     std::cout << manifest.value(QStringLiteral("id")).toString().toStdString() << ": loaded; "
-              << (status.ready ? "GPU ready: " + status.deviceName : "no GPU for it: " + status.diagnostic)
-              << (status.approximate ? " (approximate physics too)" : "") << '\n';
+              << (status.ready ? "GPU ready: " + status.deviceName : "no GPU for it: " + status.diagnostic) << '\n';
     if (argc == 2) return 0;
     // a search only with the module for this GPU: CUDA runs a generation's
     // code on its later GPUs (8.6 on 8.9), PTX on any later one
-    const QString id = manifest.value(QStringLiteral("id")).toString();
-    const int sm = id.startsWith(QStringLiteral("cuda-sm")) ? id.mid(7).toInt() : 0;
+    // the generation from the manifest: ids name the module's content (cuda-sm<N>-<hash>)
+    const int sm = manifest.value(QStringLiteral("sm")).toInt();
     const int device = status.computeMajor * 10 + status.computeMinor;
     const bool forThisGpu = status.ready &&
             (backend == PhysicsBackend::Hip ||
@@ -143,8 +149,8 @@ int CheckComputeModule(int argc, char **argv) {
     for (const bool heavy : {false, true}) {
         const char *const name = heavy ? "search (batch 4096, inputs inserted and deleted)" : "search";
         try {
-            const SearchResult gpu = Search(backend, argv[2], argv[3], heavy);
-            const SearchResult cpu = Search(PhysicsBackend::OptimizedCpu, argv[2], argv[3], heavy);
+            const SearchResult gpu = Search(modules, backend, argv[2], argv[3], heavy);
+            const SearchResult cpu = Search(modules, PhysicsBackend::OptimizedCpu, argv[2], argv[3], heavy);
             const bool same = gpu.winnerSource == cpu.winnerSource &&
                     gpu.winningIterationIndex == cpu.winningIterationIndex &&
                     gpu.bestScore == cpu.bestScore && gpu.iterations == cpu.iterations &&

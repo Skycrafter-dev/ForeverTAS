@@ -36,6 +36,14 @@ public:
     // The keys under prefix ("a/" lists "a/b", "a/c/d").
     QStringList keys(const QString &prefix) const;
     Q_INVOKABLE void setValue(const QString &key, const QVariant &value);
+    // As setValue, for a list that another ForeverTAS window may change too
+    // (your setups, scripts, drawings): what this window changed is put on
+    // what is in the file then (settings_merge.h), not over it. The other
+    // window's changes show here at the next start. An invalid value: none
+    // left.
+    void setShared(const QString &key, const QVariant &value);
+    // What the file holds now, with what other windows saved.
+    static QVariant Saved(const QString &key);
     // the key and everything under it ("a" removes "a/b" too), as QSettings
     Q_INVOKABLE void remove(const QString &key);
     void clear();
@@ -58,6 +66,8 @@ private:
     mutable QVariantMap values_;
     // not saved yet: a value, or nullopt for a removed key
     QMap<QString, std::optional<QVariant>> pending_;
+    // The shared ones: as this window read or last saved them.
+    QMap<QString, QVariant> shared_;
     bool clearPending_ = false;
     std::uint64_t changes_ = 0;
     std::uint64_t saved_ = 0;

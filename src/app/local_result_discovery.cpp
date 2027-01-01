@@ -128,7 +128,6 @@ std::optional<LocalDiscoveredResult> Adapt(const QVariantMap &row,const QByteArr
     result.live=physical.toBool();
     result.savedInputDeclared=!row.value(QStringLiteral("inputFile")).toString().isEmpty();
     if (!liveSource && (result.live || !result.savedInputDeclared)) return {};
-    result.approximateComparison=!row.value(QStringLiteral("approximate")).toMap().isEmpty();
     result.identity.provenance=liveSource?LocalResultProvenance::NativeRetained:LocalResultProvenance::SavedCompleted;
     result.identity.sessionToken=session;
     result.identity.restart=*restart;
@@ -158,7 +157,6 @@ std::optional<LocalDiscoveredResult> Adapt(const QVariantMap &row,const QByteArr
           << static_cast<int>(result.primary.direction)
           << result.primary.objectiveIndex.value_or(-1)
           << (result.searchedBaseRevision?*result.searchedBaseRevision:-1)
-          << result.approximateComparison
           << (result.nativeWinner ? static_cast<int>(*result.nativeWinner) : -1)
           << (result.reportedImprovements?QString::number(*result.reportedImprovements):QString{})
           << (result.observedSaveUtcMs?QString::number(*result.observedSaveUtcMs):QString{});
@@ -171,7 +169,6 @@ std::optional<LocalDiscoveredResult> Adapt(const QVariantMap &row,const QByteArr
 
 bool Comparable(const LocalDiscoveredResult &a,const LocalDiscoveredResult &b) {
     return a.targetId==b.targetId && a.searchedBaseRevision && a.searchedBaseRevision==b.searchedBaseRevision &&
-           a.approximateComparison==b.approximateComparison &&
            a.primary.label==b.primary.label && a.primary.kind==b.primary.kind &&
            a.primary.direction==b.primary.direction && a.primary.objectiveIndex==b.primary.objectiveIndex &&
            a.primary.columnContract==b.primary.columnContract &&

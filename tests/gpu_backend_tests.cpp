@@ -106,5 +106,35 @@ int main() {
     stepped.Observe(many);
     check(stepped.LargestFittingBatch(100000u, 200ull << 20) == 1720u,
           "small sessions' steps made a large session's attempts look dearer");
+    // where FV says what a candidate and a lane take: 10 MiB kept, 0.1 MiB a
+    // candidate, 1 MiB a lane of at most 100, measured at one candidate
+    CudaCalibrationSafetyPlanner stated;
+    CudaCalibrationBatchProfile base;
+    base.batchSize = base.batchCapacity = base.lanes = 1u;
+    base.mostLanes = 100u;
+    base.bytesPerCandidate = (1u << 20) / 10u;
+    base.bytesPerLane = 1u << 20;
+    base.residentDeviceBytes = (11ull << 20) + base.bytesPerCandidate;
+    base.kernelMilliseconds = 1.0;
+    stated.Observe(base);
+    // 10 + 100 + 0.1 n MiB in 210 MiB: 1000 (one more for the rounding), and
+    // with 15% on all of it 726; below the lanes' most, 1.1 MiB each
+    check(stated.LargestFittingBatch(100000u, 210ull << 20, false) == 1000u &&
+                  stated.LargestFittingBatch(100000u, 210ull << 20, true) == 726u &&
+                  stated.LargestFittingBatch(100000u, 65ull << 20, false) == 50u,
+          "the lanes' scratch memory was counted for every candidate");
+    base.batchSize = base.batchCapacity = 1000u;
+    base.lanes = 100u;
+    base.residentDeviceBytes = (110ull << 20) + 1000u * std::uint64_t{base.bytesPerCandidate};
+    stated.Observe(base);
+    // grown in place: the old candidates' buffers stay until the new ones are
+    // there, the lanes' are kept: 0.1 MiB each and 15%
+    CudaCalibrationDeviceLimits grown;
+    grown.requireCudaExecutionLimits = false;
+    grown.totalMemoryBytes = 2ull << 30;
+    grown.freeMemoryBytes = 308ull << 20;   // (a quarter of it stays free)
+    check(stated.Evaluate(2000u, 1000u, grown).safe && !stated.Evaluate(2020u, 1000u, grown).safe &&
+                  stated.LargestFittingBatch(100000u, 200ull << 20, false, true) == 2000u,
+          "a session's growth was not told from a new session");
     return okay ? 0 : 1;
 }

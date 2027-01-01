@@ -224,13 +224,15 @@ QVariantList VisualLayers::build(int tab) const {
         const double horizon = Number(controller_->property("simulationHorizonMs"));
         result.push_back(Group(tr("Evaluation")));
         const QVariantMap evaluation = controller_->property("evaluationTargetSettings").toMap();
+        const QString targetId = controller_->property("evaluationTargetId").toString();
+        // (the scripted target's end of 0 is the search's end)
+        const double end = Number(evaluation.value(QStringLiteral("maxTimeMs")));
+        const bool toHorizon = evaluation.value(QStringLiteral("maxTimeMode")).toString() == QStringLiteral("horizon") ||
+                               (targetId == QStringLiteral("scripted-target") && end == 0.0);
         result.push_back(Layer(QStringLiteral("evaluation:window"), tr("Evaluation window"), QStringLiteral("window"),
                                QStringLiteral("#80e0b4"), 4.0, true,
-                               Number(evaluation.value(QStringLiteral("minTimeMs"))),
-                               evaluation.value(QStringLiteral("maxTimeMode")).toString() == QStringLiteral("horizon")
-                                       ? horizon : Number(evaluation.value(QStringLiteral("maxTimeMs"))),
+                               Number(evaluation.value(QStringLiteral("minTimeMs"))), toHorizon ? horizon : end,
                                selectedRun));
-        const QString targetId = controller_->property("evaluationTargetId").toString();
         const bool finish = targetId == QStringLiteral("precise-finish-time");
         const bool stunts = targetId == QStringLiteral("stunt-points");
         result.push_back(Layer(finish ? QStringLiteral("target:finish")
@@ -271,7 +273,7 @@ QVariantList VisualLayers::build(int tab) const {
             const QVariantMap target = value.toMap();
             result.push_back(Layer(QStringLiteral("target:cuboid:") + target.value(QStringLiteral("id")).toString(),
                                    target.value(QStringLiteral("name")).toString(), QStringLiteral("target"),
-                                   QStringLiteral("#55a7d8"), 2.0, through, -1.0, -1.0, QString(), 0.13));
+                                   QStringLiteral("#55a7d8"), 2.0, through, -1.0, -1.0, QString(), 0.3));
         }
         const QVariantList volumes = controller_->customVolumeTargets()->targets();
         for (qsizetype index = 0; index < volumes.size(); ++index) {

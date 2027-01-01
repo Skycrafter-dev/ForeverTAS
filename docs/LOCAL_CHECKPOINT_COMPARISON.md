@@ -29,7 +29,7 @@ labels show the actual 10 ms-sampled clock and make no sub-tick claim.
   score provenance, canonical map key, and exact settled `preview` frame
   generation must agree. Old Base frames have the same ID and are not
   acceptable. Input, role, replacement and failed or partial builds cannot
-  stand in. Approximate, foreign, unfinished, mixed, injected active seed,
+  stand in. Foreign, unfinished, mixed, injected active seed,
   or otherwise unverified sources are refused. The History clock is still a
   re-play of those inputs, not a reconstruction claim about the original
   archive's runtime.

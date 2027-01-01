@@ -1,4 +1,5 @@
 #include "app/search_worker.h"
+#include "app/cycle_saves.h"
 #include "app/restart_timeline_sample.h"
 #include "diagnostics/diagnostics_log.h"
 
@@ -16,6 +17,8 @@
 #include <exception>
 #include <mutex>
 #include <optional>
+#include <memory>
+#include <QDir>
 #include <QRandomGenerator>
 #include <random>
 #include <stdexcept>
@@ -99,16 +102,6 @@ QString FormatLive(const SearchLiveUpdate &live, const QString &heading) {
             .arg(FormatCompactNumber(static_cast<double>(
                     live.mutationImprovementCount)))
             .arg(LastImprovementText(live));
-    if (live.approximate) {
-        text += QStringLiteral("\nApproximate: %1")
-                        .arg(QString::fromStdString(
-                                live.approximate->description));
-        if (live.approximate->driftMeters) {
-            text += QStringLiteral("\nDrift: %1 mm")
-                            .arg(*live.approximate->driftMeters * 1000.0,
-                                 0, 'f', 3);
-        }
-    }
     return text;
 }
 
@@ -130,8 +123,7 @@ SearchLiveUpdate ToLiveUpdate(const SearchResult &result) {
             result.lastImprovementElapsed,
             {},
             result.objectiveScores,
-            result.metricValues,
-            result.approximate};
+            result.metricValues};
 }
 
 QString FormatResult(const SearchResult &result) {
@@ -156,7 +148,6 @@ SearchLiveUpdate RetainedResult(const SearchLiveUpdate &live) {
     result.lastImprovementElapsed = live.lastImprovementElapsed;
     result.objectiveScores = live.objectiveScores;
     result.metricValues = live.metricValues;
-    result.approximate = live.approximate;
     return result;
 }
 
@@ -239,6 +230,9 @@ QString SearchStageStatus(SearchProgressStage stage,
                               "joins when it runs the same ForeverTAS version as yours and isn't busy.");
     case SearchProgressStage::SearchingOnGroup:
         return QStringLiteral("Searching on the group's computers...");
+    case SearchProgressStage::WaitingForGpuMemory:
+        return QStringLiteral("Waiting: other programs use nearly all of the graphics card's memory. "
+                              "Close one, or stop the search and keep its best.");
     }
     return QStringLiteral("Preparing search...");
 }
@@ -435,6 +429,7 @@ void SearchWorker::run() {
                 emit improvementFound(std::move(improvement));
             };
     std::optional<SearchLiveUpdate> retainedResult;
+    std::unique_ptr<SearchRecoveryJournal> recovery;
     // The base inputs' own result in the running restart (its first
     // baseline report): what History's gain is from.
     std::optional<SearchLiveUpdate> restartBase;
@@ -447,7 +442,7 @@ void SearchWorker::run() {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(
                        std::chrono::steady_clock::now().time_since_epoch()).count();
     };
-    control.liveChanged = [this, &retainedResult, &restartBase, attemptStartedNs, improvedNs, goalReached, steadyNowNs,
+    control.liveChanged = [this, &retainedResult, &restartBase, &recovery, attemptStartedNs, improvedNs, goalReached, steadyNowNs,
                            latestInputsText = QString(),
                            latestSource = SearchWinnerSource::Baseline,
                            latestIteration =
@@ -483,9 +478,10 @@ void SearchWorker::run() {
         emit bestChanged(
                 FormatLive(live, QStringLiteral("Current best")),
                 latestInputsText);
+        const auto restart = currentRestart->load(std::memory_order_relaxed);
         const QVariantMap row = SearchSessionStore::LiveRow(
-                request_, currentRestart->load(std::memory_order_relaxed), live, baseRevision_,
-                restartBase ? &*restartBase : nullptr);
+                request_, restart, live, baseRevision_, restartBase ? &*restartBase : nullptr);
+        if (recovery) recovery->Publish(restart, row, latestInputsText);
         if (restartPolicy_.fromFirstValid) {
             std::int64_t unset = 0;
             attemptStartedNs->compare_exchange_strong(unset, steadyNowNs());
@@ -503,7 +499,48 @@ void SearchWorker::run() {
 
     std::optional<SearchSessionLocation> activeSession;
     std::uint64_t restartNumber = 0;
-    bool cyclePersisted = false;
+    bool cyclePersisted = false;   // saved, or waiting in saves
+    std::unique_ptr<CycleSaves> saves;
+    bool saveProblemTold = false;
+    const auto saveCycle = [&](PreparedCycle cycle) {
+        // (the first one that fails is given a moment; while the folder stays
+        // away the next restarts are not held up by it)
+        const bool patient = saves->waiting() == 0;
+        saves->add(std::move(cycle));
+        cyclePersisted = true;
+        if (saves->save(patient) || saveProblemTold) return;
+        saveProblemTold = true;
+        emit saveProblem(QStringLiteral("A result of search %1 cannot be saved in %2 now (%3). The search goes on, "
+                                        "and ForeverTAS keeps trying to save it.")
+                                 .arg(QString::number(searchId_), QDir::toNativeSeparators(activeSession->directory),
+                                      saves->problem()));
+    };
+    // The search ends: what still waits is tried a last time.
+    const auto finishSaves = [&] {
+        if (!saves) return;
+        const std::size_t lost = (saves->save(true) ? 0u : saves->waiting()) + saves->dropped();
+        if (lost == 0u) return;
+        const QString folder = QDir::toNativeSeparators(activeSession->directory);
+        emit saveProblem(QStringLiteral("Results of search %1 that could not be saved in %2: %3%4. The inputs of its "
+                                        "last result are still in this tab: copy them if you want to keep them.")
+                                 .arg(QString::number(searchId_), folder, QString::number(lost),
+                                      saves->problem().isEmpty() ? QString()
+                                                                 : QStringLiteral(" (%1)").arg(saves->problem())));
+    };
+    // A failed search keeps its best too (as a stopped one), through the same saves. (One that can't be saved
+    // stays in the recovery journal; the search's own failure is the one to tell.)
+    const auto saveAfterFailure = [&]() {
+        try {
+            if (activeSession && saves && retainedResult && !cyclePersisted)
+                saveCycle(SearchSessionStore::PrepareAbortedCycle(
+                        *activeSession, request_, restartNumber, *retainedResult, baseRevision_,
+                        restartBase ? &*restartBase : nullptr));
+            finishSaves();
+        } catch (const std::exception &error) {
+            diagnostics::Log("search %llu: the best before the failure could not be saved: %s",
+                             static_cast<unsigned long long>(searchId_), error.what());
+        }
+    };
     try {
         if (cancellationRequested_->load(std::memory_order_relaxed)) {
             throw SearchCancelled();
@@ -537,6 +574,15 @@ void SearchWorker::run() {
         tags.searchId = searchId_;
         activeSession = SearchSessionStore::Create(request_, tags);
         const SearchSessionLocation &session = *activeSession;
+        recovery = std::make_unique<SearchRecoveryJournal>(session);
+        saves = std::make_unique<CycleSaves>(
+                [&](const PreparedCycle &cycle) {
+                    SearchSessionStore::SavePrepared(activeSession->directory, cycle);
+                },
+                [&](std::uint64_t restart) {
+                    recovery->MarkCommitted(restart);
+                    emit cycleSaved(activeSession->mapKey, activeSession->directory, restart);
+                });
         emit sessionCreated(session.mapKey, session.directory);
         // stopped before anything was searched: nothing more to do
         if (cancellationRequested_->load(std::memory_order_relaxed) ||
@@ -627,12 +673,11 @@ void SearchWorker::run() {
                         backend += (backend.empty() ? "" : "+") + std::string(PhysicsBackendId(device.backend));
                     }
                 }
-                diagnostics::Log("search %llu (restart %llu): %.*s%s, %s, target %s, modifiers %s, "
+                diagnostics::Log("search %llu (restart %llu): %.*s, %s, target %s, modifiers %s, "
                                  "horizon %u ms, batch %u%s, replay %s",
                                  static_cast<unsigned long long>(searchId_),
                                  static_cast<unsigned long long>(restartNumber),
                                  static_cast<int>(backend.size()), backend.data(),
-                                 request_.approximatePhysics ? " approximate" : "",
                                  request_.searchAlgorithm.id.c_str(),
                                  request_.evaluationTarget.id.c_str(), modifiers.c_str(),
                                  static_cast<unsigned>(request_.simulationHorizonMs),
@@ -649,12 +694,9 @@ void SearchWorker::run() {
             }
             if (result) {
                 emit stageChanged(QStringLiteral("Saving search result..."), true);
-                SearchSessionStore::SaveCycle(
+                saveCycle(SearchSessionStore::PrepareCycle(
                         session, request_, restartNumber, *result, baseRevision_,
-                        restartBase ? &*restartBase : nullptr);
-                cyclePersisted = true;
-                emit cycleSaved(session.mapKey, session.directory,
-                                restartNumber);
+                        restartBase ? &*restartBase : nullptr));
             }
             if (!restartPolicy_.restarts() || stopRequested_->load(std::memory_order_relaxed)) break;
             ++restartNumber;
@@ -666,6 +708,7 @@ void SearchWorker::run() {
                             .arg(static_cast<qulonglong>(restartNumber)),
                     true);
         }
+        finishSaves();
         if (!result) {
             emit stageChanged(QStringLiteral(
                     "Search stopped: no iteration satisfied the selected evaluation target"), false);
@@ -692,20 +735,12 @@ void SearchWorker::run() {
     } catch (const SearchCancelled &) {
         // Only completed, published evaluations are durable. Never promote a
         // partially simulated candidate or trigger another final sampling run.
-        if (activeSession && retainedResult && !cyclePersisted) {
-            try {
-                SearchSessionStore::SaveAbortedCycle(
-                        *activeSession, request_, restartNumber, *retainedResult, baseRevision_,
-                        restartBase ? &*restartBase : nullptr);
-                emit this->cycleSaved(activeSession->mapKey, activeSession->directory,
-                                      restartNumber);
-            } catch (const std::exception &error) {
-                emit failed(QStringLiteral("Search aborted; could not save the retained best: %1")
-                                    .arg(QString::fromUtf8(error.what())));
-                emit finished();
-                return;
-            }
-        }
+        // One that cannot be saved is the stopped search's result all the same.
+        if (activeSession && saves && retainedResult && !cyclePersisted)
+            saveCycle(SearchSessionStore::PrepareAbortedCycle(
+                    *activeSession, request_, restartNumber, *retainedResult, baseRevision_,
+                    restartBase ? &*restartBase : nullptr));
+        finishSaves();
         if (retainedResult) {   // stopped: the best found so far is the result
             if (retainedResult->bestTimeline.empty())
                 sampledBest->restore({restartNumber, baseRevision_}, *retainedResult);
@@ -729,10 +764,12 @@ void SearchWorker::run() {
     } catch (const std::exception &error) {
         diagnostics::Log("search %llu failed: %s", static_cast<unsigned long long>(searchId_),
                          error.what());
+        saveAfterFailure();
         emit failed(QString::fromUtf8(error.what()));
     } catch (...) {
         diagnostics::Log("search %llu failed: unknown exception",
                          static_cast<unsigned long long>(searchId_));
+        saveAfterFailure();
         emit failed(QStringLiteral("Unexpected search failure"));
     }
     diagnostics::Log("search %llu finished", static_cast<unsigned long long>(searchId_));

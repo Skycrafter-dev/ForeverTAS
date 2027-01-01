@@ -3,6 +3,7 @@
 
 #include "share/share_code.h"
 
+#include <QJsonObject>
 #include <QObject>
 #include <QStringList>
 #include <QTimer>
@@ -22,7 +23,7 @@ class Tas;
 
 // The setups (Edit > Setups): yours, kept on this computer, and the built-in
 // ones. A setup is parts, each ticked or not: passes, target, the target's
-// place and window, conditions, search, search end, autorestart and physics.
+// place and window, conditions, search, search end and autorestart.
 // A tab a setup is used in takes its ticked parts and keeps its own others.
 //
 // The Setups window edits a setup through editor: a search controller of its
@@ -95,7 +96,7 @@ public:
     Q_INVOKABLE bool use(const QString &id, int tabIndex);
 
     // A tab's setup as a search saves it (SearchTags::setup): {code,
-    // autorestart, physics}; empty when it can't be put in a settings code.
+    // autorestart}; empty when it can't be put in a settings code.
     static QVariantMap SearchSetup(const SearchController &controller);
     // The setup a History row searched with (HistoryModel::setupOf: SearchSetup's
     // keys and a name): every part of it into a tab, saved as a setup of yours
@@ -126,7 +127,23 @@ private:
         share::ShareSettings settings;
         QStringList parts;
         QVariantMap autorestart;
-        QVariantMap physics;
+        // saved by an older version for approximate search, and not used since
+        bool wasApproximate = false;
+        // its settings as last saved: what stays saved while they do not
+        // fit a settings code
+        QString code;
+    };
+    // A setup of yours this version cannot read (saved by a newer one):
+    // saved again as it is, after this many of those shown.
+    struct Unread {
+        std::size_t after = 0;
+        QJsonObject saved;
+    };
+    // The place a setup had when its editor opened, and the map it belongs to.
+    struct Place {
+        std::string mapKey;
+        std::string mapName;
+        share::ShareSettings settings;
     };
 
     static std::optional<Entry> FromSearch(const QVariantMap &setup);
@@ -138,8 +155,11 @@ private:
     QVariantMap row(const Entry &entry) const;
     QString add(Entry entry);
     void load();
-    void save() const;
+    void save();
     void capture();
+    // Says why a setup's settings cannot be saved; empty when they can.
+    static QString UnsavableReason(const share::ShareSettings &settings);
+    static bool SamePlace(const share::ShareSettings &first, const share::ShareSettings &second);
     void openEditor(const Entry &entry, int tabIndex);
     void loadEditor(const Entry &entry);
 
@@ -147,6 +167,7 @@ private:
     std::vector<Entry> own_;
     std::vector<Entry> builtIn_;
     QStringList hiddenBuiltIns_;
+    std::vector<Unread> unread_;
 
     QString editingId_;
     int editingTab_ = -1;
@@ -154,6 +175,8 @@ private:
     std::unique_ptr<Tas> editorTas_;
     std::unique_ptr<SearchController> editor_;
     std::unique_ptr<Entry> original_;
+    std::optional<Place> loadedPlace_;
+    bool unsavableSaid_ = false;
     bool loading_ = false;
     QTimer saveTimer_;
 };

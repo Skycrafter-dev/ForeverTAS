@@ -21,7 +21,9 @@ namespace forevertas {
 
 inline constexpr std::uint32_t kSearchTickDurationMs =
         kInputTimelineTickDurationMs;
-inline constexpr std::uint32_t kDefaultCudaParallelSampleCount = 256u;
+// Attempts at once on a card whose search does not calibrate them. (RTX 5060, a run of 6 s: a third of the exact engine's
+// highest rate; 256, the default before, a thirtieth.)
+inline constexpr std::uint32_t kDefaultCudaParallelSampleCount = 4096u;
 inline constexpr std::uint32_t kMaximumCpuWorkerCount = 256u;
 inline constexpr std::uint32_t kDefaultSimulationHorizonMs = 6000u;
 inline constexpr std::uint32_t kMaximumSimulationHorizonMs = 2147481040u;
@@ -55,12 +57,6 @@ struct SearchRequest {
     OptionConfiguration evaluationTarget =
             DefaultEvaluationTargetConfiguration();
     std::vector<ParsedInputCommand> baseInputCommands = {};
-    // CUDA only: candidates on the twin's GPU engine, each new best rebuilt on
-    // exact physics (optimized CPU) before it is reported ("Approximate").
-    bool approximatePhysics = false;
-    // Approximate: how far (percent) its score of the base run may be from
-    // exact physics' before the search stops; 0 = it never stops.
-    std::uint32_t approximateTolerancePercent = 1u;
     std::uint32_t simulationHorizonMs = kDefaultSimulationHorizonMs;
     std::optional<ConditionProgram> condition;
     // The race's validation seed when the scenario does not carry the run's
@@ -69,11 +65,39 @@ struct SearchRequest {
     // A device of a search on several devices that runs on another computer
     // (its remote worker's id); empty: this computer.
     std::string remoteDevice;
+    // The map as the app that starts the search has it (its race rules'
+    // fingerprint). Another computer that builds another one, because it
+    // lacks a file or has one more, does not search. Unset: not compared.
+    std::optional<std::uint64_t> mapFingerprint;
 };
+
+// That number for a search to send; unset when the map does not load.
+std::optional<std::uint64_t> ReadMapFingerprint(const SearchRequest &request);
 
 // The maps kept loaded between searches on that backend's device go (a
 // search still running keeps its own until it ends).
 void DropCachedGpuSandboxes(PhysicsBackend backend);
+
+// A causal score-state reference needs one authoritative local publication
+// order. Use this same rejections check in the UI and the search runner.
+const char *LastImprovementSearchRestriction(const SearchRequest &request, bool deviceGroup = false);
+// Stunts Conditions and Custom targets consume the native live score
+// after each committed tick on CPU, CUDA and HIP searches.
+bool AttemptWindowNeedsClock(const SearchRequest &request);
+bool RequestUsesStuntPoints(const SearchRequest &request);
+std::uint32_t RequestTemporalPredicateCount(const SearchRequest &request);
+// Features that cannot be sent on the legacy room protocol.
+bool RequestUsesBodyAngularVelocity(const SearchRequest &request);
+// Whether the target's box is turned: a computer that does not know the angles
+// would score a straight one. (The conditions' boxes are sent as compiled steps.)
+bool RequestUsesTurnedBox(const SearchRequest &request);
+// Whether the car's angles or car.cps are read: a computer from before 0.5.2
+// reads other values.
+bool RequestUsesPitchAndLapsOf052(const SearchRequest &request);
+bool RequestUsesExtendedSearchFamily(const SearchRequest &request);
+const char *HeldSearchFeature(const SearchRequest &request);
+const char *StuntPointsSearchRestriction(const SearchRequest &request, bool deviceGroup = false);
+const char *CarTriggerDistanceSearchRestriction(const SearchRequest &request, bool deviceGroup = false);
 
 SearchResult RunSearch(
         const SearchRequest &request,
@@ -102,7 +126,7 @@ SearchResult RunSearchOnDevices(
         const SearchRunControl *control = nullptr);
 
 // Uses the search evaluator and condition, without mutation, promotion, or sampling.
-// Auxiliary evaluation is always CPU Optimized, independently of the search device.
+// Auxiliary evaluation is always CPU Optimized with exact physics, independently of the search device.
 // Whether a best beats another, as a search on `request` ranks them (from its
 // target's settings alone: no map needed).
 std::function<bool(const SearchLiveUpdate &, const SearchLiveUpdate &)> LiveImproves(const SearchRequest &request);

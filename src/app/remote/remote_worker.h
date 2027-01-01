@@ -20,6 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 class QWebSocket;
 
@@ -79,6 +80,8 @@ signals:
 private:
     struct Job;
     void received(const QString &text);
+    void receivedJob(const QString &type, const QJsonObject &message);
+    void finishOrderedBrokerLease();
     void start(const QJsonObject &message);
     void send(const QJsonObject &message);
     void groupMessage(const QString &type, const QJsonObject &message);
@@ -95,6 +98,11 @@ private:
     bool holding_ = false;   // the desk counts a search of this connection
     bool group_ = false;
     std::unique_ptr<GroupSearch> groupSearch_;   // its part of a group's search
+    QString orderedBrokerSearch_;
+    bool brokerWindowShare_ = false;
+    bool orderedBrokerStopping_ = false;
+    std::uint64_t orderedBrokerIterations_ = 0u;
+    std::chrono::steady_clock::time_point orderedBrokerStarted_{};
     bool joined_ = false;
     std::mutex lock_;
     std::map<QString, std::shared_ptr<Job>> jobs_;
@@ -106,6 +114,21 @@ QString CpuName();
 // Where a worker joins a room by its pairing code (on RelayUrl()), or the URL
 // given as is (ws://, wss://).
 QUrl WorkerUrl(const QString &codeOrUrl);
+
+// One of the rooms and groups a machine lends to at once.
+struct LentConnection {
+    std::unique_ptr<RemoteWorker> worker;
+    QUrl address;
+    QString label;
+    bool lending = false;   // a group's: connects again after a drop, until it leaves the group
+    bool over = false;
+};
+
+// Connects each, and again after a drop (reconnectMs later) while it lends to
+// a group that has let it in. `ended` once none is left: whether any was ever
+// let in. The connections and `context` stay until then.
+void KeepLending(std::vector<LentConnection> &connections, QObject *context, std::function<void(bool anyJoined)> ended,
+                 int reconnectMs = 10000);
 
 // ForeverTAS --worker CODE|INVITE|public|URL --packs DIR [--name NAME] [--lend gpu,cpu] [--cpu-threads N]: a
 // worker until the connection ends (a group's: until it leaves the group).

@@ -26,6 +26,9 @@ public:
 
     // Typed text to whole ticks: {valid, milliseconds (text), error}.
     Q_INVOKABLE QVariantMap parse(const QString &text) const;
+    // A calculation's scalar is in the current display units (seconds for
+    // both seconds and clock views). Invalid/non-tick results return NaN.
+    Q_INVOKABLE double expressionMilliseconds(double scalar) const;
     // Editable text for a stored whole-tick value (other text as it is).
     // QML passes `unit` (DurationDisplay.unit) so its bindings follow it.
     Q_INVOKABLE QString format(const QVariant &milliseconds, const QString &unit = {}) const;
@@ -77,6 +80,11 @@ public:
     static NumberDisplay &Instance();
 
     Q_INVOKABLE QString fit(const QString &text, qreal width, const QFont &font) const;
+    // {valid, value}; never evaluates script or alters the field.
+    Q_INVOKABLE QVariantMap calculate(const QString &text) const;
+    // A typed number's decimal comma as the point the fields read; a comma
+    // that could mean two things stays, and the field refuses it.
+    Q_INVOKABLE QString withDecimalPoint(const QString &text) const;
     // (the same, for a width test without a window's font)
     static QString Fit(const QString &text, qreal width, const std::function<qreal(const QString &)> &measure);
 

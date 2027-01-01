@@ -1,8 +1,11 @@
+#include "conditions/condition_program.h"
+#include "searches/release_search_features.h"
 // The same tab model, controllers and compiled command palette as the app.
 // No user session, pack, GPU, network, model or microphone required.
 // Run with --benchmark for distributions, not machine-specific pass/fail gates.
 #include "app/app_settings.h"
 #include "app/app_preferences.h"
+#include "app/dock_layout.h"
 #include "app/local_control.h"
 #include "app/voice_modules.h"
 #include "app/script_bank.h"
@@ -29,7 +32,6 @@
 #include <QNetworkProxy>
 #include "app/local_registry_edits.h"
 #include "viewer/jump_history.h"
-#include <QKeyEvent>
 #endif
 #include "app/mcp_bridge.h"
 #include "app/mcp_protocol.h"
@@ -60,6 +62,8 @@
 #include <QQmlExpression>
 #include <QQuickStyle>
 #include <QQuickWindow>
+#include <QKeyEvent>
+#include <QMouseEvent>
 #include <QSettings>
 #include <QSignalSpy>
 #include <QStandardPaths>
@@ -69,27 +73,36 @@
 #include <QImage>
 #include <QColor>
 
+#ifdef Q_OS_UNIX
+#include <sys/stat.h>
+#endif
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <functional>
+#include <memory>
 #include <iostream>
 #include <limits>
 #include <set>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
 using namespace forevertas::app;
 
-#ifdef FOREVERTAS_LOCAL_VOICE
-#include "app/local_account_home.h"
+// Built into forevertas_gui / forevertas_voice_host in every configuration.
 #include "app/voice_understanding.h"
 #include "app/local_voice_decision.h"
 #include "app/local_voice_codec.h"
+#include "app/local_program.h"
+#include "app/local_search_plan.h"
 #include "app/action_surface.h"
 #include "app/voice_answer_check.h"
+#ifdef FOREVERTAS_LOCAL_VOICE
+#include "app/local_account_home.h"
 // Test binary's account-home dependency; never linked into the product. A
 // dummy source can archive in a temporary RC while HOME itself stays isolated.
 namespace forevertas::app {
@@ -116,6 +129,59 @@ QString Ticket(const QVariantMap &response) { return response.value(QStringLiter
 
 QVariantMap Send(LocalControl &control, const QString &text) {
     return control.submit(control.begin(), text);
+}
+
+// A comma between digits stays part of one number: "at 2,5 seconds" is not
+// from 2 to 5 seconds.
+void CheckDecimalCommas() {
+    const auto same = [](const char *comma, const char *point) {
+        QString problem;
+        const auto a = ParseLocalIntent(QString::fromLatin1(comma), problem);
+        const auto b = ParseLocalIntent(QString::fromLatin1(point), problem);
+        Check(a && b && a->action == b->action && a->integer == b->integer && a->argument == b->argument, comma);
+    };
+    same("delete the inputs at 2,5 seconds", "delete the inputs at 2.5 seconds");
+    same("delete all inputs after 12,25 seconds", "delete all inputs after 12.25 seconds");
+    same("delete inputs between 2,5 and 6,25 seconds", "delete inputs between 2.5 and 6.25 seconds");
+    same("shift inputs after 2,5 seconds by 0,250 seconds", "shift inputs after 2.5 seconds by 0.25 seconds");
+    for (const auto *unclear : {"show the inputs at 2,5 seconds", "delete all inputs after 12,500 seconds",
+                                "delete the inputs at 2,5"}) {
+        QString problem;
+        Check(!ParseLocalIntent(QString::fromLatin1(unclear), problem), unclear);
+    }
+}
+
+void CheckGuideInstallPaths() {
+    const auto create=[](const QString &filePath) {
+        const QFileInfo file(filePath);
+        Check(QDir().mkpath(file.absolutePath()),"could not create fixture directory");
+        QFile fixture(filePath);
+        Check(fixture.open(QIODevice::WriteOnly) && fixture.write("path fixture")==12,
+              "could not create guide path fixture");
+    };
+    QTemporaryDir root;
+    Check(root.isValid(),"could not create temporary guide layout");
+    const auto location=[&](const QString &name){return root.filePath(name);};
+    const auto regular=location("standard/GameData/Tracks/Campaigns/Nations/White/A12-Speed.Replay.gbx");
+    create(regular);
+    Check(QDir().mkpath(location("standard/Packs")) &&
+          InstalledA12GuideReplay(location("standard/Packs"))==regular,"standard guide installation");
+    const auto mixed=location("mixed/gamedata/tracks/Campaigns/nations/WHITE/a12-speed.Replay.GBX");
+    create(mixed);
+    Check(QDir().mkpath(location("mixed/Packs")) &&
+          InstalledA12GuideReplay(location("mixed/Packs"))==mixed,"case-sensitive guide installation");
+    const auto local=location("nested/GameData/Tracks/Campaigns/Nations/Blanc/A12-Speed.Replay.Gbx");
+    create(local);
+    Check(QDir().mkpath(location("nested/GameData/Packs")) &&
+          InstalledA12GuideReplay(location("nested/GameData/Packs"))==local,"nested packs with a localized tier");
+    create(location("nested/GameData/Tracks/Campaigns/Nations/Weiss/A12-Speed.Replay.Gbx"));
+    Check(InstalledA12GuideReplay(location("nested/GameData/Packs")).isEmpty(),
+          "ambiguous installed guide should not choose an arbitrary file");
+    create(location("root/A12-Speed.Replay.gbx"));
+    Check(QDir().mkpath(location("root/Packs")) &&
+          InstalledA12GuideReplay(location("root/Packs")).isEmpty() &&
+          InstalledA12GuideReplay(QString()).isEmpty(),
+          "guide search escaped its expected game layout");
 }
 
 void TestPassWindowLanguage() {
@@ -1193,8 +1259,23 @@ void TestSpokenFinal() {
     std::cout << "SPOKEN FINAL: readings sent, agreement runs, two commands -> card, bind round, text, disagree, proposal, invalid, one-option card, unsettled module PASS\n";
 }
 
+template<class Predicate>
+bool Until(Predicate predicate, int limitMs = 30000) {
+    QElapsedTimer timer;
+    timer.start();
+    while (!predicate() && timer.elapsed() < limitMs) QTest::qWait(5);
+    return predicate();
+}
+
 // No voice module passed its checks (or the one given is damaged): voice control is off and says so;
 // the in-app reference never answers in its place.
+// A module file as the version store hands it to the loader: with the SHA-256 of the bytes that were checked.
+VoiceModuleFile ModuleFile(const QString &path) {
+    QFile f(path);
+    Check(f.open(QIODevice::ReadOnly), "no test module");
+    return {path, QString::fromLatin1(QCryptographicHash::hash(f.readAll(), QCryptographicHash::Sha256).toHex())};
+}
+
 void TestVoiceOff() {
     using namespace forevertas;
     using namespace forevertas::app;
@@ -1211,8 +1292,11 @@ void TestVoiceOff() {
     out.close();
     const QString off = QStringLiteral("Voice control is off: the voice module that comes with ForeverTAS failed its checks. "
                                        "Reinstall ForeverTAS or pick another voice version. Nothing changed.");
-    for (const QStringList &chain : {QStringList{}, QStringList{damaged},
-                                     QStringList{QStringLiteral(FOREVERTAS_TEST_DATA_DIR "/voice_wasm/init_refuses.wasm")}}) {
+    using Files = QList<VoiceModuleFile>;
+    // (the last one is a good module whose bytes are not the ones that passed the checks)
+    for (const Files &chain : {Files{}, Files{ModuleFile(damaged)},
+                               Files{ModuleFile(QStringLiteral(FOREVERTAS_TEST_DATA_DIR "/voice_wasm/init_refuses.wasm"))},
+                               Files{{good.fileName(), QString(64, u'0')}}}) {
         InstallVoiceModuleChain(chain, QStringLiteral("0.5.0"));
         const auto typed = control.submit(control.begin(), read);
         Check(Status(typed) == "blocked" && typed.value("message") == off, "voice without a module did not say it is off");
@@ -1222,9 +1306,215 @@ void TestVoiceOff() {
               "the in-app reference answered with voice off");
         control.cancel();
     }
+#ifdef Q_OS_UNIX
+    // Another version is loaded while commands are given: what answered before answers at once until it is ready.
+    // The loader is held on its first file, a named pipe nobody has opened for writing yet.
+    const QString pipe = dir.filePath(QStringLiteral("held.wasm"));
+    Check(::mkfifo(QFile::encodeName(pipe).constData(), 0600) == 0, "cannot make a pipe");
+    const auto letGo = [&] { QFile f(pipe); Check(f.open(QIODevice::WriteOnly), "cannot release the loader"); };
+    const auto version = [&] {
+        AskVoiceUnderstanding(QJsonObject{{"mode", "typed"}, {"transcript", "app play"}}, true);
+        return AnsweredVoiceVersion();
+    };
+    const auto answers = [](const char *name) {
+        return [name](const QJsonObject &) { return QJsonObject{{"kind", "refuse"}, {"reason", name}}; };
+    };
+    const auto reason = [&] {
+        return AskVoiceUnderstanding(QJsonObject{{"mode", "typed"}, {"transcript", read}}, true).value("reason").toString();
+    };
+    SetVoiceUnderstanding(answers("before"));
+    std::atomic<int> ready{0};
+    const Files next{{pipe, QString(64, u'0')}, ModuleFile(good.fileName())};
+    InstallVoiceModuleChain(next, QStringLiteral("0.5.0"), [&](bool usable) { ready = usable ? 1 : -1; });
+    std::atomic<bool> answered{false};
+    std::thread rescue([&] {  // a request that waits for the loader would never come back
+        for (int i = 0; i < 300 && !answered; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        if (!answered) { QFile f(pipe); (void)f.open(QIODevice::WriteOnly); }
+    });
+    const QString during = reason();
+    const bool held = ready == 0;
+    answered = true;
+    rescue.join();
+    Check(during == "before" && held, "a command waited for the modules of another version to load");
+    letGo();
+    Check(Until([&] { return ready != 0; }, 20000) && ready == 1, "the other version did not load");
+    Check(!version().isEmpty(), "the loaded version does not answer");
+    // What is installed later wins over a load that ends after it.
+    ready = 0;
+    InstallVoiceModuleChain(next, QStringLiteral("0.5.0"), [&](bool usable) { ready = usable ? 1 : -1; });
+    SetVoiceUnderstanding(answers("later"));
+    letGo();
+    Check(Until([&] { return ready != 0; }, 20000), "the replaced load did not end");
+    Check(reason() == "later", "an older load replaced what was installed after it");
+#endif
+    // A request that is too much for the module (out of its limit, or more steps than one request may have): refused with
+    // the reason, and the module stays in use.
+    std::atomic<int> loaded{0};
+    SetVoiceUnderstanding({});
+    InstallVoiceModuleChain({ModuleFile(QStringLiteral(FOREVERTAS_TEST_DATA_DIR "/voice_wasm/app_many_steps.wasm"))},
+                            QStringLiteral("0.5.0"), [&](bool usable) { loaded = usable ? 1 : -1; });
+    Check(Until([&] { return loaded != 0; }, 20000) && loaded == 1, "the test module did not load");
+    const std::pair<QString, QString> tooMuch[] = {
+        {QStringLiteral("@loop"), QStringLiteral("That request was too complex. Please say it in shorter steps. Nothing changed.")},
+        {QStringLiteral("@many"), QStringLiteral("That was too much at once. Please say it in shorter steps. Nothing changed.")}};
+    for (const auto &c : tooMuch) {
+        const QVariantList readings{QVariantMap{{"text", c.first}, {"logprob", -1.}}};
+        for (const auto &r : {control.submit(control.begin(), c.first), control.submitPresented(control.begin(), c.first),
+                              control.submitSpeech(control.begin(), c.first, 1.),
+                              control.speakFinal(control.begin(), c.first, readings, -1, true, false, false)})
+            Check(Status(r) == "blocked" && r.value("message") == c.second, "a request that is too much was not refused with its reason");
+        Check(!UnderstandVoicePrefix(c.first), "a partial that is too much has a prefix");
+        const auto card = AskVoiceUnderstanding(QJsonObject{{"mode", "speech"}, {"transcript", c.first}, {"pending", QJsonObject{}}}, true);
+        Check(card.value("status_hint") == "unrelated" && card.value("reason").toString() == c.second, "a card's reply that is too much dropped the card");
+        AskVoiceUnderstanding(QJsonObject{{"mode", "typed"}, {"transcript", "app play"}}, true);
+        Check(!AnsweredVoiceVersion().isEmpty(), "requests that are too much turned voice off");
+    }
     UseReferenceVoiceUnderstanding();
     Check(Status(control.submit(control.begin(), read)) == "ok", "tests lost the reference understanding");
     std::cout << "VOICE OFF: no module, damaged module, module refusing to start -> off with its message, no in-app answer PASS\n";
+}
+
+// A program with one changing command: applied in the program's one undo step, or not at all.
+void TestProgramCommands() {
+    using namespace forevertas;
+    auto &prefs = AppPreferences::Instance();
+    const bool clear = prefs.voiceRunClearCommands(), confirmAll = prefs.voiceConfirmConsequences();
+    const auto restore = qScopeGuard([&] {
+        prefs.setVoiceRunClearCommands(clear);
+        prefs.setVoiceConfirmConsequences(confirmAll);
+        UseReferenceVoiceUnderstanding();
+    });
+    prefs.setVoiceRunClearCommands(true);
+    prefs.setVoiceConfirmConsequences(false);
+    Fixture fixture;
+    auto &search = fixture.controller();
+    LocalControl local(fixture.tabs());
+    EditHistory history;
+    history.setController(&search);
+    history.setViewer(&fixture.viewer());
+    local.bindHistory(&history);
+    search.setBaseInputScript(QStringLiteral("0.00 press up\n5.00 rel up\n"));
+    search.setConditionScript(QString());
+    search.setRandomizeSeedsOnStart(false);
+    QCoreApplication::processEvents();
+    history.reset();
+    QJsonArray steps;
+    int asked = 0;
+    SetVoiceUnderstanding([&](const QJsonObject &request) {
+        ++asked;
+        return QJsonObject{{"interface", 1}, {"id", request.value("id")}, {"context_revision", request.value("context_revision")},
+                           {"kind", "program"}, {"steps", steps}};
+    });
+    const auto condition = EncodeLocalProgramStep({QStringLiteral("condition"), QJsonObject{{"expr", "car.velocity.y > 0"}}, {}});
+    const auto cmd = [](LocalAction action, int integer = 0, const QString &argument = {}, double rate = 0) {
+        LocalIntent intent{action, argument};
+        intent.integer = integer;
+        intent.rate = rate;
+        return QJsonValue(EncodeLocalProgramStep({QStringLiteral("command"), {}, intent}));
+    };
+    const auto say = [&](const QJsonArray &what) { steps = what; return Send(local, QStringLiteral("a program")); };
+    const auto ok = [](const QVariantMap &r, const char *why) {
+        Check(Status(r) == "ok", (std::string(why) + ": " + r.value("message").toString().toStdString()).c_str());
+    };
+
+    // Setup step + edit: both, in one undo step that voice Undo owns.
+    auto count = history.recordedSteps();
+    ok(say({condition, cmd(LocalAction::RandomizeSeeds, 1)}), "a condition with one edit was refused");
+    Check(search.conditionScript() == "car.velocity.y > 0" && search.randomizeSeedsOnStart(), "the program did not apply both changes");
+    Check(history.recordedSteps() == count + 1 && !history.voiceStep(fixture.tabs().current()->id(), true).isEmpty(),
+          "the program is not one voice step");
+    Check(history.undo() && search.conditionScript().isEmpty() && !search.randomizeSeedsOnStart(), "one Undo did not restore both");
+    // With pass flags, whose edit opens a gesture of its own.
+    const auto passes = BrakeFixture(search);
+    history.reset();
+    QString problem;
+    const auto brake = ParseLocalIntent(kBrake, problem);
+    Check(brake.has_value(), "brake command did not parse");
+    count = history.recordedSteps();
+    ok(say({condition, EncodeLocalProgramStep({QStringLiteral("command"), {}, *brake})}), "a condition with a pass edit was refused");
+    Check(search.modifierPasses() == WithBrakeOff(passes) && history.recordedSteps() == count + 1 && history.gestureDepth() == 0,
+          "the pass edit is not part of the program's step");
+    const auto edited = [](QVariantList rows) {  // (what Undo does to linked windows: edit_history_tests)
+        for (auto &row : rows) {
+            auto pass = row.toMap();
+            pass.remove(QStringLiteral("chain"));
+            pass.remove(QStringLiteral("remembered"));
+            row = pass;
+        }
+        return rows;
+    };
+    Check(history.undo() && edited(search.modifierPasses()) == edited(passes) && search.conditionScript().isEmpty(),
+          "one Undo did not restore the passes and the condition");
+    // View + edit, and a view after the base changed.
+    ok(say({cmd(LocalAction::Speed, 0, {}, 2), cmd(LocalAction::RandomizeSeeds, 1)}), "a view with one edit was refused");
+    Check(fixture.viewer().playbackSpeed() == 2 && search.randomizeSeedsOnStart(), "the view or the edit is missing");
+    ok(say({cmd(LocalAction::DeleteInputsAfter, 1000), cmd(LocalAction::Speed, 0, {}, 4)}), "deleting inputs with a view was refused");
+    Check(!search.baseInputScript().contains("5.00") && fixture.viewer().playbackSpeed() == 4,
+          "the view after a base edit was skipped");
+    // A refused change takes the setup steps back.
+    history.flush();
+    count = history.recordedSteps();
+    auto r = say({condition, cmd(LocalAction::PassRemove, 99)});
+    Check(Status(r) == "blocked" && r.value("message").toString().endsWith("Nothing changed.") && search.conditionScript().isEmpty(),
+          "a refused edit left the program's condition");
+    r = say({condition, cmd(LocalAction::Start)});
+    Check(Status(r) == "blocked" && search.conditionScript().isEmpty() && !search.running(), "a refused start left the program's condition");
+    // What the edit history does not record runs once the step is complete.
+    ok(say({condition, cmd(LocalAction::TabRename, 0, QStringLiteral("Sprint"))}), "a condition with a tab name was refused");
+    Check(fixture.tabs().current()->name() == "Sprint" && !search.conditionScript().isEmpty() &&
+          !history.voiceStep(fixture.tabs().current()->id(), true).isEmpty(), "the tab name or the condition is missing");
+    Check(history.undo() && search.conditionScript().isEmpty(), "the condition kept no undo step");
+    // The change would act on the wrong tab: views run after it.
+    const bool seeds = search.randomizeSeedsOnStart();
+    fixture.tabs().newTab();
+    fixture.tabs().setCurrentIndex(0);
+    r = say({cmd(LocalAction::NextTab), cmd(LocalAction::RandomizeSeeds, seeds ? 0 : 1)});
+    Check(Status(r) == "blocked" && fixture.tabs().currentIndex() == 0 && search.randomizeSeedsOnStart() == seeds,
+          "a change said about the next tab changed this one");
+    // "Review every transcript": the change waits for its card, which then applies it.
+    prefs.setVoiceRunClearCommands(false);
+    r = say({condition, cmd(LocalAction::RandomizeSeeds, seeds ? 0 : 1)});
+    Check(Status(r) == "review" && search.conditionScript().isEmpty() && search.randomizeSeedsOnStart() == seeds,
+          "a program with an edit skipped its card");
+    // (what cannot run says so at once: no card for it)
+    const auto shown = Ticket(r);
+    r = say({cmd(LocalAction::Speed, 0, {}, 1), cmd(LocalAction::PassRemove, 99)});
+    Check(Status(r) == "blocked" && fixture.viewer().playbackSpeed() == 4, "an impossible change asked for approval");
+    Check(Status(local.confirm(shown)) == "stale" && search.conditionScript().isEmpty(), "an old card still applied");
+    r = say({condition, cmd(LocalAction::RandomizeSeeds, seeds ? 0 : 1)});
+    ok(local.confirm(Ticket(r)), "the approved program was refused");
+    Check(!search.conditionScript().isEmpty() && search.randomizeSeedsOnStart() != seeds, "the approved program did not apply");
+    prefs.setVoiceRunClearCommands(true);
+
+    // The cue modes are 0, 1 and 2: any other number is no command.
+    QSignalSpy ui(&local, &LocalControl::uiAction);
+    for (const int mode : {-1, 3, 7, 1 << 30}) {
+        r = say({cmd(LocalAction::CueMode, mode)});
+        Check(Status(r) != "ok" && Status(r) != "accepted" && ui.isEmpty(), "a cue mode that does not exist ran");
+        r = say({cmd(LocalAction::CueMode, mode), cmd(LocalAction::Speed, 0, {}, 1)});
+        Check(Status(r) != "ok" && ui.isEmpty(), "a cue mode that does not exist ran in a program");
+    }
+    Check(Status(say({cmd(LocalAction::CueMode, 2)})) == "accepted" && ui.size() == 1, "an existing cue mode was refused");
+
+    // Too long for a command: refused before the module is asked, every time.
+    asked = 0;
+    const QString longest(kMaxVoiceText, u'a');
+    for (const QString &pasted : {longest + u'a', QString(4000, u'a'), QString(300 * 1024, u'a')}) {
+        const auto tooLong = [&](const QVariantMap &answer) {
+            return Status(answer) == "blocked" && answer.value("message") == "Command too long (at most 750 characters). Nothing ran.";
+        };
+        Check(tooLong(Send(local, pasted)), "a pasted text was not refused as too long");
+        Check(tooLong(local.submitPresented(local.begin(), pasted)), "a pasted text was not refused as too long in the window");
+        Check(tooLong(local.speakFinal(local.begin(), pasted, {}, -1, true, true, false)), "a heard text over the limit was not refused");
+        Check(tooLong(local.speakFinal(local.begin(), "a", {QVariantMap{{"text", pasted}, {"logprob", -1.}}}, -1, true, true, false)),
+              "a reading over the limit was not refused");
+        Check(!UnderstandVoicePrefix(pasted), "a partial over the limit has a prefix");
+    }
+    Check(asked == 0, "a text over the limit reached the voice module");
+    // The module takes whole search plans of more than 256 characters: up to the limit it is asked.
+    Send(local, longest);
+    Check(asked == 1, "a text of the longest allowed length did not reach the voice module");
+    std::cout << "PROGRAM COMMANDS: one edit, pass flags, view, refusal, tab, order, card, cue range, length PASS\n";
 }
 
 void TestPassCommands() {
@@ -1675,17 +1965,37 @@ void Measure(const char *name, int count, Fn operation) {
     Measure(name, count, operation, [](int) {});
 }
 
-template<class Predicate>
-bool Until(Predicate predicate, int limitMs = 30000) {
-    QElapsedTimer timer;
-    timer.start();
-    while (!predicate() && timer.elapsed() < limitMs) QTest::qWait(5);
-    return predicate();
+
+void CheckReplayExtractionKeepsEdits(const QString &packs,const QString &replay) {
+    AppPreferences::Instance().setPacksDirectory(packs);
+    Fixture fixture;
+    auto &search=fixture.controller();
+    search.setReplayPath(replay);
+    Check(Until([&]{return search.canExtractReplayInputs();},30000),"expected a readable recorded-input replay");
+    const auto previous = QStringLiteral("0.00 press up\n");
+    search.setBaseInputScript(previous);
+    search.extractReplayInputs();
+    Check(search.extractingReplayInputs(),"extractor did not start");
+    const auto edited=QStringLiteral("0.00 press up\n0.02 steer 123\n0.40 release up\n");
+    search.setBaseInputScript(edited);
+    Check(Until([&]{return !search.extractingReplayInputs();},30000),"input extraction did not settle");
+    Check(search.baseInputScript()==edited && search.replayInputStatusText().contains("Base inputs changed"),
+          "asynchronous replay extraction overwrote a newer Base edit");
+    Check(search.undoBaseInputScript() && search.baseInputScript()==previous,
+          "discarded extraction touched the Base undo history");
+    Check(Until([&]{return search.canExtractReplayInputs();}),"retry action did not re-enable");
+    search.extractReplayInputs();
+    Check(Until([&]{return !search.extractingReplayInputs();}),"unchanged extraction did not settle");
+    Check(!search.baseInputScript().trimmed().isEmpty() && search.baseInputScript()!=previous &&
+          search.replayInputStatusText()==QLatin1String("Replay inputs extracted"),
+          "unchanged Base did not receive the real replay inputs");
+    Check(search.undoBaseInputScript() && search.baseInputScript()==previous,
+          "accepted extraction is not undoable");
 }
 
 // In the simplified UI the first History page lists searches; a restart
 // row becomes selectable only after opening that specific search.
-void OpenHistoryGroup(HistoryModel *history, QObject *panel, const QString &directory) {
+[[maybe_unused]] void OpenHistoryGroup(HistoryModel *history, QObject *panel, const QString &directory) {
     Check(history && panel && Until([&] { return history->historyShown(); }), "History panel is hidden");
     history->reload();
     Check(Until([&] { return !history->loading() && history->searches()->indexOfKey(directory) >= 0; }),
@@ -1757,16 +2067,36 @@ void VerifyPassTrail(const ActTrace &before, const ActTrace &after,
     Check(opens.size() >= 6 && selections.size() >= 3, "the real popup/selector did not open and change");
 }
 
+// The process's one QML engine, as in the app. Qt gives the app's singletons (Preferences, DockDefaults...) to the
+// first engine that asks for them and null to any other: a window of a second engine has no dock layout. (Qt tells
+// engines apart by address, so a new one on the stack worked where it happened to land on the last one's.)
+std::unique_ptr<QQmlApplicationEngine> windowEngine;
+QQmlApplicationEngine &WindowEngine() {
+    if (!windowEngine) windowEngine = std::make_unique<QQmlApplicationEngine>();
+    return *windowEngine;
+}
+// Closes the engine's windows, before what they read goes.
+struct WindowCloser {
+    QQmlApplicationEngine &engine;
+    ~WindowCloser() {
+        const auto roots = engine.rootObjects();
+        qDeleteAll(roots);
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    }
+};
+
 using WindowHook = std::function<void(QQuickWindow *, QObject *, QQuickItem *, Fixture &)>;
 void CheckWindow(bool benchmark, QObject *voice = nullptr, const WindowHook &extra = {}, bool exercisePalette=true,
                  const QString &qmlImportDir=QStringLiteral(FOREVERTAS_QML_IMPORT_DIR)) {
     Fixture fixture;
     LocalControl local(fixture.tabs());
-    QQmlApplicationEngine engine;
+    QQmlApplicationEngine &engine = WindowEngine();
+    Check(engine.rootObjects().isEmpty(), "the last test window is still open");
     engine.addImportPath(qmlImportDir);
     McpBridge mcp(fixture.tabs(), &engine, false);
     remote::RemoteSearch remote;
     fixture.controller().setRemoteSearch(&remote);
+    const WindowCloser closer{engine};
     engine.setInitialProperties({
         {QStringLiteral("tabs"), QVariant::fromValue(fixture.object())},
         {QStringLiteral("localControl"), QVariant::fromValue(static_cast<QObject *>(&local))},
@@ -1781,6 +2111,8 @@ void CheckWindow(bool benchmark, QObject *voice = nullptr, const WindowHook &ext
     engine.loadFromModule(QStringLiteral("ForeverTAS"), QStringLiteral("Main"));
     auto *const window = qobject_cast<QQuickWindow *>(engine.rootObjects().value(0));
     Check(window != nullptr, "the shipped QML module failed to load");
+    Check(engine.singletonInstance<QObject *>("ForeverTAS.Viewer", "DockDefaults") != nullptr,
+          "the window's engine did not get the app's singletons");
     window->showNormal();
     window->resize(1440, 900);
     window->requestActivate();
@@ -1871,6 +2203,97 @@ void CheckWindow(bool benchmark, QObject *voice = nullptr, const WindowHook &ext
     QCoreApplication::processEvents();
 }
 
+// A guided visit transitions into an ordinary review. The event that
+// activates its visible Apply button must not first discard the ticket.
+void CheckGuidedReviewApprovalInput() {
+    Fixture fixture;
+    LocalControl control(fixture.tabs());
+    auto &preferences = AppPreferences::Instance();
+    const auto previousWorkers = preferences.cpuWorkerCount();
+    const auto previousAutoApply = preferences.voiceRunClearCommands();
+    const QScopeGuard restore([&]{
+        preferences.setCpuWorkerCount(previousWorkers);
+        preferences.setVoiceRunClearCommands(previousAutoApply);
+    });
+    preferences.setVoiceRunClearCommands(false);
+    QWindow window;
+    control.watchGuidedInput(&window);
+    QSignalSpy interrupted(&control, &LocalControl::guidedInterrupted);
+    const auto prepare = [&] {
+        preferences.setCpuWorkerCount(QStringLiteral("2"));
+        const auto result=control.submitPresented(control.begin(),QStringLiteral("use 1 cpu worker"));
+        Check(Status(result)=="prepared" && !Ticket(result).isEmpty(),
+              "worker preference did not prepare a guided visit");
+        return Ticket(result);
+    };
+    const auto card = [&] {
+        const auto ticket = prepare();
+        Check(control.markGuidedArrival(ticket,QStringLiteral("settings.cpu_workers"),1),"guided arrival lost the owned target");
+        const auto result=control.finishGuided(ticket);
+        Check(Status(result)=="review" && !Ticket(result).isEmpty()
+              && preferences.cpuWorkerCount()==QLatin1String("2"),"cursor arrival skipped review or edited the value");
+        return Ticket(result);
+    };
+    const auto press = [&] {
+        QMouseEvent event(QEvent::MouseButtonPress,QPointF(3,3),QPointF(3,3),
+                          Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
+        QCoreApplication::sendEvent(&window,&event);
+    };
+    const auto key = [&](int value,Qt::KeyboardModifiers modifiers) {
+        QKeyEvent event(QEvent::KeyPress,value,modifiers);
+        QCoreApplication::sendEvent(&window,&event);
+    };
+
+    auto ticket=card();
+    press();
+    Check(Status(control.confirm(ticket))=="ok" && preferences.cpuWorkerCount()==QLatin1String("1")
+          && interrupted.isEmpty(),"Apply click revoked a completed guided review");
+    Check(Status(control.confirm(ticket))=="stale","approved review was not single use");
+    ticket=card();
+    key(Qt::Key_Return,Qt::NoModifier);
+    Check(preferences.cpuWorkerCount()==QLatin1String("2"),"ordinary Enter acted on a pending review");
+    key(Qt::Key_Return,Qt::ControlModifier);
+    Check(Status(control.confirm(ticket))=="ok" && preferences.cpuWorkerCount()==QLatin1String("1")
+          && interrupted.isEmpty(),"Ctrl+Enter input revoked a completed guided review");
+
+    // A key held since before the visit (the talk key) goes on sending presses: they interrupt nothing.
+    ticket=prepare();
+    {
+        const auto held=[&](QEvent::Type type,quint64 stamp,bool repeat) {
+            QKeyEvent event(type,Qt::Key_V,Qt::NoModifier,55,0,0,QStringLiteral("v"),repeat);
+            event.setTimestamp(stamp);
+            QCoreApplication::sendEvent(&window,&event);
+        };
+        for (int i=0;i<4;++i) held(QEvent::KeyPress,1000+quint64(i)*30,true);
+        held(QEvent::KeyRelease,1200,false);
+        held(QEvent::KeyPress,1200,false);  // X11: one timestamp, not marked as a repeat
+        Check(interrupted.isEmpty(),"a held key interrupted a guided visit");
+        held(QEvent::KeyRelease,1300,false);
+        held(QEvent::KeyPress,1400,false);
+        Check(interrupted.size()==1 && Status(control.finishGuided(ticket))=="stale","a new key press no longer interrupts");
+        interrupted.clear();
+    }
+
+    ticket=prepare();
+    press();
+    Check(Status(control.finishGuided(ticket))=="stale" && interrupted.size()==1
+          && preferences.cpuWorkerCount()==QLatin1String("2"),"human input during cursor guidance must still cancel it");
+    ticket=card();
+    fixture.controller().setSimulationHorizonMs(QStringLiteral("7000"));
+    press();
+    Check(Status(control.confirm(ticket))=="stale" && preferences.cpuWorkerCount()==QLatin1String("2"),
+          "a changed setup must still prevent review approval");
+    ticket=card();
+    fixture.tabs().newTab();
+    key(Qt::Key_Return,Qt::ControlModifier);
+    Check(Status(control.confirm(ticket))=="stale" && preferences.cpuWorkerCount()==QLatin1String("2"),
+          "a changed tab must still prevent review approval");
+    ticket=card();
+    control.cancel();
+    Check(Status(control.confirm(ticket))=="stale" && preferences.cpuWorkerCount()==QLatin1String("2"),
+          "cancelling the review did not revoke it");
+}
+
 // A native ticket becoming stale is not enough: never leave a review card
 // labelled for a different map/tab. Use the actual QML components, not ASR.
 void CheckReviewContext() {
@@ -1879,13 +2302,18 @@ void CheckReviewContext() {
         auto *bar = FindVisual(window->contentItem(), QStringLiteral("localVoiceControl"));
         auto *local = qobject_cast<LocalControl *>(window->property("localControl").value<QObject *>());
         Check(bar && local, "missing voice/control");
-        for (const bool spoken : {false, true}) {
+        // A typed command's card is the command field's without the cursor; with it (as at first), the cursor goes to
+        // the control and the card is then the voice bar's, as a spoken one.
+        enum class Card { Typed, Guided, Spoken };
+        for (const Card card : {Card::Typed, Card::Guided, Card::Spoken}) {
+            const bool spoken = card != Card::Typed;
+            palette->setProperty("cueMode", card == Card::Typed ? 2 : 0);
             for (const QString &change : {QStringLiteral("map"), QStringLiteral("switch"), QStringLiteral("close")}) {
                 int original = tabs.currentIndex();
                 tabs.newTab();
                 const int target = tabs.currentIndex();
                 QString ticket;
-                if (spoken) {
+                if (card == Card::Spoken) {
                     const auto review = Send(*local, QStringLiteral("close this tab"));
                     Check(Status(review) == "review" && QMetaObject::invokeMethod(bar, "publish",
                         Q_ARG(QVariant, QVariant(review)), Q_ARG(QVariant, QVariant(false))), "missing native spoken review");
@@ -1896,9 +2324,12 @@ void CheckReviewContext() {
                           Until([&]{return palette->property("opened").toBool();}, 1200), "open command field");
                     auto *field = window->activeFocusItem();
                     Check(field && field->objectName() == QLatin1String("localCommandField") &&
-                          field->setProperty("text", QStringLiteral("close this tab")) && QMetaObject::invokeMethod(palette,"send") &&
-                          palette->property("reviewing").toBool(), "typed card did not appear");
-                    const auto r = palette->property("result");
+                          field->setProperty("text", QStringLiteral("close this tab")) && QMetaObject::invokeMethod(palette,"send"),
+                          "the command field did not take the command");
+                    Check(card == Card::Typed ? palette->property("reviewing").toBool()
+                                              : Until([&]{return bar->property("pendingReview").toBool();}, 5000),
+                          card == Card::Typed ? "typed card did not appear" : "no card after the cursor's visit");
+                    const auto r = card == Card::Typed ? palette->property("result") : bar->property("outcome");
                     ticket = r.metaType() == QMetaType::fromType<QJSValue>()
                         ? r.value<QJSValue>().property(QStringLiteral("ticket")).toString() : Ticket(r.toMap());
                 }
@@ -1916,6 +2347,391 @@ void CheckReviewContext() {
             }
         }
     }, false);
+}
+
+// The voice bar beside the tabs: each of its buttons as wide as what it says, none over another, the tabs or the new tab
+// button (reported: the microphone's "Ready" lay over its neighbours).
+void CheckVoiceBarRoom() {
+    QQmlComponent component(&WindowEngine());
+    component.setData("import QtQml\nQtObject {\n"
+                      "  property bool ready: true; property bool preparing: false; property bool listening: false\n"
+                      "  property bool finishing: false; property bool capturing: false; property bool monitoring: false\n"
+                      "  property real inputLevel: 0; property string recognizerName: ''; property var modelInstaller: null\n"
+                      "  function prepare() {} function cancel() {} function monitor() {} function discardMonitorTail() {}\n"
+                      "}", QUrl());
+    const std::unique_ptr<QObject> voice(component.create());
+    Check(voice != nullptr, "no stand-in for the voice module");
+    CheckWindow(false, voice.get(), [&](QQuickWindow *window, QObject *, QQuickItem *, Fixture &fixture) {
+        auto *const bar = FindVisual(window->contentItem(), QStringLiteral("localVoiceControl"));
+        Check(bar != nullptr, "missing voice bar");
+        for (int i = 0; i < 12; ++i) fixture.tabs().newTab();
+        struct State { const char *name; bool armed, muted, always, preparing, listening, capturing, finishing; const char *prepared; };
+        const State states[] = {{"Off", false, true, false, false, false, false, false, ""},
+                                {"Ready", true, true, false, false, false, false, false, ""},
+                                {"Loading", true, true, false, true, false, false, false, ""},
+                                {"Listening", true, false, false, false, true, true, false, ""},
+                                {"Listening", true, false, true, false, true, true, false, ""},
+                                {"Thinking", true, true, false, false, false, false, true, ""},
+                                {"Applying", true, true, false, false, false, false, false, "ticket"},
+                                {"Muted", true, true, true, false, false, false, false, ""}};
+        int seen = 0, problems = 0;
+        const auto note = [&](bool okay, const std::string &what) {
+            if (!okay) std::cerr << "  " << what << '\n', ++problems;
+        };
+        // (a row places its buttons before the next frame)
+        const auto settled = [&] {
+            const auto place = [&](const char *name) {
+                auto *const item = FindVisual(window->contentItem(), QString::fromLatin1(name));
+                return item && item->isVisible() ? item->mapRectToScene(item->boundingRect()) : QRectF();
+            };
+            QList<QRectF> last;
+            int same = 0;
+            for (int i = 0; i < 100 && same < 3; ++i) {
+                const QList<QRectF> now{place("tasTabViewport"), place("localVoiceCancel"), place("voiceListenToggle"), place("localVoiceMic")};
+                same = now == last ? same + 1 : 0;
+                last = now;
+                window->update();
+                QTest::qWait(8);
+            }
+        };
+        for (const double zoom : {1.0, 1.3, 1.6}) {
+            QMetaObject::invokeMethod(window, "setZoom", Q_ARG(QVariant, QVariant(zoom)));
+            // (a 2560x1440 screen, the same at 125 % and 150 %, and others)
+            for (const int width : {2560, 2048, 1707, 1920, 1600, 1280}) {
+                window->resize(width, width > 1700 && width != 1920 ? width * 9 / 16 : 900);
+                for (const State &state : states) {
+                    bar->setProperty("alwaysListening", state.always);
+                    bar->setProperty("armed", state.armed);
+                    bar->setProperty("muted", state.muted);
+                    bar->setProperty("prepared", QString::fromLatin1(state.prepared));
+                    voice->setProperty("preparing", state.preparing);
+                    voice->setProperty("listening", state.listening);
+                    voice->setProperty("capturing", state.capturing);
+                    voice->setProperty("finishing", state.finishing);
+                    settled();
+                    const std::string at = std::string(state.name) + " at " + std::to_string(width) + " wide, zoom " + std::to_string(zoom);
+                    Check(bar->property("displayState").toString() == QLatin1String(state.name), ("the microphone does not say " + at).c_str());
+                    if (const QString folder = qEnvironmentVariable("FOREVERTAS_LAYOUT_CAPTURE_DIR"); !folder.isEmpty() && zoom == 1.0) {
+                        const QImage whole = window->grabWindow();
+                        const int high = qRound(90 * whole.devicePixelRatio()), wide = qRound(520 * whole.devicePixelRatio());
+                        whole.copy(whole.width() - wide, 0, wide, high).save(QStringLiteral("%1/%2-%3-%4%5.png").arg(folder).arg(width)
+                                .arg(whole.devicePixelRatio()).arg(QLatin1String(state.name), QLatin1String(state.always ? "-always" : "")));
+                    }
+                    QList<QPair<QString, QRectF>> places;
+                    for (const char *name : {"tasTabViewport", "localVoiceCancel", "voiceListenToggle", "localVoiceMic", "newTabButton"}) {
+                        auto *const item = FindVisual(window->contentItem(), QString::fromLatin1(name));
+                        Check(item != nullptr, name);
+                        if (!item->isVisible()) continue;
+                        const QRectF place = item->mapRectToScene(item->boundingRect());
+                        // (what the button draws: its icon and text, not only its frame)
+                        QRectF drawn = place;
+                        if (auto *const content = item->property("contentItem").value<QQuickItem *>();
+                            content != nullptr && place.width() < 400) {
+                            QRectF inside(content->position(), QSizeF(std::max(content->width(), content->implicitWidth()), content->height()));
+                            drawn = item->mapRectToScene(inside);
+                            if (!place.adjusted(-0.6, -0.6, 0.6, 0.6).contains(drawn))
+                                std::cerr << name << ": " << drawn.width() << " px to draw in " << place.width() << '\n';
+                            note(place.adjusted(-0.6, -0.6, 0.6, 0.6).contains(drawn), "a button is too small for its text: " + at);
+                        }
+                        note(place.left() >= 0 && place.right() <= window->width() + 0.6, "a button is outside the window: " + at);
+                        places.push_back({QString::fromLatin1(name), place});
+                    }
+                    Check(places.size() >= 3, "the voice bar does not show");
+                    for (qsizetype i = 1; i < places.size(); ++i) {
+                        if (places[i - 1].second.right() > places[i].second.left() + 0.6)
+                            std::cerr << places[i - 1].first.toStdString() << " ends at " << places[i - 1].second.right() << ", "
+                                      << places[i].first.toStdString() << " starts at " << places[i].second.left() << '\n';
+                        note(places[i - 1].second.right() <= places[i].second.left() + 0.6, "two of the top right's controls overlap: " + at);
+                    }
+                    // nothing else writes or has a button there, whichever part of the window it is of
+                    auto *const strip = FindVisual(window->contentItem(), QStringLiteral("tabStrip"));
+                    const QRectF corner = bar->mapRectToScene(bar->boundingRect()).united(places.back().second);
+                    const std::function<void(QQuickItem *)> look = [&](QQuickItem *item) {
+                        if (item == strip || !item->isVisible() || item->opacity() < 0.01) return;
+                        const bool writes = !item->property("text").toString().isEmpty() || item->inherits("QQuickAbstractButton");
+                        const QRectF place = item->mapRectToScene(item->boundingRect()).intersected(corner);
+                        if (writes && place.width() > 1.0 && place.height() > 1.0) {
+                            std::cerr << item->metaObject()->className() << ' ' << item->objectName().toStdString() << " \""
+                                      << item->property("text").toString().left(40).toStdString() << "\"\n";
+                            note(false, "something else lies over the voice bar: " + at);
+                        }
+                        for (auto *const child : item->childItems()) look(child);
+                    };
+                    look(window->contentItem());
+                    ++seen;
+                }
+            }
+        }
+        bar->setProperty("alwaysListening", false);
+        bar->setProperty("armed", false);
+        QMetaObject::invokeMethod(window, "setZoom", Q_ARG(QVariant, QVariant(1.0)));
+        Check(problems == 0, "the voice bar lacks room");
+        std::cout << "voice bar: " << seen << " states, widths and zooms, nothing overlaps\n";
+    }, false);
+}
+
+void CheckFoldedGuidance() {
+    CheckWindow(false, nullptr, [](QQuickWindow *window, QObject *palette,
+                                   QQuickItem *trail, Fixture &) {
+        auto *dock = FindVisual(window->contentItem(), "dockSpace");
+        auto *layout = dock ? qobject_cast<DockLayoutModel *>(
+                dock->property("layout").value<QObject *>()) : nullptr;
+        auto *bar = FindVisual(window->contentItem(), "localVoiceControl");
+        Check(layout && bar && window->isActive(), "guided dock fixture did not activate");
+        const auto group = layout->groupOf("search");
+        Check(!group.isEmpty() && layout->groupOf("passes") == group,
+              "Search and Passes must be in the same default dock group");
+        layout->setGroupStyle(group, "stacked");
+        layout->setSectionExpanded(group, "passes", true);
+        layout->setSectionExpanded(group, "search", false);
+        auto state = [&](const char *id) {
+            return layout->sections(group, 640).value(QLatin1String(id)).toMap().value("expanded").toBool();
+        };
+        Check(state("passes") && !state("search") && layout->isOpen("search"),
+              "Search must be open but folded, not closed or disabled");
+        auto &preferences = AppPreferences::Instance();
+        preferences.setCpuWorkerCount("2");
+        preferences.setVoiceRunClearCommands(false);
+        QSignalSpy steps(trail, SIGNAL(observed(QString,int,int)));
+        QSignalSpy arrivals(trail, SIGNAL(aboutToAct(QString,int,int)));
+
+        QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
+        Check(Until([&]{return palette->property("opened").toBool();}, 1200),
+              "Ctrl+E did not open the native command field");
+        auto *field = window->activeFocusItem();
+        Check(field && field->objectName() == "localCommandField" &&
+              field->setProperty("text", QStringLiteral("use 1 cpu worker")),
+              "typed worker command did not reach the field");
+        QTest::keyClick(window, Qt::Key_Return);
+        const bool opened = Until([&]{return state("search");}, 5100);
+        if (!opened) {
+            for (const auto &event : arrivals)
+                std::cout << "Arrival: " << event[0].toString().toStdString() << '\n';
+            std::cout << "Palette: " << palette->property("result").toMap().value("status").toString().toStdString()
+                      << "; notice: " << bar->property("reply").toString().toStdString()
+                      << "; target: " << trail->property("targetKey").toString().toStdString() << '\n';
+        }
+        Check(opened, "guided cursor did not open the folded Search section");
+        Check(state("passes") && preferences.cpuWorkerCount() == QLatin1String("2"),
+              "guidance folded an unrelated section or applied before review");
+        const auto seen = [&](const QString &step) {
+            return std::any_of(steps.cbegin(), steps.cend(), [&](const auto &event) {
+                return !event.isEmpty() && event[0].toString() == step;
+            });
+        };
+        Check(Until([&]{return bar->property("pendingReview").toBool() &&
+                              seen(QStringLiteral("panel:search")) &&
+                              seen(QStringLiteral("apply:settings.cpu_workers"));}, 6500),
+              "visual cursor skipped the section header or real worker control");
+        QTest::keyClick(window, Qt::Key_Return, Qt::ControlModifier);
+        Check(Until([&]{return preferences.cpuWorkerCount() == QLatin1String("1");}, 1500),
+              "review approval did not apply once");
+    }, false);
+}
+
+void CheckDockHeaderStability() {
+    CheckWindow(false, nullptr, [](QQuickWindow *window, QObject *, QQuickItem *, Fixture &) {
+        auto *dock = FindVisual(window->contentItem(), "dockSpace");
+        auto *layout = dock ? qobject_cast<DockLayoutModel *>(
+                dock->property("layout").value<QObject *>()) : nullptr;
+        Check(layout && layout->revealPanel("search"), "could not reveal the native Search panel");
+        layout->setHeaderShown("search", true);
+        const auto groupId = layout->groupOf("search");
+        QVariantMap group;
+        for (const auto &row : layout->groups())
+            if (row.toMap().value("id") == groupId) group = row.toMap();
+        Check(group.value("width").toDouble() > 200, "test dock does not have a usable top edge");
+        const auto edge = dock->mapToScene(QPointF(group.value("x").toDouble() + 100,
+                                                   group.value("y").toDouble() + 2)).toPoint();
+        QTest::qWait(200);
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, edge);
+        Check(layout->headerShown("search"), "an ordinary click on the visible dock top edge hid its header");
+        layout->setHeaderShown("search", false);
+        Check(!layout->headerShown("search"), "explicit View > Header action no longer hides the header");
+        QTest::qWait(200);
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, edge);
+        Check(layout->headerShown("search"), "the old top-edge recovery control did not restore a hidden header");
+    }, false);
+}
+
+void CheckConditionCaret() {
+    CheckWindow(false, nullptr, [](QQuickWindow *window, QObject *, QQuickItem *, Fixture &fixture) {
+        auto *dock = FindVisual(window->contentItem(), "dockSpace");
+        auto *layout = dock ? qobject_cast<DockLayoutModel *>(
+                dock->property("layout").value<QObject *>()) : nullptr;
+        Check(layout && layout->revealPanel("conditions"), "could not open the native Conditions");
+        fixture.controller().setConditionScript(QStringLiteral("car.position.x > 0\ncar.position.y < 6\ncar.position.z > 3"));
+        auto *field = FindVisual(window->contentItem(), "conditionScriptTextArea");
+        Check(field && field->isVisible() && field->isEnabled(), "the live condition editor is absent");
+        const auto at = [&] { return field->property("cursorPosition").toInt(); };
+        const auto line2 = [&] { return field->property("text").toString().indexOf(QLatin1Char('\n')) + 1; };
+        field->forceActiveFocus();
+        Check(field->hasActiveFocus() && field->setProperty("cursorPosition", line2() + 2),
+              "could not place the native caret in the middle line");
+        QTest::keyClick(window, Qt::Key_Up);
+        Check(at() == 2, "Up did not keep its original column");
+        QTest::keyClick(window, Qt::Key_Backspace);
+        Check(at() == 1, "Backspace did not move the caret left");
+        QTest::keyClick(window, Qt::Key_Down);
+        Check(at() == line2() + 1, "Down used the old column after Backspace instead of the current one");
+        QTest::keyClick(window, Qt::Key_Up);
+        QTest::keyClick(window, Qt::Key_A);
+        Check(at() == 2, "a typed letter did not advance the caret");
+        QTest::keyClick(window, Qt::Key_Down);
+        Check(at() == line2() + 2, "Down used the old column after inserting a letter");
+        fixture.controller().setConditionScript(QStringLiteral("car.position.x > 0\nx\ncar.position.y < 6"));
+        Check(field->setProperty("cursorPosition", 6), "could not place the caret before a short line");
+        QTest::keyClick(window, Qt::Key_Down);
+        Check(at() == line2() + 1, "Down did not clamp to the short line's end");
+        QTest::keyClick(window, Qt::Key_Down, Qt::ShiftModifier);
+        Check(at() == line2() + 2 + 6 && field->property("selectionStart").toInt() == line2() + 1,
+              "consecutive Down lost its visual column or Shift selection anchor");
+        QTest::keyClick(window, Qt::Key_Up, Qt::ShiftModifier);
+        Check(at() == line2() + 1 && field->property("selectedText").toString().isEmpty(),
+              "reversing a Shift selection did not restore the anchor");
+    }, false);
+}
+
+void CheckPoseYawScrub() {
+    CheckWindow(false, nullptr, [](QQuickWindow *window, QObject *, QQuickItem *, Fixture &fixture) {
+        auto *controller = &fixture.controller();
+        auto *model = controller->poseTargets();
+        model->setEditingEnabled(true);
+        const int index = model->addTarget(0, 0, 0, QQuaternion());
+        Check(index >= 0 && model->editedIndex() == index, "cannot make a disposable editable pose");
+        Check(model->setRotationComponent(index, "yaw", "178"), "cannot place yaw before its wrap point");
+        QQmlComponent cc(qmlEngine(window), QUrl("qrc:/qt/qml/ForeverTAS/qml/TriggerPoseEditor.qml"));
+        std::unique_ptr<QObject> o(cc.createWithInitialProperties({
+            {"controller", QVariant::fromValue(static_cast<QObject *>(controller))},
+            {"viewer", QVariant::fromValue(static_cast<QObject *>(&fixture.viewer()))}
+        }));
+        auto *editor = qobject_cast<QQuickItem *>(o.get());
+        Check(editor != nullptr, qPrintable(cc.errorString()));
+        editor->setParentItem(window->contentItem());
+        editor->setZ(3000); editor->setX(420); editor->setY(270); editor->setWidth(330);
+        QTest::qWait(100);
+        auto *field = FindVisual(editor, "angleField_yaw");
+        Check(field && field->isVisible() && field->isEnabled(), "the normal yaw scrub field is absent");
+        const auto drag = [&](int pixels) {
+            const auto start = field->mapToScene(QPointF(field->width()/2, field->height()/2)).toPoint();
+            QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, start);
+            QTest::mouseMove(window, start + QPoint(pixels, 0), 35);
+            QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, start + QPoint(pixels, 0));
+        };
+        const auto angle = [&] { return model->editedTarget().value("yawDegrees").toDouble(); };
+        drag(16); // Four whole-degree steps: +178 → -178.
+        Check(angle() == -178, "dragging yaw past +180 stopped at the boundary instead of continuing");
+        drag(-16);
+        Check(angle() == 178, "reverse yaw drag did not cross the wrap point continuously");
+    }, false);
+}
+
+void CheckVelocityDirectionLayers(const QString &packs, const QString &replay) {
+    AppPreferences::Instance().setPacksDirectory(packs);
+    CheckWindow(false, nullptr, [&](QQuickWindow *window, QObject *, QQuickItem *, Fixture &fixture) {
+        auto &search = fixture.controller();
+        auto &viewer = fixture.viewer();
+        search.setReplayPath(replay);
+        Check(Until([&]{return viewer.loaded() && !viewer.loading() && viewer.tickCount() >= 10;}, 25000),
+              "cannot load the real replay for the velocity overlay");
+        viewer.setTimeMs(1000);
+        auto *overlay = FindVisual(window->contentItem(), "evaluationRaceOverlay");
+        auto *occluded = window->findChild<QObject *>("occludedVelocityDirection");
+        Check(overlay && occluded, "the native velocity overlays are unavailable");
+        auto flag = [&](const char *code) {
+            QQmlExpression probe(qmlContext(overlay), overlay, QString::fromLatin1(code));
+            const bool value = probe.evaluate().toBool();
+            Check(!probe.hasError(), qPrintable(probe.error().toString()));
+            return value;
+        };
+        search.setEvaluationTargetId("velocity");
+        search.setEvaluationTargetSetting("mode", "projected");
+        search.setEvaluationTargetSetting("directionX", "1");
+        search.setEvaluationTargetSetting("directionY", "0");
+        search.setEvaluationTargetSetting("directionZ", "0");
+        search.setEvaluationTargetSetting("minAlignmentPercent", "80");
+        search.setEvaluationTargetSetting("alignmentEnabled", "true");
+        Check(Until([&]{
+            QQmlExpression ready(qmlContext(overlay), overlay,
+                                 "velocityVisual.axis.length > 0 && velocityVisual.arrow.length > 0 && velocityVisual.cone.length === 2");
+            return ready.evaluate().toBool();
+        }, 4000), "reference velocity direction and alignment overlays did not project");
+        search.setEvaluationTargetSetting("alignmentEnabled", "false");
+        Check(flag("velocityVisual.axis.length > 0 && velocityVisual.arrow.length === 0 && velocityVisual.cone.length === 0"),
+              "a disabled alignment still drew arrows or the cone, or removed the projected scoring axis");
+        viewer.setVisualStyle("target:velocity", "visible", true);
+        viewer.setVisualStyle("target:velocity", "throughBlocks", false);
+        Check(occluded->property("visible").toBool(), "occluded projected direction was not visible");
+        search.setEvaluationTargetSetting("mode", "total");
+        search.setEvaluationTargetSetting("directionMode", "point");
+        Check(flag("velocityVisual.axis.length === 0 && !showsPoint") && !occluded->property("visible").toBool(),
+              "unused velocity direction or aim point remained visible with Total speed");
+        search.setEvaluationTargetSetting("alignmentEnabled", "true");
+        Check(flag("showsPoint") && occluded->property("visible").toBool(),
+              "reenabling alignment did not restore the direction and point");
+    }, false);
+}
+
+// The same command when the group shows neither tabs nor sections: collapsed, or its header hidden.
+void CheckGuidanceWithoutTabs() {
+    for (const auto &style : {QStringLiteral("stacked"), QStringLiteral("side"), QStringLiteral("tabs")}) {
+        CheckWindow(false, nullptr, [&](QQuickWindow *window, QObject *palette, QQuickItem *trail, Fixture &) {
+            auto *dock = FindVisual(window->contentItem(), "dockSpace");
+            auto *layout = dock ? qobject_cast<DockLayoutModel *>(
+                    dock->property("layout").value<QObject *>()) : nullptr;
+            auto *bar = FindVisual(window->contentItem(), "localVoiceControl");
+            auto *search = FindVisual(window->contentItem(), "searchPanel");
+            Check(layout && bar && search && window->isActive(), "guided dock fixture did not activate");
+            const auto group = layout->groupOf("search");
+            layout->setGroupStyle(group, style);
+            layout->setCurrent(group, "passes");
+            if (style == QLatin1String("tabs")) {
+                layout->setHeaderShown("passes", false);
+            } else {
+                // (the layout is kept from one window to the next)
+                if (!layout->isFloating(group)) layout->toggleFloating(group);
+                layout->collapseSections(layout->groupOf("search"));
+                layout->setCollapsed(layout->groupOf("search"), true);
+            }
+            QTest::qWait(700);
+            Check(!search->property("onTop").toBool(), "Search must start out of view");
+            if (style != QLatin1String("tabs"))
+                Check(layout->isCollapsed(layout->groupOf("search")), "the group is not collapsed");
+            auto &preferences = AppPreferences::Instance();
+            preferences.setCpuWorkerCount("2");
+            preferences.setVoiceRunClearCommands(false);
+            QSignalSpy steps(trail, SIGNAL(observed(QString,int,int)));
+            QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
+            Check(Until([&]{return palette->property("opened").toBool();}, 1200),
+                  "Ctrl+E did not open the native command field");
+            auto *field = window->activeFocusItem();
+            Check(field && field->objectName() == "localCommandField" &&
+                  field->setProperty("text", QStringLiteral("use 1 cpu worker")),
+                  "typed worker command did not reach the field");
+            QTest::keyClick(window, Qt::Key_Return);
+            const auto seen = [&](const QString &step) {
+                return std::any_of(steps.cbegin(), steps.cend(), [&](const auto &event) {
+                    return !event.isEmpty() && event[0].toString() == step;
+                });
+            };
+            const bool offered = Until([&]{return bar->property("pendingReview").toBool() &&
+                                                  seen(QStringLiteral("panel:search")) &&
+                                                  seen(QStringLiteral("apply:settings.cpu_workers"));}, 6500);
+            if (!offered)
+                std::cout << style.toStdString() << " group: notice "
+                          << bar->property("reply").toString().toStdString() << ", steps "
+                          << [&] { QStringList names; for (const auto &event : steps) names << event[0].toString();
+                                   return names.join(' '); }().toStdString()
+                          << ", Search " << search->property("onTop").toBool() << ' ' << search->width() << 'x'
+                          << search->height() << '\n';
+            Check(offered && search->property("onTop").toBool(),
+                  "the guided cursor did not open a panel whose tab or section is not shown");
+            QTest::keyClick(window, Qt::Key_Return, Qt::ControlModifier);
+            Check(Until([&]{return preferences.cpuWorkerCount() == QLatin1String("1");}, 1500),
+                  "review approval did not apply once");
+            layout->setHeaderShown("passes", true);
+        }, false);
+    }
 }
 
 void CheckPassSubsetVisible() {
@@ -2052,7 +2868,21 @@ void CheckC8Presentation() {
         bar->setProperty("prepared",Ticket(r));
         Check(QMetaObject::invokeMethod(bar,"publish",Q_ARG(QVariant,QVariant(r)),Q_ARG(QVariant,QVariant(true))),"spoken program didn't launch");
         Check(Until([&]{return !search.conditionScript().isEmpty();},12000)&&visited("program:condition")&&visited("native-commit"),"condition program did not land before actual edit");
-        Check(Until([&]{QFile z(file);return z.open(QIODevice::ReadOnly)&&z.readAll().count('\n')==2;},2000),"missing or duplicate spoken receipt");
+        const auto receiptLines=[&]{QFile z(file);return z.open(QIODevice::ReadOnly)?z.readAll().count('\n'):-1;};
+        // The receipt is handed to the feedback writer when the command's result comes back (after the landing; the
+        // voice bar's feedbackInput is cleared then) and appended by the writer's thread: wait for that hand-over and
+        // for the writer's queue (not for a time) before calling it missing.
+        const auto receiptPending=[&]{const QVariant v=bar->property("feedbackInput");
+            return v.canConvert<QVariantMap>()&&!v.toMap().isEmpty();};
+        Check(Until([&]{return !receiptPending();},30000),"the spoken receipt was never handed to the feedback writer");
+        AppPreferences::FlushVoiceFeedback();
+        if(receiptLines()!=2){
+            // which of the two: the receipt's lines as they are now
+            QFile z(file);const QByteArray lines=z.open(QIODevice::ReadOnly)?z.readAll():QByteArray("<cannot open>");
+            const std::string why="missing or duplicate spoken receipt: "+std::to_string(lines.count('\n'))+" line(s): "+
+                    lines.left(600).replace('\n'," | ").toStdString();
+            Check(false,why.c_str());
+        }
         Check(f.open(QIODevice::ReadOnly),"cannot reopen synthetic feedback");f.readLine();const auto speech=QJsonDocument::fromJson(f.readLine()).object();f.close();
         Check(speech["source"]=="spoken"&&speech["transcript"]==utterance&&speech["outcome"]=="ran"&&speech["command"]=="voice.program","spoken feedback wrong");
         prefs.setVoiceFeedbackEnabled(false);
@@ -2249,7 +3079,7 @@ void CheckTargetGeometry(const QString &packs,const QString &replay,const QStrin
     if(!wasm.isEmpty()) {
         QFile file(wasm);Check(file.open(QIODevice::ReadOnly),"open QA candidate");
         const auto error=CheckVoiceModuleFile(file.readAll());
-        Check(error.isEmpty(),qPrintable(error));InstallVoiceModuleChain({wasm},"0.5.0");
+        Check(error.isEmpty(),qPrintable(error));SetVoiceUnderstanding({});InstallVoiceModuleChain({ModuleFile(wasm)},"0.5.0");
     }
     // The target tile is one visible choice but both simulation IDs remain real.
     const auto listed=Send(local,"list targets");
@@ -2436,22 +3266,653 @@ void CheckTargetGeometry(const QString &packs,const QString &replay,const QStrin
         Check(Status(vague)!="ok" && !s.autoRestarts(),"an unspecified restart rule never invents a threshold");
         const auto target=speak("set the target to finish thing");
         Check(Status(target)=="ok" && s.evaluationTargetId()=="precise-finish-time","Finish thing goes only to Finish time");
-        s.setSearchDeviceIds("cpu");s.setSimulationBackendId("reference");s.setApproximatePhysics(false);
+        s.setSearchDeviceIds("cpu");s.setSimulationBackendId("reference");
         const auto no=speak("go to approximate physics");
-        Check(Status(no)=="blocked" && !s.approximatePhysics() && s.simulationBackendId()=="reference",
-              "an unsupported physics mode does not silently select a different backend");
+        Check(Status(no)=="blocked" && s.simulationBackendId()=="reference",
+              "approximate search is gone: said, and nothing else is chosen instead");
         s.setSimulationBackendId("optimized-cpu");AppPreferences::Instance().setCpuWorkerCount("2");
         const auto ids=s.searchDeviceIds(),backend=s.simulationBackendId();
-        if (s.approximateOffered()) {
-            const auto yes=speak("go to approximate physics");
-            Check(Status(yes)=="ok" && s.approximatePhysics() && s.searchDeviceIds()==ids && s.simulationBackendId()==backend,
-                  "native approximate physics independently of selected CPU device and engine");
-            const auto exact=speak("turn off approximate physics");
-            Check(Status(exact)=="ok" && !s.approximatePhysics() && s.searchDeviceIds()==ids && s.simulationBackendId()==backend,
-                  "return from approximate to exact without changing backend");
-        } else std::cout << "Selected CPU lacks optional approximate mode; checked refusal only.\n";
+        const auto exact=speak("turn off approximate physics");
+        Check(Status(exact)=="ok" && s.searchDeviceIds()==ids && s.simulationBackendId()==backend,
+              "searches are exact already: nothing changes");
     }
     UseReferenceVoiceUnderstanding();
+}
+
+void CheckPost052Voice(const QString &mode, const QString &packs, const QString &replay) {
+    using namespace forevertas;
+    auto &prefs = AppPreferences::Instance();
+    prefs.setPacksDirectory(packs);
+    prefs.setCpuWorkerCount(QStringLiteral("1"));
+    prefs.setVoiceConfirmConsequences(false);
+    Fixture fixture;
+    if (mode=="checkpoint") {
+        QVariantMap planned;
+        QString error;
+        bool done=false;
+        fixture.tabs().planFileOpen(replay,[&](const QVariantMap &plan,const QString &why) {
+            planned=plan;error=why;done=true;
+        },false);
+        Check(Until([&]{return done;},12000) && error.isEmpty() &&
+              fixture.tabs().openPreparedNewTab(planned)>=0,"could not load the real multi-pickup replay and inputs");
+    }
+    auto &search = fixture.controller();
+    auto &race = fixture.viewer();
+    LocalControl local(fixture.tabs());
+    EditHistory history;
+    history.setController(&search);
+    history.setViewer(&race);
+    local.bindHistory(&history);
+    search.setSearchAlgorithmId(QString::fromLatin1(kTreeSearchId));
+    search.setSearchDeviceIds(QStringLiteral("cpu"));
+    search.setRandomizeSeedsOnStart(false);
+    search.setSimulationHorizonMs(mode=="checkpoint" ? QStringLiteral("45000") : QStringLiteral("7000"));
+    if (mode=="checkpoint") search.setPreviewExtentMs(QStringLiteral("45000"));
+    else search.setReplayPath(replay);
+    while (!search.modifierPasses().isEmpty()) search.removeModifierPass(0);
+    search.addModifierPass(QStringLiteral("input-insertion"));
+    search.setModifierPassSetting(0, QStringLiteral("minTimeMs"), QStringLiteral("0"));
+    search.setModifierPassSetting(0, QStringLiteral("maxTimeMs"), QStringLiteral("4000"));
+    if (mode!="checkpoint") search.setBaseInputScript(QStringLiteral("0.00 press up\n"));
+    search.setEvaluationTargetId(QString::fromLatin1(kVelocityEvaluationId));
+    search.setEvaluationTargetSetting(QStringLiteral("minTimeMs"), QStringLiteral("0"));
+    search.setEvaluationTargetSetting(QStringLiteral("maxTimeMs"), QStringLiteral("6000"));
+    Check(Until([&]{return race.loaded() && !race.loading() && race.tickCount() > 60;}, 30000), "native replay did not settle");
+    history.flush();
+    const auto step = [](const char *id, const QJsonObject &args = {}) {
+        return QJsonObject{{"capability",id},{"args",args}};
+    };
+    const auto cmd = [&](const LocalIntent &intent) {
+        const auto id = VoiceCapabilityName(intent.action).toLatin1();
+        return step(id.constData(), EncodeLocalIntent(intent));
+    };
+    QJsonObject offered;
+    QJsonObject seen;
+    QString rejection;
+    RegisterLocalVoiceCodec();
+    const auto restore = qScopeGuard([]{ UseReferenceVoiceUnderstanding(); });
+    SetVoiceUnderstanding([&](const QJsonObject &req) {
+        seen = req;
+        if (offered.isEmpty()) return AnswerLocalVoiceRequest(req);
+        auto answer = offered;
+        answer["interface"] = req.value("interface");
+        answer["id"] = req.value("id");
+        answer["context_revision"] = req.value("context_revision");
+        const auto checked = CheckVoiceAnswer(answer, req, req.value("context_revision").toInteger(), AppAnswerRules());
+        rejection = checked.problem;
+        return checked.ok ? answer : QJsonObject{{"kind","refuse"},{"reason",checked.problem}};
+    });
+    const auto send = [&](const QJsonArray &steps) {
+        offered = QJsonObject{{"kind","program"},{"steps",steps}};
+        return Send(local, QStringLiteral("private host test"));
+    };
+    const auto before = [&] { return search.setup()->values(); };
+    const auto starts = [&] { return search.searchSerial(); };
+
+    if (mode == "features") {
+        const auto cap = [&](const char *name, const QJsonObject &args) {
+            return QJsonArray{step(name, args)};
+        };
+        const auto tab = fixture.tabs().current()->id();
+        const auto serial = starts();
+        const auto reject = [&](const QJsonArray &steps) {
+            history.flush();
+            const auto snapshot = before();
+            const auto rev = search.setup()->revision();
+            const auto count = history.recordedSteps();
+            const auto result = send(steps);
+            Check(Status(result) != "ok" && snapshot == before() && count == history.recordedSteps() &&
+                  rev == search.setup()->revision() && starts() == serial && !search.running(),
+                  "an invalid typed feature wrote settings, registered Undo, or started a search");
+        };
+        const auto roundTrip = [&](const QJsonArray &steps, const auto &check, bool view = false) {
+            history.flush();
+            const auto snapshot = before();
+            const auto rev = search.setup()->revision();
+            const auto count = history.recordedSteps();
+            const auto result = send(steps);
+            Check(Status(result) == "ok" && rejection.isEmpty(),
+                  ("feature dispatch: " + result.value("message").toString() + " / " + rejection).toStdString().c_str());
+            const auto next = before();
+            Check(check() && history.recordedSteps() == count+1 && !history.voiceStep(tab,true).isEmpty() &&
+                  search.setup()->revision()==rev+(view?0:1) && starts()==serial && !search.running(),
+                  "not one relevant atomic voice change");
+            Check(history.undo() && before()==snapshot && !check(), "Undo did not restore exact prior state");
+            Check(history.redo() && before()==next && check(), "Redo did not restore exact edited state");
+            Check(history.undo() && before()==snapshot, "final exact restore failed");
+        };
+        const auto setting = [&](const char *key) { return search.evaluationTargetSettings().value(QLatin1String(key)).toString(); };
+        reject(cap("setup.velocity_hold_v1", {{"kind","speed"},{"ticks",17}}));
+        reject(cap("setup.velocity_hold_v1", {{"kind","speed"},{"ticks",2.5}}));
+        reject(cap("setup.velocity_hold_v1", {{"kind","speed"},{"ticks",2},{"extra",1}}));
+        reject({step("setup.velocity_hold_v1", {{"kind","speed"},{"ticks",2}}),cmd(LocalIntent{LocalAction::Start,{}})});
+        const auto speed = cap("setup.velocity_hold_v1", {{"kind","speed"},{"ticks",3}});
+        roundTrip(speed, [&]{ return setting("holdTicks")=="3"; });
+        offered=QJsonObject{{"kind","program"},{"steps",speed}};
+        const auto speech=local.speakFinal(local.begin(),QStringLiteral("Hold speed for three ticks"),{},-1,true,true,false);
+        Check(Status(speech)=="ok" && setting("holdTicks")=="3" && history.undo(), "speech-final did not dispatch the typed bridge");
+        reject(cap("setup.velocity_hold_v1", {{"kind","direction"},{"ticks",4}})); // the direction is checked at one tick
+
+        const auto pass1 = search.modifierPasses().at(0);
+        search.addModifierPass(QStringLiteral("input-insertion"));
+        const auto pass2 = [&]{ return search.modifierPasses().at(1).toMap().value("settings").toMap(); };
+        reject(cap("setup.steering_hold_v1",{{"pass_number",2}}));
+        reject(cap("setup.steering_hold_v1",{{"pass_number",2},{"minimum_ms",70},{"maximum_ms",30}}));
+        reject(cap("setup.steering_hold_v1",{{"pass_number",2},{"minimum_ms",31},{"maximum_ms",50}}));
+        reject(cap("setup.steering_hold_v1",{{"pass_number",3},{"maximum_ms",50}}));
+        roundTrip(cap("setup.steering_hold_v1",{{"pass_number",2},{"minimum_ms",30},{"maximum_ms",50}}),
+            [&]{return search.modifierPasses().at(0)==pass1 && pass2().value("steerMinHoldMs")=="30" &&
+                       pass2().value("steerMaxHoldMs")=="50";});
+        roundTrip(cap("setup.steering_hold_v1",{{"pass_number",2},{"maximum_ms",50}}),
+            [&]{return search.modifierPasses().at(0)==pass1 && pass2().value("steerMinHoldMs")=="0" &&
+                       pass2().value("steerMaxHoldMs")=="50";});
+        reject(cap("setup.keyboard_steering_v1",{{"pass_number",2},{"directions",3}})); // not a setting of this version
+
+        {
+            QQuickWindow guide;
+            local.watchGuidedInput(&guide);
+            const auto unwatch=qScopeGuard([&]{local.watchGuidedInput(nullptr);});
+            offered=QJsonObject{{"kind","program"},{"steps",
+                cap("setup.steering_hold_v1",{{"pass_number",2},{"minimum_ms",30},{"maximum_ms",50}})}};
+            const auto snapshot=before();
+            auto prepare=[&]{return local.submitPresented(local.begin(),QStringLiteral("private host test"));};
+            auto prepared=prepare();
+            const auto visits=prepared.value("data").toMap().value("steps").toList();
+            Check(Status(prepared)=="prepared" && visits.size()==1 &&
+                  visits.first().toMap().value("pass_number").toInt()==2 && before()==snapshot,
+                  "the prepared steering guide did not name the intended pass, or wrote early");
+            Check(Status(local.finishGuided(Ticket(prepared)))!="ok" && before()==snapshot,
+                  "the guided transaction ran before cursor arrival");
+            prepared=prepare();
+            const auto ticket=Ticket(prepared);
+            Check(Status(prepared)=="prepared" && local.markGuidedArrival(ticket,QStringLiteral("voice.program"),1) &&
+                  Status(local.finishGuided(ticket))=="ok" && pass2().value("steerMinHoldMs")=="30" &&
+                  search.modifierPasses().at(0)==pass1 && history.undo() && before()==snapshot,
+                  "the arrived native guide did not apply one exact row edit");
+        }
+        // Entry time + speed: the app writes the script; target and script are one step.
+        const auto entry = [&](const char *weight, const QString &trigger) {
+            const auto script = setting("script");
+            return search.evaluationTargetId() == QLatin1String(kScriptedTargetEvaluationId) &&
+                   script.startsWith(QStringLiteral("#: Entry time + speed\n")) &&
+                   script.contains(QStringLiteral("\nlet speed_weight = ") + QLatin1String(weight) + u'\n') &&
+                   script.contains(QStringLiteral("\nlet trigger = ") + trigger + u'\n');
+        };
+        const auto chosenName = [&](const char *kind) {
+            // (the box or shape its target uses: the one chosen in the Target panel)
+            const QVariantList items = QLatin1String(kind) == QLatin1String("box") ? search.cuboidTargets()->targets()
+                                                                                    : search.customVolumeTargets()->targets();
+            for (const auto &item : items)
+                if (item.toMap().value("selected").toBool())
+                    return QString::fromStdString(forevertas::ConditionTriggerName(
+                            item.toMap().value("name").toString().toStdString()));
+            return QString();
+        };
+        const auto weight = cap("setup.trigger_weight_v1",{{"speed_percent",35}});
+        reject(cap("setup.trigger_weight_v1",{{"speed_percent",101}}));
+        Check(!chosenName("box").isEmpty() && !chosenName("shape").isEmpty(), "the map has no box or no shape to enter");
+        roundTrip(weight,[&]{return entry("0.35", chosenName("box"));}); // from any target
+        search.setEvaluationTargetId(QString::fromLatin1(kVolumeEntryEvaluationId));
+        roundTrip(weight,[&]{return entry("0.35", chosenName("box"));});
+        search.setEvaluationTargetId(QString::fromLatin1(kCustomVolumeEntryEvaluationId));
+        roundTrip(weight,[&]{return entry("0.35", chosenName("shape"));});
+        // Already the target: only the weight changes, its box or shape stays.
+        Check(Status(send(weight)) == "ok" && entry("0.35", chosenName("shape")), "the entry target was not set");
+        roundTrip(cap("setup.trigger_weight_v1",{{"speed_percent",100}}),[&]{return entry("1", chosenName("shape"));});
+        search.setEvaluationTargetId(QString::fromLatin1(kPoseTargetEvaluationId));
+        reject(cap("setup.pose_secondary_v1",{{"goal","point"}})); // speed and time only
+        roundTrip(cap("setup.pose_secondary_v1",{{"goal","time"}}),
+            [&]{return setting("secondaryEnabled")=="true" && setting("secondaryMode")=="time";});
+        roundTrip(cap("setup.pose_secondary_v1",{{"goal","speed"}}),
+            [&]{return setting("secondaryEnabled")=="true" && setting("secondaryMode")=="speed";});
+
+        reject(cap("setup.bazooka_target_v1",{{"kind","forwards"}})); // not a setting of this version
+        history.reset();
+
+        search.setConditionScript(QStringLiteral("car.y < 999"));
+        const auto box = search.cuboidTargets()->addTarget(1,2,3);
+        Check(box >= 0 && search.cuboidTargets()->setName(box,QStringLiteral("Side box")), "box could not be named");
+        reject(cap("setup.anti_trigger_v1",{{"box_number",box+1},{"from_ms",100},{"to_ms",7010}}));
+        reject(cap("setup.anti_trigger_v1",{{"box_number",box+1},{"from_ms",105},{"to_ms",300}}));
+        reject(cap("setup.anti_trigger_v1",{{"box_number",129},{"from_ms",100},{"to_ms",300}}));
+        roundTrip(cap("setup.anti_trigger_v1",{{"box_number",box+1},{"from_ms",100},{"to_ms",300}}),
+            [&]{return search.conditionScript().startsWith(QLatin1String("car.y < 999\nalways 0.10-0.30: ")) &&
+                       search.conditionScript().contains(QLatin1String("Side box")) &&
+                       search.conditionRules()==QLatin1String("car.y < 999") && search.antiTriggers().size()==1;});
+        reject(cap("setup.last_improvement_condition_v1",{{"expr","car.y > last_improvement.x"}}));
+        if (forevertas::release_search::kLastImprovementCar)
+            roundTrip(cap("setup.last_improvement_condition_v1",{{"expr","car.y > last_improvement.y"}}),
+                [&]{return search.conditionScript()==QLatin1String("car.y < 999\ncar.y > last_improvement.y");});
+        else
+            reject(cap("setup.last_improvement_condition_v1",{{"expr","car.y > last_improvement.y"}}));
+        history.flush();
+        const auto trail=cap("setup.trajectory_tail_v1",{{"tail_ms",2500}});
+        reject(cap("setup.trajectory_tail_v1",{{"tail_ms",120001}}));
+        roundTrip(trail,[&]{return prefs.trajectoryTailMs()==2500;},true);
+        offered=QJsonObject{{"kind","program"},{"steps",trail}};
+        const auto oldTicket=local.begin();
+        prefs.setTrajectoryTailMs(700);
+        const auto staleTrail=local.submit(oldTicket,QStringLiteral("private host test"));
+        Check(Status(staleTrail)!="ok" && prefs.trajectoryTailMs()==700, "late voice overwrote the newly chosen trail duration");
+        Check(Status(send(trail))=="ok","trail setup did not run");
+        prefs.setTrajectoryTailMs(900);
+        Check(!history.undo() && prefs.trajectoryTailMs()==900,"undo overwrote a newer manual graphics setting");
+        history.reset(); // discard the deliberately stale edit, keep all current settings
+
+        const auto offset=cap("setup.comparison_offset_v1",{{"offset_ms",-120}});
+        const auto shift=[&](qint64 delta) {
+            return cap("setup.comparison_shift_v1",{{"delta_ms",delta}});
+        };
+        const auto rejectShift=[&](const QJsonArray &steps) {
+            const auto prior=race.comparisonOffsetMs();
+            reject(steps);
+            Check(race.comparisonOffsetMs()==prior,"a refused shift changed the visible comparison offset");
+        };
+        reject(offset);
+        rejectShift(shift(150));
+        race.loadComparison(replay);
+        Check(Until([&]{return race.localSettledComparisonSerial().has_value();},18000),"comparison replay not ready");
+        roundTrip(offset,[&]{return race.comparisonOffsetMs()==-120;},true);
+        race.setComparisonOffsetMs(40);
+        roundTrip(shift(150),[&]{return race.comparisonOffsetMs()==190;},true);
+        roundTrip(shift(-150),[&]{return race.comparisonOffsetMs()==-110;},true);
+        Check(race.comparisonOffsetMs()==40,"relative Undo did not restore the original nonzero offset");
+        {
+            const auto count=history.recordedSteps();
+            Check(Status(send(shift(0)))=="ok" && race.comparisonOffsetMs()==40 &&
+                  history.recordedSteps()==count,"zero shift unexpectedly created an Undo step");
+        }
+        rejectShift(cap("setup.comparison_shift_v1",{{"delta_ms",0.5}}));
+        rejectShift(cap("setup.comparison_shift_v1",{{"offset_ms",150}}));
+        rejectShift(cap("setup.comparison_shift_v1",{{"delta_ms",150},{"offset_ms",40}}));
+        rejectShift({shift(150).first(),cmd(LocalIntent{LocalAction::Start,{}})});
+        const auto limit=race.comparisonOffsetLimitMs();
+        race.setComparisonOffsetMs(limit-30);
+        roundTrip(shift(30),[&]{return race.comparisonOffsetMs()==limit;},true);
+        rejectShift(shift(31)); // no silent clamp
+        race.setComparisonOffsetMs(-limit+30);
+        roundTrip(shift(-30),[&]{return race.comparisonOffsetMs()==-limit;},true);
+        rejectShift(shift(-31));
+        race.setComparisonOffsetMs(40);
+        {
+            offered=QJsonObject{{"kind","program"},{"steps",shift(150)}};
+            const auto ticket=local.begin();
+            race.setComparisonOffsetMs(50);
+            history.flush();
+            const auto count=history.recordedSteps();
+            const auto stale=local.submit(ticket,QStringLiteral("private host test"));
+            Check(Status(stale)!="ok" && rejection.isEmpty() && race.comparisonOffsetMs()==50 &&
+                  history.recordedSteps()==count,"late shift applied to an offset edited after speech began");
+        }
+        {
+            QQuickWindow guide;
+            local.watchGuidedInput(&guide);
+            const auto unwatch=qScopeGuard([&]{local.watchGuidedInput(nullptr);});
+            offered=QJsonObject{{"kind","program"},{"steps",shift(120)}};
+            const auto prepared=local.submitPresented(local.begin(),QStringLiteral("private host test"));
+            const auto visits=prepared.value("data").toMap().value("steps").toList();
+            Check(Status(prepared)=="prepared" && visits.size()==1 &&
+                  visits.first().toMap().value("key")=="comparison_offset_v1" && race.comparisonOffsetMs()==50,
+                  "shift did not guide through the live comparison offset control without writing early");
+            const auto ticket=Ticket(prepared);
+            Check(local.markGuidedArrival(ticket,QStringLiteral("voice.program"),1) &&
+                  Status(local.finishGuided(ticket))=="ok" && race.comparisonOffsetMs()==170 &&
+                  history.undo() && race.comparisonOffsetMs()==50,"arrived shift did not use the same Undo path");
+        }
+        {
+            offered=QJsonObject{{"kind","program"},{"steps",shift(150)}};
+            const auto serial=race.localSettledComparisonSerial();
+            const auto ticket=local.begin();
+            race.loadComparison(replay);
+            Check(Until([&]{const auto now=race.localSettledComparisonSerial();return now && now!=serial;},18000),
+                  "replacement comparison replay did not settle");
+            const auto stale=local.submit(ticket,QStringLiteral("private host test"));
+            Check(Status(stale)!="ok" && rejection.isEmpty() && race.comparisonOffsetMs()==0,
+                  "late relative edit applied to a replacement comparison");
+        }
+        Check(Status(send(shift(-80)))=="ok" && race.comparisonOffsetMs()==-80,"relative shift did not run");
+        race.setComparisonOffsetMs(25);
+        Check(!history.undo() && race.comparisonOffsetMs()==25,"Undo overwrote a newer manual comparison shift");
+        history.reset(); // only discard the deliberately stale Undo; preserve the active offset
+        const auto previousComparison=race.localSettledComparisonSerial();
+        offered=QJsonObject{{"kind","program"},{"steps",offset}};
+        const auto comparisonTicket=local.begin();
+        race.loadComparison(replay);
+        Check(Until([&]{
+            const auto current=race.localSettledComparisonSerial();
+            return current && current!=previousComparison;
+        },18000),"new comparison replay not ready");
+        const auto staleOffset=local.submit(comparisonTicket,QStringLiteral("private host test"));
+        Check(Status(staleOffset)!="ok" && race.comparisonOffsetMs()==0,"late voice offset applied to a different replay");
+        Check(Status(send(offset))=="ok" && race.comparisonOffsetMs()==-120,"comparison offset not applied");
+        race.setComparisonOffsetMs(40);
+        Check(!history.undo() && race.comparisonOffsetMs()==40,"undo overwrote a newer manual comparison offset");
+        // Start draws new random seeds. That is no edit: Undo goes to the last real one and leaves the seeds alone.
+        {
+            auto &prefs = AppPreferences::Instance();
+            const bool clear = prefs.voiceRunClearCommands();
+            prefs.setVoiceRunClearCommands(true);
+            const auto algorithm = search.searchAlgorithmId();
+            search.setSearchAlgorithmId(QString::fromLatin1(kBasicBruteForceSearchId));
+            search.setRandomizeSeedsOnStart(true);
+            history.reset();
+            const auto back = qScopeGuard([&] {
+                prefs.setVoiceRunClearCommands(clear);
+                search.setSearchAlgorithmId(algorithm);
+                search.setRandomizeSeedsOnStart(false);
+                history.reset();
+            });
+            const auto seeds = [&] {
+                QStringList all;
+                for (const auto &pass : search.modifierPasses())
+                    all << pass.toMap().value("settings").toMap().value("seed").toString();
+                return all;
+            };
+            const auto searchOnce = [&] {
+                const auto was = seeds();
+                const auto script = search.baseInputScript();
+                history.flush();
+                const auto steps = history.recordedSteps();
+                search.startSearch();
+                Check(search.running(), ("no search: " + search.validationMessage()).toStdString().c_str());
+                search.stopSearch();
+                Check(Until([&] { return !search.running() && !search.stopping(); }), "the search did not stop");
+                history.flush();
+                Check(seeds() != was && search.baseInputScript() == script, "Start drew no new seeds, or the base changed");
+                Check(history.recordedSteps() == steps, "Start with new random seeds made an undo step");
+                return seeds();
+            };
+            const auto undoThat = [&] { return Status(send({cmd(LocalIntent{LocalAction::UndoVoiceEdit,{}})})); };
+            Check(search.randomizeSeedsOnStart() && search.localBasicBuildOnBest().has_value(), "seed fixture incomplete");
+            // The build-on-best switch, said (off during these searches: the base stays as it is).
+            const auto best = search.localBasicBuildOnBest();
+            if (!best->enabled) { search.setSearchAlgorithmSetting("autoPromoteBest", "true"); history.flush(); }
+            const auto off = [&] { LocalIntent intent{LocalAction::BuildOnBest,{}}; intent.integer = 0; return send({cmd(intent)}); };
+            const auto turned = off();
+            Check(Status(turned) == "ok" && !search.localBasicBuildOnBest()->enabled,
+                  ("build on best did not turn off: " + turned.value("message").toString()).toStdString().c_str());
+            auto drawn = searchOnce();
+            Check(undoThat() == "ok" && search.localBasicBuildOnBest()->enabled && seeds() == drawn,
+                  "'undo that' after a search did not take build-on-best back");
+            Check(Status(off()) == "ok", "build on best did not turn off again");
+            // By hand, then Ctrl+Z and Redo.
+            const auto conditions = search.conditionScript();
+            search.setConditionScript(QStringLiteral("car.velocity.y > -100000"));
+            history.flush();
+            drawn = searchOnce();
+            Check(history.undo() && search.conditionScript() == conditions && seeds() == drawn,
+                  "Undo after a search did not take the last edit back");
+            Check(history.redo() && search.conditionScript() != conditions && seeds() == drawn, "Redo after a search is gone");
+            Check(history.undo(), "second undo");
+            // Undone, then a search: Redo is still there.
+            drawn = searchOnce();
+            Check(history.canRedo() && history.redo() && search.conditionScript() != conditions && seeds() == drawn,
+                  "a search cut Redo off");
+            Check(history.undo(), "third undo");
+            // A pass setting said (its step keeps the whole stored list) and a pass removed (the list is another one).
+            const auto heldBefore = pass2();
+            Check(Status(send(cap("setup.steering_hold_v1",{{"pass_number",2},{"maximum_ms",70}}))) == "ok" &&
+                  pass2().value("steerMaxHoldMs") == "70", "the pass setting did not apply");
+            drawn = searchOnce();
+            Check(undoThat() == "ok" && pass2().value("steerMaxHoldMs") == heldBefore.value("steerMaxHoldMs") &&
+                  seeds() == drawn, "'undo that' after a search did not take the pass setting back");
+            const auto removedSeed = seeds().at(0);
+            search.removeModifierPass(0);
+            history.flush();
+            drawn = searchOnce();
+            Check(history.undo() && seeds() == QStringList{removedSeed} + drawn, "Undo gave the wrong passes new seeds");
+            // An edit of the seed itself is undone.
+            const auto own = seeds();
+            search.setModifierPassSetting(0, "seed", "7");
+            history.flush();
+            drawn = searchOnce();
+            Check(history.undo() && seeds().at(0) == own.at(0) && seeds().mid(1) == drawn.mid(1),
+                  "a seed typed in was not undone");
+            // Never while a search runs.
+            const auto setup = before();
+            search.startSearch();
+            Check(search.running(), ("no search: " + search.validationMessage()).toStdString().c_str());
+            const auto running = before();
+            const auto refused = send(cap("setup.race_goal_v1", {{"goal","stunt-points"}}));
+            const auto offeredThen = seen.value("context").toObject().value("race_goal_choices_v1").toObject();
+            Check(Status(refused) != "ok" && before() == running && !offeredThen.value("editable").toBool(true),
+                  "a target request changed a running search");
+            search.stopSearch();
+            Check(Until([&] { return !search.running() && !search.stopping(); }), "the search did not stop");
+            Check(setup.value("selection/evaluationTarget") == before().value("selection/evaluationTarget"),
+                  "the target changed with a search");
+        }
+        return;
+    }
+    if (mode == "checkpoint") {
+        search.setAutoRestartTimeEnabled(false);
+        search.setAutoRestartAttemptsEnabled(false);
+        search.setAutoRestartStallEnabled(false);
+        search.setAutoRestartGoalEnabled(false);
+        search.setSimulationBackendId(QStringLiteral("optimized-cpu"));
+        race.setSelectedRunId(QStringLiteral("preview"));
+        const auto script=search.baseInputScript();
+        Check(!script.isEmpty() && Until([&]{return race.localSettledInputPreviewSerial(script).has_value();},18000),
+              "recorded input preview did not settle");
+        const auto first=ResolveLocalPlanCheckpoint({PlanCheckpointKind::Ordinal,1},race.localReplayEventSnapshot());
+        Check(first && *first>500 && *first<=45000,"need an actual checkpoint on the loaded replay");
+        Check(!ResolveLocalPlanCheckpoint({},race.localReplayEventSnapshot()),"need a genuinely ambiguous bare checkpoint");
+        LocalSearchPlan plan{{PlanCheckpointKind::Ordinal,1},500,std::nullopt,2,20,true};
+        const auto cap="search.apply_plan_if_basic_v1";
+        const auto stepFor=[&](const LocalSearchPlan &p){return step(cap,EncodeLocalSearchPlan(p));};
+        const auto serial=starts();
+        const auto tree=before();
+        const auto clock=race.timeMs();
+        LocalSearchPlan unspecified=plan;
+        unspecified.checkpoint={};
+        const auto ambiguous=send({stepFor(unspecified)});
+        Check(Status(ambiguous)=="clarify" && ambiguous.value("message").toString().startsWith("Which checkpoint?") &&
+              before()==tree && starts()==serial && race.timeMs()==clock && !search.running(),
+              "checkpoint ambiguity did not precede the strategy question");
+        const auto needBasic=send({stepFor(plan)});
+        Check(Status(needBasic)=="clarify" && needBasic.value("message").toString().contains("Basic brute force") &&
+              before()==tree && starts()==serial && race.timeMs()==clock && !search.running(),
+              "implicit Basic changed the live Tree setup or did not ask");
+        const auto no=Send(local,QStringLiteral("yes"));
+        Check(Status(no)!="accepted" && before()==tree && starts()==serial,"unbound yes was accepted");
+        auto injected=EncodeLocalSearchPlan(plan);
+        injected["keepBasicStrategy"]=false;
+        const auto bad=send({step(cap,injected)});
+        Check(Status(bad)!="accepted" && !rejection.isEmpty() && before()==tree &&
+              starts()==serial,"module supplied a now-unchecked guard flag");
+        search.setSearchAlgorithmId(QString::fromLatin1(kBasicBruteForceSearchId));
+        QString why;
+        const auto prepared=search.prepareLocalSpeedSearch(plan,*first,why);
+        Check(prepared.has_value(), ("could not prepare exact Basic: "+why).toStdString().c_str());
+        search.setSearchAlgorithmId(QString::fromLatin1(kTreeSearchId));
+        const auto changed=before();
+        Check(!search.startLocalSpeedSearch(*prepared,why) && before()==changed && starts()==serial && !search.running(),
+              "a previously Basic plan changed a newer Tree strategy");
+        search.setSearchAlgorithmId(QString::fromLatin1(kBasicBruteForceSearchId));
+        history.flush();
+        const auto settings=search.searchAlgorithmSettings();
+        const auto steps=history.recordedSteps();
+        const auto run=send({stepFor(plan)});
+        const bool ran=search.running();
+        const auto devices=search.runningDeviceIds();
+        const auto serialAfter=starts();
+        const bool correctTime=(race.timeMs()==*first);
+        if (ran) search.stopSearch();
+        Check(Until([&]{return !search.running();},15000),"could not stop owned test search");
+        Check(Status(run)=="accepted" && ran && serialAfter!=serial && devices==QStringList{"cpu"} &&
+              search.simulationBackendId()==QStringLiteral("optimized-cpu") &&
+              search.searchAlgorithmId()==QString::fromLatin1(kBasicBruteForceSearchId) &&
+              search.searchAlgorithmSettings()==settings && correctTime &&
+              history.recordedSteps()==steps+1,
+              ("matching Basic should start once without a strategy question: "+run.value("message").toString()).toStdString().c_str());
+        return;
+    }
+    if (mode == "gpu") {
+        const auto revision = search.setup()->revision();
+        const auto snap = before();
+        const auto serial = starts();
+        const auto response = send({step("setup.gpu_basic_v1", {{"backend","cuda"}})});
+        const auto gpu = seen.value("context").toObject().value("local_gpu_setter_v1").toObject();
+        Check(gpu.value("available").isArray() && gpu.value("available").toArray().isEmpty() &&
+              gpu.value("selected").isNull() && gpu.value("editable").toBool(),
+              "GPU setter readiness is missing or misleading in the real CPU-only request");
+        Check(rejection.isEmpty() && Status(response) == "blocked" && response.value("message").toString().contains("isn't available") &&
+              revision == search.setup()->revision() && snap == before() && serial == starts(),
+              "unavailable CUDA changed settings or was not checked by the host");
+        search.setSearchDeviceIds(QStringLiteral("hip")); // schema state only: the app has no HIP module/device
+        offered = {};
+        (void)Send(local, QStringLiteral("status"));
+        const auto context = seen.value("context").toObject();
+        Check(context.value("local_gpu_setter_v1").toObject().value("selected").isNull() &&
+              !context.contains("selected_local_gpu_v1"), "stale selected HIP was advertised as ready");
+        search.setSearchDeviceIds(QStringLiteral("cpu"));
+        const auto updated = before();
+        const auto unsafe = send({step("setup.gpu_basic_v1", {{"backend","cpu"}})});
+        Check(Status(unsafe) != "ok" && !rejection.isEmpty() && before() == updated, "GPU cap accepted an untyped device");
+        const auto mixed = send({step("setup.gpu_basic_v1", {{"backend","hip"}}), cmd(LocalIntent{LocalAction::Start,{}})});
+        Check(Status(mixed) == "blocked" && !search.running() && starts() == serial && before() == updated,
+              "GPU configuration combined with a Start");
+        return;
+    }
+    const auto basicStart = QJsonArray{step("setup.basic_start_v1"), cmd(LocalIntent{LocalAction::Start,{}})};
+    const auto distance = [&](int t, bool basic) {
+        return step("setup.distance_to_finish_configure_v1", {{"at_ms",t},{"basic",basic}});
+    };
+    if (mode == "finish") {
+        search.setEvaluationTargetId(QString::fromLatin1(kDistanceTargetEvaluationId));
+        search.setEvaluationTargetSetting(QStringLiteral("maxTimeMode"), QStringLiteral("horizon"));
+        search.setEvaluationTargetSetting(QStringLiteral("checkpointIndex"), QStringLiteral("0"));
+        search.setEvaluationTargetId(QString::fromLatin1(kVelocityEvaluationId));
+        history.flush();
+        const auto serial = starts();
+        const auto snap = before();
+        const auto steps = history.recordedSteps();
+        const auto offTick = send({distance(6051, false)});
+        Check(Status(offTick) != "ok" && before() == snap && starts() == serial, "off-tick target changed anything");
+        const auto late = send({distance(7010, false)});
+        Check(Status(late) != "ok" && before() == snap && starts() == serial, "out-of-horizon target changed anything");
+        const auto noStart = send({distance(6050, false),cmd(LocalIntent{LocalAction::Start,{}})});
+        Check(Status(noStart) == "blocked" && before() == snap && starts() == serial && !search.running(),
+              "configure-only finish distance accepted a Start");
+        const auto r = send({distance(6050, false)});
+        const auto v = search.evaluationTargetSettings();
+        const auto preview = search.previewRequest();
+        Check(Status(r) == "ok" && rejection.isEmpty() && search.evaluationTargetId() == QString::fromLatin1(kDistanceTargetEvaluationId) &&
+              v.value("eventType") == "finish" && v.value("minTimeMs") == "6050" && v.value("maxTimeMs") == "6050" &&
+              v.value("maxTimeMode") == "fixed" && v.value("checkpointIndex") == "1" &&
+              preview && preview->evaluationTarget.settings.at("maxTimeMs") == "6050" &&
+              v.value("lap").toString().toInt() > 0 && search.searchAlgorithmId() == QString::fromLatin1(kTreeSearchId) &&
+              history.recordedSteps() == steps + 1 && starts() == serial && !search.running(),
+              ("exact setup-only finish distance failed: " + r.value("message").toString()).toStdString().c_str());
+        history.undo();
+        Check(search.evaluationTargetId() == QString::fromLatin1(kVelocityEvaluationId) && starts() == serial,
+              "one Undo did not restore the former target");
+        const auto r2 = send({distance(6060, true)});
+        Check(Status(r2) == "ok" && search.searchAlgorithmId() == QString::fromLatin1(kBasicBruteForceSearchId) &&
+              search.evaluationTargetSettings().value("minTimeMs") == "6060" && starts() == serial && !search.running(),
+              "explicit Basic-and-finish configuration launched or ignored Basic");
+        return;
+    }
+    if (mode == "start") {
+        const auto serial = starts();
+        auto snap = before();
+        auto rev = search.setup()->revision();
+        const auto noStart = send({step("setup.basic_start_v1")});
+        Check(Status(noStart) != "ok" && !search.running() && starts() == serial && before() == snap &&
+              search.setup()->revision() == rev, "Basic+Start accepted an incomplete shape");
+        const auto wrong = send({step("setup.basic_start_v1"),cmd(LocalIntent{LocalAction::Stop,{}})});
+        Check(Status(wrong) != "ok" && starts() == serial && before() == snap, "Basic+Start accepted a different command");
+        search.setEvaluationTargetSetting(QStringLiteral("maxTimeMs"), QStringLiteral("0"));
+        search.setEvaluationTargetSetting(QStringLiteral("minTimeMs"), QStringLiteral("50"));
+        history.flush();
+        snap = before(); rev = search.setup()->revision();
+        const auto oldHistory = history.recordedSteps();
+        const auto blocked = send(basicStart);
+        Check(Status(blocked) == "blocked" && !search.running() && starts() == serial && before() == snap &&
+              search.setup()->revision() == rev && history.recordedSteps() == oldHistory,
+              "rejected launch wrote a strategy, settings, or Undo");
+        search.setEvaluationTargetSetting(QStringLiteral("minTimeMs"), QStringLiteral("0"));
+        search.setEvaluationTargetSetting(QStringLiteral("maxTimeMs"), QStringLiteral("6000"));
+        search.setAutoRestartAttemptsEnabled(false);
+        search.setAutoRestartTimeEnabled(false);
+        search.setAutoRestartStallEnabled(false);
+        search.setAutoRestartGoalEnabled(false);
+        history.flush();
+        Check(search.canStart(), ("CPU fixture invalid: " + search.validationMessage()).toStdString().c_str());
+        prefs.setVoiceConfirmConsequences(true);
+        snap = before();
+        const auto review = send(basicStart);
+        Check(Status(review) == "review" && starts() == serial && before() == snap && !search.running(),
+              "consequence preference did not preserve the unmodified setup before approval");
+        search.setSimulationHorizonMs(QStringLiteral("7010"));
+        const auto stale = local.confirm(Ticket(review));
+        Check(Status(stale) == "stale" && starts() == serial && search.searchAlgorithmId() == QString::fromLatin1(kTreeSearchId),
+              "approval changed or started a stale setup");
+        prefs.setVoiceConfirmConsequences(false);
+        history.flush();
+        const auto steps = history.recordedSteps();
+        const auto r = send(basicStart);
+        const auto started = search.running();
+        const auto startedSerial = starts();
+        const auto used = search.runningDeviceIds();
+        search.stopSearch();
+        Check(Until([&]{return !search.running();}, 15000), "could not stop bounded native fixture");
+        Check(Status(r) == "accepted" && started && startedSerial != serial && used == QStringList{"cpu"} &&
+              search.searchAlgorithmId() == QString::fromLatin1(kBasicBruteForceSearchId) &&
+              history.recordedSteps() == steps + 1, ("native Basic CPU launch failed: " + r.value("message").toString()).toStdString().c_str());
+        return;
+    }
+    Check(mode == "card", "unknown post-0.5.2 test lane");
+    const auto prepare = [&] {
+        QJsonArray options;
+        for (const auto &id : {QString::fromLatin1(kBasicBruteForceSearchId), QString::fromLatin1(kTreeSearchId)}) {
+            const LocalIntent i{LocalAction::SetStrategy,id};
+            options << QJsonObject{{"label",id},{"bound",EncodeLocalIntent(i)},{"steps",QJsonArray{cmd(i)}},{"numbers",QJsonArray{}}};
+        }
+        offered = {{"kind","clarify"},{"question","Which strategy?"},{"question_id","test-card"},
+                   {"status_hint","choices"},{"options",options},{"allow_default",true}};
+        auto card = local.offerSpeechAlternatives(local.begin(),{}, {},false);
+        Check(Status(card) == "choices" && card.value("choices").toList().size() == 2, "card fixture missing");
+        offered = {}; // deliberately let the original top-1 reference decoder reply
+        return card.value("offer").toString();
+    };
+    const auto spoken = [&](const QString &card, const QString &text, const QVariantList &rows) {
+        const auto reply = local.beginAlternativeReply(card);
+        Check(!reply.isEmpty(), "card reply ticket missing");
+        QVariantMap result;
+        const auto signature = QMetaObject::normalizedSignature("answerAlternativeFinal(QString,QString,QString,QVariantList,double,bool,bool)");
+        if (local.metaObject()->indexOfMethod(signature.constData()) < 0)
+            return local.answerNativeAlternative(card,reply,text,false); // the RC4 QML behavior
+        Check(QMetaObject::invokeMethod(&local, "answerAlternativeFinal", Q_RETURN_ARG(QVariantMap,result),
+              Q_ARG(QString,card),Q_ARG(QString,reply),Q_ARG(QString,text),Q_ARG(QVariantList,rows),
+              Q_ARG(double,-1.),Q_ARG(bool,true),Q_ARG(bool,false)), "final-reply route not invokable by QML");
+        return result;
+    };
+    const auto readings = [](const char *a, const char *b, double score = -1.5) -> QVariantList {
+        return {QVariantMap{{"text",a},{"score",-1.}}, QVariantMap{{"text",b},{"score",score}}};
+    };
+    prefs.setVoiceRunClearCommands(true);
+    auto card = prepare();
+    const auto old = before();
+    auto conflicted = spoken(card, "first", readings("first","second"));
+    Check(Status(conflicted) == "unrelated" && before() == old &&
+          seen.value("context").toObject().value("choice_reply_readings_v1").toBool() &&
+          seen.value("alternatives").toArray().size() == 2 &&
+          seen.value("alternatives").toArray()[1].toObject().value("text") == "second",
+          "conflicting card reply dispatched top-1 or failed to pass its own alternatives");
+    auto no = spoken(card, "cancel", readings("cancel","first"));
+    Check(Status(no) == "unrelated" && before() == old, "ambiguous cancel dismissed the card");
+    auto good = spoken(card, "first", readings("first","option one"));
+    Check(Status(good) == "ok" && search.searchAlgorithmId() == QString::fromLatin1(kBasicBruteForceSearchId),
+          "agreeing alternative spellings did not pick the displayed option");
+    card = prepare();
+    good = spoken(card, "second", readings("second","first",-5.1));
+    Check(Status(good) == "ok" && search.searchAlgorithmId() == QString::fromLatin1(kTreeSearchId),
+          "low-ranked unrelated choice won over the matching final");
+    card = prepare();
+    no = spoken(card, "cancel", readings("cancel","no"));
+    Check(Status(no) == "cancelled" && search.searchAlgorithmId() == QString::fromLatin1(kTreeSearchId),
+          "unanimous cancel failed or wrote an edit");
 }
 
 void CheckVoiceProgram(const QString &packs, const QString &replay) {
@@ -2525,7 +3986,90 @@ void CheckVoiceProgram(const QString &packs, const QString &replay) {
                       sameSetup() && boxes->count() == boxesBefore,
                   ("a left/right box did not get the program runner's answer: " + r.value("message").toString() + " | " + text).toStdString().c_str());
         }
-        Check(n == 61, "not the 61 left/right box texts");
+        Check(n == 60, "not the 60 left/right box texts");
+    }
+    // Setup steps run before views and before the changing command. A request whose spoken order means something else
+    // is refused whole: the box would go to the old position, the edit to the tab being left, the new condition
+    // would be cleared with the old ones.
+    {
+        search.setConditionScript(QStringLiteral("car.position.y > 1"));
+        const auto setup = search.setup()->values();
+        const auto passes = search.modifierPasses();
+        const int tabs = fixture.tabs().count(), tab = fixture.tabs().currentIndex();
+        const auto time = viewer.timeMs();
+        const auto untouched = [&] {
+            return search.setup()->values() == setup && search.modifierPasses() == passes && boxes->count() == boxesBefore &&
+                   fixture.tabs().count() == tabs && fixture.tabs().currentIndex() == tab && viewer.timeMs() == time && !search.running();
+        };
+        for (const auto &reordered : {QStringLiteral("go to 0.3 seconds, then set a box target 5 m in front of the car, 5 by 2"),
+                                      QStringLiteral("open a new tab and set the timeframe to 3s to 5s"),
+                                      QStringLiteral("open a new tab and set the target to velocity"),
+                                      QStringLiteral("clear the conditions and require speed above 200")}) {
+            const auto r = Send(local, reordered);
+            Check(Status(r) == "blocked" && untouched() && r.value("message").toString().contains(QLatin1String(" first, then ")),
+                  ("a request ran in another order than said: " + r.value("message").toString() + " | " + reordered).toStdString().c_str());
+        }
+        // The program runner refuses the order itself, whatever a module version sends.
+        {
+            using forevertas::app::LocalAction;
+            using forevertas::app::LocalIntent;
+            using forevertas::app::LocalProgramStep;
+            const LocalProgramStep nextTab{QStringLiteral("command"), {}, LocalIntent{LocalAction::NextTab, {}}};
+            const LocalProgramStep newTab{QStringLiteral("command"), {}, LocalIntent{LocalAction::TabNew, {}}};
+            const LocalProgramStep start{QStringLiteral("command"), {}, LocalIntent{LocalAction::Start, {}}};
+            const LocalProgramStep seek{QStringLiteral("command"), {}, LocalIntent{LocalAction::Seek, QStringLiteral("5")}};
+            const LocalProgramStep place{QStringLiteral("box_place"), {{"ahead_m", 5}}, {}};
+            const LocalProgramStep window{QStringLiteral("window"), {{"from_s", 3}, {"to_s", 5}}, {}};
+            const auto wrong = [](const QList<LocalProgramStep> &steps) { return !forevertas::app::LocalProgramOrderProblem(steps).isEmpty(); };
+            Check(wrong({nextTab, start}) && wrong({nextTab, window}) && wrong({seek, place}), "a program order that means something else passes");
+            Check(!wrong({start, nextTab}) && !wrong({window, nextTab}) && !wrong({place, seek}) && !wrong({seek, window}) && !wrong({seek, start}),
+                  "a program order that changes nothing is refused");
+            forevertas::app::SetVoiceUnderstanding([&](const QJsonObject &request) {
+                return QJsonObject{{"interface", 1}, {"id", request.value("id")}, {"context_revision", request.value("context_revision")},
+                                   {"module", "old"}, {"kind", "program"},
+                                   {"steps", QJsonArray{forevertas::app::EncodeLocalProgramStep(newTab), forevertas::app::EncodeLocalProgramStep(window)}}};
+            });
+            const auto r = Send(local, QStringLiteral("open a new tab and set the timeframe to 3s to 5s, please"));
+            forevertas::app::UseReferenceVoiceUnderstanding();
+            Check(Status(r) == "blocked" && untouched() && r.value("message").toString().contains(QLatin1String(" first, then ")),
+                  ("the program runner reordered an older module's program: " + r.value("message").toString()).toStdString().c_str());
+        }
+        search.setConditionScript(QString());
+        history.flush();
+    }
+    // Two listed passes are not a range, an amount of time goes forward, and a checkpoint condition is no search plan.
+    {
+        using forevertas::app::LocalAction;
+        const auto parse = [](const char *text) {
+            QString problem;
+            return forevertas::app::ParseLocalIntent(QString::fromLatin1(text), problem);
+        };
+        for (const char *listed : {"disable passes 2 and 5", "turn off passes 1 and 4", "enable passes 1 and 4"})
+            Check(!parse(listed), (std::string("two listed passes became a range: ") + listed).c_str());
+        for (const char *range : {"disable passes 2 and 3", "disable passes between 2 and 3", "disable passes 2 to 3"}) {
+            const auto intent = parse(range);
+            Check(intent && intent->action == LocalAction::PassRange && intent->integer == 2 && intent->argument == QLatin1String("off:3"),
+                  (std::string("a pass range is not understood: ") + range).c_str());
+        }
+        for (const char *forward : {"skip 5 seconds", "jump 5 seconds", "skip by 5 seconds", "move the replay by 5 seconds"}) {
+            const auto intent = parse(forward);
+            Check(intent && intent->action == LocalAction::Seek && intent->argument == QLatin1String("+5"),
+                  (std::string("an amount of time does not go forward: ") + forward).c_str());
+        }
+        for (const char *place : {"skip to 5 seconds", "go to 5 seconds", "jump to 5 seconds"}) {
+            const auto intent = parse(place);
+            Check(intent && intent->action == LocalAction::Seek && intent->argument == QLatin1String("5"),
+                  (std::string("a time to go to is not understood: ") + place).c_str());
+        }
+        for (const char *back : {"rewind 5 seconds", "rewind by 5 seconds", "go back 5 seconds"}) {
+            const auto intent = parse(back);
+            Check(intent && intent->action == LocalAction::Rewind && intent->integer == 5000,
+                  (std::string("a rewind is not understood: ") + back).c_str());
+        }
+        Check(forevertas::app::ParseLocalSearchPlan(QStringLiteral("set the input window from 3 to 5 seconds, only when after checkpoint 2")).state ==
+                  forevertas::app::PlanParseState::Other, "a setup with a checkpoint condition is taken for a search plan");
+        Check(forevertas::app::ParseLocalSearchPlan(QStringLiteral("maximize speed at checkpoint 2 with an input window on optimized cpu")).state !=
+                  forevertas::app::PlanParseState::Other, "an incomplete search plan is no longer recognised");
     }
     const auto r = Send(local, QStringLiteral("set a box target 5m in front of the car, 5m by 2m, and set the timeframe to 6.3s to 7s, oh and the car must be travelling upwards"));
     Check(Status(r) == "ok", "the compound request did not apply");
@@ -2588,6 +4132,44 @@ void CheckVoiceProgram(const QString &packs, const QString &replay) {
           search.conditionScript().isEmpty() && search.modifierPasses() == passesBefore,
           "one Undo did not restore the target, conditions and pass windows");
     Check(boxes->count() == boxesBefore, "one Undo did not remove the new box");
+    // One edit or the start of a search in the same request.
+    auto &prefs = AppPreferences::Instance();
+    const bool clear = prefs.voiceRunClearCommands();
+    const auto restoreClear = qScopeGuard([&] { prefs.setVoiceRunClearCommands(clear); });
+    prefs.setVoiceRunClearCommands(true);
+    Check(search.randomizeSeedsOnStart(), "random seeds are not the default");  // (Start draws new ones: no undo step)
+    const auto with = Send(local, QStringLiteral("set a box target 5 m in front of the car, 5 by 2, and restart the search every 5 minutes"));
+    Check(Status(with) == "ok" && boxes->count() == boxesBefore + 1 && search.autoRestartTimeEnabled(),
+          ("a box with one edit did not apply: " + with.value("message").toString()).toStdString().c_str());
+    Check(history.undo() && boxes->count() == boxesBefore && !search.autoRestartTimeEnabled() &&
+          search.evaluationTargetId() == QLatin1String("velocity"), "one Undo did not take back the box and the edit");
+    const auto started = Send(local, QStringLiteral("set a box target 5 m in front of the car, 5 by 2, and start the search"));
+    Check(Status(started) == "ok" && boxes->count() == boxesBefore + 1 && search.running(),
+          ("a box and start did not start: " + started.value("message").toString()).toStdString().c_str());
+    search.stopSearch();
+    Check(Until([&] { return !search.running() && !search.stopping(); }), "the search did not stop");
+    const auto undone = Send(local, QStringLiteral("undo that"));
+    Check(Status(undone) == "ok" && boxes->count() == boxesBefore,
+          ("voice undo did not take the box back: " + undone.value("message").toString()).toStdString().c_str());
+    // While a search runs no setup step is written, and the reply says so.
+    search.setEvaluationTargetId(QStringLiteral("velocity"));
+    search.setEvaluationTargetSetting(QStringLiteral("minTimeMs"), QStringLiteral("0"));
+    search.setEvaluationTargetSetting(QStringLiteral("maxTimeMs"), search.simulationHorizonMs());
+    history.reset();
+    search.startSearch();
+    Check(search.running(), ("the plain search did not start: " + search.validationMessage()).toStdString().c_str());
+    const auto script = search.conditionScript();
+    for (const auto &text : {QStringLiteral("set a box target 5 m in front of the car, 5 by 2"),
+                             QStringLiteral("set a box target 5 m in front of the car, and the car must be travelling upwards")}) {
+        const auto busy = Send(local, text);
+        Check(Status(busy) == "blocked" && busy.value("message").toString() ==
+                      QStringLiteral("This tab is busy. Wait for its current task to finish. Nothing changed.") &&
+                      search.evaluationTargetId() == QLatin1String("velocity") && boxes->count() == boxesBefore &&
+                      search.conditionScript() == script,
+              ("a box was accepted while a search runs: " + busy.value("message").toString()).toStdString().c_str());
+    }
+    search.stopSearch();
+    Check(Until([&] { return !search.running() && !search.stopping(); }), "the plain search did not stop");
     std::cout << "Voice program: box 5 m ahead, 5 by 2, inputs change 6.3-7 s, upwards; one Undo; 3 refusals changed nothing\n";
 }
 
@@ -2866,7 +4448,7 @@ void CheckRegistryCommands(const QString &packs, const QString &replay) {
                 if (k.startsWith(QStringLiteral("search/autoRestart")) ||
                     (m.value(k).typeId() == QMetaType::QString && m.value(k).toString().isEmpty()))
                     m.remove(k);  // an empty stored value is the default, as nothing stored is
-            for (const char *name : {"baseInputScript", "simulationHorizonMs", "searchDeviceIds", "approximatePhysics",
+            for (const char *name : {"baseInputScript", "simulationHorizonMs", "searchDeviceIds",
                                      "randomizeSeedsOnStart", "autoRestartDuration", "autoRestartAttempts", "autoRestartStall",
                                      "autoRestartTimeEnabled", "autoRestartAttemptsEnabled", "autoRestartStallEnabled",
                                      "searchAlgorithmId", "evaluationTargetId"})
@@ -3582,6 +5164,8 @@ void CheckRegistryCommands(const QString &packs, const QString &replay) {
         Check(Status(sp) == "accepted" && ui.last().value(0).toString() == "app.show_panel" &&
               ui.last().value(1).toMap().value("panel") == "history", "show panel request");
         Check(!ParseLocalIntent(QStringLiteral("show the imaginary panel"), reason), "unknown panel parsed");
+        Check(Status(Send(local, QStringLiteral("show the conditions panel"))) == "accepted" &&
+              ui.last().value(1).toMap().value("panel") == "conditions", "show the Conditions panel request");
         const auto hp = ParseLocalIntent(QStringLiteral("hide all panels"), reason);
         Check(hp && hp->action == LocalAction::HideAllPanels && hp->integer == 1, "hide all panels parse");
         Check(Status(Send(local, QStringLiteral("export a video"))) == "accepted" &&
@@ -3905,7 +5489,7 @@ void CheckRegistryCommands(const QString &packs, const QString &replay) {
 }
 
 // Mirrors the cut rule (whole lines after the time; a line across it refuses).
-bool InputsUpToForTest(const QString &base, qint64 afterMs, QString &kept, int &removed) {
+[[maybe_unused]] bool InputsUpToForTest(const QString &base, qint64 afterMs, QString &kept, int &removed) {
     QStringList out;
     removed = 0;
     for (const QString &line : base.split(u'\n')) {
@@ -7555,8 +9139,7 @@ void Benchmark() {
     });
     // The existing local API as a separate reference. Its JSON response has
     // richer tab data, so this is not a claim about a protocol-wide speedup.
-    QQmlApplicationEngine engine;
-    McpBridge mcp(fixture.tabs(), &engine, true);
+    McpBridge mcp(fixture.tabs(), &WindowEngine(), true);
     Check(mcp.listening(), "benchmark MCP bridge");
     QLocalSocket socket;
     socket.connectToServer(McpSocketName());
@@ -7862,6 +9445,19 @@ void CheckVoiceInputModes(const QString &model){
         Check(Until([&]{return voice.capturing()&&voice.monitoring();}),"always mode not monitoring");
         QSignalSpy opened(&voice,&LocalVoice::utteranceStarted);
         QTest::qWait(320);Check(opened.isEmpty(),"decoder activated on dummy silence");
+        // The window was busy for longer than the microphone buffers (a large map, a dialog): nobody was speaking,
+        // so listening simply goes on.
+        QSignalSpy lost(&voice,&LocalVoice::failed);
+        QThread::msleep(3500);QTest::qWait(400);
+        Check(lost.isEmpty()&&voice.monitoring()&&!bar->property("muted").toBool()&&!bar->property("deviceError").toBool(),
+              "a busy window turned always-listening off");
+        const auto heardBefore=voice.capturedFrames();
+        Check(Until([&]{return voice.capturedFrames()>heardBefore;},3000),"the microphone was not read any more after a busy window");
+        // While a command was being said, only that command is lost: said, not muted.
+        Check(QMetaObject::invokeMethod(&voice,"failed",Q_ARG(QString,
+              QStringLiteral("ForeverTAS was busy and missed part of that. Please say it again."))),"no failed signal");
+        QTest::qWait(100);
+        Check(!bar->property("muted").toBool()&&!bar->property("deviceError").toBool(),"a lost command muted always-listening");
         window->contentItem()->forceActiveFocus();
         key(Qt::Key_V,true);Check(!voice.capturing()&&!voice.monitoring(),"hold-to-mute did not close the device");
         key(Qt::Key_V,false);Check(Until([&]{return voice.monitoring();}),"release-to-resume failed");
@@ -8322,7 +9918,9 @@ void CheckSavedConditions(const QString &qml) {
         manyRules+="y >= cutoff0";setDraft(manyRules);win->resize(1240,580);QTest::qWait(160);
         const auto footer=FindVisual(body(save),"saveScriptButton");
         Check(FindVisual(body(save),"saveScriptAs_cutoff15")&&footer && footer->isVisible() && footer->mapRectToScene(QRectF(0,0,footer->width(),footer->height())).bottom()<=win->height() &&
-              save->property("height").toDouble()<=win->height()-16,"a big template pushes Save off-screen");
+              // (in a small window the overlay it sits in is drawn smaller: its height is in the overlay's units)
+              save->property("height").toDouble()<=save->property("parent").value<QQuickItem*>()->height()-16,
+              "a big template pushes Save off-screen");
         win->resize(1420,820);setDraft(updated);
         action(body(save),"cancelSaveScriptButton");shut(save);
         Check(bank.item("condition",name).value("script")==original && search.conditionScript()==tuned,"Cancel modified saved or active rules");
@@ -8515,6 +10113,8 @@ void CheckVoicePreferenceRadios(const QString &qml,const QString &modulePath,con
 int main(int argc, char **argv) {
     QQuickStyle::setStyle(QStringLiteral("Basic"));
     QApplication app(argc, argv);
+    // (the engine goes before the application, however main returns)
+    const auto closeEngine = qScopeGuard([] { windowEngine.reset(); });
     QCoreApplication::setOrganizationName(QStringLiteral("ForeverTASTests"));
     QCoreApplication::setApplicationName(QStringLiteral("LocalControlTests"));
     QStandardPaths::setTestModeEnabled(true);
@@ -8541,6 +10141,50 @@ int main(int argc, char **argv) {
             golden.write("\n");
         });
     try {
+        if (app.arguments().contains(QStringLiteral("--guided-review-input"))) {
+            CheckGuidedReviewApprovalInput();
+            std::cout << "PASS: " << checks << " guided review input checks\n";
+            return 0;
+        }
+        if (app.arguments().size()==4 && app.arguments().at(1)==QStringLiteral("--replay-extraction-source-edits")) {
+            CheckReplayExtractionKeepsEdits(app.arguments().at(2),app.arguments().at(3));
+            std::cout << "PASS: " << checks << " replay extraction checks\n"; return 0;
+        }
+        if (app.arguments().contains(QStringLiteral("--voice-bar-room"))) {
+            CheckVoiceBarRoom();
+            return 0;
+        }
+        if (app.arguments().contains(QStringLiteral("--folded-guidance"))) {
+            const auto wasm = app.arguments().value(app.arguments().indexOf("--folded-guidance") + 1);
+            if (!wasm.isEmpty()) {
+                QFile module(wasm);
+                Check(module.open(QIODevice::ReadOnly), "could not read the pinned voice module fixture");
+                const auto error = CheckVoiceModuleFile(module.readAll());
+                Check(error.isEmpty(), qPrintable(error));
+                SetVoiceUnderstanding({});
+                InstallVoiceModuleChain({ModuleFile(wasm)}, "0.5.2");
+            }
+            CheckFoldedGuidance();
+            CheckGuidanceWithoutTabs();
+            std::cout << "PASS: " << checks << " folded-guidance checks\n";
+            return 0;
+        }
+        if (app.arguments().contains(QStringLiteral("--dock-header-stability"))) {
+            CheckDockHeaderStability(); std::cout << "PASS: " << checks << " header checks\n"; return 0;
+        }
+        if (app.arguments().contains(QStringLiteral("--condition-caret"))) {
+            CheckConditionCaret(); std::cout << "PASS: " << checks << " condition caret checks\n"; return 0;
+        }
+        if (app.arguments().contains(QStringLiteral("--pose-yaw-scrub"))) {
+            CheckPoseYawScrub(); std::cout << "PASS: " << checks << " yaw scrub checks\n"; return 0;
+        }
+        if (app.arguments().size()==4 && app.arguments().at(1)==QLatin1String("--velocity-direction-layers")) {
+            CheckVelocityDirectionLayers(app.arguments().at(2), app.arguments().at(3));
+            std::cout << "PASS: " << checks << " velocity direction layer checks\n"; return 0;
+        }
+        if (app.arguments().contains(QStringLiteral("--guide-install-paths"))) {
+            CheckGuideInstallPaths(); std::cout << "PASS: " << checks << " guide install path checks\n"; return 0;
+        }
         if(app.arguments().contains(QStringLiteral("--c8-presentation"))){
             CheckC8Presentation();std::cout<<"PASS: "<<checks<<" c8 presentation checks\n";return 0;
         }
@@ -8592,6 +10236,11 @@ int main(int argc, char **argv) {
         }
         const bool benchmark = app.arguments().contains(QStringLiteral("--benchmark"));
         const int replay = app.arguments().indexOf(QStringLiteral("--replay-test"));
+        if (app.arguments().size() == 5 && app.arguments().at(1) == QStringLiteral("--post052-voice-test")) {
+            CheckPost052Voice(app.arguments().at(2), app.arguments().at(3), app.arguments().at(4));
+            std::cout << "PASS: " << checks << " post-0.5.2 voice checks\n";
+            return 0;
+        }
         if (app.arguments().size() == 4 && app.arguments().at(1) == QStringLiteral("--voice-program-test")) {
             CheckVoiceProgram(app.arguments().at(2), app.arguments().at(3));
             std::cout << "PASS: " << checks << " checks\n";
@@ -8833,6 +10482,7 @@ int main(int argc, char **argv) {
             TestLanguage();
             TestBuildOnBest();
             TestPassWindowLanguage();
+            CheckDecimalCommas();
             TestScopedPassWindowLanguage();
             TestWindowSequenceLanguage();
             TestHistoryCopyLanguage();
@@ -8844,9 +10494,11 @@ int main(int argc, char **argv) {
             TestStrategySettings();
             TestSpokenFinal();
             TestVoiceOff();
+            TestProgramCommands();
             TestControllers();
             TestPassCommands();
             TestGuidedPasses();
+            CheckGuidedReviewApprovalInput();
             TestPassSubsetAction();
             CheckWindow(benchmark);
             CheckReviewContext();

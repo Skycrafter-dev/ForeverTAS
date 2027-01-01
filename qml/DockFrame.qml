@@ -20,6 +20,7 @@ Item {
     // "tabs", "side" or "stacked", and the open sections when stacked
     property string style: "tabs"
     property var expanded: []
+    // (kDockSideTabsWidth: the layout keeps it on top of the panels' widths)
     readonly property real sideWidth: style === "side" ? 132 : 0
     // stacked: where each panel's section lies below the header
     readonly property var sections: style === "stacked" && space !== null
@@ -41,8 +42,21 @@ Item {
     property real headerFrom: 0
     property real shiftY: 0
     property real shiftH: 0
+    // its full height: taller by the rows of tabs that wrap (the layout keeps
+    // them in a collapsed group)
+    readonly property real headerFull: AppTheme.headerHeight + tabRow.extraHeight
+    readonly property real headerExtra: tabRow.extraHeight
+    function reportHeaderExtra() {
+        if (space !== null && groupId.length > 0)
+            space.layout.setHeaderExtra(groupId, headerExtra)
+    }
+    // (after the change: telling the layout makes it place the frames again,
+    // which would re-enter the bindings that changed it)
+    onHeaderExtraChanged: Qt.callLater(reportHeaderExtra)
+    onGroupIdChanged: Qt.callLater(reportHeaderExtra)
+    onSpaceChanged: Qt.callLater(reportHeaderExtra)
     readonly property real headerSpace: {
-        const target = headerShown ? AppTheme.headerHeight : 0
+        const target = headerShown ? headerFull : 0
         return headerT >= 1 ? target : headerFrom + (target - headerFrom) * headerT
     }
     NumberAnimation {
@@ -62,7 +76,7 @@ Item {
             return
         const before = Qt.rect(x, y, width, height)
         const from = headerSpace
-        const target = headerShown ? AppTheme.headerHeight : 0
+        const target = headerShown ? headerFull : 0
         if (floating && !maximized) {
             const change = headerChange(target - from)
             if (change.dy !== 0 || change.dh !== 0) {
@@ -175,7 +189,19 @@ Item {
 
     function tabItem(panel) {
         const index = tabs.indexOf(panel)
-        return index >= 0 ? dockTabItems.itemAt(index) : null
+        if (index < 0)
+            return null
+        // What the group shows in place of them: the title of a collapsed
+        // one, a hidden header's edge.
+        if (collapsed && style !== "tabs")
+            return groupTitleLabel
+        if (style === "tabs" && !headerShown)
+            return headerToggle
+        if (style === "stacked")
+            return dockSectionItems.itemAt(index)
+        if (style === "side")
+            return dockSideItems.itemAt(index)
+        return dockTabItems.itemAt(index)
     }
 
     // ---- header ---------------------------------------------------------
@@ -189,8 +215,9 @@ Item {
         height: frame.headerSpace
         clip: true
         visible: height > 0.5
-        opacity: Math.min(1, frame.headerSpace / AppTheme.headerHeight)
-        readonly property real rowCenter: height - AppTheme.headerHeight / 2
+        opacity: Math.min(1, frame.headerSpace / frame.headerFull)
+        // (its first row: the buttons', and the first of the tabs)
+        readonly property real rowCenter: height - frame.headerFull + AppTheme.headerHeight / 2
 
         MouseArea {
             id: headerArea
@@ -214,15 +241,21 @@ Item {
             // A tab of several: along the row it changes place; it comes
             // loose only when pulled well out of the header.
             readonly property real tabPull: 28
-            function tabIndexAt(x) {
+            // (tabs that wrap: the rows above, then along the point's row)
+            function tabIndexAt(p) {
+                let row = 0
+                for (let i = 0; i < tabRow.children.length; ++i) {
+                    const tab = tabRow.children[i]
+                    if (tab.panelId !== undefined && tab.y <= Math.max(0, p.y))
+                        row = Math.max(row, tab.y)
+                }
                 let index = -1
                 for (let i = 0; i < tabRow.children.length; ++i) {
                     const tab = tabRow.children[i]
                     if (tab.panelId === undefined)
                         continue
-                    const at = frame.tabs.indexOf(tab.panelId)
-                    if (x >= tab.x)
-                        index = Math.max(index, at)
+                    if (tab.y < row || (tab.y === row && p.x >= tab.x))
+                        index = Math.max(index, frame.tabs.indexOf(tab.panelId))
                 }
                 return Math.max(0, index)
             }
@@ -235,7 +268,7 @@ Item {
                                       || mouse.x < -tabPull || mouse.x > width + tabPull
                     // (kept in place: tabs only change order)
                     if (!pulledOut || Preferences.panelsLocked) {
-                        const index = tabIndexAt(mapToItem(tabRow, mouse.x, mouse.y).x)
+                        const index = tabIndexAt(mapToItem(tabRow, mouse.x, mouse.y))
                         if (frame.tabs[index] !== pressedTab)
                             frame.space.layout.moveTab(frame.groupId, pressedTab, index)
                         return
@@ -268,6 +301,7 @@ Item {
         }
 
         Label {
+            id: groupTitleLabel
             objectName: "dockGroupTitle"
             visible: frame.style !== "tabs"
             anchors.left: parent.left
@@ -281,26 +315,35 @@ Item {
             font.weight: Font.DemiBold
         }
 
-        Row {
+        Item {
             id: tabRow
             visible: frame.style === "tabs"
             anchors.left: parent.left
             anchors.leftMargin: 8
-            y: header.rowCenter - height / 2
-            spacing: 2
-            width: Math.min(implicitWidth, buttons.x - 12)
+            y: header.rowCenter - tabHeight / 2
+            // (one row: up to the buttons)
+            width: wraps ? fullWidth : room
+            height: rows * rowPitch - (rowPitch - tabHeight)
+            readonly property real fullWidth: Math.max(0, header.width - 2 * anchors.leftMargin)
             clip: true
-            // More tabs than room: the shown tab keeps its whole name, the others share what is left (their
-            // names cut short), so every tab, and which one is shown, stays in view.
-            readonly property real room: buttons.x - 12 - anchors.leftMargin
+            readonly property real spacing: 2
+            // More tabs than room: they wrap onto more rows (the header grows), every name whole: the first
+            // row beside the buttons, the others across the whole header. A collapsed group keeps its rows
+            // (the layout is told: setHeaderExtra).
+            readonly property real room: Math.max(0, buttons.x - 12 - anchors.leftMargin)
+            readonly property real tabHeight: AppTheme.headerHeight - 8
+            readonly property real rowPitch: tabHeight + 4
+            readonly property bool wraps: crowded && frame.style === "tabs"
+            readonly property var places: DockDefaults.tabPlaces(frame.tabs.map(panel => natural(panel)),
+                wraps ? room : Infinity, wraps ? fullWidth : Infinity, spacing)
+            readonly property int rows: places.length > 0 ? places[places.length - 1].row + 1 : 1
+            readonly property real extraHeight: (rows - 1) * rowPitch
             function natural(panel) { return tabMetrics.advanceWidth(frame.panelTitle(panel)) + 20 }
             readonly property bool crowded: {
                 let total = spacing * Math.max(0, frame.tabs.length - 1)
                 for (const panel of frame.tabs) total += natural(panel)
                 return total > room
             }
-            readonly property real share: frame.tabs.length < 2 ? room
-                : (room - natural(frame.currentPanel) - spacing * (frame.tabs.length - 1)) / (frame.tabs.length - 1)
             FontMetrics {
                 id: tabMetrics
                 font.pixelSize: 12
@@ -318,9 +361,11 @@ Item {
                     Accessible.role: Accessible.PageTab
                     Accessible.name: frame.panelTitle(modelData)
                     Accessible.checked: active
-                    width: !tabRow.crowded || active ? tabLabel.implicitWidth + 20
-                                                     : Math.max(30, Math.min(tabLabel.implicitWidth + 20, tabRow.share))
-                    height: AppTheme.headerHeight - 8
+                    readonly property var place: tabRow.places[index] ?? ({ x: 0, row: 0, width: 0 })
+                    x: place.x
+                    y: place.row * tabRow.rowPitch
+                    width: place.width
+                    height: tabRow.tabHeight
 
                     Gloss {
                         anchors.fill: parent
@@ -457,6 +502,7 @@ Item {
         spacing: 2
 
         Repeater {
+            id: dockSideItems
             model: frame.style === "side" ? frame.tabs : []
             Item {
                 objectName: "dockSideTab"
@@ -504,6 +550,7 @@ Item {
     }
 
     Repeater {
+        id: dockSectionItems
         model: frame.style === "stacked" && !frame.collapsed ? frame.tabs : []
         Item {
             id: section
@@ -646,10 +693,11 @@ Item {
         visible: !frame.collapsed && frame.headerSpace > 0
     }
 
-    // ---- the top edge: a click hides this panel's header, or brings it back ----
-    // Beside the frame, over its panel (DockPanel lies over the frame): with
-    // the header hidden the content starts at this edge, and would take the click.
+    // The top-edge handle only restores a hidden header. Normal clicks
+    // and drags on a shown dock must not hide it; View > Header does that.
+    // Beside the frame, over its panel, so a hidden header is reachable.
     MouseArea {
+        id: headerToggle
         objectName: "dockHeaderToggle"
         parent: frame.parent
         x: frame.x + 24
@@ -659,15 +707,15 @@ Item {
         z: frame.z + 0.75
         hoverEnabled: true
         cursorShape: Qt.PointingHandCursor
-        visible: frame.visible && !frame.collapsed
-        onClicked: frame.space.setHeaderShown(frame.currentPanel, !frame.headerShown)
+        visible: frame.visible && !frame.collapsed && !frame.headerShown
+        onClicked: frame.space.setHeaderShown(frame.currentPanel, true)
         Rectangle {
             anchors.horizontalCenter: parent.horizontalCenter
             y: 1
             width: Math.min(64, parent.width)
             height: 3
             radius: 1.5
-            color: Qt.rgba(1, 1, 1, parent.containsMouse ? 0.45 : frame.headerSpace > 0 ? 0 : 0.16)
+            color: Qt.rgba(1, 1, 1, parent.containsMouse ? 0.45 : 0.16)
             Behavior on color { ColorAnimation { duration: 120 } }
         }
     }

@@ -60,6 +60,133 @@ QImage Render(const QVariantMap &drawing) {
     return image;
 }
 
+// The saved set, as a next start reads it.
+constexpr char kSavedSet[] = "whiteboards/boardsV2";
+
+QVariantMap PlainCapture() {
+    return {{QStringLiteral("projection"), QStringLiteral("perspective-vertical")},
+            {QStringLiteral("targetX"), 1.0}, {QStringLiteral("targetY"), 2.0}, {QStringLiteral("targetZ"), 3.0},
+            {QStringLiteral("yaw"), 10.0}, {QStringLiteral("pitch"), 20.0}, {QStringLiteral("distance"), 50.0},
+            {QStringLiteral("planeX"), 1.0}, {QStringLiteral("planeY"), 2.0}, {QStringLiteral("planeZ"), 3.0},
+            {QStringLiteral("planeWidth"), 40.0}, {QStringLiteral("planeHeight"), 20.0},
+            {QStringLiteral("fieldOfView"), 60.0}, {QStringLiteral("planeDistance"), 50.0},
+            {QStringLiteral("viewportWidth"), 1600.0}, {QStringLiteral("viewportHeight"), 900.0},
+            {QStringLiteral("contentX"), 0.0}, {QStringLiteral("contentY"), 0.0},
+            {QStringLiteral("contentWidth"), 1.0}, {QStringLiteral("contentHeight"), 1.0},
+            {QStringLiteral("canvasWidth"), 1600.0}, {QStringLiteral("canvasHeight"), 900.0}};
+}
+
+// Draws a rectangle, erases a part of its corner, then moves and resizes it;
+// placed under the name.
+bool PlaceErasedRectangle(WhiteboardModel &model, const QString &name) {
+    model.setActive(true);
+    model.setTool(QStringLiteral("rectangle"));
+    if (!model.beginItem(0.3, 0.3) || !model.updateItem(0.5, 0.5) || !model.finishItem() ||
+        !model.eraseSelected(0.28, 0.28, 0.1)) return false;   // (a new item is the selected one)
+    // the erased place goes past the board's corner, then the eraser's size
+    if (!model.moveSelected(-0.9, -0.9) || !model.resizeSelected(0.75, 0.75)) return false;
+    return model.captureCurrentBoard(name, PlainCapture()) >= 0;
+}
+
+template<typename Expect>
+void TestSavedSets(const Expect &expect) {
+    auto &settings = forevertas::app::AppSettings::Instance();
+    settings.clear();
+    const auto open = [](WhiteboardModel &model) {
+        model.setMapIdentity(QStringLiteral("collision-sha256:saved"), QStringLiteral("Saved Sets"));
+    };
+    QVariant drawn;
+    {
+        WhiteboardModel model;
+        open(model);
+        expect(PlaceErasedRectangle(model, QStringLiteral("First")) && PlaceErasedRectangle(model, QStringLiteral("Second")),
+               "erased, moved and resized drawings are placed");
+        drawn = model.boards();
+    }
+    const QJsonObject erasure = QJsonDocument::fromJson(settings.value(QString::fromLatin1(kSavedSet)).toByteArray())
+            .object().value(QStringLiteral("boards")).toArray().at(0)
+            .toObject().value(QStringLiteral("items")).toArray().at(0)
+            .toObject().value(QStringLiteral("erasures")).toArray().at(0).toObject();
+    expect(erasure.value(QStringLiteral("x")).toDouble(-1.0) >= 0.0 &&
+                   erasure.value(QStringLiteral("radius")).toDouble() <= 0.2 &&
+                   erasure.value(QStringLiteral("exact")).toArray().at(0).toDouble() < 0.0 &&
+                   erasure.value(QStringLiteral("exact")).toArray().at(2).toDouble() > 0.2,
+           "an erasure past the edge is saved as older versions read it, and where it is");
+    {
+        WhiteboardModel next;
+        open(next);
+        const auto itemOf = [](const QVariant &boards) {
+            return boards.toList().value(0).toMap().value(QStringLiteral("items")).toList().value(0).toMap();
+        };
+        expect(next.boardCount() == 2 && next.operationMessage().isEmpty() &&
+                       itemOf(next.boards()).value(QStringLiteral("erasures")) == itemOf(drawn).value(QStringLiteral("erasures")),
+               "drawings erased near an edge and moved come back at the next start");
+    }
+
+    // a set as 0.5.1 saved it: the erasure outside, no "exact"; and one
+    // drawing nobody can read
+    QJsonObject root = QJsonDocument::fromJson(settings.value(QString::fromLatin1(kSavedSet)).toByteArray()).object();
+    QJsonArray boards = root.value(QStringLiteral("boards")).toArray();
+    QJsonObject first = boards.at(0).toObject();
+    QJsonArray items = first.value(QStringLiteral("items")).toArray();
+    QJsonObject item = items.at(0).toObject();
+    item[QStringLiteral("erasures")] = QJsonArray{QJsonObject{
+            {QStringLiteral("x"), -0.02}, {QStringLiteral("y"), -0.02}, {QStringLiteral("radius"), 0.4}}};
+    item[QStringLiteral("fontSize")] = 40.0;
+    items[0] = item;
+    items.append(QJsonObject{{QStringLiteral("type"), QStringLiteral("pen")}});
+    first[QStringLiteral("items")] = items;
+    boards[0] = first;
+    QJsonObject broken = boards.at(1).toObject();
+    broken[QStringLiteral("fieldOfView")] = 500.0;
+    boards[1] = broken;
+    root[QStringLiteral("boards")] = boards;
+    const QByteArray damaged = QJsonDocument(root).toJson();
+    settings.setValue(QString::fromLatin1(kSavedSet), damaged);
+    const auto kept = [&settings] {
+        QList<QByteArray> found;
+        for (const QString &key : settings.keys(QStringLiteral("whiteboards/unreadable-")))
+            found.append(settings.value(key).toByteArray());
+        return found;
+    };
+    {
+        WhiteboardModel next;
+        open(next);
+        expect(next.boardCount() == 1 &&
+                       next.boards().value(0).toMap().value(QStringLiteral("name")).toString() == QStringLiteral("First") &&
+                       next.boards().value(0).toMap().value(QStringLiteral("items")).toList().size() == 1 &&
+                       !next.operationMessage().isEmpty(),
+               "one drawing or item that cannot be read does not take the others");
+        expect(PlaceErasedRectangle(next, QStringLiteral("Third")) && kept() == QList<QByteArray>{damaged},
+               "what could not be read stays in the settings when the set is saved again");
+    }
+    settings.setValue(QString::fromLatin1(kSavedSet), QByteArray("not a set"));
+    {
+        WhiteboardModel next;
+        open(next);
+        expect(next.boardCount() == 0 && !next.operationMessage().isEmpty() && kept().contains(QByteArray("not a set")),
+               "an unreadable set is told and kept");
+    }
+
+    // the last drawing removed: nothing is left to restore, and nothing to tell
+    settings.clear();
+    {
+        WhiteboardModel model;
+        open(model);
+        expect(PlaceErasedRectangle(model, QStringLiteral("Only")) && model.removeBoard(0) &&
+                       !settings.contains(QString::fromLatin1(kSavedSet)), "an empty set is not saved");
+    }
+    root[QStringLiteral("boards")] = QJsonArray();
+    settings.setValue(QString::fromLatin1(kSavedSet), QJsonDocument(root).toJson());
+    {
+        WhiteboardModel next;
+        open(next);
+        expect(next.boardCount() == 0 && next.operationMessage().isEmpty() && kept().isEmpty(),
+               "an empty set saved by an older version is no error");
+    }
+    settings.clear();
+}
+
 bool Near(double lhs, double rhs, double tolerance = 0.0001) {
     return std::abs(lhs - rhs) <= tolerance;
 }
@@ -1548,6 +1675,7 @@ int main(int argc, char **argv) {
                "forcing an export plane leaves stored visibility unchanged");
     }
 
+    TestSavedSets(expect);
     forevertas::app::AppSettings::Instance().clear();
     if (failures == 0) {
         std::cout << "whiteboard model and vector rendering tests passed\n";

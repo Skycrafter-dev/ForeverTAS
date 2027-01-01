@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QByteArray>
+#include <QDateTime>
 #include <QString>
 #include <QStringList>
 #include <QUrl>
@@ -52,5 +53,16 @@ QVector<ComputeModuleRelease> ChooseComputeModules(const QVector<ComputeModuleRe
                                                    const QString &abi,
                                                    int nvidiaComputeCapability,
                                                    bool amdHipCard);
+
+// A module installed that then could not be loaded, as saved, so the next
+// starts do not download the same one again and again.
+QString FailedModuleRecord(const ComputeModuleRelease &module, const QDateTime &when);
+// Whether to download a module though it failed before: another one, or the
+// same a week later (the file on the disk may have been the cause).
+bool TryModuleAgain(const QString &failedRecord, const ComputeModuleRelease &module, const QDateTime &now);
+
+// Deletes the update installers in folder, but for the one named keep and for
+// those of the last hour (one may be running, or another window's).
+void RemoveOldInstallers(const QString &folder, const QString &keep = {});
 
 } // namespace forevertas::app

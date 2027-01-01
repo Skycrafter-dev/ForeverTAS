@@ -73,7 +73,7 @@ int main(int argc, char **argv) {
     QCoreApplication::setApplicationName(QStringLiteral("RaceDrawingCheck"));
     QStandardPaths::setTestModeEnabled(true);
     // (as the app's: no teardown, which the driver may crash in)
-    if (argc >= 4 && QByteArray(argv[1]) == kRaceDrawingCheckArgument) std::_Exit(RunRaceDrawingCheck(argc, argv));
+    if (argc >= 4 && QByteArray(argv[1]) == kRaceDrawingCheckArgument) std::_Exit(RunRaceDrawingCheck(QCoreApplication::arguments()));
     if (argc != 4) {
         std::cerr << "usage: forevertas-race-drawing-check-tests PACKS MAP works|no-float64|fails\n";
         return 2;

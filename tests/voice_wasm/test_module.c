@@ -111,13 +111,33 @@ __attribute__((export_name("fv_understand"))) u64 fv_understand(u32 p, u32 n)
         put("\"}");
         return finish();
     }
+#ifdef VARIANT_MANY_STEPS
+    begin(4096);
+#else
     begin(1024);
+#endif
     put("{\"interface\":1");
     if (find(s, n, "@noid") < 0) echo(s, n, "id", "\"id\":");
     echo(s, n, "context_revision", "\"context_revision\":");
 #ifdef VARIANT_STATEFUL
     // After the 4 self-test cases: only the repeated first case differs.
     if (++calls > 4) { put(",\"kind\":\"none\"}"); return finish(); }
+#endif
+#ifdef VARIANT_MANY_STEPS
+    // "@many": 17 good steps, one over the limit; "@mangled": the last of them is no step.
+    int mangled = find(s, n, "@mangled") >= 0;
+    if (mangled || find(s, n, "@many") >= 0) {
+        put(",\"kind\":\"program\",\"steps\":[");
+        for (int i = 0; i < 17; ++i) {
+            if (i) put(",");
+#ifdef VARIANT_APP
+            put(i == 16 && mangled ? "7" : "{\"capability\":\"app.viewer.play\",\"args\":{}}");
+#else
+            put(i == 16 && mangled ? "7" : "{\"capability\":\"viewer.seek\",\"args\":{\"event\":\"finish\"}}");
+#endif
+        }
+        put("]");
+    } else
 #endif
     if (find(s, n, "@invalid") >= 0)  // well formed, but an argument the app does not have
         put(",\"kind\":\"program\",\"steps\":[{\"capability\":\"viewer.seek\",\"args\":{\"event\":\"finish\",\"shell\":\"rm -rf\"}}]");

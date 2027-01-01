@@ -318,6 +318,30 @@ void TestSettingsRoundTrips() {
     }
 }
 
+// The defaults a code leaves out belong to the format.
+void TestSettingsCodeDefaults() {
+    const auto covered = [](const auto &registry, const char *category) {
+        for (const auto &registration : registry) {
+            for (const auto &[key, value] : registration.defaultSettings) {
+                const bool known = SettingsCodeDefault(category, registration.id, key).has_value();
+                Check(known, "share_code_defaults.inc lacks a setting; add the default it has the first time "
+                             "it is released:\n        {\"" + std::string(category) + "\", \"" + registration.id +
+                                     "\", \"" + key + "\", \"" + value + "\"},");
+            }
+        }
+    };
+    covered(SearchAlgorithmRegistry(), "search");
+    covered(ModifierRegistry(), "pass");
+    covered(EvaluationTargetRegistry(), "target");
+
+    // A registry default changed since, as autoPromoteBest was after 0.4.0:
+    // a code without the setting still means what it did.
+    const OptionSettings kept = SettingsCodeDefaults(
+            "search", kBasicBruteForceSearchId, {{"autoPromoteBest", "false"}, {"a new setting", "4"}});
+    Check(kept == OptionSettings{{"autoPromoteBest", "true"}, {"a new setting", "4"}},
+          "a changed registry default does not change what a code means");
+}
+
 // --- errors -------------------------------------------------------------------
 
 std::string ReplaceCharacter(const std::string &text, std::size_t characterIndex, const std::string &with) {
@@ -487,6 +511,23 @@ struct CraftedRunHeader {
     std::string Text() { return PayloadToShareText(encoder.Finish()); }
 };
 
+// A run without blocks or inputs, not finished at `timeMs`, whatever the
+// time: a whole code, as someone could write one.
+std::string EmptyRunCodeText(std::uint32_t timeMs) {
+    CraftedRunHeader crafted;
+    crafted.UpToStock(0u);
+    detail::UIntModel blockCount, inputCount, resultTime, checkpoints;
+    detail::BitModel seedZero, finished;
+    blockCount.Code(crafted.coder, 0u);
+    crafted.coder.Bit(seedZero, 1);
+    inputCount.Code(crafted.coder, 0u);
+    crafted.coder.Bit(finished, 0);
+    resultTime.Code(crafted.coder, timeMs);
+    checkpoints.Code(crafted.coder, 0u);
+    crafted.coder.Direct(0u, 32u);
+    return crafted.Text();
+}
+
 void TestLimits() {
     // A name longer than any is refused, not read as an empty one.
     for (const std::uint32_t length : {4097u, (1u << 20) + 1u, 0xfffffff0u}) {
@@ -553,6 +594,23 @@ void TestLimits() {
               "a condition script over 256 KiB is not copied");
         settings.conditionScript = std::string(200u * 1024u, '#');
         CheckSettingsRoundTrip(settings, "a 200 KiB condition script");
+    }
+    // A run is checked with memory for every tick to its result's time: no
+    // code names more than 3 hours of them.
+    {
+        std::mt19937 random(6u);
+        RunCode run = SyntheticRun(random, 10u, 10u);
+        run.result.timeMs = kMaximumRunCodeTimeMs;
+        const DecodedShareCode longest = DecodeShareCode(EncodeRunCode(run).text);
+        Check(longest.run && *longest.run == run, "a run of 3 hours round-trips");
+        run.result.timeMs = kMaximumRunCodeTimeMs + 1u;
+        Check(EncodeRunCode(run).problem.error == ShareCodeError::Unsupported, "a longer run is not copied");
+        for (const std::uint32_t timeMs : {kMaximumRunCodeTimeMs + 1u, 2147000000u, 0xffffffffu}) {
+            const DecodedShareCode decoded = DecodeShareCode(EmptyRunCodeText(timeMs));
+            Check(decoded.problem.error == ShareCodeError::Malformed && !decoded.run,
+                  "a code with a result at " + std::to_string(timeMs) + " ms is refused");
+        }
+        Check(DecodeShareCode(EmptyRunCodeText(1000u)).run.has_value(), "the crafted code is right otherwise");
     }
     // A settings code naming a search, a pass or a target this version
     // doesn't know: refused with what it is.
@@ -685,10 +743,11 @@ void TestFiles() {
 void TestScripts() {
     const std::string script =
             "# a comment\n0.00 press up\n1.23-2.50 steer -12000\n3.00 rel up // done\n4.10 press enter\n"
-            "5.00 gas 65536\n6.00 press left\n6.50 rel left\n";
+            "5.00 gas 65536\n6.00 press left\n6.50 rel left\n7.00 press horn\n7.10 rel horn\n"
+            "8.00 press key1\n8.10 press key2\n";
     std::string error;
     const std::optional<std::vector<ShareInput>> inputs = ShareInputsFromScript(script, &error);
-    Check(inputs.has_value() && inputs->size() == 8u, "script commands: " + error);
+    Check(inputs.has_value() && inputs->size() == 12u, "script commands: " + error);
     if (inputs) {
         const std::optional<std::vector<ShareInput>> again = ShareInputsFromScript(ShareInputsToScript(*inputs));
         Check(again && *again == *inputs, "script text round trip");
@@ -701,6 +760,7 @@ void TestScripts() {
 int main() {
     TestRunRoundTrips();
     TestSettingsRoundTrips();
+    TestSettingsCodeDefaults();
     TestErrors();
     TestLimits();
     TestFiles();

@@ -3,6 +3,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QVariantMap>
 
 #include <algorithm>
 
@@ -25,7 +26,8 @@ QJsonObject Split(const QString &id, const QString &direction, qreal ratio, cons
     return split;
 }
 
-QJsonObject Floating(const QString &id, const QString &panel, qreal x, qreal y, qreal width, qreal height) {
+QJsonObject Floating(const QString &id, const QString &panel, qreal x, qreal y, qreal width, qreal height,
+                     bool firstPlacement = false) {
     return {{QStringLiteral("id"), id},
             {QStringLiteral("tabs"), QJsonArray{panel}},
             {QStringLiteral("current"), panel},
@@ -33,7 +35,8 @@ QJsonObject Floating(const QString &id, const QString &panel, qreal x, qreal y, 
                                                  {QStringLiteral("y"), y},
                                                  {QStringLiteral("w"), width},
                                                  {QStringLiteral("h"), height}}},
-            {QStringLiteral("collapsed"), false}};
+            {QStringLiteral("collapsed"), false},
+            {QStringLiteral("firstPlacement"), firstPlacement}};
 }
 
 }  // namespace
@@ -41,6 +44,32 @@ QJsonObject Floating(const QString &id, const QString &panel, qreal x, qreal y, 
 DockDefaults &DockDefaults::Instance() {
     static DockDefaults *defaults = new DockDefaults();
     return *defaults;
+}
+
+qreal DockDefaults::zoomFor(qreal userZoom, qreal width, qreal height, bool raceView) {
+    if (width <= 0 || height <= 0) return userZoom;
+    const qreal fit = std::min(width / (raceView ? kReferenceWidth : kReferenceWidthWithoutRaceView),
+                               height / kReferenceHeight);
+    return fit >= 1 ? userZoom : std::max(std::min(userZoom, kSmallestZoom), userZoom * fit);
+}
+
+QVariantList DockDefaults::tabPlaces(const QVariantList &widths, qreal firstRoom, qreal room, qreal spacing) {
+    QVariantList places;
+    int row = 0;
+    qreal x = 0;
+    for (const QVariant &value : widths) {
+        const qreal rowRoom = std::max<qreal>(0, row == 0 ? firstRoom : room);
+        qreal width = std::min(value.toReal(), std::max<qreal>(0, room));
+        // (a row's first tab stays on it, cut to it if need be)
+        if (x > 0 && x + width > rowRoom) {
+            ++row;
+            x = 0;
+        }
+        if (x == 0) width = std::min(width, std::max<qreal>(0, row == 0 ? firstRoom : room));
+        places.append(QVariantMap{{QStringLiteral("x"), x}, {QStringLiteral("row"), row}, {QStringLiteral("width"), width}});
+        x += width + spacing;
+    }
+    return places;
 }
 
 QString DockDefaults::state(qreal w, qreal h, qreal m, qreal g, qreal hh) {
@@ -86,10 +115,12 @@ QString DockDefaults::state(qreal w, qreal h, qreal m, qreal g, qreal hh) {
                   Split(QStringLiteral("g9"), QStringLiteral("column"), 0.68,
                         Split(QStringLiteral("g11"), QStringLiteral("column"), 0.8,
                               Tabs(QStringLiteral("g8"), {QStringLiteral("base"), QStringLiteral("target"),
-                                                          QStringLiteral("triggers"), QStringLiteral("passes"), QStringLiteral("search"),
+                                                          QStringLiteral("conditions"), QStringLiteral("triggers"), QStringLiteral("passes"), QStringLiteral("search"),
                                                           QStringLiteral("code"), QStringLiteral("liveTas")}),
                               Tabs(QStringLiteral("g12"), {QStringLiteral("help")})),
-                        Tabs(QStringLiteral("g10"), {QStringLiteral("results"), QStringLiteral("history")})),
+                        Split(QStringLiteral("g15"), QStringLiteral("column"), 0.12,
+                              Tabs(QStringLiteral("g16"), {QStringLiteral("searchControls")}),
+                              Tabs(QStringLiteral("g10"), {QStringLiteral("results"), QStringLiteral("history")}))),
                   right),
             left);
     QJsonArray floating{
@@ -99,16 +130,16 @@ QString DockDefaults::state(qreal w, qreal h, qreal m, qreal g, qreal hh) {
             Floating(QStringLiteral("g22"), QStringLiteral("camera"), x1 - 12 - cameraWidth, cameraY, cameraWidth,
                      cameraHeight),
             Floating(QStringLiteral("g23"), QStringLiteral("telemetry"), x1 - 12 - 300, cameraY + cameraHeight + g, 300,
-                     telemetryHeight),
+                     telemetryHeight, small),
             Floating(QStringLiteral("g24"), QStringLiteral("splits"), x1 - 12 - 230,
                      cameraY + cameraHeight + g + telemetryHeight + g, 230, hh + 230),
             Floating(QStringLiteral("g26"), QStringLiteral("manualDrive"), middle - 130,
                      bottom - 12 - (small ? 0 : playbackHeight + g) - (hh + 36), 260, hh + 36),
             // (closed: the race view's lower right, when asked for)
             Floating(QStringLiteral("g27"), QStringLiteral("speedometer"), x1 - 12 - 230, y1 - 12 - (hh + 84), 230,
-                     hh + 84),
+                     hh + 84, true),
             Floating(QStringLiteral("g28"), QStringLiteral("gearRevs"), x1 - 12 - 270,
-                     y1 - 12 - (hh + 84) - g - (hh + 64), 270, hh + 64)};
+                     y1 - 12 - (hh + 84) - g - (hh + 64), 270, hh + 64, true)};
     if (!small) {
         floating.append(Floating(QStringLiteral("g25"), QStringLiteral("playback"), middle - 215,
                                  y1 - 12 - playbackHeight, 430, playbackHeight));

@@ -6,6 +6,7 @@
 #include "mutations/replay_input_script.h"
 #include "searches/search_runner.h"
 #include "replay_file_io.h"
+#include "test_part.h"
 #include "mutations/modifier_utils.h"
 #include <forevervalidator/native.h>
 
@@ -15,8 +16,17 @@
 #include <stdexcept>
 #include <vector>
 
+// forevertas-time-target-tests PACKS REPLAY [part=N/3]: the cases with fixed answers and Reference's first matches; what
+// insertions count as and the graphics cards' own fixtures; the first completed lap
 int main(int argc, char **argv) {
-    if (argc != 3) return 2;
+    if (argc != 3 && argc != 4) return 2;
+    std::cout << std::unitbuf;
+    forevertas::tests::TestPart part;
+    if (argc == 4) {
+        const auto asked = forevertas::tests::ParsePart(argv[3]);
+        if (!asked || asked->count > 3u) return 2;
+        part = *asked;
+    }
     using namespace forevertas;
     std::vector<PhysicsBackend> backends{PhysicsBackend::Reference, PhysicsBackend::OptimizedCpu};
 #if FOREVERVALIDATOR_HAS_CUDA
@@ -71,6 +81,7 @@ int main(int argc, char **argv) {
     std::map<std::string, std::optional<SearchResult>> referenceResults;
     try {
         for (const auto backend : backends) {
+            if (part.Has(0u)) {
             for (const auto &test : cases) {
                 SearchRequest request(argv[1], argv[2]);
                 request.backend = backend;
@@ -133,7 +144,8 @@ int main(int argc, char **argv) {
                 }
             }
             std::cout << PhysicsBackendId(backend) << ": " << cases.size() << " Time target cases and Reference parity passed\n";
-            {
+            }
+            if (part.Has(1u)) {
                 SearchRequest insertion(argv[1], argv[2]);
                 insertion.backend = backend;
                 insertion.parallelSampleCount = IsGpuBackend(backend) ? 4u : 1u;
@@ -155,7 +167,7 @@ int main(int argc, char **argv) {
                 if (result.totalMutationCount != 0 || result.iterations != 4)
                     throw std::runtime_error(std::string(PhysicsBackendId(backend)) + ": redundant insertions were counted as mutations");
             }
-            if (IsGpuBackend(backend)) {
+            if (part.Has(1u) && IsGpuBackend(backend)) {
                 using namespace forevervalidator;
                 using namespace forevervalidator::experimental;
                 const auto require = [](auto result) {
@@ -213,14 +225,16 @@ int main(int argc, char **argv) {
                 bounded.iterationLimit = 1;
                 if (RunSearch(safety, &bounded).iterations != 1)
                     throw std::runtime_error("manual capacity was not clamped to remaining attempts before allocation");
+                // more attempts at once than any card holds: the search goes on with fewer
                 bounded.iterationLimit = UINT32_MAX;
-                bool rejected = false;
-                try { RunSearch(safety, &bounded); }
-                catch (const std::runtime_error &error) {
-                    rejected = std::string(error.what()).find("Manual GPU batch rejected before allocation/dispatch") != std::string::npos;
-                }
-                if (!rejected) throw std::runtime_error("huge manual GPU batch was not rejected actionably");
+                bool searched = false;
+                bounded.statisticsChanged = [&](const SearchStatisticsUpdate &update) { searched |= update.iterations != 0u; };
+                bounded.stopRequested = [&] { return searched; };
+                const auto fewer = RunSearch(safety, &bounded);
+                if (fewer.iterations == 0u || fewer.iterations == UINT32_MAX || fewer.deviceBatches == 0u)
+                    throw std::runtime_error("a manual GPU batch that no card holds was not made smaller");
             }
+            if (!part.Has(2u)) continue;
             SearchRequest finish(argv[1], argv[2]);
             finish.backend = backend;
             finish.parallelSampleCount = 1u;

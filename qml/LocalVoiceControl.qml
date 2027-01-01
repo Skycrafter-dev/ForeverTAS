@@ -148,8 +148,7 @@ Item {
     readonly property bool showReply: presented && reply.length > 0 && !voice?.listening
     readonly property bool showUndo: showReply && outcome.status === "ok" && outcome.data?.changed > 0
                                     && outcome.command !== "passes.undo" && !!backend && backend.canUndoPassEdit
-    readonly property real widthLimit: 172
-    implicitWidth: Math.min(widthLimit, content.implicitWidth + 4)
+    implicitWidth: content.implicitWidth + 4
     implicitHeight: 24
     visible: !!voice
     onAvailableChanged: {
@@ -564,7 +563,8 @@ Item {
                 if(!bar.alternateReply.length||!choicePopup.visible)return
                 bar.beginFeedback("spoken",bar.voice.recognizerName,text)
                 const reply=bar.alternateReply;bar.alternateReply=""
-                bar.finishAlternative(bar.voice.nativeFinal===true ? bar.backend.answerNativeAlternative(bar.alternateOffer.offer,reply,text,bar.cueMode===0) : bar.backend.answerAlternative(bar.alternateOffer.offer,reply,text,confidence,bar.cueMode===0))
+                bar.finishAlternative(bar.backend.answerAlternativeFinal(bar.alternateOffer.offer, reply, text,
+                    bar.voice.alternatives || [], confidence, bar.voice.nativeFinal === true, bar.cueMode === 0))
                 return
             }
             if (!bar.available || !bar.armed || !bar.ticket.length)
@@ -702,6 +702,8 @@ Item {
             objectName: "localVoiceMic"
 
             anchors.verticalCenter: parent.verticalCenter
+            // (an icon button's own is as wide as an icon)
+            implicitWidth: Math.ceil(implicitContentWidth) + leftPadding + rightPadding
             width: implicitWidth
             height: 23
             topPadding: 0; bottomPadding: 0

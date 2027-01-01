@@ -12,7 +12,10 @@ namespace forevertas::app {
 class VoiceActivityGate {
 public:
     enum class Edge { Start, Frame, End };
-    void reset() { pending_.clear(); pre_.clear(); active_ = false; onset_ = quiet_ = 0; noise_ = .002; floorEstablished_ = false; }
+    void reset() { pending_.clear(); pre_.clear(); active_ = false; onset_ = quiet_ = 0; noise_ = .002; floorEstablished_ = false; missed_ = 0; }
+    // Input was lost. What comes next may be the end of a sentence whose start is missing, so nothing opens until
+    // a pause has been heard. The learnt room noise stays: it tells a pause from speech.
+    void missedInput() { pending_.clear(); pre_.clear(); active_ = false; onset_ = quiet_ = 0; missed_ = kMissedFrames; }
     void setPauseMs(int ms) { pause_ = std::clamp(ms, 400, 2000) / 10; }
     static double rms(const QByteArray &pcm) {
         const auto n = pcm.size() / 2;
@@ -33,6 +36,12 @@ public:
             const double energy = rms(frame);
             const double ratio = active_ ? (floorEstablished_ ? 1.28 : 2.) : (floorEstablished_ ? 1.52 : 3.2);
             const bool loud = energy > std::max(.006, noise_ * ratio);
+            if (missed_ > 0) {
+                quiet_ = loud ? 0 : quiet_ + 1;
+                if (quiet_ >= pause_) { missed_ = quiet_ = 0; }
+                else if (--missed_ == 0) reset();  // no pause for this long: the room got louder, learn it again
+                continue;
+            }
             if (!active_) {
                 pre_ += frame;
                 if (pre_.size() > 320*24) pre_.remove(0, pre_.size()-320*24);
@@ -61,6 +70,8 @@ public:
         }
     }
 private:
+    static constexpr int kMissedFrames = 1500;  // 15 s
+    int missed_ = 0;
     QByteArray pre_, pending_;
     bool active_ = false;
     int pause_ = 100, onset_ = 0, quiet_ = 0;

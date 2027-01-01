@@ -71,7 +71,8 @@ QString roundTrip(const QJsonObject &answer, bool final)
     const QJsonArray steps = answer.value(QLatin1String("steps")).toArray();
     QJsonArray again;
     if (d->intent) again.append(QJsonObject{{"capability", VoiceCapabilityName(d->intent->action)}, {"args", EncodeLocalIntent(*d->intent)}});
-    if (d->plan) again.append(QJsonObject{{"capability", "search.apply_plan"}, {"args", EncodeLocalSearchPlan(*d->plan)}});
+    if (d->plan) again.append(QJsonObject{{"capability", d->plan->keepBasicStrategy ?
+        QStringLiteral("search.apply_plan_if_basic_v1") : QStringLiteral("search.apply_plan")}, {"args", EncodeLocalSearchPlan(*d->plan)}});
     if (d->program)
         for (const LocalProgramStep &s : d->program->steps) again.append(EncodeLocalProgramStep(s));
     if (again != steps) return QStringLiteral("steps differ after decoding");

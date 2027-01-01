@@ -1,10 +1,13 @@
 #include "app/script_bank.h"
 
 #include "app/app_settings.h"
+#include "app/numeric_expression.h"
 #include "conditions/condition_program.h"
+#include "evaluators/built_in_targets.h"
 
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QRegularExpression>
 #include <QStringList>
 
 #include <algorithm>
@@ -47,6 +50,26 @@ bool Erase(QVariantList &items, const QString &kind, const QString &name) {
     return items.size() != before;
 }
 
+QVariantList KindsOf(const BuiltInTarget &target) {
+    QVariantList kinds;
+    for (const BuiltInTargetKind &kind : target.kinds)
+        kinds.append(QVariantMap{{QStringLiteral("label"), QString::fromStdString(kind.label)},
+                                 {QStringLiteral("value"), QString::fromStdString(kind.name)}});
+    return kinds;
+}
+
+QVariantList InputsOf(const BuiltInTarget &target) {
+    QVariantList inputs;
+    for (const BuiltInTargetInput &input : target.inputs)
+        inputs.append(QVariantMap{{QStringLiteral("name"), QString::fromStdString(input.let)},
+                                  {QStringLiteral("label"), QString::fromStdString(input.label)},
+                                  {QStringLiteral("as"), QString::fromStdString(input.as)},
+                                  {QStringLiteral("min"), QString::fromStdString(input.minimum)},
+                                  {QStringLiteral("max"), QString::fromStdString(input.maximum)},
+                                  {QStringLiteral("unit"), QString::fromStdString(input.unit)}});
+    return inputs;
+}
+
 }  // namespace
 
 ScriptBank &ScriptBank::Instance() {
@@ -60,8 +83,8 @@ ScriptBank::ScriptBank() {
 }
 
 void ScriptBank::store() {
-    AppSettings::Instance().setValue(QLatin1String(kBankKey),
-                                     QString::fromUtf8(QJsonDocument(QJsonArray::fromVariantList(items_))
+    AppSettings::Instance().setShared(QLatin1String(kBankKey),
+                                      QString::fromUtf8(QJsonDocument(QJsonArray::fromVariantList(items_))
                                                                .toJson(QJsonDocument::Compact)));
     emit changed();
 }
@@ -79,12 +102,56 @@ QVariantList ScriptBank::items(const QString &kind) const {
 }
 
 QVariantMap ScriptBank::item(const QString &kind, const QString &name) const {
-    return Find(items(kind), name);
+    // (one saved before the app had its own of that name stays the user's)
+    if (const QVariantMap saved = Find(items(kind), name); !saved.isEmpty() || kind != QStringLiteral("target")) return saved;
+    std::size_t index = 0u;
+    const BuiltInTarget *const target = FindBuiltInTarget(name.trimmed().toStdString(), &index);
+    if (target == nullptr) return {};
+    return {{QStringLiteral("kind"), kind},
+            {QStringLiteral("name"), QString::fromStdString(target->kinds[index].name)},
+            {QStringLiteral("script"), QString::fromStdString(target->kinds[index].script)},
+            {QStringLiteral("inputs"), InputsOf(*target)},
+            {QStringLiteral("builtIn"), QString::fromStdString(target->name)},
+            {QStringLiteral("description"), QString::fromStdString(target->description)},
+            {QStringLiteral("kinds"), KindsOf(*target)}};
+}
+
+QVariantList ScriptBank::builtInTargets() const {
+    QVariantList result;
+    for (const BuiltInTarget &target : BuiltInTargets())
+        result.append(QVariantMap{{QStringLiteral("name"), QString::fromStdString(target.name)},
+                                  {QStringLiteral("description"), QString::fromStdString(target.description)},
+                                  {QStringLiteral("icon"), QString::fromStdString(target.icon)},
+                                  {QStringLiteral("script"), QString::fromStdString(target.kinds.front().script)},
+                                  {QStringLiteral("kinds"), KindsOf(target)}});
+    return result;
+}
+
+QString ScriptBank::builtInKindId(const QString &script, const QString &target) const {
+    const QString name = headerName(script);
+    if (name.isEmpty() || item(QStringLiteral("target"), name).value(QStringLiteral("builtIn")).toString() != target) return {};
+    std::size_t index = 0u;
+    const BuiltInTarget *const found = FindBuiltInTarget(name.toStdString(), &index);
+    return found == nullptr ? QString() : QString::fromStdString(found->kinds[index].id);
+}
+
+QString ScriptBank::withBuiltInKind(const QString &script, const QString &name) const {
+    std::size_t index = 0u;
+    const BuiltInTarget *const target = FindBuiltInTarget(name.trimmed().toStdString(), &index);
+    if (target == nullptr) return script;
+    QString result = QString::fromStdString(target->kinds[index].script);
+    for (const QVariant &entry : inputValues(script, InputsOf(*target))) {
+        const QVariantMap input = entry.toMap();
+        result = setLet(result, input.value(QStringLiteral("name")).toString(), input.value(QStringLiteral("value")).toString());
+    }
+    return result;
 }
 
 void ScriptBank::save(const QString &kind, const QString &name, const QString &script, const QVariantList &inputs) {
     const QString trimmed = name.trimmed();
     if (trimmed.isEmpty()) return;
+    if (kind == QStringLiteral("target") && FindBuiltInTarget(trimmed.toStdString()) != nullptr &&
+        Find(items(kind), trimmed).isEmpty()) return;
     Erase(items_,kind,trimmed);
     items_.append(QVariantMap{{QStringLiteral("kind"), kind},
                               {QStringLiteral("name"), trimmed},
@@ -147,9 +214,13 @@ QVariantList ScriptBank::draftInputs(const QString &script, const QVariantList &
         if (seen.contains(name, Qt::CaseInsensitive)) continue;
         seen.append(name);
         const QVariantMap saved = Find(inputs, name);
-        const double value = let.value(QStringLiteral("value")).toString().toDouble();
+        bool number = false;
+        const double value = let.value(QStringLiteral("value")).toString().toDouble(&number);
+        // (a name alone, box1 or "Départ 1", can be one of the map's triggers)
+        static const QRegularExpression alone(QStringLiteral(R"re(^(?:"[^"]*"|[^\s"().,+*/<>=-]+)$)re"));
         result.append(QVariantMap{
                 {QStringLiteral("name"), name},
+                {QStringLiteral("named"), !number && alone.match(let.value(QStringLiteral("value")).toString()).hasMatch()},
                 {QStringLiteral("value"), let.value(QStringLiteral("value"))},
                 {QStringLiteral("as"), saved.value(QStringLiteral("as"), QStringLiteral("script"))},
                 {QStringLiteral("min"), saved.value(QStringLiteral("min"), QString::number(std::min(0.0, value)))},
@@ -164,7 +235,17 @@ QVariantList ScriptBank::withDraft(const QVariantList &draft, int index, const Q
     QVariantList result = draft;
     if (index < 0 || index >= result.size()) return result;
     QVariantMap row = result.at(index).toMap();
-    row.insert(key, value);
+    if (key == QStringLiteral("min") || key == QStringLiteral("max")) {
+        // a typed limit: a decimal comma counts as the point; what is no
+        // number leaves the limit as it was
+        const QString limit = WithDecimalPoint(value.toString().trimmed());
+        bool number = false;
+        limit.toDouble(&number);
+        if (!number) return result;
+        row.insert(key, limit);
+    } else {
+        row.insert(key, value);
+    }
     result[index] = row;
     return result;
 }
@@ -174,7 +255,7 @@ QVariantList ScriptBank::inputsOf(const QVariantList &draft) const {
     for (const QVariant &entry : draft) {
         const QVariantMap row = entry.toMap();
         const QString as = row.value(QStringLiteral("as")).toString();
-        if (as != QStringLiteral("field") && as != QStringLiteral("slider")) continue;
+        if (as != QStringLiteral("field") && as != QStringLiteral("slider") && as != QStringLiteral("trigger")) continue;
         result.append(QVariantMap{{QStringLiteral("name"), row.value(QStringLiteral("name"))},
                                   {QStringLiteral("as"), as},
                                   {QStringLiteral("min"), row.value(QStringLiteral("min"))},

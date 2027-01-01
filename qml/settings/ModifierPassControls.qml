@@ -18,19 +18,8 @@ ColumnLayout {
     objectName: "modifierPassControls"
     spacing: 6
 
-    Connections {
-        target: root.composition
-        function onActivePassIndexChanged() {
-            passSelector.synchronizeSelection()
-        }
-    }
-
     StyledComboBox {
         id: passSelector
-
-        function synchronizeSelection() {
-            currentIndex = root.composition.activePassIndex
-        }
 
         objectName: "modifierPassSelector"
         Layout.fillWidth: true
@@ -40,8 +29,7 @@ ColumnLayout {
             return qsTr("%1. %2").arg(index + 1)
                 .arg(descriptor ? descriptor.label : pass.id)
         })
-        currentIndex: root.composition.activePassIndex
-        onModelChanged: Qt.callLater(synchronizeSelection)
+        selectedIndex: root.composition.activePassIndex
         displayText: root.composition.passCount === 0 ? qsTr("No input passes")
                                          : currentText
         enabled: root.composition.passCount > 0

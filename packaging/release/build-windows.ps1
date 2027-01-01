@@ -256,7 +256,8 @@ New-Item -ItemType Directory -Force $Out, (Join-Path $Out "compute") | Out-Null
 $Common = @("-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
             "-DFETCHCONTENT_SOURCE_DIR_FOREVERVALIDATOR=",
             "-DFOREVERTAS_VALIDATOR_REPOSITORY=file:///$($ValidatorRepo -replace '\\', '/')",
-            "-DFOREVERTAS_ENABLE_TWIN=ON",
+            # the In-game render module is built in its own image (release.py) and passed in
+            "-DFOREVERTAS_BUILD_RENDER_MODULE=OFF",
             "-DCMAKE_TOOLCHAIN_FILE=$VcpkgRoot/scripts/buildsystems/vcpkg.cmake",
             "-DCMAKE_C_COMPILER=clang-cl", "-DCMAKE_CXX_COMPILER=clang-cl",
             "-DCMAKE_C_COMPILER_LAUNCHER=$Sccache", "-DCMAKE_CXX_COMPILER_LAUNCHER=$Sccache")
@@ -361,7 +362,7 @@ if ($Parts -match "\bhip\b") {
         throw "the HIP module needs CMake 4 for Python (pip install cmake)"
     }
     Invoke-Native "configuring the HIP module" {
-        & $Cmake4 -S $Src -B $HipBuild @Common -DFOREVERTAS_COMPUTE_MODULE=hip -DFOREVERTAS_ENABLE_TWIN=ON `
+        & $Cmake4 -S $Src -B $HipBuild @Common -DFOREVERTAS_COMPUTE_MODULE=hip `
             -DCMAKE_HIP_PLATFORM=amd "-DCMAKE_HIP_ARCHITECTURES=$HipGfx" `
             "-DCMAKE_HIP_COMPILER=$HipRoot/bin/clang++.exe" "-DCMAKE_HIP_COMPILER_ROCM_ROOT=$HipRoot" `
             "-DCMAKE_HIP_FLAGS=--driver-mode=cl /std:c++17 /clang:-ffp-contract=off /clang:-fno-fast-math" `

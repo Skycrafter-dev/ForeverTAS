@@ -32,6 +32,7 @@ MenuItem {
             anchors.right: shortcut.left
             anchors.rightMargin: shortcut.text.length > 0 ? 12 : 0
             anchors.verticalCenter: parent.verticalCenter
+            textFormat: Text.PlainText
             text: control.text
             font: control.font
             color: control.effectiveTextColor

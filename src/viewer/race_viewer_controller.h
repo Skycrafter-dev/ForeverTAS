@@ -6,11 +6,15 @@
 #include "searches/search_algorithm.h"
 #include "viewer/car_instancing.h"
 #include "viewer/race_geometry.h"
+#include "viewer/moving_blocks.h"
+#include "viewer/recorded_frames.h"
 #include "viewer/simulation_debugger_model.h"
+#include "viewer/track_wire.h"
 #include "viewer/whiteboard_model.h"
 #include "viewer/camera_clip_planes.h"
 #include "viewer/gamepad_input.h"
 
+#include <QExplicitlySharedDataPointer>
 #include <QElapsedTimer>
 #include <QObject>
 #include <QQuaternion>
@@ -30,17 +34,30 @@
 
 class QThread;
 
+namespace forevertas {
+class CarTriggerDistances;
+}
 namespace forevertas::app {
 struct SearchCompletion;
 struct ReplayEventSnapshot;
 struct LocalPlayedCheckpointPair;
 }
 
+#include <functional>
+
 namespace forevertas::viewer {
+struct LocalComparisonHistoryEdge;
 
 class ManualDriveRuntime;
 class RaceCameraResources;
 class RaceCameraRuntime;
+
+// The wheels' collision shapes on the car's body.
+struct RaceViewerWheelShapes : QSharedData {
+    explicit RaceViewerWheelShapes(const std::array<forevervalidator::experimental::PhysicsSandboxWheelShape, 4> &shapes)
+        : values(shapes) {}
+    std::array<forevervalidator::experimental::PhysicsSandboxWheelShape, 4> values;
+};
 
 struct RaceViewerFrame {
     std::int64_t timeMs = 0;
@@ -78,7 +95,22 @@ struct RaceViewerFrame {
     bool lateralContact = false;
     bool sliding = false;
     std::array<bool, 4> wheelSliding{};
+    std::uint8_t burnoutPhase = 0u;
     std::array<std::uint16_t, 4> wheelSurface{};
+    // Only in runs simulated here: a search's improvements don't have them,
+    // and thousands of ticks of those are kept.
+    QExplicitlySharedDataPointer<const RaceViewerWheelShapes> wheelShapes{};
+    // Preserve native tick orientation for signed body-rate telemetry. The
+    // display quaternion is normalized and is not the scorer's raw basis.
+    std::array<forevervalidator::Vector3,3> bodyAxes{};
+    // How many times as large as usual the car is: a TMUnlimiter map can
+    // change it during the race.
+    QVector3D carSize{1.0f, 1.0f, 1.0f};   // along its x, y and z
+    // Which car it is: 0 the race's own, else one that the map put in its
+    // place (RaceViewerController::cars).
+    std::uint32_t carNumber = 0u;
+    // The clock that the map's moving blocks are placed by.
+    std::uint32_t blockClockMs = 0u;
 };
 
 // A frame as the conditions' language reads a tick.
@@ -111,6 +143,9 @@ struct RaceViewerRun {
     int attemptNumber = 0;
     std::optional<std::int32_t> takeoverTimeMs;
     QString sourceRunId;
+    // The car's size at the pose, and which car it is.
+    QVector3D carSize{1.0f, 1.0f, 1.0f};   // along its x, y and z
+    std::uint32_t carNumber = 0u;
 };
 
 // Another tab's run on the same map, shown as a ghost car (docs/TABS.md).
@@ -138,6 +173,13 @@ struct RaceViewerMeshBuffers {
     QVector3D boundsMax{};
 };
 
+// A part of the track that one of the scene's block motions moves.
+struct MovingTrackMesh {
+    std::size_t motion = 0u;
+    RaceViewerMeshBuffers mesh;
+    std::vector<bool> passable;   // as RaceViewerLoadResult::trackPassable
+};
+
 struct RaceViewerLoadResult {
     std::uint64_t sourceEpoch = 0;
     QString error;
@@ -145,24 +187,36 @@ struct RaceViewerLoadResult {
     QString replayPath;
     std::optional<std::uint32_t> validationSeed;
     QString mapKey;
+    QString lookKey;
     QString mapName;
+    QString mapNote;
+    bool filesMissing = false;   // blocks or textures that players made, not found
     RaceViewerMeshBuffers track;
-    QVariantList carEllipsoids;
-    std::vector<forevervalidator::experimental::PhysicsSandboxEllipsoid>
-            carShape;
-    float engineRevsMaximum = 0.0f;
+    // Each car's shapes (RaceViewerController::cars).
+    QVariantList cars;
+    std::vector<std::vector<forevervalidator::experimental::PhysicsSandboxEllipsoid>>
+            carShapes;
+    std::vector<float> engineRevsMaximum;   // each car's
     std::vector<forevervalidator::experimental::PhysicsSandboxCheckpointTrigger>
             checkpointTriggers;
+    std::uint32_t checkpointsPerLap = 0u;
+    std::uint32_t laps = 1u;
+    std::shared_ptr<const CarTriggerDistances> carTriggerDistances;
     std::int64_t triangleCount = 0;
-    // per triangle of the track: part of a block's helper (what the map
-    // editor shows of a block: a checkpoint's arrow and frame), left out of
-    // the wire
-    std::vector<bool> trackHelpers;
-    // per triangle: one the car can't rest on (a helper, or NotCollidable:
-    // it passes through)
+    // per triangle of the track (blocks' helpers are not among them): one the
+    // car can't rest on (NotCollidable: it passes through)
     std::vector<bool> trackPassable;
     // a Stadium map (the huge sphere around the stadium is among its triangles)
     bool stadium = false;
+    int mapWorld = 0;          // FTRM_WORLD_*: what the map is built as
+    RecordedFrames recordedFrames;
+    // The map's blocks that move: their meshes apart from the track's, where
+    // the map places them, and the scene's motions.
+    std::vector<MovingTrackMesh> movingTrack;
+    forevervalidator::experimental::PhysicsSandboxSceneView movingBlocks;
+    // The file the render module reads the map from: the replay or challenge
+    // itself, or the player's own map file when only that one has all of it.
+    QString mapFile;
     std::shared_ptr<ManualDriveRuntime> manualRuntime;
     // the input preview's own simulation, ready (a copy of the map's)
     std::shared_ptr<ManualDriveRuntime> previewRuntime;
@@ -170,6 +224,8 @@ struct RaceViewerLoadResult {
     PhysicsBackend backend = PhysicsBackend::OptimizedCpu;
     // The map as every viewer showing it shares it (kept while one does).
     std::shared_ptr<const void> sharedScene;
+    // the replay's or challenge's bytes the map was loaded from
+    std::shared_ptr<const forevervalidator::AssetBytes> file;
 };
 
 struct RaceViewerInputPreviewResult {
@@ -177,9 +233,14 @@ struct RaceViewerInputPreviewResult {
     std::shared_ptr<ManualDriveRuntime> runtime;
     std::vector<RaceViewerFrame> frames;
     std::vector<SandboxInputEvent> inputs;
-    RaceViewerMeshBuffers mesh;
+    TrajectoryMeshBuffers mesh;
     bool canceled = false;
 };
+
+// Tabs on the same map share it as it was first loaded. When blocks or
+// textures of `replayPath`'s map were not found then, the next viewer that
+// loads it reads it again: the player may have added their files since.
+void ReadMapAgainIfFilesWereMissing(const QString &replayPath);
 
 class RaceViewerController final : public QObject {
     Q_OBJECT
@@ -188,6 +249,8 @@ class RaceViewerController final : public QObject {
                        trackFilledGeometry CONSTANT)
     Q_PROPERTY(QQuick3DGeometry *trackWireGeometry READ
                        trackWireGeometry CONSTANT)
+    // [{filled, wire, place}]: the track's parts that move (MovingBlockPlace).
+    Q_PROPERTY(QVariantList movingTrackParts READ movingTrackParts NOTIFY stateChanged)
     // The Wireframe view shows: its lines are made (off the window's thread)
     // while it does, for each map loaded, and only then.
     Q_PROPERTY(bool wireframeShown READ wireframeShown WRITE setWireframeShown
@@ -198,6 +261,13 @@ class RaceViewerController final : public QObject {
                        NOTIFY stadiumSphereShownChanged)
     // The map loaded is a Stadium map.
     Q_PROPERTY(bool stadium READ stadium NOTIFY sceneChanged)
+    // The replay loaded was driven with TMUnlimiter running, and the map is
+    // built as the mod builds it (physics and view alike).
+    Q_PROPERTY(bool mapBuiltAsWithTMUnlimiter READ mapBuiltAsWithTMUnlimiter NOTIFY stateChanged)
+    // FTRM_WORLD_*, for the In-game module
+    Q_PROPERTY(int mapWorld READ mapWorld NOTIFY stateChanged)
+    Q_PROPERTY(forevertas::viewer::RecordedFrames recordedFrames READ recordedFrames NOTIFY stateChanged)
+    Q_PROPERTY(QString mapFile READ mapFile NOTIFY stateChanged)
     Q_PROPERTY(QQuick3DGeometry *ellipsoidFilledGeometry READ
                        ellipsoidFilledGeometry CONSTANT)
     Q_PROPERTY(QQuick3DGeometry *selectedEllipsoidFilledGeometry READ
@@ -208,6 +278,10 @@ class RaceViewerController final : public QObject {
                        ellipsoidWireGeometry CONSTANT)
     Q_PROPERTY(QVariantList carEllipsoids READ carEllipsoids NOTIFY
                        sceneChanged)
+    // The shapes of every car that can be in a race on this map, each a list
+    // like carEllipsoids: the race's own, then those the map can put in its
+    // place.
+    Q_PROPERTY(QVariantList cars READ cars NOTIFY sceneChanged)
     // Checkpoint and finish triggers: slot, finish, center, top.
     Q_PROPERTY(QVariantList checkpointTriggers READ checkpointTriggers NOTIFY
                        sceneChanged)
@@ -233,6 +307,10 @@ class RaceViewerController final : public QObject {
     // of its own beside the runs ("" when there is none).
     Q_PROPERTY(QString comparisonName READ comparisonName NOTIFY comparisonChanged)
     Q_PROPERTY(bool comparisonLoading READ comparisonLoading NOTIFY comparisonChanged)
+    // Display shift for the ghost, not a change to the replay's clock.
+    Q_PROPERTY(qint64 comparisonOffsetMs READ comparisonOffsetMs WRITE setComparisonOffsetMs
+                       NOTIFY comparisonOffsetChanged)
+    Q_PROPERTY(qint64 comparisonOffsetLimitMs READ comparisonOffsetLimitMs CONSTANT)
     Q_PROPERTY(QString selectedRunId READ selectedRunId WRITE setSelectedRunId
                        NOTIFY selectedRunChanged)
     Q_PROPERTY(int selectedRunIndex READ selectedRunIndex NOTIFY
@@ -245,6 +323,10 @@ class RaceViewerController final : public QObject {
                        selectedRunChanged)
     Q_PROPERTY(QVector3D carPosition READ carPosition NOTIFY poseChanged)
     Q_PROPERTY(QQuaternion carRotation READ carRotation NOTIFY poseChanged)
+    // How many times as large as usual the selected run's car is.
+    Q_PROPERTY(QVector3D carSize READ carSize NOTIFY poseChanged)
+    // Which of the cars it is.
+    Q_PROPERTY(int carNumber READ carNumber NOTIFY poseChanged)
     Q_PROPERTY(QVector3D carVelocity READ carVelocity NOTIFY poseChanged)
     Q_PROPERTY(QVector3D carHeading READ carHeading NOTIFY poseChanged)
     // The gauges: the selected run's car at the time shown, its speed in
@@ -290,6 +372,9 @@ class RaceViewerController final : public QObject {
     Q_PROPERTY(QVariantList checkpointChoices READ checkpointChoices NOTIFY timelineChanged)
     Q_PROPERTY(QVariantList checkpointSplits READ checkpointSplits NOTIFY
                        timeChanged)
+    Q_PROPERTY(QVariantList previewSplitRows READ previewSplitRows NOTIFY previewSplitRowsChanged)
+    Q_PROPERTY(bool previewSplitsEnabled READ previewSplitsEnabled WRITE setPreviewSplitsEnabled NOTIFY previewSplitsEnabledChanged)
+    Q_PROPERTY(bool previewHasComparison READ previewHasComparison NOTIFY previewSplitRowsChanged)
     Q_PROPERTY(bool playing READ playing NOTIFY playbackChanged)
     Q_PROPERTY(bool takeOverOnInput READ takeOverOnInput WRITE
                        setTakeOverOnInput NOTIFY takeOverOnInputChanged)
@@ -327,6 +412,13 @@ class RaceViewerController final : public QObject {
                        stateChanged)
     // The map loaded (MapIdentity's key), empty before.
     Q_PROPERTY(QString loadedMapKey READ loadedMapKey NOTIFY stateChanged)
+    // What the map loaded holds of the TMUnlimiter mod that is not simulated.
+    Q_PROPERTY(QString mapNote READ mapNote NOTIFY stateChanged)
+    // Whether the replay loaded is valid (app/replay_verdict.h): a few words and a sentence, empty for a map.
+    Q_PROPERTY(QString replayVerdictLabel READ replayVerdictLabel NOTIFY replayVerdictChanged)
+    Q_PROPERTY(QString replayVerdictText READ replayVerdictText NOTIFY replayVerdictChanged)
+    // what the map looks like (MapLookKey): the views keep it loaded under this
+    Q_PROPERTY(QString loadedLookKey READ loadedLookKey NOTIFY stateChanged)
     Q_PROPERTY(bool loading READ loading NOTIFY stateChanged)
     Q_PROPERTY(QString statusText READ statusText NOTIFY stateChanged)
     // Plain explanation of the failure in statusText; empty otherwise.
@@ -349,10 +441,17 @@ public:
 
     QQuick3DGeometry *trackFilledGeometry();
     QQuick3DGeometry *trackWireGeometry();
+    // The map's wire for the In-game view (track_wire.h).
+    std::shared_ptr<const TrackWire> trackWire() const;
+    QVariantList movingTrackParts() const;
     bool wireframeShown() const { return wireframeShown_; }
     void setWireframeShown(bool value);
     bool stadiumSphereShown() const { return stadiumSphereShown_; }
     bool stadium() const { return stadium_; }
+    bool mapBuiltAsWithTMUnlimiter() const { return mapWorld_ != 0; }
+    int mapWorld() const { return mapWorld_; }
+    RecordedFrames recordedFrames() const { return recordedFrames_; }
+    QString mapFile() const { return mapFile_; }
     void setStadiumSphereShown(bool value);
     QQuick3DGeometry *ellipsoidFilledGeometry();
     QQuick3DGeometry *selectedEllipsoidFilledGeometry();
@@ -361,21 +460,28 @@ public:
     WhiteboardModel *whiteboard();
     SimulationDebuggerModel *simulationDebugger();
     QVariantList carEllipsoids() const;
+    QVariantList cars() const;
     QVariantList checkpointTriggers() const;
-    // The car's distance to the finish ("finish") or a checkpoint slot (any
-    // checkpoint when negative), as the Distance target measures it.
     // The selected run's whole input timeline, in race time order.
     std::vector<SandboxInputEvent> selectedRunInputs() const;
     // An input script's events as the loaded map plays them (its fixed
     // inputs, steering keys as analog); none without a map or when it does
     // not read.
     std::vector<SandboxInputEvent> scriptInputEvents(const QString &script) const;
+    // The car's distance to the finish ("finish") or a checkpoint slot (any
+    // checkpoint when negative), as the Distance target measures it.
     Q_INVOKABLE double distanceToTrigger(const QString &target, int slot,
                                          const QVector3D &position,
                                          const QQuaternion &rotation) const;
+    // With the car and the blocks as they are at a tick of a run.
+    // Of any checkpoint (slot -1): without those taken, unless all are; nearest gets the slot of the one it is.
+    double distanceToTrigger(const QString &target, int slot, const RaceViewerFrame &frame,
+                             const std::vector<std::uint32_t> &taken = {}, std::uint32_t *nearest = nullptr) const;
     // The height the car's position takes, at the same x, z and rotation,
     // when it is lowered (or raised out of the ground) until one of its
     // collision shapes rests on the map: NaN with no ground under it.
+    Q_INVOKABLE QVariantList collisionVerticesAtRay(const QVector3D &origin,
+                                                   const QVector3D &direction) const;
     Q_INVOKABLE double groundHeightUnder(const QVector3D &position, const QQuaternion &rotation) const;
     QVariantList trajectoryPaths() const;
     quint64 visualStyleRevision() const;
@@ -404,6 +510,10 @@ public:
     QString selectedRunStyleId() const;
     QVector3D carPosition() const;
     QQuaternion carRotation() const;
+    QVector3D carSize() const;
+    // The shapes of a car (one of `cars`) that is `size` times as large.
+    Q_INVOKABLE static QVariantList carShapes(QVariantList shapes, const QVector3D &size);
+    int carNumber() const;
     QVector3D carVelocity() const;
     QVector3D carHeading() const;
     int carSpeedKmh() const;
@@ -462,6 +572,10 @@ public:
     int tickDurationMs() const;
     QString timeText() const;
     QVariantList checkpointSplits() const;
+    QVariantList previewSplitRows() const;
+    bool previewSplitsEnabled() const;
+    void setPreviewSplitsEnabled(bool enabled);
+    bool previewHasComparison() const;
     // Every checkpoint and the finish of the shown run, in order (ms).
     std::vector<std::int64_t> checkpointTimesMs() const;
     QVariantList checkpointChoices() const;
@@ -485,6 +599,9 @@ public:
     QString loadedReplayPath() const { return loadedReplayPath_; }
     QString loadedPacksDirectory() const { return loadedPacksDirectory_; }
     QString loadedMapName() const { return loadedMapName_; }
+    QString mapNote() const { return mapNote_; }
+    QString replayVerdictLabel() const;
+    QString replayVerdictText() const;
     // The loaded scenario's start (what loading it into a sandbox returns), for answers about the map.
     const std::optional<forevervalidator::experimental::PhysicsSandboxStateView> &loadedStartView() const {
         return loadedStartView_;
@@ -565,6 +682,9 @@ public slots:
     // from there (a new attempt); otherwise its line plays again.
     Q_INVOKABLE void beginRewind();
     Q_INVOKABLE void endRewind();
+    // The key's or button's release will not come (another tab, another
+    // window): stands still where it is.
+    Q_INVOKABLE void cancelRewind();
     // One tick back or forward, paused (forward on a race being driven
     // steps it with the controls held).
     Q_INVOKABLE void stepTick(int delta);
@@ -585,6 +705,12 @@ public slots:
     void seekAndRemember(qint64 timeMs);
     qint64 previousJumpOrRewind();
 public:
+    // A native, not invokable, transaction. The completion runs on the owner thread
+    // and may adopt the candidate exactly once after revalidating its source.
+    using ComparisonReady = std::function<bool(const std::shared_ptr<LocalComparisonHistoryEdge> &)>;
+    bool stageLocalComparisonInputs(const QString &script, const QString &name, const QString &document,
+                                    const QString &map, ComparisonReady ready);
+    bool applyLocalComparisonEdge(const std::shared_ptr<LocalComparisonHistoryEdge> &edge, bool undo);
     // C++-only local-control reads: not slots, so moc never needs their types.
     // Read a real picked-up split without navigating. With neither a number
     // nor 'next', resolve only when the selected run picked up exactly one.
@@ -597,6 +723,8 @@ public:
     app::LocalPlayedCheckpointPair localPlayedCheckpointPair(const QString &exactHistoryInputs) const;
     // Cheap identity only: no clock scan, preview change, or loading.
     std::optional<quint64> localSettledComparisonSerial() const;
+    bool localHasCheckpointCollisionDistance(int checkpoint) const;
+    quint64 localScenarioLoadSerial() const noexcept { return loadSerial_; }
     // Owner-thread only. Borrowed until return to the event loop.
     const std::vector<RaceViewerFrame> *localComparisonFrames(quint64 expectedSerial) const;
 public slots:
@@ -617,6 +745,7 @@ public slots:
     void setActive(bool value);
     // The map loaded (MapIdentity's key), empty before.
     QString loadedMapKey() const { return loadedMapKey_; }
+    QString loadedLookKey() const { return loadedLookKey_; }
     // The run this tab shows as a ghost in the others: its search's latest
     // best, else the best kept, else its base inputs' run.
     std::vector<RaceViewerFrame> ghostFrames() const;
@@ -668,9 +797,18 @@ public slots:
     // Plays a replay of the loaded map (a world record, say) and shows its
     // run as the comparison car; one at a time.
     Q_INVOKABLE void loadComparison(const QString &replayPath);
+    // A chooser is pinned to the current document and comparison generation,
+    // not just to a map name (a later tab or a reload may show that same map).
+    Q_INVOKABLE QString comparisonSourceContext() const;
+    void invalidateComparisonSource();
+    Q_INVOKABLE bool loadComparisonInputs(const QString &script, const QString &name,
+                                          const QString &context, const QString &sourceMapKey);
     Q_INVOKABLE void removeComparison();
     QString comparisonName() const;
     bool comparisonLoading() const { return comparisonThread_ != nullptr; }
+    qint64 comparisonOffsetMs() const;
+    qint64 comparisonOffsetLimitMs() const;
+    void setComparisonOffsetMs(qint64 value);
     Q_INVOKABLE void focusInputPreview();
     // The base inputs' run shown at the same time (a drive ended, its attempt
     // kept), whatever run was watched: after an edit of the base inputs.
@@ -696,12 +834,17 @@ public slots:
     Q_INVOKABLE QString telemetryScriptError(const QString &script) const;
 
 signals:
+    void replayVerdictChanged();
     void wireframeShownChanged();
+    // trackWire(): made, or another map's
+    void trackWireChanged();
     void stadiumSphereShownChanged();
     void sceneChanged();
     void poseChanged();
     void timelineChanged();
     void timeChanged();
+    void previewSplitRowsChanged();
+    void previewSplitsEnabledChanged();
     void playbackChanged();
     void takeOverOnInputChanged();
     void playbackSpeedChanged();
@@ -722,13 +865,23 @@ signals:
     void cameraChanged();
     void telemetryScriptChanged();
     void comparisonChanged();
+    void comparisonOffsetChanged();
     void activeChanged();
 
 private:
+    struct PreviewSplitWork;
+    const RaceViewerRun *previewComparisonRun() const;
+    void schedulePreviewSplits();
+    void launchPreviewSplits();
+    void notifyPreviewSplitRows(bool force);
+    std::unique_ptr<PreviewSplitWork> previewSplitWork_;
+
     void applySearchRun(const QString &packsDirectory, const QString &replayPath,
                         const std::vector<SearchTimelineFrame> &frames,
                         const std::vector<SandboxInputEvent> &inputs,
                         const QString &backendId, bool select, bool loadIfNeeded);
+    // A map that cannot be read: the one loaded goes on.
+    void endFailedMapLoad();
     void applyLoadResult(std::uint64_t loadSerial,
                          RaceViewerLoadResult result);
     void beginMapLoad(const QString &packsDirectory,
@@ -829,11 +982,29 @@ private:
 
     RaceGeometry trackFilledGeometry_;
     RaceGeometry trackWireGeometry_;
+    struct MovingTrackPart {
+        std::size_t motion = 0u;
+        std::vector<bool> passable;
+        std::unique_ptr<RaceGeometry> filled, wire;
+        std::unique_ptr<MovingBlockPlace> place;
+    };
+    std::vector<MovingTrackPart> movingTrack_;
+    forevervalidator::experimental::PhysicsSandboxSceneView movingBlocks_;   // (its motions and clock only)
+    std::uint32_t blockClockMs() const;   // at the race time shown
+    void setMovingTrack(std::vector<MovingTrackMesh> meshes);
+    void moveBlocks();
+    std::vector<forevervalidator::experimental::PhysicsSandboxCollisionTriangle> trianglesAt(
+            const forevervalidator::experimental::PhysicsSandboxCheckpointTrigger &trigger,
+            std::uint32_t clockMs) const;
+    template <class Visit>
+    void forEachSolidTriangle(const Visit &visit) const;
     void buildTrackWire();
     bool wireframeShown_ = false;
     bool stadiumSphereShown_ = false;
     bool stadium_ = false;            // the map loaded is a Stadium map
-    std::vector<bool> trackHelpers_;   // the map loaded's (RaceViewerLoadResult)
+    int mapWorld_ = 0;                // FTRM_WORLD_*: what the map loaded is built as
+    RecordedFrames recordedFrames_;
+    QString mapFile_;                 // the file the render module reads the map from
     std::vector<bool> trackPassable_;  // the map loaded's (RaceViewerLoadResult)
     bool trackWireMade_ = false;      // for the map loaded (or being made)
     int trackWireGeneration_ = 0;     // the latest making's number (older ones are dropped)
@@ -883,12 +1054,15 @@ private:
     std::uint64_t liveSearchId_ = 0;
     std::vector<PendingImprovement> pendingImprovements_;
     std::chrono::steady_clock::time_point previewClearedAt_{};
-    QVariantList carEllipsoids_;
-    std::vector<forevervalidator::experimental::PhysicsSandboxEllipsoid>
-            carShape_;
-    float engineRevsMaximum_ = 0.0f;   // the map's car (RaceViewerLoadResult)
+    QVariantList cars_;
+    std::vector<std::vector<forevervalidator::experimental::PhysicsSandboxEllipsoid>>
+            carShapes_;   // (RaceViewerLoadResult)
+    std::vector<float> engineRevsMaximum_;   // each car's (RaceViewerLoadResult)
     std::vector<forevervalidator::experimental::PhysicsSandboxCheckpointTrigger>
             checkpointTriggers_;
+    std::uint32_t mapCheckpoints_ = 0u;   // in a lap
+    std::uint32_t mapLaps_ = 1u;
+    std::shared_ptr<const CarTriggerDistances> carTriggerDistances_;
     QVariantList trajectoryPaths_;
     quint64 visualStyleRevision_ = 0;
     RaceGeometry inputPreviewGeometry_;
@@ -932,6 +1106,8 @@ private:
     quint64 bestRunRevision_ = 0;
     QVector3D carPosition_{};
     QQuaternion carRotation_{};
+    QVector3D carSize_{1.0f, 1.0f, 1.0f};
+    std::uint32_t carNumber_ = 0u;
     QVector3D carCameraPosition_{};
     QQuaternion carCameraRotation_{};
     QVector3D carCameraTarget_{};
@@ -953,6 +1129,13 @@ private:
     QString previewInputScript_;
     bool previewingHistory_ = false;
     bool selectNextInputPreview_ = false;
+    // A preview still being simulated ends before the moment looked at.
+    struct HeldPlayhead {
+        double wantedMs = 0.0;
+        qint64 shownMs = 0;
+        bool playing = false;
+    };
+    std::optional<HeldPlayhead> heldPlayhead_;
     qint64 simulationHorizonMs_ = 6000;
     qint64 previewAfterInputsMs_ = -1;
     // How far a run with these inputs is shown (the Preview extent): its own
@@ -1042,23 +1225,28 @@ private:
     std::optional<OutlineRequest> pendingOutline_;
     void startOutline();
     // The comparison car's run, kept across reloads of its map.
+    friend struct LocalComparisonHistoryEdge;
     struct Comparison {
         QString replayPath;
         QString mapKey;
         QString name;
         std::vector<RaceViewerFrame> frames;
+        qint64 displayOffsetMs = 0;
     };
     std::optional<Comparison> comparison_;
     QThread *comparisonThread_ = nullptr;
     std::uint64_t comparisonSerial_ = 0u;
     QString loadedMapKey_;
+    QString loadedLookKey_;
     QString loadedMapName_;
+    QString mapNote_;
     std::optional<forevervalidator::experimental::PhysicsSandboxStateView> loadedStartView_;
     // The loaded map's shared scene (other tabs on the map load it from there).
     std::shared_ptr<const void> sharedScene_;
     RaceGeometry comparisonTrajectoryGeometry_;
     // The comparison's run and trajectory among the runs (after a load).
     void showComparison(bool announce);
+    void startComparison(const QString &replayPath, QString name, std::optional<QString> script, ComparisonReady ready = {});
     void waitForComparisonWorker();
     std::uint64_t loadSerial_ = 0u;
     std::uint64_t inputPreviewSerial_ = 0u;

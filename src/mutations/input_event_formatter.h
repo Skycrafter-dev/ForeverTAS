@@ -44,9 +44,18 @@ InputScriptBaselineResult BuildInputScriptBaseline(
         const std::vector<ParsedInputCommand> &commands,
         std::uint32_t tickDurationMs);
 
+enum class InputScriptFormat {
+    Recorded,
+    // Preserve effective Race controls when sub-tick events in a search
+    // winner or a replay would otherwise change priority on the text
+    // script clock.
+    RaceRoundTrip,
+};
+
 std::string FormatInputScript(
         const std::vector<SandboxInputEvent> &events,
-        std::optional<std::uint64_t> lastSimulationInputTimeMs = std::nullopt);
+        std::optional<std::uint64_t> lastSimulationInputTimeMs = std::nullopt,
+        InputScriptFormat format = InputScriptFormat::Recorded);
 
 }  // namespace forevertas
 

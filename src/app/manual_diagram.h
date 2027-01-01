@@ -132,7 +132,6 @@ private:
     void drawPareto(QPainter *p, const QRectF &r) const;
     void drawStrategies(QPainter *p, const QRectF &r) const;
     void drawRestarts(QPainter *p, const QRectF &r) const;
-    void drawApproximate(QPainter *p, const QRectF &r) const;
     void drawTabsModel(QPainter *p, const QRectF &r) const;
     QRectF windowCurveArea() const;
 

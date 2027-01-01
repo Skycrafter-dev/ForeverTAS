@@ -34,6 +34,12 @@ void InitializeSimulationDebugResources() {
 namespace forevertas::viewer {
 namespace {
 
+// LLDB itself stopped (crashed, or lost the simulation it ran).
+QString DebuggerStoppedMessage() {
+    return QStringLiteral("The debugger (LLDB) stopped unexpectedly; the simulation was not at fault. "
+                          "Start debugging again.");
+}
+
 QString HtmlEscape(QString text) {
     return text.replace(QLatin1Char('&'), QStringLiteral("&amp;"))
             .replace(QLatin1Char('<'), QStringLiteral("&lt;"))
@@ -176,12 +182,11 @@ SimulationDebuggerModel::SimulationDebuggerModel(QObject *parent)
                 if (status == QProcess::NormalExit && exitCode == 0) {
                     setStatus(
                             QStringLiteral("Reference simulation completed."));
-                    emit sessionFinished();
                 } else {
-                    failSession(
-                            QStringLiteral("The reference simulation debugger "
-                                           "stopped unexpectedly."));
+                    failSession(DebuggerStoppedMessage());
                 }
+                // (failSession announces only a session still active)
+                emit sessionFinished();
                 emit stateChanged();
             });
     loadSources();
@@ -809,6 +814,7 @@ void SimulationDebuggerModel::beginPendingSession() {
         pendingStart_ = false;
         setStatus(QStringLiteral("Could not prepare the debugger input script."));
         emit stateChanged();
+        emit sessionFinished();
         return;
     }
     inputScriptPath_ = QDir::toNativeSeparators(inputFile.fileName());
@@ -876,7 +882,32 @@ void SimulationDebuggerModel::stopSession() {
     stopSessionProcess(false);
 }
 
-void SimulationDebuggerModel::stopSessionProcess(bool keepPendingStart) {
+void SimulationDebuggerModel::dropPendingStart() {
+    pendingStart_ = false;
+    emit sessionFinished();
+}
+
+void SimulationDebuggerModel::handleWorkerExit(const ProcessedDebuggerOutput &output, int exitCode) {
+    // LLDB stays at its prompt when the simulation it ran has ended.
+    if (exitCode == 0) {
+        stopSessionProcess(false, QStringLiteral("Reference simulation completed."));
+        return;
+    }
+    // LLDB's own server crashed (LLVM's crash report) or LLDB lost the
+    // simulation it ran: the debugger failed, not the simulation.
+    if (output.rawOutput.contains(QStringLiteral("lost connection")) ||
+        output.rawOutput.contains(QStringLiteral("PLEASE submit a bug report")) ||
+        output.diagnostics.contains(QStringLiteral("PLEASE submit a bug report"))) {
+        failSession(QStringLiteral("%1\n%2").arg(DebuggerStoppedMessage(), output.diagnostics.right(1500)).trimmed());
+        return;
+    }
+    failSession(QStringLiteral("The reference simulation stopped with an error (exit code %1).\n%2")
+                        .arg(exitCode)
+                        .arg(output.diagnostics.right(1500))
+                        .trimmed());
+}
+
+void SimulationDebuggerModel::stopSessionProcess(bool keepPendingStart, const QString &status) {
     const bool wasActive = active_;
     if (!keepPendingStart) {
         pendingStart_ = false;
@@ -888,6 +919,7 @@ void SimulationDebuggerModel::stopSessionProcess(bool keepPendingStart) {
     setRunning(false);
     active_ = false;
     compiling_ = false;
+    pauseRequested_ = false;
     commandInFlight_ = false;
     advanceScheduled_ = false;
     outputProcessing_ = false;
@@ -922,7 +954,7 @@ void SimulationDebuggerModel::stopSessionProcess(bool keepPendingStart) {
         inputScriptPath_.clear();
     }
     if (wasActive) {
-        setStatus(QStringLiteral("Native source debugging stopped."));
+        setStatus(status.isEmpty() ? QStringLiteral("Native source debugging stopped.") : status);
         emit stateChanged();
         emit sessionFinished();
     }
@@ -952,13 +984,51 @@ void SimulationDebuggerModel::pause() {
     pauseRequested_ = true;
     setStatus(QStringLiteral(
             "Pausing at the next native source-line boundary..."));
-    if (!commandInFlight_ && activeLine_ > 0) {
+    if (!commandInFlight_) {
+        settlePendingPause();
+    }
+}
+
+bool SimulationDebuggerModel::MovesSimulation(CommandKind kind) {
+    switch (kind) {
+    case CommandKind::Setting:
+    case CommandKind::FunctionBreakpoint:
+    case CommandKind::SourceBreakpoint:
+    case CommandKind::SourceBreakpointLookup:
+    case CommandKind::SourceBreakpointRemove:
+    case CommandKind::Variables:
+    case CommandKind::Watch:
+        return false;
+    case CommandKind::Run:
+    case CommandKind::Continue:
+    case CommandKind::Substep:
+    case CommandKind::SourceLineStep:
+    case CommandKind::RefreshLocation:
+    case CommandKind::EvaluateEdit:
+    case CommandKind::JumpAfterEdit:
+    case CommandKind::Quit:
+        return true;
+    }
+    return true;
+}
+
+// A pause asked for and not yet reached, LLDB answering nothing: at a source
+// line it pauses there; at a tick boundary it goes on to the next line. (Also
+// after an answer to a command that does not move the simulation, such as
+// reading a watch: a pause asked for while LLDB answered it would otherwise
+// never end.)
+void SimulationDebuggerModel::settlePendingPause() {
+    if (!pauseRequested_ || running_ || stepping_ || compiling_ || commandInFlight_ || hasCurrentCommand_ ||
+        !commandQueue_.isEmpty()) {
+        return;
+    }
+    if (activeLine_ > 0) {
         pauseRequested_ = false;
         clearVariables();
         queueCommand(CommandKind::Variables,
                      QStringLiteral("frame variable --show-types"));
         setStatus(QStringLiteral("Paused at a native source-line boundary."));
-    } else if (!commandInFlight_ && atTickBoundary_) {
+    } else if (atTickBoundary_) {
         queueCommand(CommandKind::Continue, QStringLiteral("continue"));
     }
 }
@@ -1174,48 +1244,17 @@ SimulationDebuggerModel::processDebuggerOutput(const QString &output,
 QHash<QString, QStringList> SimulationDebuggerModel::buildInlineValueCache(
         const QVariantList &variables,
         const QHash<QString, QStringList> &sourceLines) {
-    struct InlineVariable {
-        QString display;
-        QRegularExpression pattern;
-    };
-    std::vector<InlineVariable> patterns;
-    patterns.reserve(static_cast<std::size_t>(variables.size()));
+    std::vector<InlineVariable> shown;
+    shown.reserve(static_cast<std::size_t>(variables.size()));
     for (const QVariant &value : variables) {
         const QVariantMap variable = value.toMap();
-        const QString name = variable.value(QStringLiteral("name")).toString();
-        if (name.isEmpty() || name == QStringLiteral("this")) {
-            continue;
-        }
-        patterns.push_back(InlineVariable{
-                name + QStringLiteral(" = ") +
-                        variable.value(QStringLiteral("value")).toString(),
-                QRegularExpression(
-                        QStringLiteral("(^|[^A-Za-z0-9_])%1"
-                                       "([^A-Za-z0-9_]|$)")
-                                .arg(QRegularExpression::escape(name)))});
+        shown.push_back({variable.value(QStringLiteral("name")).toString(),
+                         variable.value(QStringLiteral("value")).toString()});
     }
-
     QHash<QString, QStringList> result;
     result.reserve(sourceLines.size());
-    for (auto source = sourceLines.cbegin(); source != sourceLines.cend();
-         ++source) {
-        QStringList valuesByLine;
-        valuesByLine.reserve(source.value().size());
-        for (const QString &line : source.value()) {
-            QStringList values;
-            for (const InlineVariable &variable : patterns) {
-                if (!variable.pattern.match(line).hasMatch()) {
-                    continue;
-                }
-                values.push_back(variable.display);
-                if (values.size() == 3) {
-                    break;
-                }
-            }
-            valuesByLine.push_back(values.join(QStringLiteral("   ")));
-        }
-        result.insert(source.key(), std::move(valuesByLine));
-    }
+    for (auto source = sourceLines.cbegin(); source != sourceLines.cend(); ++source)
+        result.insert(source.key(), InlineValuesByLine(shown, source.value()));
     return result;
 }
 
@@ -1261,7 +1300,7 @@ void SimulationDebuggerModel::refreshDebuggerTools() {
                             : error.isEmpty() ? QStringLiteral("Reference source resources are missing; reinstall the application.") : error);
         emit stateChanged();
         if (pendingStart_ && available_) beginPendingSession();
-        else if (!available_) pendingStart_ = false;
+        else if (pendingStart_ && !available_) dropPendingStart();
     });
     const auto worker = workerExecutablePath();
     watcher->setFuture(QtConcurrent::run([lldb = configuredLldbPath(), terminal = configuredTerminalPath(), worker] {
@@ -1685,7 +1724,7 @@ void SimulationDebuggerModel::loadSources() {
                     debugger_.state() == QProcess::NotRunning) {
                     beginPendingSession();
                 } else if (pendingStart_ && !available_) {
-                    pendingStart_ = false;
+                    dropPendingStart();
                 }
             });
     watcher->setFuture(QtConcurrent::run([root, workerPath, lldb = configuredLldbPath(),
@@ -1987,7 +2026,7 @@ void SimulationDebuggerModel::consumeDebuggerPrompts() {
                 queueCommand(CommandKind::Run, QStringLiteral("run"));
                 setStatus(pipeSession_
                                   ? QStringLiteral("Loading scenario in the Reference engine... On Windows LLDB "
-                                                   "first reads the engine's debug information: about a minute.")
+                                                   "first reads the engine's debug information. This can take a while.")
                                   : QStringLiteral("Loading scenario in the Reference engine..."));
             }
         } else if (hasCurrentCommand_) {
@@ -2043,6 +2082,9 @@ void SimulationDebuggerModel::processCommandOutputAsync(
                 outputProcessing_ = false;
                 handlingDebuggerOutput_ = false;
                 sendNextCommand();
+                // (an answer that did not move the simulation leaves a pause
+                // asked for meanwhile to be settled here)
+                if (active_ && !MovesSimulation(command.kind)) settlePendingPause();
                 consumeDebuggerPrompts();
             });
     watcher->setFuture(QtConcurrent::run(
@@ -2529,8 +2571,13 @@ void SimulationDebuggerModel::handleDebuggerStop(
         handleSourceStop(output.stopPath, output.stopLine);
         return;
     }
-    if (output.rawOutput.contains(QStringLiteral("exited with status")) ||
-        output.rawOutput.contains(QStringLiteral("Process 0 exited"))) {
+    static const QRegularExpression exited(
+            QStringLiteral("Process \\d+ exited with status = (-?\\d+)"));
+    if (const auto ended = exited.match(output.rawOutput); ended.hasMatch()) {
+        // (an exit code over 2^31, as Windows gives for a crash, is still one)
+        bool number = false;
+        const qint64 code = ended.captured(1).toLongLong(&number);
+        handleWorkerExit(output, number ? static_cast<int>(code) : -1);
         return;
     }
     if (editInterruptRequested_) {

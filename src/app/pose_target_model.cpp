@@ -42,6 +42,37 @@ bool FiniteRotation(const QQuaternion &rotation) {
             lengthSquared > 1e-12F;
 }
 
+// Decompose the saved Y-up Y-X-Z pose convention without Qt's broad
+// gimbal-lock cutoff. Near vertical (but not at the pole), yaw and roll are
+// still independent: snapping a copied pose to 90° makes it score as a miss.
+QVector3D StoredPoseEuler(const QQuaternion &rotation) {
+    const double w = rotation.scalar(), x = rotation.x();
+    const double y = rotation.y(), z = rotation.z();
+    const double normSquared = w * w + x * x + y * y + z * z;
+    // Matrix entries below are scaled by normSquared. atan2 cancels that
+    // factor and keeps pitch accurate as the cosine approaches zero.
+    const double m02 = 2.0 * (x * z + w * y);
+    const double m22 = w * w - x * x - y * y + z * z;
+    const double cosPitch = std::hypot(m02, m22);
+    const double sinPitch = 2.0 * (w * x - y * z);
+    const double pitch = std::atan2(sinPitch, cosPitch);
+    double yaw = 0.0, roll = 0.0;
+    if (cosPitch > 1e-6 * normSquared) {
+        yaw = std::atan2(m02, m22);
+        roll = std::atan2(2.0 * (x * y + w * z),
+                          w * w - x * x + y * y - z * z);
+    } else {
+        // At the pole only the combined yaw/roll is observable. Preserve it
+        // in yaw, with roll zero, rather than deriving angles from noise.
+        yaw = std::atan2(2.0 * (w * y - x * z),
+                         w * w + x * x - y * y - z * z);
+    }
+    constexpr double toDegrees = 180.0 / 3.14159265358979323846;
+    return {static_cast<float>(pitch * toDegrees),
+            static_cast<float>(yaw * toDegrees),
+            static_cast<float>(roll * toDegrees)};
+}
+
 }  // namespace
 
 PoseTargetModel::PoseTargetModel(SetupStore &store, const QVariantMap &legacySettings,
@@ -134,13 +165,17 @@ bool PoseTargetModel::restoreTargets(const QVariantList &snapshot) {
             restored.back().wheelPoint = point;
         }
     }
+    std::vector<std::pair<QString, QString>> kept;
+    if (!KeepUsedTriggers(targets_, restored, static_cast<std::size_t>(maximumCount()), usedElsewhere_, kept))
+        return false;
     targets_ = std::move(restored);
     selectedIndex_ = selected;
+    editedIndex_ = selectedIndex_;
     persist();
     emit targetsChanged();
     emit selectedTargetChanged();
-    editedIndex_ = selectedIndex_;
     emit editedTargetChanged();
+    for (const auto &entry : kept) emit removalRefused(entry.first, entry.second);
     return true;
 }
 
@@ -161,7 +196,7 @@ int PoseTargetModel::addTarget(double x,
         targets_.size() >= static_cast<std::size_t>(kMaximumTargets)) {
         return -1;
     }
-    const QVector3D euler = rotation.normalized().toEulerAngles();
+    const QVector3D euler = StoredPoseEuler(rotation);
     targets_.push_back(Target{
             QUuid::createUuid().toString(QUuid::WithoutBraces),
             nextDefaultName(),
@@ -207,21 +242,29 @@ bool PoseTargetModel::removeTarget(int index) {
         count() <= 1) {
         return false;
     }
+    if (const Target &target = targets_[static_cast<std::size_t>(index)]; usedElsewhere_) {
+        if (const QString tab = usedElsewhere_(target.id); !tab.isEmpty()) {
+            const QString name = target.name;
+            emit removalRefused(name, tab);
+            return false;
+        }
+    }
     const int previous = selectedIndex_;
     targets_.erase(targets_.begin() + index);
     if (selectedIndex_ > index) --selectedIndex_;
     else if (selectedIndex_ == index) {
         selectedIndex_ = std::min(index, count() - 1);
     }
-    persist();
-    emit targetsChanged();
-    if (previous != selectedIndex_ || previous == index) {
-        emit selectedTargetChanged();
-    }
+    // (before any signal: a listener may make another one the edited one)
     if (editedIndex_ > index) {
         --editedIndex_;
     } else if (editedIndex_ == index) {
         editedIndex_ = std::min(index, count() - 1);
+    }
+    persist();
+    emit targetsChanged();
+    if (previous != selectedIndex_ || previous == index) {
+        emit selectedTargetChanged();
     }
     emit editedTargetChanged();
     return true;
@@ -342,7 +385,7 @@ bool PoseTargetModel::moveSelectedTo(
         !FiniteRotation(rotation)) {
         return false;
     }
-    const QVector3D euler = rotation.normalized().toEulerAngles();
+    const QVector3D euler = StoredPoseEuler(rotation);
     Target &target = targets_[static_cast<std::size_t>(editedIndex_)];
     const float yaw = NormalizeDegrees(euler.y());
     const float pitch = NormalizeDegrees(euler.x());
@@ -364,10 +407,19 @@ bool PoseTargetModel::moveSelectedTo(
 }
 
 bool PoseTargetModel::moveSelectedPositionTo(double x, double y, double z) {
-    if (editedIndex_ < 0 || editedIndex_ >= count()) {
+    const QVector3D position(static_cast<float>(x), static_cast<float>(y), static_cast<float>(z));
+    if (!editingEnabled_ || editedIndex_ < 0 || editedIndex_ >= count() ||
+        !FinitePosition(position)) {
         return false;
     }
-    return moveSelectedTo(x, y, z, Rotation(targets_[static_cast<std::size_t>(editedIndex_)]));
+    auto &target = targets_[static_cast<std::size_t>(editedIndex_)];
+    if (target.position == position) return false;
+    // A position-only edit must not choose a new Euler representation.
+    target.position = position;
+    placeOnWheel(target);
+    persist();
+    notifyTargetChanged(editedIndex_);
+    return true;
 }
 
 bool PoseTargetModel::turnSelectedTo(const QQuaternion &rotation) {
@@ -419,6 +471,21 @@ bool PoseTargetModel::keepWheelOnPoint(int wheel) {
         target.wheelPoint = target.position + *offset;
     }
     target.wheel = wheel;
+    persist();
+    notifyTargetChanged(editedIndex_);
+    return true;
+}
+
+bool PoseTargetModel::placeLockedWheelOnVertex(const QString &targetId, int wheel, const QVector3D &point) {
+    if (!editingEnabled_ || editedIndex_ < 0 || editedIndex_ >= count() || wheel < 0 || wheel > 3 ||
+        !std::isfinite(point.x()) || !std::isfinite(point.y()) || !std::isfinite(point.z()) ||
+        std::max({std::abs(point.x()), std::abs(point.y()), std::abs(point.z())}) > 10000000.0f)
+        return false;
+    Target &target = targets_[static_cast<std::size_t>(editedIndex_)];
+    if (target.id != targetId || target.wheel != wheel || !WheelOffset(wheel, Rotation(target))) return false;
+    if (target.wheelPoint == point) return true;
+    target.wheelPoint = point;
+    placeOnWheel(target);
     persist();
     notifyTargetChanged(editedIndex_);
     return true;

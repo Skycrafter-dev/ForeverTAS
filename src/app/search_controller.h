@@ -1,6 +1,10 @@
 #ifndef FOREVERTAS_APP_SEARCH_CONTROLLER_H
 #define FOREVERTAS_APP_SEARCH_CONTROLLER_H
 
+#include "app/local_feature_setup.h"
+#include "conditions/anti_trigger_rules.h"
+#include "searches/release_search_features.h"
+
 #include "app/autorestart_options.h"
 #include "app/improvement_sound.h"
 #include "app/local_search_plan.h"
@@ -15,6 +19,7 @@
 #include "share/share_code.h"
 
 #include <QElapsedTimer>
+#include <QHash>
 #include <QObject>
 #include <QString>
 #include <QTimer>
@@ -52,6 +57,17 @@ struct LocalSpeedSearchSetup {
     std::optional<ConditionProgram> baseCondition;
 };
 
+// These are closed, versioned voice setup operations. Only BasicStart can
+// launch; neither kind of setup-only edit can run a search.
+struct LocalVoiceSearchSetup {
+    enum class Kind { GpuWithBasic, BasicStart, ConfigureFinishDistance };
+    Kind kind;
+    QString gpu;
+    qint64 atMs = 0;
+    int lap = 0;
+    bool useBasic = false;
+};
+
 // One tab's search (docs/TABS.md): its setup (SetupStore), the TAS whose
 // base it searches from (Tas, shared with the other tabs on that TAS), the
 // search that runs and its results and history. What holds for every tab is
@@ -84,8 +100,7 @@ class SearchController final : public QObject {
     // graphics card ForeverTAS has a GPU module for, the other computers in
     // its room and groups), in the Search panel's order:
     // [{id: "cpu" | "cuda" | "hip" | "remote", name, summary, used,
-    //   available, reason (why not available), approximate (can run
-    //   Approximate physics)}]
+    //   available, reason (why not available)}]
     Q_PROPERTY(QVariantList searchDevices READ searchDevices NOTIFY searchDevicesChanged)
     // Their ids alone: a list that changes only when a row comes or goes.
     Q_PROPERTY(QStringList searchDeviceRows READ searchDeviceRows NOTIFY searchDevicesChanged)
@@ -119,16 +134,17 @@ class SearchController final : public QObject {
                        NOTIFY requiredSimulationHorizonMsChanged)
     Q_PROPERTY(QString conditionScript READ conditionScript WRITE
                        setConditionScript NOTIFY conditionScriptChanged)
+    // The Conditions panel's two parts of that script: the rules' text, and
+    // the anti-triggers (boxes and shapes that reject an attempt touching
+    // them): [{name, kind ("box", "shape", "" when the map has none of that
+    // name), index, enabled, minTimeMs, maxTimeMs, maxTimeMode ("fixed",
+    // "horizon": to the search's end), problem}].
+    Q_PROPERTY(QString conditionRules READ conditionRules WRITE setConditionRules NOTIFY conditionScriptChanged)
+    Q_PROPERTY(QVariantList antiTriggers READ antiTriggers NOTIFY antiTriggersChanged)
     Q_PROPERTY(QVariantList conditionReference READ conditionReference CONSTANT)
-    // CUDA: "Exact" (false) or "Approximate" (true) physics for the search.
-    Q_PROPERTY(bool approximatePhysics READ approximatePhysics WRITE
-                       setApproximatePhysics NOTIFY approximatePhysicsChanged)
-    // Approximate: how far (percent) the approximate score of the base run may
-    // be from the exact one before the search stops; 0 = it never stops.
-    Q_PROPERTY(int approximateTolerance READ approximateTolerance WRITE
-                       setApproximateTolerance NOTIFY approximateToleranceChanged)
-    // A ticked device can run Approximate physics (the Physics choice shows).
-    Q_PROPERTY(bool approximateOffered READ approximateOffered NOTIFY searchDevicesChanged)
+    // What loading the tab's saved setup has to say, once: "" when nothing,
+    // or when it was shown (clearSetupNote).
+    Q_PROPERTY(QString setupNote READ setupNote NOTIFY setupNoteChanged)
     Q_PROPERTY(bool randomizeSeedsOnStart READ randomizeSeedsOnStart WRITE
                        setRandomizeSeedsOnStart NOTIFY
                        randomizeSeedsOnStartChanged)
@@ -161,10 +177,12 @@ class SearchController final : public QObject {
                        poseTargets CONSTANT)
     // The map's boxes, shapes and car poses (its triggers), for the Triggers
     // panel: [{kind ("box", "shape", "pose"), index, name, condition (how
-    // conditions name it), summary (what it is, its name in conditions, and
-    // whether its kind's target uses it), chosen, edited (the one the panel
-    // edits), removable}].
+    // conditions name it), summary (what it is, its name in conditions),
+    // edited (the one the panel edits), removable}].
     Q_PROPERTY(QVariantList triggers READ triggers NOTIFY triggersChanged)
+    // Those a car can enter, its boxes and shapes: what a Custom target's
+    // trigger input chooses from.
+    Q_PROPERTY(QVariantList entryTriggers READ entryTriggers NOTIFY triggersChanged)
     // The kind ("box", "shape", "pose") of the one edited in the Triggers panel.
     Q_PROPERTY(QString editedTriggerKind READ editedTriggerKind NOTIFY editedTriggerKindChanged)
     // The target's own box, shape or pose edited in the Target panel (Edit):
@@ -180,6 +198,11 @@ class SearchController final : public QObject {
     Q_PROPERTY(double progressValue READ progressValue NOTIFY progressChanged)
     Q_PROPERTY(QString validationMessage READ validationMessage NOTIFY
                        validationChanged)
+    Q_PROPERTY(QString releaseHoldNotice READ releaseHoldNotice NOTIFY validationChanged)
+    // What applyValidationFix changes to answer validationMessage, for the
+    // messages with one clear answer (else empty): horizonMs, the search end;
+    // exactPhysics; onlyCpu, this computer's CPU the only device.
+    Q_PROPERTY(QVariantMap validationFix READ validationFix NOTIFY validationChanged)
     Q_PROPERTY(QString statusText READ statusText NOTIFY statusChanged)
     Q_PROPERTY(bool liveMetricsVisible READ liveMetricsVisible NOTIFY
                        metricsChanged)
@@ -271,6 +294,9 @@ public:
     // The tab, for the lineage and the history (tagged with it).
     void setTab(const QString &id, const QString &name);
     QString tabId() const { return tabId_; }
+    // The tab was closed (its work may still have to end): its target keeps
+    // no trigger from being removed any more.
+    void leaveTab() { tabClosed_ = true; }
     QString tabName() const { return tabName_; }
     // The remote machines the running search uses (SearchDevice::remote; none when it is not running): those
     // there when it started (a machine that joins later is used from the next start).
@@ -311,9 +337,11 @@ public:
     qint64 previewEndMs() const;
     qint64 requiredSimulationHorizonMs() const;
     QString conditionScript() const;
-    bool approximatePhysics() const;
-    bool approximateOffered() const;
-    int approximateTolerance() const { return approximateTolerance_; }
+    QString setupNote() const { return setupNote_; }
+    Q_INVOKABLE void clearSetupNote();
+    // A setup, session or script of an older version asked for approximate
+    // search: it runs on exact physics, and this says so.
+    static QString ApproximateGoneText();
     bool randomizeSeedsOnStart() const;
     // A running search uses this computer's graphics card (lent machines
     // then wait).
@@ -330,6 +358,12 @@ public:
     // request, then reject a different allocation at the actual launch point.
     QStringList resolvedSearchDevices() const;
     void startLocalSearch(const QStringList &reviewedDevices);
+    QStringList localVoiceGpuBackends() const;
+    bool localVoiceSearchSetupEditable() const;
+    bool applyLocalVoiceSearchSetup(const LocalVoiceSearchSetup &edit, QString &problem);
+    std::optional<LocalFeatureEdit> stageLocalFeatureEdit(LocalFeatureSetup kind, const QJsonObject &args,
+                                                        QString &problem) const;
+    bool applyLocalFeatureEdit(const LocalFeatureEdit &edit, bool undo);
     std::optional<QVariantList> previewLocalPassWindows(int minTimeMs, qint64 checkpointMs, QString &problem,
             const std::optional<QList<int>> &onlyOrdinals = std::nullopt) const;
     std::optional<QVariantList> applyLocalPassWindows(const QVariantList &expected, int minTimeMs,
@@ -361,6 +395,10 @@ public:
     bool customVolumeDrawing() const;
     PoseTargetModel *poseTargets();
     QVariantList triggers() const;
+    QVariantList entryTriggers() const;
+    // The script of the built-in target `name` (its first kind's) for this map:
+    // a trigger it asks for is the box or shape the Box or shape target has.
+    Q_INVOKABLE QString builtInTargetScript(const QString &name) const;
     // The same for the conditions and custom targets (inside(box1)).
     ConditionTriggers conditionTriggers() const;
     QString editedTriggerKind() const { return editedTriggerKind_; }
@@ -372,8 +410,20 @@ public:
     Q_INVOKABLE void editTrigger(const QString &kind, int index);
     Q_INVOKABLE bool renameTrigger(const QString &kind, int index, const QString &name);
     Q_INVOKABLE bool removeTrigger(const QString &kind, int index);
-    // The one its kind's target uses from now on (and edited), the camera on it.
-    Q_INVOKABLE void chooseTrigger(const QString &kind, int index);
+    // The condition script with that box as one more anti-trigger, not set.
+    std::optional<QString> stageAntiTriggerRule(int boxIndex, const QString &fromMs, const QString &toMs,
+                                                QString &problem) const;
+    // The conditions without the anti-triggers, which keep theirs.
+    QString conditionRules() const;
+    void setConditionRules(const QString &value);
+    QVariantList antiTriggers() const;
+    // One more, from the start to the search's end, and changes to row `row`:
+    // why it can't be, "" once done.
+    Q_INVOKABLE QString addAntiTrigger(const QString &kind, int index);
+    Q_INVOKABLE QString setAntiTriggerTrigger(int row, const QString &kind, int index);
+    Q_INVOKABLE QString setAntiTriggerWindow(int row, const QString &fromMs, const QString &toMs, bool toSearchEnd);
+    Q_INVOKABLE bool setAntiTriggerEnabled(int row, bool enabled);
+    Q_INVOKABLE bool removeAntiTrigger(int row);
 
     bool canStart() const;
     void requestShutdown();
@@ -389,6 +439,9 @@ public:
     bool progressIndeterminate() const;
     double progressValue() const;
     QString validationMessage() const;
+    QString releaseHoldNotice() const { return configuration_.releaseHoldNotice(conditionScript_); }
+    QVariantMap validationFix() const { return validationFix_; }
+    Q_INVOKABLE bool applyValidationFix();
     QVariantList conditionReference() const;
     QString statusText() const;
     QVariantMap failureDiagnostic() const { return failureDiagnostic_; }
@@ -441,8 +494,6 @@ public slots:
     void setPreviewExtentAfterInputs(bool value);
     void setPreviewExtentAfterMs(const QString &value);
     void setConditionScript(const QString &value);
-    void setApproximatePhysics(bool value);
-    void setApproximateTolerance(int percent);
     void setRandomizeSeedsOnStart(bool value);
     void setAutoRestartTimeEnabled(bool value);
     void setAutoRestartDuration(const QString &value);
@@ -487,6 +538,17 @@ public slots:
     Q_INVOKABLE void setModifierPassId(int index, const QString &id);
     Q_INVOKABLE void setModifierPassEnabled(int index, bool enabled);
     bool setModifierPassFlags(const QVariantList &expected, const QList<bool> &enabled);
+    // Undo: every pass at once, as recorded, chains included.
+    void restoreModifierPasses(const QVariantList &recorded);
+    // Undo restores each window as it was: meanwhile a window changed moves
+    // no other of its chain. (What undo does not restore, how far the run is
+    // shown, follows its chain at the end.)
+    void beginWindowRestore();
+    void endWindowRestore();
+    // The devices as chosen for the tab; invalid: never chosen (whatever
+    // can search here).
+    QVariant searchDeviceChoice() const;
+    void setSearchDeviceChoice(const QVariant &choice);
     Q_INVOKABLE void setModifierPassSetting(int index,
                                             const QString &key,
                                             const QString &value);
@@ -536,6 +598,8 @@ signals:
     // A search of this tab started a History session, saved a restart.
     void historySessionCreated(const QString &mapKey, const QString &directory);
     void historyRowSaved(const QString &mapKey, const QString &directory, qint64 restart);
+    // Results of this tab's search cannot be saved.
+    void resultSaveProblem(const QString &message);
     void tasChanged();
     void searchBaseChanged();
     // a GPU backend came or went (a GPU module was installed)
@@ -550,13 +614,14 @@ signals:
     void previewExtentMsChanged();
     void conditionScriptChanged();
     void requiredSimulationHorizonMsChanged();
-    void approximatePhysicsChanged();
-    void approximateToleranceChanged();
+    void setupNoteChanged();
     void randomizeSeedsOnStartChanged();
     void searchAlgorithmIdChanged();
     void evaluationTargetIdChanged();
     void searchAlgorithmSettingsChanged();
     void modifierPassesChanged();
+    // Start drew new random seeds: the passes just before and after. No edit of the user's.
+    void modifierSeedsDrawn(const QVariantList &before, const QVariantList &after);
     void windowChainsChanged();
     void evaluationTargetSettingsChanged();
     void canStartChanged();
@@ -586,7 +651,10 @@ signals:
                                     const QVector3D &size);
     void customVolumeDrawingChanged();
     void triggersChanged();
+    void antiTriggersChanged();
     void editedTriggerKindChanged();
+    // A trigger was not removed, and why (another tab's target uses it).
+    void triggerRemovalRefused(const QString &message);
     void targetTriggerEditingChanged();
     void poseTargetFocusRequested(const QVector3D &center,
                                   const QVector3D &size);
@@ -614,21 +682,28 @@ private:
         QStringList deviceIds = {};
         // the names the Conditions may read besides the car's (the point target's)
         ConditionVariables conditionVariables = {};
+        // what fixes the error, when one change clearly does (validationFix)
+        QVariantMap fix = {};
     };
     // The ticked devices (the tab's, or else the default: the graphics cards
     // that can search here, or the CPU).
     QStringList usedDeviceIds() const;
     bool deviceAvailable(const QString &id, QString *reason = nullptr) const;
-    // Whether a device can run Approximate physics ("" when it can, else why not).
-    QString approximateBlocker(const QString &id) const;
     QStringList remoteMachineNames() const;
     remote::RemoteSearch *remoteSearch_ = nullptr;
     ControlHooks controlHooks_;
     QString deviceSettings(PhysicsBackend backend, SearchDevice *device) const;
 
-    ValidationResult validate(bool baselineOnly = false) const;
+    ValidationResult validate(bool baselineOnly = false,
+                              const SearchConfigurationModel *strategyPreview = nullptr) const;
     void startSearchChecked(const QStringList &requiredDevices, std::optional<LocalSearchWatchSpec> watch = {});
+    // A setting changed: the base's evaluation is out of date, and the search
+    // is checked again.
     void refreshValidation();
+    // Only the devices changed (the preferences', the other computers'): the
+    // base's score does not depend on them.
+    void checkValidation();
+    void dropBaseEvaluation();
     void setRunning(bool value);
     void setStopping(bool value);
     void setStatusText(const QString &value);
@@ -672,6 +747,7 @@ private:
     SetupStore *setup_ = nullptr;
     Tas *tas_ = nullptr;
     QString tabId_;
+    bool tabClosed_ = false;
     QString tabName_;
     QStringList remoteDevices_;
     QString baseInputScriptError_;
@@ -700,7 +776,8 @@ private:
     bool previewExtentAfterInputs_ = true;
     QString previewExtentAfterMs_ = QStringLiteral("3000");
     QString conditionScript_;
-    bool approximatePhysics_ = false;
+    QString setupNote_;
+    void noteApproximateGone();
     // A running search's last sign of progress (a stage, a count, its
     // metrics): one with none for minutes is reported as stuck, its threads'
     // stacks logged once.
@@ -710,7 +787,6 @@ private:
     qint64 stuckAfterMs_ = 2 * 60 * 1000;
     void noteSearchActivity();
     void checkSearchActivity();
-    int approximateTolerance_ = 1;
     bool randomizeSeedsOnStart_ = true;
     ImprovementSoundRule improvementSoundRule_;
     SearchConfigurationModel configuration_;
@@ -718,6 +794,7 @@ private:
     CustomVolumeTargetModel customVolumeTargets_;
     PoseTargetModel poseTargets_;
     QString validationMessage_;
+    QVariantMap validationFix_;
     QString statusText_ = QStringLiteral("Ready");
     QVariantMap failureDiagnostic_;
     QString iterationCountText_;
@@ -758,9 +835,23 @@ private:
     // the map whose triggers the boxes, shapes and poses are
     QString triggersMapKey_;
     QTimer triggersTimer_;
+    // The trigger each anti-trigger's name meant when it was last on that map
+    // (its id): a new name given to it is followed.
+    QHash<QString, QString> antiTriggerIds_;
+    QString antiTriggerMap_;
+    std::optional<AntiTriggerRule> antiTriggerAt(int row) const;
+    std::optional<QString> stageAntiTrigger(int row, AntiTriggerRule rule, QString &problem) const;
+    QString changeAntiTrigger(int row, const AntiTriggerRule &rule);
+    QString changeAntiTriggerTo(int row, AntiTriggerRule rule, const QString &kind, int index);
+    QString withSearchEnd(const QString &script) const;
+    void followAntiTriggerNames(bool renamed);
     QString editedTriggerKind_ = QStringLiteral("box");
     bool targetTriggerEditing_ = false;
+    // the target's trigger changed while an outline was drawn
+    bool followTargetAfterDrawing_ = false;
     int editedIndexOf(const QString &kind) const;
+    // The other open tab on this map whose target is that trigger ("" none).
+    QString tabTargeting(const char *targetId, const QString &triggerId) const;
     void setEditedTriggerKind(const QString &kind);
     // (editTargetTrigger's: the target's trigger made the edited one)
     void followTargetTrigger();

@@ -5,14 +5,15 @@ trajectories, targets, drawings and the camera are the same in all of them.
 
 ## Render modes
 
-- **In-game**: the render module (ForeverTAS's own downloads) draws the map as
-  the game does, on a graphics card with Vulkan 1.2. The window draws with
-  Vulkan on the module's own device: the module draws each frame into an
-  image of that device, which the window samples like any texture of its
-  own, with no copy and nothing passed between graphics APIs (see
-  `src/viewer/render_module_view.*` and `src/viewer/render_module_library.*`).
-  The car of the selected run is the game's own unless Graphics > Game car
-  for the selected run is off.
+- **In-game**: the render module (`src/render_module`, in downloads and
+  source builds unless turned off) draws the map as the game does, on a
+  graphics card with Vulkan 1.2. The window draws with Vulkan on the
+  module's own device: the module draws each frame into an image of that
+  device, which the window samples like any texture of its own, with no copy
+  and nothing passed between graphics APIs (see
+  `src/viewer/render_module_view.*` and
+  `src/viewer/render_module_library.*`). The car of the selected run is the
+  game's own unless Graphics > Game car for the selected run is off.
 - **Simplified**: the render module's flat map (`src/viewer/flat_map.*`): one
   mesh per material kind, each triangle in the colour of the texels its UVs
   cover, unlit. It loads in about a second and draws on any computer.
@@ -37,6 +38,18 @@ colours.
 
 Layers drawn through blocks (X-ray) go into a second view over the first,
 without depth from the map.
+
+## Trajectory trail
+
+**Graphics > Overlays > Trajectory trail** shows only the chosen number of
+seconds leading up to the playhead. A value of **0** (the default) shows the
+whole path. It applies to visible run trajectories, sample attempts and
+improvement paths, including layers drawn through blocks. It changes only
+what is drawn, not the run, search or scoring.
+
+Trajectory vertices carry their replay timestamps. When the trail is active,
+the material clips the interpolated time range. Scrubbing or playing moves
+the bounds without rebuilding the path meshes.
 
 ## Maps kept loaded
 

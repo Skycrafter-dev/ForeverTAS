@@ -48,7 +48,7 @@ Display speed is converted m/s → km/h, time ms → seconds and finish ns
 (lower Finish time, higher speed, etc.). When the actual primary
 column declares an objective index, rank by **objectiveScores[index]**,
 not the raw displayed metric. Known rows must agree on target,
-concrete base revision, approximation convention and column contract.
+concrete base revision and column contract.
 The private objective expression in a column's tooltip affects its
 opaque descriptor fingerprint; an identical visible name does not make
 two scripted objectives comparable. This is still only the **displayed
@@ -59,8 +59,7 @@ rather than adopting the UI's presentation tie-break as user intent.
 A result Finish-time *metric* is a recorded row field with its native
 unit. This helper does not resolve a viewer Finish split as a true
 native finish clock or use a completion-frame fallback as a result.
-The presence of native approximate comparison metadata is preserved;
-this query does not independently replay or certify physics.
+This query does not independently replay or certify physics.
 
 ## Proof and integration
 

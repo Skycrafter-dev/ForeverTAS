@@ -36,7 +36,7 @@ inline constexpr qsizetype kMaxInfoOut = 8 * 1024;
 inline constexpr qsizetype kMaxSelftestOut = 4 * 1024 * 1024;
 inline constexpr int kMaxSteps = 16;
 inline constexpr int kMaxOptions = 8;
-inline constexpr int kFaultsBeforeSkip = 3;  // per module and session
+inline constexpr int kFaultsBeforeSkip = 3;  // per module and session; a request that is too much for it is no fault
 // Identifies the interpreter build, its fuel accounting and the budgets (part of every cached load verdict).
 QString hostVersion();
 // Checks only (ForeverTAS --check-voice-module with FV_CHECK_FUEL_SCALE): multiplies every budget so a
@@ -50,7 +50,7 @@ bool checkStopRequested();
 }  // namespace voice_wasm
 
 struct VoiceWasmCall {
-    enum class Status { Ok, Trap, Fuel, BadResult };
+    enum class Status { Ok, Trap, Fuel, BadResult, TooManySteps };  // (the last: VoiceModule only)
     Status status = Status::Trap;
     QByteArray out;          // the module's JSON (Ok only)
     QString error;           // why not Ok
@@ -111,6 +111,9 @@ struct VoiceAnswer {
     qint64 elapsedUs = 0;
     QString module;                // label of the module that answered (chain)
     bool ok() const { return status == VoiceWasmCall::Status::Ok; }
+    // The request asked for more than one request can do (out of fuel, or a well-formed program of more than
+    // kMaxSteps steps): no fault of the module, and the user can say it in shorter steps.
+    bool tooMuch() const { return status == VoiceWasmCall::Status::Fuel || status == VoiceWasmCall::Status::TooManySteps; }
 };
 
 // A verified, loaded module.
@@ -134,7 +137,7 @@ public:
                                              bool runSelftest = true);
 
     // One request (interface sec. 4) -> one response (sec. 5), shape-checked; the app validator
-    // is the caller's next step. A fault discards the instance; the next call rebuilds it.
+    // is the caller's next step. A fault or an answer that is tooMuch() discards the instance; the next call rebuilds it.
     VoiceAnswer understand(const QByteArray &request);
 
     const VoiceModuleInfo &info() const { return info_; }
@@ -165,7 +168,8 @@ public:
     void setEntries(std::vector<Entry> entries);
     // Each module's answer must pass the app validator (CheckVoiceAnswer, the module's capabilities
     // document); `validator` adds the caller's checks (e.g. the app's current context revision).
-    // A rejected answer counts as a fault of that module.
+    // A rejected answer goes to the next module; it is not counted in faults().
+    // No answer: the first one that is tooMuch(), else what the last module did.
     VoiceAnswer understand(const QByteArray &request, const VoiceResponseValidator &validator = {});
     std::vector<Entry> entries() const;
 
@@ -174,8 +178,9 @@ private:
     std::vector<Entry> entries_;
 };
 
-// Shape of a response (interface sec. 5) for the given request; empty when acceptable.
-QString checkVoiceResponseShape(const QJsonObject &response, const QJsonObject &request);
+// Shape of a response (interface sec. 5) for the given request; empty when acceptable. *tooManySteps: the only thing
+// wrong is that its program has more than kMaxSteps steps.
+QString checkVoiceResponseShape(const QJsonObject &response, const QJsonObject &request, bool *tooManySteps = nullptr);
 
 QByteArray sha256Hex(const QByteArray &bytes);
 

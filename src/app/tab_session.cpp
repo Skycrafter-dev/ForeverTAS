@@ -37,9 +37,14 @@ TabSession::TabSession(QString id, const QVariantMap &setup, Tas *tas, QObject *
     connect(controller_, &SearchController::searchCompleted, viewer_,
             [this](SearchCompletionPtr completion) { viewer_->completeSearchPreview(std::move(completion)); });
     // the TAS's map in the viewer as soon as there is one
+    connect(controller_, &SearchController::replayPathChanged, viewer_,
+            &viewer::RaceViewerController::invalidateComparisonSource);
     connect(controller_, &SearchController::replayPathChanged, this, &TabSession::loadMap);
     connect(&AppPreferences::Instance(), &AppPreferences::packsDirectoryChanged, this, &TabSession::loadMap);
     connect(controller_, &SearchController::tasChanged, this, [this] {
+        // Two TASes can share the exact same map file, so a map load serial
+        // alone cannot distinguish their in-flight comparison choices.
+        viewer_->invalidateComparisonSource();
         // its number was among the tabs on the TAS it showed
         copyNumber_ = 0;
         watchTas();
@@ -75,6 +80,13 @@ void TabSession::watchTas() {
         }
     });
     connect(watchedTas_, &Tas::defaultSetupChanged, this, &TabSession::setupChanged);
+    // Until the TAS is stored, the open-tab record is the only durable
+    // copy of its draft inputs and pending scenario path.
+    const auto draftChanged = [this] {
+        if (watchedTas_ && !watchedTas_->stored()) emit changed();
+    };
+    connect(watchedTas_, &Tas::baseChanged, this, draftChanged);
+    connect(watchedTas_, &Tas::mapChanged, this, draftChanged);
     connect(watchedTas_, &Tas::storedChanged, this, [this] {
         // a new tab's TAS saved: the tab goes by its name now (its searches' History rows too)
         controller_->setTab(id_, name());

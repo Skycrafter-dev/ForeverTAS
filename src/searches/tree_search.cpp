@@ -1,5 +1,10 @@
+#include "searches/window_clock_evidence.h"
 #include "searches/tree_search.h"
+
+#include "searches/attempt_collections.h"
 #include "searches/compute_turns.h"
+#include "searches/finish_times_sought.h"
+#include "searches/missed_ticks.h"
 
 #include "mutations/input_event_utils.h"
 #include "physics_backend.h"
@@ -7,6 +12,7 @@
 #include "searches/option_settings_utils.h"
 
 #include <algorithm>
+#include <type_traits>
 #include <chrono>
 #include <cmath>
 #include <limits>
@@ -70,6 +76,7 @@ bool SameState(const PhysicsSandboxStateView &left,
            left.completedLaps == right.completedLaps &&
            left.totalLaps == right.totalLaps &&
            left.raceCompleted == right.raceCompleted &&
+           left.raceGivenUp == right.raceGivenUp &&
            left.finishTimeMs == right.finishTimeMs &&
            left.finishTime == right.finishTime &&
            left.respawnCount == right.respawnCount &&
@@ -213,6 +220,7 @@ std::optional<TreeSearchSettings> ParseTreeSettings(
     const auto varyBranchedSegmentCount =
             ParseBoolean(settings.at("varyBranchedSegmentCount"));
     const auto autoPromoteBest = ParseBoolean(settings.at("autoPromoteBest"));
+    const auto collectAttempts = ParseCollectAttempts(settings);
     const std::string &distribution =
             settings.at("branchedSegmentDistribution");
     const auto itemKeepPercent =
@@ -223,7 +231,7 @@ std::optional<TreeSearchSettings> ParseTreeSettings(
     const auto repeatImprovedSegments =
             ParseUnsignedDecimal32(settings.at("repeatImprovedSegments"));
     if (!segmentCount || !leafCount || !branchedSegmentCount ||
-        !varyBranchedSegmentCount || !flatWorkerCount || !autoPromoteBest ||
+        !varyBranchedSegmentCount || !flatWorkerCount || !autoPromoteBest || !collectAttempts ||
         !itemKeepPercent || !migrationSeconds || !repeatImprovedSegments ||
         (unbranched != "draw" && unbranched != "keep") ||
         (distribution != "uniform" && distribution != "geometric") ||
@@ -244,6 +252,7 @@ std::optional<TreeSearchSettings> ParseTreeSettings(
     parsed.keepUnbranchedSegments = unbranched == "keep";
     parsed.flatWorkerCount = *flatWorkerCount;
     parsed.autoPromoteBest = *autoPromoteBest;
+    parsed.collectAttempts = *collectAttempts;
     parsed.geometricBranchedSegmentCount = distribution == "geometric";
     parsed.itemKeepPercent = *itemKeepPercent;
     parsed.segmentChoice = choice == "bandit"
@@ -281,6 +290,17 @@ struct Branch {
     std::optional<EvaluationSample> cumulativeSample;
     PhysicsSandboxStateView cumulativeView;
     bool completed = false;
+    // Targets compared at the end: the session has a sample.
+    bool accumulated = false;
+    // The state has only what drivenTicks_ have of it.
+    bool isPassed = false;
+    // The session missed ticks that passed (MissesTicks): since the first of
+    // them, those that a condition ruled out.
+    bool hasMissed = false;
+    std::uint64_t firstMissedMs = 0u;
+    std::vector<std::uint64_t> ruledOutMs;
+    // (none missed since, but the session's memory is still unknown)
+    bool owesMemory = false;
 
     Branch Clone() const {
         return {session->Clone(),
@@ -288,14 +308,38 @@ struct Branch {
                 inputs,
                 cumulativeSample,
                 cumulativeView,
-                completed};
+                completed,
+                accumulated,
+                isPassed,
+                hasMissed,
+                firstMissedMs,
+                ruledOutMs,
+                owesMemory};
     }
 };
+
+// Only instantiated for searches with always/once rules. Ordinary Tree
+// keeps its original branch size and hot loop.
+struct WindowedBranch : Branch {
+    ConditionWindowState windows;
+    bool evaluatorFinished = false;
+
+    WindowedBranch Clone() const {
+        return {Branch::Clone(), windows, evaluatorFinished};
+    }
+};
+
+// Ticks that run back to back before somebody looks at them.
+constexpr std::int64_t kTicksAtOnce = 64;
+// A state is kept for the next children where it saves them this many ticks.
+constexpr std::int64_t kFewestSharedTicks = 16;
 
 // Items each pass anchors in one segment, indexed [pass][slot].
 using SegmentAllocation = std::vector<std::vector<std::uint32_t>>;
 
+template<bool Windowed>
 class TreeSearchRun final {
+    using Branch = std::conditional_t<Windowed, WindowedBranch, ::forevertas::Branch>;
 public:
     TreeSearchRun(const SearchExecutionContext &context,
                   TreeSearchSettings settings,
@@ -304,15 +348,53 @@ public:
           sandbox_(context.sandbox),
           tick_(context.tickDurationMs),
           settings_(settings),
+          collections_{settings.autoPromoteBest ? settings.collectAttempts : 0u},
           started_(started),
           lastImprovementTimeSeconds_(context.searchStartedTimeSeconds),
+          attemptLocalWindows_(Windowed && context.condition->WindowsUseAttemptContext()),
           lastLiveReport_(started - std::chrono::milliseconds(100)) {}
 
     SearchResult Execute();
 
 private:
     void Simulate(Branch &branch, std::int64_t targetTimeMs);
+    void SimulatePrefix(Branch &branch, std::int64_t targetTimeMs);
+    const PhysicsSandboxStateView &AdvanceTick(Branch &branch, const char *operation, bool passes = false);
+    // Whether the branch's ticks run back to back now, with only some of each
+    // tick's state to look at (PhysicsSandboxTicks).
+    bool OnlyDrives() const {
+        return NeedsNoContactChecks() ||
+                (mayOnlyDrive_ && source_ == SearchWinnerSource::Mutation && best_.evaluation.has_value());
+    }
+    bool NeedsNoContactChecks() const {
+        return mayPassTogether_ && source_ == SearchWinnerSource::Mutation && best_.evaluation &&
+                context_.evaluator.ReadsDriveOnlyAgainst(*best_.evaluation);
+    }
+    // The next ticks up to a count, back to back.
+    void DriveTicks(const Branch &branch, std::size_t count, const char *operation);
+    // The sandbox and the branch's whole state at the tick that is observed.
+    void ReturnToTick(Branch &branch);
+    // The sandbox at a tick of the branch, from its attempt's start.
+    PhysicsSandboxStateView RunToTick(const Branch &branch, std::uint64_t timeMs);
+    // The tick reached, after ticks that the session missed.
+    std::optional<EvaluationSample> ObserveAgain(Branch &branch);
+    void AccumulateTick(Branch &branch);
+    void Record(bool on) {
+        if (!recordsContactChecks_ || on == isRecording_) return;
+        sandbox_.SetRecordContactChecks(on);
+        isRecording_ = on;
+    }
     void ObserveTick(Branch &branch);
+    void SkipWorseTicks(Branch &branch);
+    void ObserveWindowedTick(Branch &branch);
+    std::int64_t ObservationStart() const {
+        if constexpr (Windowed) return observationStartMs_;
+        return plan_.startTimeMs;
+    }
+    std::int64_t ExecutionEnd() const {
+        if constexpr (Windowed) return std::max(plan_.endTimeMs, conditionEndMs_);
+        return plan_.endTimeMs;
+    }
     void RecordBest(const EvaluationSample &sample,
                     const Branch &branch,
                     const PhysicsSandboxStateView &view,
@@ -334,9 +416,28 @@ private:
                     &siblings);
     std::uint64_t NextDrawIndex();
     void ReportLive(bool force);
+    std::optional<std::vector<PhysicsSandboxInputEvent>> NextBase();
+    // In a pool that ranks attempts in ID order (attemptCompleted), the next
+    // attempt's ID: taken when its first tick is observed, so no other
+    // attempt waits for a leaf that was never drawn.
+    bool ClaimsPerAttempt() const {
+        return source_ == SearchWinnerSource::Mutation && !attemptLocalWindows_ && context_.control &&
+                context_.control->claimIterations && context_.control->attemptCompleted;
+    }
+    void ClaimAttempt() {
+        if (claimHeld_ || !ClaimsPerAttempt()) return;
+        attemptIndex_ = context_.control->claimIterations(1u);
+        claimHeld_ = true;
+    }
+    // An ID the tree's shared ticks took and no leaf used.
+    void ReleaseAttempt() {
+        if (!claimHeld_) return;
+        claimHeld_ = false;
+        context_.control->attemptCompleted(attemptIndex_, std::nullopt);
+    }
     std::uint64_t ConditionIterations() const {
         return source_ == SearchWinnerSource::Baseline
-                ? 0u
+                ? (context_.control ? context_.control->verifyWindowOrdinal.value_or(0u) : 0u)
                 : attemptIndex_ + 1u;
     }
 
@@ -344,6 +445,7 @@ private:
     PhysicsSandbox &sandbox_;
     const std::uint32_t tick_;
     const TreeSearchSettings settings_;
+    const AttemptCollections collections_;
     const std::chrono::steady_clock::time_point started_;
 
     EvaluationPlan plan_;
@@ -361,6 +463,9 @@ private:
     std::vector<SegmentAllocation> allocations_;
     std::vector<std::uint64_t> branchCounts_;
     bool abandonTree_ = false;
+    // The collection the next attempt belongs to (attempt_collections.h).
+    std::optional<std::uint64_t> collection_;
+    std::optional<std::uint64_t> sharedRevision_;
     bool improvedInTree_ = false;
 
     SearchWinnerSource source_ = SearchWinnerSource::Baseline;
@@ -372,10 +477,14 @@ private:
     std::optional<std::chrono::steady_clock::duration>
             lastImprovementElapsed_;
     double lastImprovementTimeSeconds_ = 0.0;
+    const bool attemptLocalWindows_;
+    std::shared_ptr<WindowClockEvidence> activeClock_;
+    std::shared_ptr<const WindowClockEvidence> bestClock_;
     std::chrono::steady_clock::time_point lastLiveReport_;
 
     std::uint64_t indexStride_ = 1u;
     std::uint64_t attemptIndex_ = 0u;
+    bool claimHeld_ = false;
     std::uint64_t drawCount_ = 0u;
     std::uint64_t drawOffset_ = 0u;
     std::uint64_t generation_ = 0u;
@@ -390,9 +499,34 @@ private:
     std::uint64_t banditTrees_ = 0u;
     std::uint32_t repeatTrees_ = 0u;
     std::vector<std::size_t> improvedSegments_;
+    std::int64_t observationStartMs_ = 0;
+    std::optional<PhysicsSandboxStateView> previousState_;
+    std::uint32_t observedTicks_ = 0u;
+    // Otherwise nothing reads the time but the improvements' own.
+    bool readsClock_ = true;
+    // Contact checks of the ticks that a target may read them of.
+    bool recordsContactChecks_ = false;
+    bool isRecording_ = true;
+    std::int64_t conditionEndMs_ = 0;
+    // An attempt's result depends on its inputs and the best to beat alone.
+    bool mayRepeat_ = false;
+    bool mayOnlyDrive_ = false;
+    // Where contact checks are read, only the ticks that pass without them do.
+    bool mayPassTogether_ = false;
+    forevervalidator::experimental::PhysicsSandboxTicks drivenTicks_;
+    FinishTimesSought finishTimes_{sandbox_};
+    std::size_t drivenTick_ = 0u;
+    std::size_t drivenTickCount_ = 0u;
+    MissedTicks missedTicks_;
+    bool arePassed_ = true;
+    LatelyKept lately_;
+    // Where the branch that is simulated goes on to.
+    std::int64_t driveUntilMs_ = 0;
+    std::uint64_t improvements_ = 0u;
 };
 
-std::uint64_t TreeSearchRun::NextDrawIndex() {
+template<bool Windowed>
+std::uint64_t TreeSearchRun<Windowed>::NextDrawIndex() {
     // Random streams stay unique across interleaved CPU workers.
     if (drawCount_ > (std::numeric_limits<std::uint64_t>::max() -
                       drawOffset_) / indexStride_) {
@@ -401,7 +535,8 @@ std::uint64_t TreeSearchRun::NextDrawIndex() {
     return drawOffset_ + drawCount_++ * indexStride_;
 }
 
-void TreeSearchRun::ReportLive(bool force) {
+template<bool Windowed>
+void TreeSearchRun<Windowed>::ReportLive(bool force) {
     const auto now = std::chrono::steady_clock::now();
     if (!force && now - lastLiveReport_ < std::chrono::milliseconds(100)) {
         return;
@@ -434,22 +569,44 @@ void TreeSearchRun::ReportLive(bool force) {
             lastImprovementElapsed_,
             {},
             best_.evaluation->objectiveScores,
-            best_.evaluation->metricValues,
-            std::nullopt});
+            best_.evaluation->metricValues});
 }
 
-void TreeSearchRun::RecordBest(const EvaluationSample &sample,
+template<bool Windowed>
+void TreeSearchRun<Windowed>::RecordBest(const EvaluationSample &sample,
                                const Branch &branch,
                                const PhysicsSandboxStateView &view,
                                double currentTimeSeconds) {
+    ++improvements_;
+    bestClock_ = activeClock_;
     best_.evaluation = sample;
     best_.source = source_;
     best_.iterationIndex = source_ == SearchWinnerSource::Mutation
             ? std::optional<std::uint64_t>(attemptIndex_)
             : std::nullopt;
     best_.view = view;
-    best_.snapshot = Require(sandbox_.CaptureState(),
-                             "capturing improved state");
+    const bool isDriveOnly = OnlyDrives() && (Windowed || context_.evaluator.CompareAtEndOnly());
+    if (Windowed || isDriveOnly || view.timeMs != branch.state.timeMs) {
+        // A winning observation can precede qualification, the attempt's end
+        // (a custom target's) and even later edits. Rebuild only the accepted
+        // winner on its full final input trace instead of capturing a sandbox
+        // state for every provisional sample (most of those could never
+        // become improvements).
+        const auto end = Require(sandbox_.CaptureState(), "capturing qualified leaf");
+        const auto root = Require(sandbox_.RestoreState(*branchState_),
+                                  "restoring qualified leaf's initial state");
+        Require(sandbox_.ReplaceInputs(branch.inputs),
+                "applying qualified leaf's full input trace");
+        const auto scored = AdvanceTo(sandbox_, root.timeMs, view.timeMs, tick_, context_.control);
+        if (isDriveOnly) best_.view = scored;
+        else if (!SameState(scored, view))
+            throw std::runtime_error("qualified leaf does not reproduce its scoring tick");
+        best_.snapshot = Require(sandbox_.CaptureState(), "capturing qualified scoring tick");
+        Require(sandbox_.RestoreState(end), "restoring qualified leaf");
+    } else {
+        best_.snapshot = Require(sandbox_.CaptureState(),
+                                 "capturing improved state");
+    }
     best_.inputs = branch.inputs;
     best_.mutationCount = source_ == SearchWinnerSource::Mutation
             ? EffectiveInputChangeCount(originalBaselineInputs_,
@@ -466,12 +623,129 @@ void TreeSearchRun::RecordBest(const EvaluationSample &sample,
     }
 }
 
-void TreeSearchRun::ObserveTick(Branch &branch) {
-    CheckCancellation(context_.control);
-    const PhysicsSandboxStateView previous = branch.state;
-    branch.state = Require(sandbox_.AdvanceTicks(1u),
-                           "advancing evaluation tick");
-    const double currentTimeSeconds = WallClockSeconds();
+// Gives the state before the tick; the next call replaces it.
+template<bool Windowed>
+const PhysicsSandboxStateView &TreeSearchRun<Windowed>::AdvanceTick(
+        Branch &branch, const char *operation, bool passes) {
+    if (branch.isPassed && !passes) {
+        if (drivenTick_ != drivenTickCount_) {
+            ReturnToTick(branch);
+            Record(true);
+        } else {
+            branch.state = Require(sandbox_.ReadState(), "reading the state reached");
+        }
+    }
+    branch.isPassed = false;
+    previousState_ = branch.state;
+    if (mayPassTogether_ && passes) {
+        if (drivenTick_ == drivenTickCount_) {
+            if (branch.session->MissesTicks() && lately_.Wants(branch.state.timeMs, tick_))
+                lately_.Keep(Require(sandbox_.CaptureState(), "capturing attempt state"), branch.state.timeMs);
+            DriveTicks(branch, branch.session->TicksWithoutImprovement(branch.state, *best_.evaluation), operation);
+        }
+        if (drivenTick_ != drivenTickCount_) {
+            drivenTicks_.Read(drivenTick_++, branch.state);
+            branch.isPassed = true;
+            return *previousState_;
+        }
+    }
+    if (OnlyDrives()) {
+        if (drivenTick_ == drivenTickCount_) DriveTicks(branch, static_cast<std::size_t>(kTicksAtOnce), operation);
+        drivenTicks_.Read(drivenTick_++, branch.state);
+    } else {
+        Require(sandbox_.AdvanceTicks(1u, branch.state), operation);
+    }
+    return *previousState_;
+}
+
+template<bool Windowed>
+void TreeSearchRun<Windowed>::ReturnToTick(Branch &branch) {
+    branch.state = RunToTick(branch, branch.state.timeMs);
+}
+
+template<bool Windowed>
+PhysicsSandboxStateView TreeSearchRun<Windowed>::RunToTick(const Branch &branch, std::uint64_t timeMs) {
+    drivenTick_ = drivenTickCount_ = 0u;
+    finishTimes_.SeekAll();
+    if (const LatelyKept::Kept *const from = lately_.Before(timeMs)) {
+        Require(sandbox_.RestoreState(*from->state), "restoring attempt state");
+        return AdvanceTo(sandbox_, from->timeMs, timeMs, tick_, context_.control);
+    }
+    Require(sandbox_.RestoreState(*branchState_), "restoring branch state");
+    Require(sandbox_.ReplaceInputs(branch.inputs), "replacing tree segment inputs");
+    return AdvanceTo(sandbox_, branchView_.timeMs, timeMs, tick_, context_.control);
+}
+
+template<bool Windowed>
+std::optional<EvaluationSample> TreeSearchRun<Windowed>::ObserveAgain(Branch &branch) {
+    const std::uint64_t reachedMs = branch.state.timeMs;
+    std::optional<EvaluationSample> sample;
+    if (!branch.owesMemory) branch.session->KeepMemory();
+    for (std::uint64_t count = 4u;; count *= 8u) {
+        const bool isAll = reachedMs <= branch.firstMissedMs + count * tick_;
+        const std::uint64_t firstMs = isAll ? branch.firstMissedMs : reachedMs - count * tick_;
+        if (isAll) branch.session->RecallMemory();
+        else branch.session->ForgetMemory();
+        Record(false);
+        branch.state = RunToTick(branch, firstMs - tick_);
+        Record(true);
+        for (std::uint64_t timeMs = firstMs; timeMs <= reachedMs; timeMs += tick_) {
+            previousState_ = branch.state;
+            Require(sandbox_.AdvanceTicks(1u, branch.state), "advancing evaluation tick");
+            if (std::find(branch.ruledOutMs.begin(), branch.ruledOutMs.end(), timeMs) == branch.ruledOutMs.end())
+                sample = branch.session->ObserveForImprovement(previousState_, branch.state, *best_.evaluation);
+        }
+        missedTicks_.repeated += (reachedMs - firstMs) / tick_ + 1u;
+        if (isAll || !branch.session->IsUnsure()) break;
+    }
+    branch.hasMissed = branch.isPassed = false;
+    branch.owesMemory = branch.session->IsMemoryUnknown();
+    return sample;
+}
+
+template<bool Windowed>
+void TreeSearchRun<Windowed>::DriveTicks(const Branch &branch, std::size_t count, const char *operation) {
+    drivenTick_ = drivenTickCount_ = 0u;
+    if (count == 0u) return;
+    const std::int64_t left = (driveUntilMs_ - static_cast<std::int64_t>(branch.state.timeMs)) / tick_;
+    count = std::min(count, static_cast<std::size_t>(std::clamp<std::int64_t>(left, 1, kTicksAtOnce)));
+    Require(sandbox_.AdvanceTicks(static_cast<std::uint32_t>(count), drivenTicks_), operation);
+    drivenTickCount_ = count;
+}
+
+// For targets compared at an attempt's end only: FinishAttempt reads the rest.
+template<bool Windowed>
+void TreeSearchRun<Windowed>::AccumulateTick(Branch &branch) {
+    const std::optional<double> sampleMs = branch.session->Accumulate(previousState_, branch.state);
+    if (!sampleMs) return;
+    // the state where the best was reached, which a later tick can still report
+    if (!branch.accumulated || *sampleMs == static_cast<double>(branch.state.timeMs)) {
+        branch.cumulativeView = branch.state;
+    }
+    branch.accumulated = true;
+}
+
+template<bool Windowed>
+void TreeSearchRun<Windowed>::ObserveTick(Branch &branch) {
+    if constexpr (Windowed) {
+        ObserveWindowedTick(branch);
+        return;
+    }
+    // (asked for under a lock that all threads share)
+    if (observedTicks_++ % 32u == 0u) CheckCancellation(context_.control);
+    const bool needsNoContactChecks = NeedsNoContactChecks();
+    const bool passes = recordsContactChecks_ && !needsNoContactChecks && source_ == SearchWinnerSource::Mutation && best_.evaluation &&
+            !context_.evaluator.CompareAtEndOnly() &&
+            (branch.hasMissed || ((!branch.session->MissesTicks() || (mayPassTogether_ && arePassed_)) &&
+                                  !branch.session->MayImproveNext(branch.state, *best_.evaluation)));
+    Record(!passes && !needsNoContactChecks && drivenTick_ == drivenTickCount_);
+    const PhysicsSandboxStateView &previous = AdvanceTick(branch, "advancing evaluation tick", passes);
+    if (branch.state.raceGivenUp) {
+        // This tick and all later ones count for nothing.
+        branch.completed = true;
+        return;
+    }
+    const double currentTimeSeconds = readsClock_ ? WallClockSeconds() : 0.0;
     const ConditionExecutionContext executionContext{
             ConditionIterations(),
             lastImprovementTimeSeconds_,
@@ -481,28 +755,60 @@ void TreeSearchRun::ObserveTick(Branch &branch) {
     const bool eligible = context_.condition == nullptr ||
             context_.condition->Evaluate(
                     previous, branch.state, executionContext);
-    const std::optional<EvaluationSample> sample = eligible
-            ? branch.session->Observe(previous, branch.state)
-            : std::nullopt;
+    if (!eligible) branch.session->ObserveRejectedTick(previous, branch.state);
     if (eligible) ++evaluatorCalls_;
+    const bool passed = passes &&
+            !branch.session->MissedImprovement(previous, branch.state, *best_.evaluation);
+    if ((branch.hasMissed || branch.owesMemory) && !eligible) branch.ruledOutMs.push_back(branch.state.timeMs);
+    if (passed && eligible && branch.session->MissesTicks()) {
+        if (!branch.hasMissed) {
+            branch.hasMissed = true;
+            if (!branch.owesMemory) {
+                branch.firstMissedMs = branch.state.timeMs;
+                branch.ruledOutMs.clear();
+            }
+        }
+        ++missedTicks_.passed;
+    }
+    if (passes && !passed && !branch.hasMissed) {
+        // The tick again, with its contact checks.
+        previousState_ = RunToTick(branch, previous.timeMs);
+        branch.isPassed = false;
+        Record(true);
+        Require(sandbox_.AdvanceTicks(1u, branch.state), "advancing evaluation tick");
+    }
+    const bool compareAtEnd = context_.evaluator.CompareAtEndOnly();
+    if (compareAtEnd && eligible) AccumulateTick(branch);
+    const bool owedMemory = branch.owesMemory && !branch.hasMissed && eligible && !passed;
+    std::optional<EvaluationSample> sample = !eligible || compareAtEnd || passed
+            ? std::nullopt
+            : branch.hasMissed && !needsNoContactChecks
+            ? ObserveAgain(branch)
+            : best_.evaluation
+            ? branch.session->ObserveForImprovement(previousState_, branch.state, *best_.evaluation)
+            : branch.session->Observe(previousState_, branch.state);
+    if (owedMemory && !needsNoContactChecks) {
+        if (branch.session->IsUnsure()) sample = ObserveAgain(branch);
+        else branch.owesMemory = branch.session->IsMemoryUnknown();
+    }
     if (sample) {
         if (!std::isfinite(sample->score) || !std::isfinite(sample->timeMs)) {
             throw std::runtime_error(
                     "iteration evaluator returned a non-finite result");
         }
-        if (context_.evaluator.CompareAtEndOnly()) {
-            // the state where the best was reached
-            if (sample->timeMs == static_cast<double>(branch.state.timeMs)) {
-                branch.cumulativeView = branch.state;
-            }
-            branch.cumulativeSample = sample;
-        } else if (!best_.evaluation ||
-                   ImprovesSearchResult(context_.evaluator,
-                                        *sample,
-                                        branch.inputs.size(),
-                                        *best_.evaluation,
-                                        best_.inputs.size())) {
-            RecordBest(*sample, branch, branch.state, currentTimeSeconds);
+        if (!best_.evaluation ||
+            ImprovesSearchResult(context_.evaluator,
+                                 *sample,
+                                 branch.inputs.size(),
+                                 *best_.evaluation,
+                                 best_.inputs.size())) {
+            if (needsNoContactChecks) {
+                // (the best's state has them)
+                RunToTick(branch, previousState_->timeMs);
+                Record(true);
+                Require(sandbox_.AdvanceTicks(1u, branch.state), "advancing evaluation tick");
+            } else if (OnlyDrives()) ReturnToTick(branch);
+            RecordBest(*sample, branch, branch.state, readsClock_ ? currentTimeSeconds : WallClockSeconds());
         }
     }
     // A complete session has consumed every sample this attempt can give.
@@ -523,27 +829,143 @@ void TreeSearchRun::ObserveTick(Branch &branch) {
     }
 }
 
-void TreeSearchRun::Simulate(Branch &branch, std::int64_t targetTimeMs) {
+// Without conditions all that a worse tick leaves is its count. The last tick
+// of the batch has the checks after it.
+template<bool Windowed>
+void TreeSearchRun<Windowed>::SkipWorseTicks(Branch &branch) {
+    if (branch.completed || drivenTick_ + 1u >= drivenTickCount_ || context_.condition != nullptr ||
+        recordsContactChecks_ || !OnlyDrives() || context_.evaluator.CompareAtEndOnly()) {
+        return;
+    }
+    const std::size_t worse = branch.session->WorseTicks(
+            drivenTicks_, drivenTick_, drivenTickCount_ - 1u, *best_.evaluation);
+    if (worse == 0u) return;
+    drivenTick_ += worse;
+    drivenTicks_.Read(drivenTick_ - 1u, branch.state);
+    evaluatorCalls_ += worse;
+    if (observedTicks_ % 32u + worse >= 32u) CheckCancellation(context_.control);
+    observedTicks_ += static_cast<std::uint32_t>(worse);
+}
+
+template<bool Windowed>
+void TreeSearchRun<Windowed>::ObserveWindowedTick(Branch &branch) {
+    // (asked for under a lock that all threads share)
+    if (observedTicks_++ % 32u == 0u) CheckCancellation(context_.control);
+    Record(true);
+    const PhysicsSandboxStateView &previous = AdvanceTick(branch, "advancing windowed evaluation tick");
+    if (branch.state.raceGivenUp) {
+        // This tick and all later ones count for nothing.
+        branch.completed = true;
+        return;
+    }
+    const double currentTimeSeconds = readsClock_ ? WallClockSeconds() : 0.0;
+    ConditionExecutionContext executionContext{
+            ConditionIterations(), lastImprovementTimeSeconds_,
+            context_.searchStartedTimeSeconds, currentTimeSeconds};
+    if (context_.control && context_.control->verifyWindowClock)
+        context_.control->verifyWindowClock->apply(branch.state.timeMs,executionContext);
+    if (activeClock_) activeClock_->record(branch.state.timeMs,executionContext);
+    const bool eligible = context_.condition->Tick(
+            previous, branch.state, executionContext, branch.windows);
+    if (branch.windows.failed) {
+        branch.completed = true;
+        return;
+    }
+    const auto timeMs = static_cast<std::int64_t>(branch.state.timeMs);
+    if (!branch.evaluatorFinished &&
+        timeMs >= plan_.startTimeMs && timeMs <= plan_.endTimeMs) {
+        branch.session->SetExecutionContext(executionContext);
+        if (!eligible) branch.session->ObserveRejectedTick(previous, branch.state);
+        if (eligible) {
+            ++evaluatorCalls_;
+            if (context_.evaluator.CompareAtEndOnly()) {
+                AccumulateTick(branch);
+            } else if (const auto sample = branch.session->Observe(previousState_, branch.state)) {
+                if (!std::isfinite(sample->score) || !std::isfinite(sample->timeMs))
+                    throw std::runtime_error("iteration evaluator returned a non-finite result");
+                if (!branch.cumulativeSample ||
+                    ImprovesSearchResult(context_.evaluator, *sample, branch.inputs.size(),
+                                         *branch.cumulativeSample, branch.inputs.size())) {
+                    branch.cumulativeView = branch.state;
+                    branch.cumulativeSample = sample;
+                }
+            }
+        }
+        branch.evaluatorFinished = branch.session->IsComplete();
+    }
+    if (timeMs >= plan_.endTimeMs) branch.evaluatorFinished = true;
+    // A target can stop observing before the latest window is settled.
+    branch.completed = branch.state.raceCompleted ||
+            (branch.evaluatorFinished && timeMs >= conditionEndMs_);
+}
+
+template<bool Windowed>
+void TreeSearchRun<Windowed>::Simulate(Branch &branch, std::int64_t targetTimeMs) {
+    drivenTick_ = drivenTickCount_ = 0u;
+    driveUntilMs_ = targetTimeMs;
+    lately_.Clear();
+    if (OnlyDrives()) finishTimes_.SeekBetter(context_.evaluator, *best_.evaluation, !Windowed);
+    if (!Windowed && (OnlyDrives() || (mayPassTogether_ && source_ == SearchWinnerSource::Mutation && best_.evaluation))) {
+        if (const std::optional<double> latest = context_.evaluator.LatestImprovingTimeMs(*best_.evaluation)) {
+            const double latestMs = std::ceil(*latest / tick_) * tick_;
+            if (latestMs < static_cast<double>(driveUntilMs_)) driveUntilMs_ = static_cast<std::int64_t>(latestMs);
+        }
+    }
     while (!branch.completed &&
            static_cast<std::int64_t>(branch.state.timeMs) < targetTimeMs) {
         const std::int64_t currentTimeMs =
                 static_cast<std::int64_t>(branch.state.timeMs);
-        if (currentTimeMs + tick_ < plan_.startTimeMs) {
-            // Ticks before the evaluation window are not observed.
+        if (currentTimeMs + tick_ < ObservationStart()) {
+            // Ticks before the first target or condition window are unobserved.
+            Record(false);
             branch.state = AdvanceTo(
                     sandbox_,
                     currentTimeMs,
                     std::min<std::int64_t>(targetTimeMs,
-                                           plan_.startTimeMs - tick_),
+                                           ObservationStart() - tick_),
                     tick_,
                     context_.control);
             continue;
         }
+        ClaimAttempt();
         ObserveTick(branch);
+        if constexpr (!Windowed) SkipWorseTicks(branch);
     }
+    finishTimes_.SeekAll();
 }
 
-void TreeSearchRun::FinishAttempt(Branch &branch) {
+template<bool Windowed>
+void TreeSearchRun<Windowed>::SimulatePrefix(Branch &branch, std::int64_t targetTimeMs) {
+    if constexpr (Windowed) {
+        if (attemptLocalWindows_) {
+            // Grow the ordinary search tree, but share physics only. No
+            // evaluator session, sample, failure, or Once bit belongs to a
+            // leaf until that leaf has an attempt index and its own clock.
+            if (!branch.completed) {
+                branch.state = AdvanceTo(sandbox_, branch.state.timeMs, targetTimeMs,
+                                          tick_, context_.control);
+                branch.completed = branch.state.raceCompleted || branch.state.raceGivenUp;
+            }
+            return;
+        }
+    }
+    Simulate(branch, targetTimeMs);
+}
+
+template<bool Windowed>
+void TreeSearchRun<Windowed>::FinishAttempt(Branch &branch) {
+    if (branch.accumulated) {
+        branch.cumulativeSample = branch.session->Accumulated();
+        if (!std::isfinite(branch.cumulativeSample->score) || !std::isfinite(branch.cumulativeSample->timeMs)) {
+            throw std::runtime_error("iteration evaluator returned a non-finite result");
+        }
+    }
+    if constexpr (Windowed) {
+        if (!context_.condition->Met(branch.windows)) {
+            branch.cumulativeSample.reset();
+        }
+    }
+    const bool isDriveOnly = OnlyDrives();
     if (branch.cumulativeSample &&
         (!best_.evaluation ||
          ImprovesSearchResult(context_.evaluator,
@@ -551,16 +973,23 @@ void TreeSearchRun::FinishAttempt(Branch &branch) {
                               branch.inputs.size(),
                               *best_.evaluation,
                               best_.inputs.size()))) {
-        RecordBest(*branch.cumulativeSample,
-                   branch,
-                   branch.state,
-                   WallClockSeconds());
+        RecordBest(*branch.cumulativeSample, branch, branch.cumulativeView, WallClockSeconds());
     }
     const SearchRunControl *control = context_.control;
     if (control != nullptr && control->attemptCompleted) {
         std::optional<SearchLiveUpdate> attempt;
-        if (branch.cumulativeSample) {
+        if (branch.cumulativeSample &&
+            (source_ != SearchWinnerSource::Mutation || !control->mayBecomeBest ||
+             control->mayBecomeBest(*branch.cumulativeSample, branch.inputs.size()))) {
+            if (isDriveOnly) {
+                // The whole state it was reached at.
+                Require(sandbox_.RestoreState(*branchState_), "restoring branch state");
+                Require(sandbox_.ReplaceInputs(branch.inputs), "replacing tree segment inputs");
+                branch.cumulativeView = AdvanceTo(sandbox_, branchView_.timeMs, branch.cumulativeView.timeMs, tick_,
+                                                  context_.control);
+            }
             attempt.emplace();
+            attempt->windowClock = activeClock_;
             attempt->winnerSource = source_;
             attempt->winningIterationIndex =
                     source_ == SearchWinnerSource::Mutation
@@ -589,17 +1018,58 @@ void TreeSearchRun::FinishAttempt(Branch &branch) {
     }
 }
 
-void TreeSearchRun::FinishLeaf(Branch &branch) {
-    Simulate(branch, plan_.endTimeMs);
+// While improvements are collected: the next attempt's base, when that
+// attempt begins another collection.
+template<bool Windowed>
+std::optional<std::vector<PhysicsSandboxInputEvent>> TreeSearchRun<Windowed>::NextBase() {
+    const SearchRunControl *const control = context_.control;
+    // (a claimed number is known only while its attempt is made)
+    const bool claims = iterations_ != 0u &&
+            (ClaimsPerAttempt() || (attemptLocalWindows_ && control != nullptr && control->claimIterations));
+    const std::uint64_t now = collections_.Of(claims ? attemptIndex_ + 1u : attemptIndex_);
+    if (collection_ == now) return std::nullopt;
+    collection_ = now;
+    if (control != nullptr && control->collectedBase) return control->collectedBase(now, CollectedBest(best_));
+    if (control != nullptr && control->promotedBaselineInputs) {
+        if (auto shared = control->promotedBaselineInputs()) return shared;
+    }
+    if (best_.source != SearchWinnerSource::Mutation) return std::nullopt;
+    return best_.inputs;
+}
+
+template<bool Windowed>
+void TreeSearchRun<Windowed>::FinishLeaf(Branch &branch) {
+    if constexpr (Windowed) {
+        if (attemptLocalWindows_) {
+            if (context_.control && context_.control->recordWindowClock)
+                activeClock_=std::make_shared<WindowClockEvidence>();
+            if (context_.control && context_.control->claimIterations)
+                attemptIndex_ = context_.control->claimIterations(1u);
+            Branch attempt;
+            attempt.session = context_.evaluator.CreateSession();
+            attempt.state = Require(sandbox_.RestoreState(*branchState_),
+                                    "restoring attempt-local tree leaf");
+            attempt.inputs = std::move(branch.inputs);
+            Require(sandbox_.ReplaceInputs(attempt.inputs), "applying complete tree leaf inputs");
+            branch = std::move(attempt);
+        }
+    }
+    ClaimAttempt();   // (its last ticks may all be shared ones)
+    Simulate(branch, ExecutionEnd());
     FinishAttempt(branch);
+    arePassed_ = missedTicks_.ArePassed();
     ++iterations_;
     totalMutationCount_ +=
             EffectiveInputChangeCount(treeBaseInputs_, branch.inputs);
-    if (attemptIndex_ >
-        std::numeric_limits<std::uint64_t>::max() - indexStride_) {
-        throw std::overflow_error("iteration sequence exhausted");
+    if (claimHeld_) {
+        claimHeld_ = false;
+    } else {
+        if (attemptIndex_ >
+            std::numeric_limits<std::uint64_t>::max() - indexStride_) {
+            throw std::overflow_error("iteration sequence exhausted");
+        }
+        attemptIndex_ += indexStride_;
     }
-    attemptIndex_ += indexStride_;
     ReportLive(false);
 
     if (StopRequested(context_.control) ||
@@ -612,6 +1082,20 @@ void TreeSearchRun::FinishLeaf(Branch &branch) {
     }
     // Promotion restarts from the new best instead of finishing branches
     // that were grown from the previous baseline.
+    if (collections_.On()) {
+        if (std::optional<std::vector<PhysicsSandboxInputEvent>> base = NextBase();
+            base && !SameInputs(*base, treeBaseInputs_)) {
+            mutationBaselineInputs_ = std::move(*base);
+            abandonTree_ = true;
+        }
+        return;
+    }
+    // (the shared best is asked for when there may be another)
+    if (context_.control != nullptr && context_.control->promotedBaselineRevision) {
+        const std::uint64_t revision = context_.control->promotedBaselineRevision();
+        if (!improvedInTree_ && revision == sharedRevision_) return;
+        sharedRevision_ = revision;
+    }
     std::optional<std::vector<PhysicsSandboxInputEvent>> sharedBaseline;
     if (context_.control != nullptr &&
         context_.control->promotedBaselineInputs) {
@@ -628,7 +1112,8 @@ void TreeSearchRun::FinishLeaf(Branch &branch) {
     }
 }
 
-std::optional<MutationWindowPatch> TreeSearchRun::DrawSegment(
+template<bool Windowed>
+std::optional<MutationWindowPatch> TreeSearchRun<Windowed>::DrawSegment(
         std::size_t segmentIndex,
         const Branch &parent,
         std::uint64_t parentGeneration,
@@ -686,7 +1171,8 @@ std::optional<MutationWindowPatch> TreeSearchRun::DrawSegment(
     return std::nullopt;
 }
 
-void TreeSearchRun::Expand(std::size_t segmentIndex, Branch &branch) {
+template<bool Windowed>
+void TreeSearchRun<Windowed>::Expand(std::size_t segmentIndex, Branch &branch) {
     if (segmentIndex == segments_.size() || branch.completed) {
         // A finished race cannot be changed by later segments, so the path
         // ends as one attempt.
@@ -711,7 +1197,7 @@ void TreeSearchRun::Expand(std::size_t segmentIndex, Branch &branch) {
             branch.inputs = Require(sandbox_.ReadInputs(),
                                     "reading tree segment inputs");
         }
-        Simulate(branch, range.maximumTimeMs);
+        SimulatePrefix(branch, range.maximumTimeMs);
         Expand(segmentIndex + 1u, branch);
         return;
     }
@@ -721,11 +1207,20 @@ void TreeSearchRun::Expand(std::size_t segmentIndex, Branch &branch) {
     // States every child reaches before its first changed input, ordered
     // by time. Each child simulates the parent's timeline up to that input,
     // so later children resume from the latest such state instead of
-    // repeating those ticks. Only unobserved ticks are shared, which keeps
-    // every session observing exactly the ticks of a full simulation.
-    std::vector<PhysicsSandboxState> prefix;
-    prefix.push_back(Require(sandbox_.CaptureState(), "capturing tree node"));
+    // repeating those ticks. Observed ticks are shared with the session as
+    // they left it, while no attempt is better: every session observes
+    // exactly the ticks of a full simulation.
+    struct Shared {
+        PhysicsSandboxState state;
+        std::optional<Branch> observed;
+        std::uint64_t evaluatorCalls = 0u;
+        std::uint64_t improvements = 0u;
+        std::size_t inputCount = 0u;
+    };
+    std::vector<Shared> prefix;
+    prefix.push_back({Require(sandbox_.CaptureState(), "capturing tree node"), std::nullopt});
     const Branch parent = branch.Clone();
+    const bool sharesObserved = !Windowed && mayRepeat_;
     // Every draw at this node reads the same parent inputs, so modifiers
     // may reuse what they derived from them.
     const std::uint64_t parentGeneration = ++generation_;
@@ -739,29 +1234,45 @@ void TreeSearchRun::Expand(std::size_t segmentIndex, Branch &branch) {
         std::optional<MutationWindowPatch> patch =
                 DrawSegment(segmentIndex, parent, parentGeneration, siblings);
         if (!patch) continue;
+        const std::uint64_t evaluatorCallsBefore = evaluatorCalls_;
+        const std::uint64_t improvementsBefore = improvements_;
         std::int64_t sharedUntilMs = std::min<std::int64_t>(
                 {range.maximumTimeMs,
-                 plan_.startTimeMs - tick_,
+                 sharesObserved ? range.maximumTimeMs : ObservationStart() - tick_,
                  patch->maximumTimeMs - tick_});
         if (const std::optional<std::int64_t> changedMs =
                     FirstPatchedChangeMs(parent.inputs, *patch)) {
             sharedUntilMs = std::min(sharedUntilMs, *changedMs - tick_);
         }
         sharedUntilMs = std::max(sharedUntilMs, nodeTimeMs);
-        const auto resume = std::upper_bound(
+        // Replay controls may occur between physics ticks. Reuse only a
+        // whole-tick prefix, before the first changed control; keep the
+        // original event times and AdvanceTo's alignment check intact.
+        sharedUntilMs -= (sharedUntilMs - nodeTimeMs) % tick_;
+        auto resume = std::upper_bound(
                 prefix.begin() + 1, prefix.end(), sharedUntilMs,
-                [](std::int64_t timeMs, const PhysicsSandboxState &state) {
+                [](std::int64_t timeMs, const Shared &shared) {
                     return timeMs <
-                            static_cast<std::int64_t>(state.View().timeMs);
+                            static_cast<std::int64_t>(shared.state.View().timeMs);
                 }) - 1;
+        const std::size_t inputCount = sharesObserved ? InputCountAfterWindowPatch(parent.inputs, *patch) : 0u;
+        while (resume->observed && (resume->improvements != improvements_ || inputCount < resume->inputCount)) {
+            // There is another best to beat, or an equal score could beat it.
+            resume = prefix.erase(resume) - 1;
+        }
         const std::int64_t resumeTimeMs =
-                static_cast<std::int64_t>(resume->View().timeMs);
+                static_cast<std::int64_t>(resume->state.View().timeMs);
         // The sandbox still holds the node state until the first child
         // runs; later children restore a shared state.
         Branch current = atNode ? std::move(branch) : parent.Clone();
         if (!atNode) {
-            current.state = Require(sandbox_.RestoreState(*resume),
+            current.state = Require(sandbox_.RestoreState(resume->state),
                                     "restoring tree node");
+            if (resume->observed) {
+                ClaimAttempt();
+                current = resume->observed->Clone();
+                evaluatorCalls_ += resume->evaluatorCalls;
+            }
         }
         atNode = false;
         if (resumeTimeMs > nodeTimeMs) {
@@ -784,18 +1295,36 @@ void TreeSearchRun::Expand(std::size_t segmentIndex, Branch &branch) {
         current.inputs = Require(sandbox_.ReadInputs(),
                                  "reading tree segment inputs");
         if (sharedUntilMs > resumeTimeMs) {
-            Simulate(current, sharedUntilMs);
-            prefix.insert(resume + 1,
-                          Require(sandbox_.CaptureState(),
-                                  "capturing shared tree state"));
+            const bool observes = sharedUntilMs >= ObservationStart();
+            const std::int64_t unobservedMs = ObservationStart() - tick_;
+            if (observes && resumeTimeMs < unobservedMs) {
+                SimulatePrefix(current, unobservedMs);
+                resume = prefix.insert(resume + 1,
+                                       {Require(sandbox_.CaptureState(), "capturing shared tree state"),
+                                        std::nullopt});
+            }
+            const std::int64_t startMs = static_cast<std::int64_t>(resume->state.View().timeMs);
+            if (!observes || (sharedUntilMs - startMs >= kFewestSharedTicks * tick_ && !current.completed)) {
+                SimulatePrefix(current, sharedUntilMs);
+                // (an improvement in these ticks is this child's alone)
+                if (!observes) {
+                    prefix.insert(resume + 1,
+                                  {Require(sandbox_.CaptureState(), "capturing shared tree state"), std::nullopt});
+                } else if (!current.completed && improvements_ == improvementsBefore) {
+                    prefix.insert(resume + 1,
+                                  {Require(sandbox_.CaptureState(), "capturing shared tree state"), current.Clone(),
+                                   evaluatorCalls_ - evaluatorCallsBefore, improvements_, current.inputs.size()});
+                }
+            }
         }
-        Simulate(current, range.maximumTimeMs);
+        SimulatePrefix(current, range.maximumTimeMs);
         Expand(segmentIndex + 1u, current);
     }
 }
 
 // Moves the chosen segments to the front of active.
-void TreeSearchRun::SelectBranchedSegments(std::vector<std::size_t> &active,
+template<bool Windowed>
+void TreeSearchRun<Windowed>::SelectBranchedSegments(std::vector<std::size_t> &active,
                                            std::size_t count,
                                            std::uint64_t random) const {
     if (settings_.segmentChoice == TreeSegmentChoice::Bandit) {
@@ -843,7 +1372,8 @@ void TreeSearchRun::SelectBranchedSegments(std::vector<std::size_t> &active,
     }
 }
 
-void TreeSearchRun::RecordTreeOutcome(bool improved) {
+template<bool Windowed>
+void TreeSearchRun<Windowed>::RecordTreeOutcome(bool improved) {
     if (improved && settings_.repeatImprovedSegments != 0u) {
         repeatTrees_ = settings_.repeatImprovedSegments;
         improvedSegments_ = branchedThisTree_;
@@ -871,7 +1401,8 @@ void TreeSearchRun::RecordTreeOutcome(bool improved) {
     }
 }
 
-bool TreeSearchRun::RunTree() {
+template<bool Windowed>
+bool TreeSearchRun<Windowed>::RunTree() {
     treeBaseInputs_ = mutationBaselineInputs_;
     abandonTree_ = false;
     improvedInTree_ = false;
@@ -1020,12 +1551,13 @@ bool TreeSearchRun::RunTree() {
         root.inputs = Require(sandbox_.ReadInputs(),
                               "reading promoted tree baseline");
     }
-    Simulate(root, segments_.front().minimumTimeMs - tick_);
+    SimulatePrefix(root, segments_.front().minimumTimeMs - tick_);
     Expand(0u, root);
     return true;
 }
 
-SearchResult TreeSearchRun::Execute() {
+template<bool Windowed>
+SearchResult TreeSearchRun<Windowed>::Execute() {
     const SearchRunControl *control = context_.control;
     earliestMutationTimeMs_ = std::min<std::int64_t>(
             context_.mutator.EarliestMutationTimeMs(),
@@ -1037,6 +1569,10 @@ SearchResult TreeSearchRun::Execute() {
                 "tick");
     }
     CheckCancellation(control);
+    recordsContactChecks_ = context_.evaluator.ReadsContactChecks();
+    readsClock_ = context_.evaluator.UsesSearchClock() ||
+            (context_.condition != nullptr && context_.condition->UsesSearchClock()) ||
+            (Windowed && control != nullptr && (control->recordWindowClock || control->verifyWindowClock));
     PhysicsSandboxStateView current = Require(
             sandbox_.ReadState(), "reading initial sandbox state");
     plan_ = context_.evaluator.Plan(
@@ -1059,12 +1595,19 @@ SearchResult TreeSearchRun::Execute() {
                 " Simulation horizon=" +
                 std::to_string(context_.simulationHorizonMs));
     }
+    if constexpr (Windowed) {
+        observationStartMs_ = std::min(context_.condition->FirstTemporalScoringTickMs(plan_.startTimeMs, tick_),
+                                      context_.condition->FirstWindowTickMs(tick_));
+        conditionEndMs_ = std::min<std::int64_t>(
+                context_.condition->WindowsEndMs(), context_.simulationHorizonMs);
+        conditionEndMs_ -= conditionEndMs_ % tick_;
+    }
     lastPatchTimeMs_ = std::min<std::int64_t>(
             context_.mutator.AffectedTimeRange().maximumTimeMs,
             context_.simulationHorizonMs);
     segments_ = TreeSegmentRanges(
             earliestMutationTimeMs_,
-            std::min(lastPatchTimeMs_, plan_.endTimeMs),
+            std::min(lastPatchTimeMs_, ExecutionEnd()),
             settings_.segmentCount,
             tick_);
     if (segments_.empty()) {
@@ -1077,13 +1620,30 @@ SearchResult TreeSearchRun::Execute() {
             : std::uint64_t{1} << settings_.segmentCount;
 
     const std::int64_t branchTimeMs =
-            std::min(earliestMutationTimeMs_, plan_.startTimeMs) - tick_;
+            std::min(earliestMutationTimeMs_, ObservationStart()) - tick_;
     current = AdvanceTo(sandbox_, current.timeMs, branchTimeMs, tick_,
                         control);
+    if (current.raceGivenUp) {
+        throw std::invalid_argument("a script of the map ends the base run before the passes change anything (by " +
+                                    std::to_string(branchTimeMs) + " ms): no attempt can score");
+    }
     originalBaselineInputs_ = Require(sandbox_.ReadInputs(),
                                       "reading baseline inputs");
     branchState_ = Require(sandbox_.CaptureState(), "capturing branch state");
     branchView_ = current;
+    mayRepeat_ = !Windowed && !readsClock_ && !context_.evaluator.UsesAttemptNumber() &&
+            !(context_.condition != nullptr && context_.condition->UsesAttemptNumber());
+    const bool mayRunTogether = !readsClock_ &&
+            sandbox_.Backend() == forevervalidator::SimulationBackend::OptimizedCpu &&
+            (context_.condition == nullptr || context_.condition->ReadsDriveOnly()) &&
+            (control == nullptr || !control->attemptCompleted || control->mayBecomeBest);
+    mayOnlyDrive_ = mayRunTogether && context_.evaluator.ReadsDriveOnly();
+    drivenTicks_.KeepCarCondition(context_.evaluator.ReadsCarCondition() ||
+                                  (context_.condition != nullptr && context_.condition->ReadsCarCondition()));
+    drivenTicks_.KeepWheelShapes(context_.evaluator.ReadsWheelShapes() ||
+                                 (context_.condition != nullptr && context_.condition->ReadsWheelShapes()));
+    mayPassTogether_ = mayRunTogether && !Windowed && recordsContactChecks_ &&
+            context_.evaluator.PassesOnDriveOnly() && !context_.evaluator.CompareAtEndOnly();
     // Same rule as BasicBruteForceSearch: without keyboard steering or stunt
     // scoring, analog insertion timestamps are unobservable.
     pruneRedundantAnalogInsertions_ = !current.stuntsScore &&
@@ -1100,12 +1660,30 @@ SearchResult TreeSearchRun::Execute() {
 
     ReportProgress(control, SearchProgressStage::Baseline, 0u);
     {
+        if (control && control->recordWindowClock) activeClock_=std::make_shared<WindowClockEvidence>();
         Branch baseline;
         baseline.session = context_.evaluator.CreateSession();
         baseline.state = branchView_;
         baseline.inputs = originalBaselineInputs_;
         treeBaseInputs_ = originalBaselineInputs_;
-        Simulate(baseline, plan_.endTimeMs);
+        if constexpr (Windowed) {
+            if (!attemptLocalWindows_) {
+                // A fixed physical rule cannot be repaired before the first
+                // edit. An attempt-local rule can differ even on that prefix.
+                Simulate(baseline, earliestMutationTimeMs_ - tick_);
+                bool failed = baseline.windows.failed;
+                const auto now = static_cast<std::int64_t>(baseline.state.timeMs);
+                const auto &windows = context_.condition->cuda.windows;
+                for (std::size_t i = 0; i < windows.size(); ++i) {
+                    if (windows[i].once && windows[i].toMs <= now &&
+                        (baseline.windows.met & (1u << i)) == 0u)
+                        failed = true;
+                }
+                if (failed)
+                    throw std::invalid_argument("the unchanged prefix already breaks an always/once condition");
+            }
+        }
+        Simulate(baseline, ExecutionEnd());
         FinishAttempt(baseline);
     }
     ReportLive(true);
@@ -1125,13 +1703,18 @@ SearchResult TreeSearchRun::Execute() {
     // steering with no steering in its window, for one).
     constexpr std::uint32_t kEmptyTreesBeforeRefusal = 1000u;
     std::uint32_t emptyTrees = 0u;
+    if (collections_.On() && !IterationLimitReached(control, iterations_)) {
+        if (auto base = NextBase()) mutationBaselineInputs_ = std::move(*base);
+    }
     while (!StopRequested(control) &&
            !IterationLimitReached(control, iterations_)) {
         if (!WaitForCpuTurn(control)) break;
         BeginIteration(control);
         const std::vector<PhysicsSandboxInputEvent> previousBase =
                 mutationBaselineInputs_;
-        if (!RunTree()) {
+        const bool attempted = RunTree();
+        ReleaseAttempt();
+        if (!attempted) {
             if (++emptyTrees >= kEmptyTreesBeforeRefusal) {
                 throw std::invalid_argument(
                         "tree search has nothing to change: no pass changes the base "
@@ -1140,15 +1723,17 @@ SearchResult TreeSearchRun::Execute() {
             continue;
         }
         emptyTrees = 0u;
-        RecordTreeOutcome(settings_.autoPromoteBest
+        RecordTreeOutcome(settings_.autoPromoteBest && !collections_.On()
                 ? !SameInputs(previousBase, mutationBaselineInputs_)
                 : improvedInTree_);
     }
 
     CheckCancellation(control);
+    if (control != nullptr && control->collectedBase) control->collectedBase(kNoCollection, CollectedBest(best_));
     ReportLive(true);
+    Record(true);
     if (!best_.evaluation || !best_.snapshot) {
-        throw NoEligibleEvaluation();
+        throw NoEligibleEvaluation(AttemptWindowCounts{iterations_, evaluatorCalls_, totalMutationCount_});
     }
     const PhysicsSandboxStateView restored = Require(
             sandbox_.RestoreState(*best_.snapshot),
@@ -1181,7 +1766,7 @@ SearchResult TreeSearchRun::Execute() {
             *best_.snapshot,
             best_.evaluation->objectiveScores,
             best_.evaluation->metricValues,
-            std::nullopt};
+            bestClock_};
 }
 
 }  // namespace
@@ -1198,6 +1783,7 @@ OptionSettings DefaultTreeSearchOptionSettings() {
             {"unbranchedSegments", "keep"},
             {"flatWorkerCount", "0"},
             {"autoPromoteBest", "false"},
+            {"collectAttempts", "0"},
             {"branchedSegmentDistribution", "uniform"},
             {"itemKeepPercent", "100"},
             {"segmentChoice", "random"},
@@ -1224,6 +1810,7 @@ std::optional<std::string> ValidateTreeSearchOptionSettings(
     if (!ParseBoolean(settings.at("autoPromoteBest"))) {
         return kUnreadableSetting;
     }
+    if (!ParseCollectAttempts(settings)) return CollectAttemptsError();
     const auto segmentCount =
             ParseUnsignedDecimal32(settings.at("segmentCount"));
     if (!segmentCount || *segmentCount < kMinimumTreeSegmentCount ||
@@ -1280,7 +1867,8 @@ OptionSettings DefaultAdaptiveEscalationOptionSettings() {
     return {{"segmentCount", "8"},
             {"escalateAfterTrees", "8"},
             {"migrationSeconds", "0"},
-            {"autoPromoteBest", "false"}};
+            {"autoPromoteBest", "false"},
+            {"collectAttempts", "0"}};
 }
 
 std::optional<TreeSearchSettings> ParseAdaptiveEscalationSettings(
@@ -1296,8 +1884,9 @@ std::optional<TreeSearchSettings> ParseAdaptiveEscalationSettings(
     const auto migrationSeconds =
             ParseUnsignedDecimal32(settings.at("migrationSeconds"));
     const auto autoPromoteBest = ParseBoolean(settings.at("autoPromoteBest"));
+    const auto collectAttempts = ParseCollectAttempts(settings);
     if (!segmentCount || !escalateAfterTrees || !migrationSeconds ||
-        !autoPromoteBest ||
+        !autoPromoteBest || !collectAttempts ||
         *segmentCount < kMinimumTreeSegmentCount ||
         *segmentCount > kMaximumTreeSegmentCount ||
         *escalateAfterTrees == 0u ||
@@ -1312,6 +1901,7 @@ std::optional<TreeSearchSettings> ParseAdaptiveEscalationSettings(
     parsed.escalateAfterTrees = *escalateAfterTrees;
     parsed.migrationSeconds = *migrationSeconds;
     parsed.autoPromoteBest = *autoPromoteBest;
+    parsed.collectAttempts = *collectAttempts;
     return parsed;
 }
 
@@ -1325,6 +1915,7 @@ std::optional<std::string> ValidateAdaptiveEscalationOptionSettings(
     if (!ParseBoolean(settings.at("autoPromoteBest"))) {
         return kUnreadableSetting;
     }
+    if (!ParseCollectAttempts(settings)) return CollectAttemptsError();
     const auto segmentCount =
             ParseUnsignedDecimal32(settings.at("segmentCount"));
     if (!segmentCount || *segmentCount < kMinimumTreeSegmentCount ||
@@ -1432,15 +2023,19 @@ SearchResult TreeSearch::Run(const SearchExecutionContext &context) const {
         throw std::invalid_argument(
                 "tick duration must be greater than zero");
     }
+    // Conditions that read the last improvement's car: attempts are judged
+    // and accepted one by one in the order of their numbers, the same on
+    // every engine, so they are drawn by number instead of from trees
+    // (segment_attempts.h).
     if (IsGpuSimulationBackend(CandidateBackend(context)) ||
-        context.approximatePhysics) {
+        (context.condition && context.condition->UsesLastImprovementState())) {
         return BasicBruteForceSearch(settings_).Run(context);
     }
-    if (context.condition != nullptr && context.condition->HasWindows()) {
-        throw std::invalid_argument("always and once rules in the conditions don't work with Tree search on the CPU yet: "
-                                    "use Basic bruteforce, or Tree search on a GPU or with approximate physics");
+    if (context.condition && (context.condition->HasWindows() || context.condition->HasTemporalPredicates())) {
+        TreeSearchRun<true> run(context, settings_, started);
+        return run.Execute();
     }
-    TreeSearchRun run(context, settings_, started);
+    TreeSearchRun<false> run(context, settings_, started);
     return run.Execute();
 }
 

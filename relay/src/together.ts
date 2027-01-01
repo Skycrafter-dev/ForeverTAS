@@ -10,7 +10,7 @@
 // window sends only what changed, throttled (docs/REMOTE.md has the rates); the relay passes each message on at
 // once (no timers: the object sleeps between messages, and its connections stay open while it does).
 
-import { json } from "./group";
+import { json, plainName } from "./group";
 
 export interface TogetherEnv {
   GROUPS: DurableObjectNamespace;
@@ -82,8 +82,7 @@ async function sha256(text: string): Promise<string> {
 }
 
 function clean(text: unknown, length: number, fallback: string): string {
-  const value = typeof text === "string" ? text.trim().replace(/\s+/g, " ") : "";
-  return value.slice(0, length) || fallback;
+  return plainName(text, length) || fallback;
 }
 
 interface Meta {
@@ -376,6 +375,7 @@ export class Together implements DurableObject {
   async webSocketClose(socket: WebSocket): Promise<void> {
     const person = socket.deserializeAttachment() as Person | null;
     if (!person || person.replaced) return;
+    if (!(await this.state.storage.get<Meta>("meta"))) return;   // (the session has ended: nothing is kept of it)
     if (!person.left) {
       // dropped out (the network, the window closed): away until it comes back
       try {
@@ -408,7 +408,10 @@ export class Together implements DurableObject {
   }
 
   async alarm(): Promise<void> {
-    if (!(await this.state.storage.get<Meta>("meta"))) return;
+    if (!(await this.state.storage.get<Meta>("meta"))) {
+      await this.state.storage.deleteAll();   // (what a session that had ended left behind)
+      return;
+    }
     const now = Date.now();
     for (const [key, away] of await this.state.storage.list<Away>({ prefix: "away:" })) {
       if (now - away.since < this.awayMs) continue;

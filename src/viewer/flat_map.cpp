@@ -3,6 +3,8 @@
 #include "diagnostics/diagnostics_log.h"
 #include "viewer/race_geometry.h"
 #include "viewer/render_module_library.h"
+#include "viewer/return_freed_memory.h"
+#include "viewer/viewer_shutdown.h"
 
 #include <QElapsedTimer>
 #include <QQmlEngine>
@@ -13,6 +15,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <memory>
 
 namespace forevertas::viewer {
 namespace {
@@ -35,12 +38,23 @@ struct Vertex {
     float r, g, b, a;
 };
 
-std::vector<FlatMap::Mesh> Load(const QString &packs, const QString &map, QString *error) {
+// *moving: the module's map, when blocks of it move.
+std::vector<FlatMap::Mesh> Load(const QString &packs, const QString &map, int mapWorld,
+                                std::shared_ptr<FtrmFlatMap> *moving, QString *error) {
     const RenderModuleLibrary &library = LoadedRenderModule();
     std::vector<FlatMap::Mesh> meshes;
     std::array<char, 1024> message{};
-    FtrmFlatMap *flat = library.flatMapCreate(packs.toUtf8().constData(), map.toUtf8().constData(), message.data(),
-                                              static_cast<int>(message.size()));
+    const auto create = library.flatMapCreateWithVehicle ? library.flatMapCreateWithVehicle : library.flatMapCreate;
+    if (mapWorld != FTRM_WORLD_GAME && library.flatMapCreateInWorld == nullptr) {
+        *error = TMUnlimiterMapUnsupported();
+        return meshes;
+    }
+    FtrmFlatMap *flat = mapWorld != FTRM_WORLD_GAME
+            ? library.flatMapCreateInWorld(packs.toUtf8().constData(), map.toUtf8().constData(),
+                                           mapWorld, library.flatMapCreateWithVehicle != nullptr ? 1 : 0,
+                                           message.data(), static_cast<int>(message.size()))
+            : create(packs.toUtf8().constData(), map.toUtf8().constData(), message.data(),
+                     static_cast<int>(message.size()));
     if (flat == nullptr) {
         *error = QString::fromUtf8(message.data());
         if (error->isEmpty()) *error = QObject::tr("The map could not be loaded.");
@@ -50,6 +64,7 @@ std::vector<FlatMap::Mesh> Load(const QString &packs, const QString &map, QStrin
         }
         return meshes;
     }
+    const std::shared_ptr<FtrmFlatMap> kept(flat, library.flatMapDestroy);
     const float length = std::sqrt(kLight[0] * kLight[0] + kLight[1] * kLight[1] + kLight[2] * kLight[2]);
     const int count = library.flatMapMeshCount(flat);
     for (int index = 0; index < count; ++index) {
@@ -60,6 +75,11 @@ std::vector<FlatMap::Mesh> Load(const QString &packs, const QString &map, QStrin
         FlatMap::Mesh mesh;
         mesh.translucent = (flags & FTRM_FLAT_TRANSLUCENT) != 0;
         mesh.doubleSided = (flags & FTRM_FLAT_DOUBLE_SIDED) != 0;
+        mesh.vehicle = (flags & FTRM_FLAT_VEHICLE) != 0;
+        if (library.flatMapMeshMotion != nullptr && library.flatMapMotion != nullptr) {
+            mesh.motion = library.flatMapMeshMotion(flat, index);
+        }
+        if (mesh.motion != 0) *moving = kept;
         mesh.vertices.resize(static_cast<qsizetype>(vertexCount) * static_cast<qsizetype>(sizeof(Vertex)));
         auto *out = reinterpret_cast<Vertex *>(mesh.vertices.data());
         for (int a = 0; a < 3; ++a) {
@@ -86,20 +106,37 @@ std::vector<FlatMap::Mesh> Load(const QString &packs, const QString &map, QStrin
         // Flat-map batches are grouped by translucency and sidedness, not by
         // material. A railing in the same batch does not stop horizontal water
         // from having a well-defined height. Ignore inclined/degenerate faces.
-        if (mesh.translucent) for (int v = 0; v + 2 < vertexCount; v += 3) {
+        if (mesh.translucent && !mesh.vehicle && mesh.motion == 0) for (int v = 0; v + 2 < vertexCount; v += 3) {
             const auto &a = out[v], &b = out[v + 1], &c = out[v + 2];
             const float lo = std::min({a.y,b.y,c.y}), hi = std::max({a.y,b.y,c.y});
             const float area2 = (b.x-a.x)*(c.z-a.z) - (b.z-a.z)*(c.x-a.x);
             if (hi-lo >= 0.003f || std::abs(area2) < 0.001f) continue;
-            if (!mesh.hasPlane) { mesh.planarMinY=lo; mesh.planarMaxY=hi; mesh.hasPlane=true; }
-            else { mesh.planarMinY=std::min(mesh.planarMinY,lo); mesh.planarMaxY=std::max(mesh.planarMaxY,hi); }
+            mesh.flatAreas[static_cast<int>(std::lround(lo * 1000.0f))] += std::abs(area2) * 0.5;
         }
         meshes.push_back(std::move(mesh));
     }
-    library.flatMapDestroy(flat);
     // opaque first: see-through meshes blend over them
     std::stable_partition(meshes.begin(), meshes.end(), [](const FlatMap::Mesh &mesh) { return !mesh.translucent; });
     return meshes;
+}
+
+// FlatMap::waterY
+qreal WaterHeight(const std::vector<FlatMap::Mesh> &meshes) {
+    std::map<int, double> areas;
+    double all = 0.0;
+    for (const FlatMap::Mesh &mesh : meshes) {
+        for (const auto &[height, area] : mesh.flatAreas) {
+            areas[height] += area;
+            all += area;
+        }
+    }
+    // (one surface can round to two neighbouring heights: up to 3 mm above counts with it)
+    for (const auto &[height, area] : areas) {
+        double level = 0.0;
+        for (auto at = areas.find(height); at != areas.end() && at->first <= height + 3; ++at) level += at->second;
+        if (level >= 0.9 * all) return height / 1000.0;
+    }
+    return std::numeric_limits<qreal>::quiet_NaN();
 }
 
 }  // namespace
@@ -107,8 +144,10 @@ std::vector<FlatMap::Mesh> Load(const QString &packs, const QString &map, QStrin
 FlatMap::FlatMap(QObject *parent) : QObject(parent) {}
 
 FlatMap::~FlatMap() {
-    // (a load still running finishes; its result goes nowhere, as this is gone)
-    if (loader_ != nullptr) loader_->wait();
+    // (every load still running finishes; its result goes nowhere, as this is gone)
+    for (const QPointer<QThread> &loader : loaders_) {
+        if (loader != nullptr) loader->wait();
+    }
 }
 
 bool FlatMap::available() {
@@ -127,6 +166,45 @@ void FlatMap::setMapPath(const QString &value) {
     mapPath_ = value;
     emit sourceChanged();
     sourceMayHaveChanged();
+}
+
+void FlatMap::setMapWorld(int value) {
+    if (value == mapWorld_) return;
+    mapWorld_ = value;
+    emit sourceChanged();
+    sourceMayHaveChanged();
+}
+
+void FlatMap::setRecordedFrames(const RecordedFrames &value) {
+    if (value == recordedFrames_) return;
+    recordedFrames_ = value;
+    emit sourceChanged();
+    sourceMayHaveChanged();
+    moveBlocks();
+}
+
+void FlatMap::setRaceTimeMs(double value) {
+    if (value == raceTimeMs_) return;
+    raceTimeMs_ = value;
+    emit raceTimeChanged();
+    moveBlocks();
+}
+
+// The shown map's moving blocks to where they are at the race time.
+void FlatMap::moveBlocks() {
+    if (!active_) return;
+    for (const Loaded &map : loaded_) {
+        if (map.identity != loadedKey_ || map.flat == nullptr) continue;
+        const FtrmRecordedFrames frames = recordedFrames_.forModule();
+        for (const auto &[number, motion] : map.motions) {
+            float t[12];
+            if (LoadedRenderModule().flatMapMotion(map.flat.get(), number, static_cast<int>(std::floor(raceTimeMs_)),
+                                                   &frames, t) == 0) {
+                continue;
+            }
+            motion->moveTo({{t[0], t[1], t[2]}, {t[3], t[4], t[5]}, {t[6], t[7], t[8]}, {t[9], t[10], t[11]}});
+        }
+    }
 }
 
 void FlatMap::setMapKey(const QString &value) {
@@ -171,11 +249,13 @@ void FlatMap::setActive(bool value) {
     active_ = value;
     emit activeChanged();
     load();
+    moveBlocks();
 }
 
 void FlatMap::load() {
     const QString key = identity(mapKey_.isEmpty() ? mapPath_ : mapKey_);
-    if (!active_ || !available() || packsDirectory_.isEmpty() || mapPath_.isEmpty() || key == loadedKey_) return;
+    if (!active_ || !available() || packsDirectory_.isEmpty() || mapPath_.isEmpty() || key == loadedKey_ ||
+        ViewerClosing()) return;
     // another map: shown at once when still loaded, else loaded
     loadedKey_ = key;
     const quint64 generation = ++generation_;
@@ -183,33 +263,44 @@ void FlatMap::load() {
     for (const Loaded &map : loaded_) {
         if (map.identity != key) continue;
         meshes_ = map.meshes;
+        waterY_ = map.waterY;
+        vehicleMeshes_ = map.vehicleMeshes;
         loading_ = false;   // (a load still running is for another map)
+        moveBlocks();
         emit stateChanged();
         letGo();
         return;
     }
     meshes_.clear();
+    waterY_ = std::numeric_limits<qreal>::quiet_NaN();
+    vehicleMeshes_.clear();
     emit stateChanged();
     letGo();
     const QString packs = packsDirectory_;
     const QString map = mapPath_;
-    QThread *thread = QThread::create([this, generation, key, packs, map] {
+    QThread *thread = QThread::create([this, generation, key, packs, map, mapWorld = mapWorld_,
+                                       load = std::make_shared<ViewerMapLoad>()]() mutable {
+        const std::shared_ptr<ViewerMapLoad> counted = std::move(load);   // (to the thread's end)
         QElapsedTimer timer;
         timer.start();
         QString error;
-        std::vector<Mesh> meshes = Load(packs, map, &error);
+        std::shared_ptr<FtrmFlatMap> flat;
+        std::vector<Mesh> meshes = Load(packs, map, mapWorld, &flat, &error);
         std::size_t triangles = 0u;
         for (const Mesh &mesh : meshes) triangles += static_cast<std::size_t>(mesh.vertices.size()) / sizeof(Vertex) / 3u;
         diagnostics::Log("simplified view: %s in %lld ms (%zu meshes, %zu triangles)%s%s",
                          error.isEmpty() ? "map loaded" : "map not loaded", static_cast<long long>(timer.elapsed()),
                          meshes.size(), triangles, error.isEmpty() ? "" : ": ", qUtf8Printable(error));
         QMetaObject::invokeMethod(
-                this, [this, generation, key, meshes = std::move(meshes), error]() mutable {
-                    loaded(generation, key, std::move(meshes), error);
+                this, [this, generation, key, meshes = std::move(meshes), flat = std::move(flat), error]() mutable {
+                    loaded(generation, key, std::move(meshes), std::move(flat), error);
                 },
                 Qt::QueuedConnection);
     });
-    loader_ = thread;
+    loaders_.erase(std::remove_if(loaders_.begin(), loaders_.end(),
+                                  [](const QPointer<QThread> &loader) { return loader.isNull(); }),
+                   loaders_.end());
+    loaders_.emplace_back(thread);
     loading_ = true;
     connect(thread, &QThread::finished, thread, &QObject::deleteLater);
     thread->start(QThread::LowPriority);
@@ -217,13 +308,18 @@ void FlatMap::load() {
 }
 
 void FlatMap::loaded(quint64 generation, const QString &identity, std::vector<Mesh> meshes,
-                     const QString &error) {
+                     std::shared_ptr<FtrmFlatMap> flat, const QString &error) {
+    ReturnFreedMemoryAfterLoads();
     if (generation != generation_) return;   // (a newer map is loading)
     loading_ = false;
     error_ = error;
     meshes_.clear();
+    waterY_ = std::numeric_limits<qreal>::quiet_NaN();
+    vehicleMeshes_.clear();
     Loaded map;
     map.identity = identity;
+    map.flat = std::move(flat);
+    map.waterY = WaterHeight(meshes);
     for (Mesh &mesh : meshes) {
         auto geometry = std::make_unique<RaceGeometry>();
         QQmlEngine::setObjectOwnership(geometry.get(), QQmlEngine::CppOwnership);
@@ -235,15 +331,23 @@ void FlatMap::loaded(quint64 generation, const QString &identity, std::vector<Me
         item.insert(QStringLiteral("geometry"), QVariant::fromValue(static_cast<QObject *>(geometry.get())));
         item.insert(QStringLiteral("translucent"), mesh.translucent);
         item.insert(QStringLiteral("doubleSided"), mesh.doubleSided);
-        if (mesh.hasPlane) {
-            item.insert(QStringLiteral("planarMinY"), mesh.planarMinY);
-            item.insert(QStringLiteral("planarMaxY"), mesh.planarMaxY);
+        if (mesh.motion != 0) {
+            auto found = std::find_if(map.motions.begin(), map.motions.end(),
+                                      [&mesh](const auto &motion) { return motion.first == mesh.motion; });
+            if (found == map.motions.end()) {
+                found = map.motions.emplace(map.motions.end(), mesh.motion, std::make_unique<MovingBlockPlace>());
+                QQmlEngine::setObjectOwnership(found->second.get(), QQmlEngine::CppOwnership);
+            }
+            item.insert(QStringLiteral("motion"), QVariant::fromValue(static_cast<QObject *>(found->second.get())));
         }
-        map.meshes.push_back(item);
+        (mesh.vehicle ? map.vehicleMeshes : map.meshes).push_back(item);
         map.geometries.push_back(std::move(geometry));
     }
     meshes_ = map.meshes;
+    waterY_ = map.waterY;
+    vehicleMeshes_ = map.vehicleMeshes;
     if (error.isEmpty()) loaded_.push_back(std::move(map));
+    moveBlocks();
     emit stateChanged();
 }
 

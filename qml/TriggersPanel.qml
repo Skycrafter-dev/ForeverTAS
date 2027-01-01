@@ -4,9 +4,10 @@ import QtQuick.Controls.impl
 import QtQuick.Layouts
 
 // The map's boxes, shapes and car poses (its triggers): every tab on the map
-// has them, the targets use them and the conditions name them. One line each:
-// its kind by its glyph (lit when the target uses it), the target button;
-// the one clicked opens its editor under it.
+// has them. Only their places and outlines: the Target panel says which one
+// the target uses, the Conditions panel which ones attempts must not touch.
+// One line each, its kind by its glyph; the one clicked opens its editor
+// under it.
 Rectangle {
     id: root
 
@@ -33,8 +34,15 @@ Rectangle {
         return -1
     }
 
-    // one trigger: its glyph (lit when the target uses it), its name, the
-    // target button; a click edits it
+    // A number or name still being typed is for the trigger edited so far: its
+    // field stores it as it loses the focus.
+    function leaveField() {
+        const field = root.Window.activeFocusItem
+        if (field && typeof field.selectAll === "function")
+            field.focus = false
+    }
+
+    // one trigger: its glyph and its name; a click edits it
     component TriggerRow: Rectangle {
         id: row
         required property var modelData
@@ -56,26 +64,29 @@ Rectangle {
         HoverHandler { id: rowHover }
         ToolTip.visible: rowHover.hovered
         ToolTip.delay: 900
-        ToolTip.text: (row.modelData.chosen ? qsTr("The target uses it. ") : "")
-                      + qsTr("In conditions: %1").arg(row.modelData.condition)
+        ToolTip.text: qsTr("In conditions: %1").arg(row.modelData.condition)
 
         // a click on the line: edit this one
         MouseArea {
             anchors.fill: parent
-            onClicked: root.controller.editTrigger(row.modelData.kind, row.modelData.index)
+            enabled: !root.controller.customVolumeDrawing
+            onClicked: {
+                root.leaveField()
+                root.controller.editTrigger(row.modelData.kind, row.modelData.index)
+            }
         }
 
         RowLayout {
             anchors.fill: parent
             anchors.leftMargin: 8
-            anchors.rightMargin: 4
+            anchors.rightMargin: 8
             spacing: 8
 
             IconImage {
                 source: "qrc:/icons/" + (row.pose ? "axis-3d" : row.modelData.kind === "shape" ? "pentagon"
                                                                                                  : "box") + ".svg"
                 sourceSize: Qt.size(16, 16)
-                color: row.modelData.chosen ? AppTheme.accent : AppTheme.textFaint
+                color: AppTheme.textFaint
             }
             Label {
                 Layout.fillWidth: true
@@ -84,30 +95,7 @@ Rectangle {
                 color: row.edited ? AppTheme.text : AppTheme.textMuted
                 font.weight: row.edited ? Font.DemiBold : Font.Normal
             }
-            IconButton {
-                objectName: "useTriggerButton"
-                icon.source: "qrc:/icons/crosshair.svg"
-                icon.color: row.modelData.chosen ? AppTheme.accent : AppTheme.textMuted
-                selected: row.modelData.chosen
-                tip: row.modelData.chosen ? qsTr("The target uses it")
-                                          : qsTr("Use it for the target and move the camera to it")
-                enabled: !root.controller.running
-                onClicked: root.controller.chooseTrigger(row.modelData.kind, row.modelData.index)
-            }
         }
-    }
-
-    // a small button with an icon and its explanation on hover
-    component IconButton: ThemedIconButton {
-        property string tip
-        Layout.preferredWidth: 28
-        Layout.preferredHeight: 28
-        icon.width: 15
-        icon.height: 15
-        Accessible.name: tip
-        ToolTip.visible: hovered
-        ToolTip.delay: 500
-        ToolTip.text: tip
     }
 
     ScrollView {
@@ -140,7 +128,7 @@ Rectangle {
                         implicitHeight: 30
                         leftPadding: 8
                         rightPadding: 10
-                        enabled: !root.controller.running
+                        enabled: !root.controller.running && !root.controller.customVolumeDrawing
                         Accessible.name: modelData.tip
                         ToolTip.visible: hovered
                         ToolTip.delay: 500

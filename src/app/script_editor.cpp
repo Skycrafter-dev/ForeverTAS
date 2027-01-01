@@ -74,13 +74,59 @@ ScriptEditor::ScriptEditor(QQuickItem *parent) : QQuickItem(parent) {
 QString ScriptEditor::text() const { return lines_.join(QLatin1Char('\n')); }
 
 void ScriptEditor::setText(const QString &text) {
-    lines_ = text.split(QLatin1Char('\n'));
+    QStringList lines = text.split(QLatin1Char('\n'));
+    const bool changed = lines != lines_;
+    replaceAll(std::move(lines), {});
+    if (changed) setModified(true);
+}
+
+QPointF ScriptEditor::replaceTextKeepingView(const QString &text) {
+    QStringList lines = text.split(QLatin1Char('\n'));
+    if (lines == lines_) {
+        setModified(false);
+        return viewport_.topLeft();
+    }
+
+    // One replaced range bounded by complete unchanged lines. This follows
+    // the same line when an edit inserts/deletes lines above it, without a
+    // full diff or text layout on a long script.
+    const int oldCount = lineCount();
+    const int newCount = static_cast<int>(lines.size());
+    const int sharedCount = std::min(oldCount, newCount);
+    int prefix = 0;
+    while (prefix < sharedCount && lines_[prefix] == lines[prefix]) ++prefix;
+    int suffix = 0;
+    while (suffix < sharedCount - prefix &&
+           lines_[oldCount - 1 - suffix] == lines[newCount - 1 - suffix]) ++suffix;
+    const auto mapped = [=](int line) {
+        if (line < prefix) return line;
+        if (line >= oldCount - suffix) return line + newCount - oldCount;
+        return std::min(line, std::max(prefix, newCount - 1 - suffix));
+    };
+
+    const qreal height = lineHeight();
+    const int topLine = std::clamp(
+            static_cast<int>(std::floor((viewport_.y() - padding_) / height)), 0, oldCount - 1);
+    const QPointF origin(viewport_.x(), viewport_.y() + (mapped(topLine) - topLine) * height);
+    replaceAll(std::move(lines), {mapped(cursor_.line), cursor_.column});
+    return origin;
+}
+
+void ScriptEditor::replaceAll(QStringList lines, Position cursor) {
+    lines_ = std::move(lines);
     undo_.clear();
     redo_.clear();
-    cursor_ = anchor_ = {};
+    cursor_ = anchor_ = clamp(cursor);
     preferredX_ = -1.0;
+    setModified(false);
     emit undoChanged();
     contentChanged();
+}
+
+void ScriptEditor::setModified(bool modified) {
+    if (modified == modified_) return;
+    modified_ = modified;
+    emit modifiedChanged();
 }
 
 void ScriptEditor::setFont(const QFont &font) {
@@ -199,6 +245,7 @@ void ScriptEditor::undo() {
     anchor_ = last.anchorBefore;
     preferredX_ = -1.0;
     redo_.push_back(std::move(last));
+    setModified(true);
     emit undoChanged();
     contentChanged();
 }
@@ -211,6 +258,7 @@ void ScriptEditor::redo() {
     preferredX_ = -1.0;
     next.typing = false;
     undo_.push_back(std::move(next));
+    setModified(true);
     emit undoChanged();
     contentChanged();
 }
@@ -253,6 +301,7 @@ void ScriptEditor::edit(const QString &text, bool typing) {
     redo_.clear();
     cursor_ = anchor_ = end;
     preferredX_ = -1.0;
+    setModified(true);
     emit undoChanged();
     contentChanged();
 }

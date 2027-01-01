@@ -14,7 +14,7 @@ or on different ones, and searches in several of them at the same time.
   change of them (its lineage: the replay it came from, the results kept, the
   edits, the TAS it was branched from, a run code), and a default setup.
 - A **tab** is a window onto one TAS with a setup of its own (passes, target,
-  conditions, search, physics, autorestart). It starts from its TAS's default
+  conditions, search, autorestart). It starts from its TAS's default
   setup; **Save setup to TAS** (right-click a tab) makes its setup the TAS's
   default. Two tabs on the same TAS share its base.
 
@@ -49,6 +49,13 @@ A tab closed takes its car away.
 
 When ForeverTAS starts again, every tab reopens as it was (its TAS, its
 setup, its name, its camera, the tab shown), its search stopped.
+
+A results folder has one window: starting ForeverTAS again while one is open
+on it shows that window (`src/app/window_instance.h`). With another results
+folder, a second window opens. When the results folder is not there at the
+start (its drive is not connected), ForeverTAS says so; the tabs found in it
+once it is back are kept in `tabs.json` after the window's own, and open at
+the next start.
 
 ## Opening a replay or a map
 
@@ -113,8 +120,6 @@ computer is shared equally between the searches running:
   time (a search's base run and its measurements are batches too); the one
   that has had the least time on the card goes next, so each gets the same
   time whatever its batch size.
-- Approximate physics on the CPU runs its candidates in batches on its
-  threads: a batch takes its threads when it is its turn.
 - Room and group machines (docs/REMOTE.md) search for one tab at a time: the
   tab shown when a search starts uses them until it stops.
 
@@ -163,7 +168,7 @@ tab stays: panels, graphics, the glass look.
 | Graphics styles, scripted telemetry, gamepad, whiteboards | app (whiteboards by map) | the app's settings |
 | Results history | map | `<results folder>/<map>/<session>/` |
 | Base inputs and lineage, default setup, name, map file, origin | TAS | `<results folder>/<map>/tases/<id>/tas.json`, `base-NNNNNN.txt` |
-| Passes (with each type's settings), target and the box, shape or pose it uses, conditions, search and its settings, devices and the CPU's physics engine, Approximate, randomize seeds, search end, preview extent, window chains, autorestart | tab | `<results folder>/tabs.json` |
+| Passes (with each type's settings), target and the box, shape or pose it uses, conditions, search and its settings, devices and the CPU's physics engine, randomize seeds, search end, preview extent, window chains, autorestart | tab | `<results folder>/tabs.json` |
 | The map's boxes, shapes and car poses (its triggers), shared by its tabs | map | app settings, `triggers/<map key>/` |
 | Tab name, order, the tab shown, camera | tab | `<results folder>/tabs.json` |
 | A running search, its results, the History row chosen, base evaluation | tab | not saved (History is) |
@@ -211,7 +216,7 @@ all TASes** shows them. One row per search:
 | Target | what it searched |
 | Best | its restarts' best result (running: the live one too); the header says which when every search has the same, else each value has its unit |
 | Restarts, Gains | its restarts, and how many beat the base they searched from |
-| Tab, Search with | the tab it ran in (a closed tab greyed); the search, passes, physics |
+| Tab, Search with | the tab it ran in (a closed tab greyed); the search, passes, device |
 
 Narrow, the least needed columns go first (Search with, Tab, Target,
 Restarts, Gains, When, TAS); the number, the best and the owner stay. A
@@ -246,9 +251,8 @@ A click on a row shows its run in the race view (**Show base** goes back to
 the base); under the table it says, for the row chosen, its result and
 gain, TAS, tab, search, restart, base revision, when, whether it was kept
 (and as which revision of which TAS), the target's other result columns
-(At, Distance...) and, for approximate searches, what the approximate
-physics expected and the drift, what searched (target, search,
-passes, physics, attempts and time). **Keep** makes it the base of the shown
+(At, Distance...), what searched (target, search, passes, device, attempts
+and time). **Keep** makes it the base of the shown
 tab's TAS, **New TAS** starts a TAS from it in a new tab that opens in the
 background (History and the tab shown stay; **Show it** shows it), **Copy**
 copies its inputs, **Inputs** shows them. The right button also has New TAS in
@@ -261,6 +265,13 @@ gain, whose it is, its run seen from above over the shown tab's base as it
 is now, where it came from, what searched, attempts and time, and whether
 it was kept. History reads the search's newest 256 restarts at first;
 **Show all** under the table reads every one.
+
+**After an interruption.** When a search has a valid best, ForeverTAS
+checkpoints its latest saved result and input script in the background. If
+ForeverTAS closes unexpectedly, open History again to recover that restart.
+It is marked **Recovered after interruption**; the search itself will not
+resume. A checkpoint does not replace a restart that was already saved,
+and attempts after the last checkpoint are not recovered.
 
 **What is read, and when.** Nothing until the History or TASes panel is
 shown, and then off the window's thread: the map's sessions (its folder's, and its 0.3 key's; nothing of
@@ -278,7 +289,8 @@ Each restart saves the base inputs' own result in it (`base` in
 
 Each session also keeps what it started with, so a row can take a search
 up again: `setup` in `session.json` is the tab's setup as one of your
-setups is kept (`code`, a settings code; `autorestart`; `physics`), and
+setups is kept (`code`, a settings code; `autorestart`; before 0.5.2 also `physics`,
+read only to say that approximate search is gone), and
 `bases/base-NNNNNN.txt` each base revision its restarts searched from.
 A row's **Setup it searched with** lays that restart's pass seeds
 (`modifierSeeds`) on the code's turned-on passes: it can be used in a tab,
@@ -384,6 +396,13 @@ shown has the same first result column). `get(row)`, `indexOfKey(key)`,
 `indexOf(session, restart)`, `inputsOf(row)`, `bestOfTas(tasId)`,
 `rowsOfTas(tasId)`, `searchOf(session)`, `openFolder(searchKey)`,
 `reload()`.
+
+History's restart table puts **When** first by default and lists active
+restarts first, then the newest recordings. **At** is the in-race time at
+which the result was measured, not when it was recorded. Clicking a header
+remembers a separate sort and direction for the search list and for restarts;
+dragging or hiding a column does not change the sort. Existing custom
+column orders and visibility are preserved.
 
 Roles: `key`, `owner` ("" for this ForeverTAS), `ownerId` and `rowId`
 (the source's ids for the owner and the row), `local`, `tasId`,

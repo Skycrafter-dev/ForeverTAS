@@ -1,0 +1,32 @@
+{
+    "approximate": {
+        "description": "52.6 m/s at 6.38 s",
+        "drift": 0.004,
+        "score": 52.6
+    },
+    "description": "Velocity: 209.27244 km/h (58.1312334 m/s) at 00:00:05.04",
+    "elapsed": "11808656",
+    "evaluatorCalls": "4000",
+    "improvements": "8",
+    "inputs": [
+        [
+            0,
+            1,
+            1,
+            1,
+            0
+        ]
+    ],
+    "iteration": "9",
+    "iterations": "60",
+    "lastImprovement": "11327149",
+    "metrics": [
+    ],
+    "mutationCount": "23",
+    "mutations": "133",
+    "objectives": [
+    ],
+    "score": 58.13123335116216,
+    "source": 1,
+    "timeMs": 5040
+}

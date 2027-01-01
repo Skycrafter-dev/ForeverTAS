@@ -1,10 +1,12 @@
 #include "viewer/render_module_library.h"
 #include "diagnostics/diagnostics_log.h"
+#include "viewer/qt_vulkan_lock.h"
 
 #include <QWindow>
 #include <QCoreApplication>
 #include <QDebug>
 #include <QDir>
+#include <QFileInfo>
 #include <QPointer>
 #include <QThread>
 #include <QLibrary>
@@ -20,6 +22,14 @@
 #define FOREVERTAS_REPLACES_LOST_DEVICE 1
 #endif
 
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+#include <cstdio>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -47,6 +57,16 @@ const RenderModuleLibrary &LoadedRenderModule() {
         candidates << base + QStringLiteral("/forevertas-render-module")
                    << base + QStringLiteral("/../lib/forevertas-render-module");
         for (const QString &candidate : candidates) {
+#ifdef Q_OS_WIN
+            if (candidate == overridePath) {
+                // Windows looks for a DLL's own DLLs beside the executable: a
+                // module elsewhere takes them from its own folder instead (the
+                // load below then finds it already loaded)
+                const QString file = QDir::toNativeSeparators(QFileInfo(candidate).absoluteFilePath());
+                LoadLibraryExW(reinterpret_cast<const wchar_t *>(file.utf16()), nullptr,
+                               LOAD_WITH_ALTERED_SEARCH_PATH);
+            }
+#endif
             // Kept loaded for the rest of the run.
             auto *const module = new QLibrary(candidate);
             if (!module->load()) {
@@ -57,6 +77,9 @@ const RenderModuleLibrary &LoadedRenderModule() {
                                          << module->errorString();
                 }
                 delete module;
+                if (candidate == overridePath) {
+                    break;  // only the module asked for, never another
+                }
                 continue;
             }
             const auto resolve = [module](const char *name) {
@@ -66,19 +89,36 @@ const RenderModuleLibrary &LoadedRenderModule() {
             const auto label = reinterpret_cast<FtrmModeLabelFunction>(resolve("ftrm_mode_label"));
             result.create = reinterpret_cast<FtrmCreateFunction>(resolve("ftrm_create"));
             result.prepare = reinterpret_cast<FtrmPrepareFunction>(resolve("ftrm_prepare"));
+            result.setMapWorld = reinterpret_cast<FtrmSetMapWorldFunction>(resolve("ftrm_set_map_world"));
+            result.setRecordedFrames = reinterpret_cast<FtrmSetRecordedFramesFunction>(
+                    resolve("ftrm_set_recorded_frames"));
             result.upload = reinterpret_cast<FtrmUploadFunction>(resolve("ftrm_upload"));
             result.setControls = reinterpret_cast<FtrmSetControlsFunction>(resolve("ftrm_set_controls"));
+            result.setTrackWireframe = reinterpret_cast<FtrmSetTrackWireframeFunction>(
+                    resolve("ftrm_set_track_wireframe"));
+            result.setTrackWire = reinterpret_cast<FtrmSetTrackWireFunction>(resolve("ftrm_set_track_wire"));
             result.release = reinterpret_cast<FtrmReleaseFunction>(resolve("ftrm_release"));
             result.destroy = reinterpret_cast<FtrmDestroyFunction>(resolve("ftrm_destroy"));
             result.allowFloat64 = reinterpret_cast<FtrmAllowFloat64Function>(resolve("ftrm_allow_float64"));
             result.exportVideo = reinterpret_cast<FtrmExportVideoFunction>(resolve("ftrm_export_video"));
+            result.exportVideoInWorld = reinterpret_cast<FtrmExportVideoInWorldFunction>(
+                    resolve("ftrm_export_video_in_world"));
+            result.exportVideoWithFrames = reinterpret_cast<FtrmExportVideoWithFramesFunction>(
+                    resolve("ftrm_export_video_with_frames"));
             result.carState = reinterpret_cast<FtrmCarStateFunction>(resolve("ftrm_car_state"));
             result.deviceNotice = reinterpret_cast<FtrmDeviceNoticeFunction>(resolve("ftrm_device_notice"));
             result.drawPixels = reinterpret_cast<FtrmDrawPixelsFunction>(resolve("ftrm_draw_pixels"));
             result.flatMapCreate = reinterpret_cast<FtrmFlatMapCreateFunction>(resolve("ftrm_flat_map_create"));
+            result.flatMapCreateWithVehicle = reinterpret_cast<FtrmFlatMapCreateWithVehicleFunction>(
+                    resolve("ftrm_flat_map_create_with_vehicle"));
+            result.flatMapCreateInWorld = reinterpret_cast<FtrmFlatMapCreateInWorldFunction>(
+                    resolve("ftrm_flat_map_create_in_world"));
             result.flatMapMeshCount =
                     reinterpret_cast<FtrmFlatMapMeshCountFunction>(resolve("ftrm_flat_map_mesh_count"));
             result.flatMapMesh = reinterpret_cast<FtrmFlatMapMeshFunction>(resolve("ftrm_flat_map_mesh"));
+            result.flatMapMeshMotion = reinterpret_cast<FtrmFlatMapMeshMotionFunction>(
+                    resolve("ftrm_flat_map_mesh_motion"));
+            result.flatMapMotion = reinterpret_cast<FtrmFlatMapMotionFunction>(resolve("ftrm_flat_map_motion"));
             result.flatMapDestroy = reinterpret_cast<FtrmFlatMapDestroyFunction>(resolve("ftrm_flat_map_destroy"));
             result.vulkanInstanceExtensions = reinterpret_cast<FtrmVulkanInstanceExtensionsFunction>(
                     resolve("ftrm_vulkan_instance_extensions"));
@@ -105,6 +145,9 @@ const RenderModuleLibrary &LoadedRenderModule() {
                 module->unload();
                 delete module;
                 result = {};
+                if (candidate == overridePath) {
+                    break;
+                }
                 continue;
             }
             result.label = QString::fromUtf8(label());
@@ -120,6 +163,27 @@ const RenderModuleLibrary &LoadedRenderModule() {
         return result;
     }();
     return library;
+}
+
+QString TMUnlimiterMapUnsupported() {
+    return QObject::tr("The In-game module is older than this app and can't build this map as TMUnlimiter does.");
+}
+
+bool PrepareModuleMap(const RenderModuleLibrary &library, FtrmModule *module, const char *map, int mapWorld,
+                      const RecordedFrames &frames, char *error, int errorSize) {
+    if ((mapWorld != FTRM_WORLD_GAME &&
+         (library.setMapWorld == nullptr || library.setMapWorld(module, mapWorld) == 0)) ||
+        (!frames.empty() && library.setRecordedFrames == nullptr)) {
+        if (error != nullptr && errorSize > 0)
+            std::snprintf(error, static_cast<std::size_t>(errorSize), "%s",
+                          TMUnlimiterMapUnsupported().toUtf8().constData());
+        return false;
+    }
+    if (!frames.empty()) {
+        const FtrmRecordedFrames recorded = frames.forModule();
+        library.setRecordedFrames(module, &recorded);
+    }
+    return library.prepare(module, map, 0, error, errorSize) != 0;
 }
 
 namespace {
@@ -173,6 +237,14 @@ std::atomic<int> &Generation() {
     return generation;
 }
 
+// Qt's submissions and waits outside a window's frame hold the queue too.
+void LockQueueInQt(QVulkanInstance *instance, const FtrmVulkanDevice &device) {
+    const RenderModuleLibrary &library = LoadedRenderModule();
+    if (!LockQueueInQtCalls(instance, static_cast<VkDevice>(device.device), library.lockQueue, library.unlockQueue)) {
+        diagnostics::Log("in-game: Qt's waits for the graphics card do not hold the shared queue");
+    }
+}
+
 // Tries over a few seconds: the card can take a moment to come back.
 constexpr int kReopenAttempts = 20;
 constexpr int kReopenWaitMs = 250;
@@ -194,6 +266,7 @@ void ReplaceLostDevice(QQuickWindow *window) {
         made = library.vulkanReopen(&device, error.data(), static_cast<int>(error.size())) != 0;
     }
     if (made) {
+        LockQueueInQt(window->vulkanInstance(), device);
         window->setGraphicsDevice(QQuickGraphicsDevice::fromDeviceObjects(
                 static_cast<VkPhysicalDevice>(device.physicalDevice), static_cast<VkDevice>(device.device),
                 static_cast<int>(device.queueFamily), static_cast<int>(device.queueIndex)));
@@ -284,6 +357,7 @@ bool StartRenderModuleVulkan() {
     diagnostics::Log("in-game: Vulkan %u.%u on %s (queue family %u), %llu MiB", VK_API_VERSION_MAJOR(apiVersion),
                      VK_API_VERSION_MINOR(apiVersion), qUtf8Printable(vulkan.driver), device.queueFamily,
                      static_cast<unsigned long long>(vulkan.memory >> 20u));
+    LockQueueInQt(instance, device);
     vulkan.instance = instance;
     vulkan.device = device;
     vulkan.ready = true;
@@ -370,6 +444,11 @@ bool DrawsOnRenderModuleDevice(const QQuickWindow *window) {
     return Vulkan().windows.count(window) != 0;
 }
 
+void AssumeRenderModuleDeviceForTests(const QQuickWindow *window) {
+    Vulkan().ready = true;
+    Vulkan().windows.insert(window);
+}
+
 int RenderModuleDeviceGeneration() {
     return Generation().load();
 }
@@ -423,6 +502,15 @@ std::vector<FtrmControl> RenderModuleControls(
             break;
         case PhysicsSandboxInputAction::Respawn:
             control.control = FTRM_RESPAWN;
+            break;
+        case PhysicsSandboxInputAction::Horn:
+            control.control = FTRM_HORN;
+            break;
+        case PhysicsSandboxInputAction::TMUnlimiterKey1:
+            control.control = FTRM_TMUNLIMITER_KEY1;
+            break;
+        case PhysicsSandboxInputAction::TMUnlimiterKey2:
+            control.control = FTRM_TMUNLIMITER_KEY2;
             break;
         default:
             // Race start and finish markers: the module's race knows them.

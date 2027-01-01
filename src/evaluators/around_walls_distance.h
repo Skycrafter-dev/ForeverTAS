@@ -24,6 +24,9 @@ public:
         std::size_t triangles = 0u;  // after clipping to the box
         std::size_t nodes = 0u;      // nodes with a path to the trigger
         std::size_t sweeps = 0u;     // sphere sweeps while building
+        std::size_t corners = 0u;    // points candidates are kept for
+        double gridCell = 0.0;       // metres between the ones in the box
+        std::size_t bytes = 0u;      // about what it holds, with its GPU table
         double buildSeconds = 0.0;
     };
 
@@ -38,12 +41,15 @@ public:
             const std::vector<forevervalidator::experimental::PhysicsSandboxCollisionTriangle>
                     &notWalls,
             double radius,
-            double reach);
+            double reach,
+            // To build it: 0 is all the processor's.
+            unsigned threads = 0u);
     ~AroundWallsDistance();
 
     // The same, kept for the process: a later search on the same walls,
     // trigger, radius and reach reuses it, with the candidates its queries
-    // filled. The last kSharedGraphs stay.
+    // filled. The last kSharedGraphs stay, at most kSharedBytes of them (and
+    // the ones a search holds).
     static std::shared_ptr<const AroundWallsDistance> Shared(
             const std::vector<forevervalidator::experimental::PhysicsSandboxCollisionTriangle>
                     &map,
@@ -52,8 +58,11 @@ public:
             const std::vector<forevervalidator::experimental::PhysicsSandboxCollisionTriangle>
                     &notWalls,
             double radius,
-            double reach);
-    static constexpr std::size_t kSharedGraphs = 8u;
+            double reach,
+            unsigned threads = 0u);
+    // (a GPU search takes the ways to every checkpoint of the map)
+    static constexpr std::size_t kSharedGraphs = 64u;
+    static constexpr std::size_t kSharedBytes = std::size_t{256u} << 20u;
     AroundWallsDistance(const AroundWallsDistance &) = delete;
     AroundWallsDistance &operator=(const AroundWallsDistance &) = delete;
 
@@ -70,6 +79,11 @@ public:
         std::uint32_t blockedNodes[kBlockers];
         std::uint32_t blockers[kBlockers];
         std::size_t next = 0u;
+        // The queries before were left out: another node could have been
+        // remembered. A query that none can have changed makes it known
+        // again, any other is unsure.
+        bool isUnknown = false;
+        bool isUnsure = false;
 
         Memory() {
             std::fill(std::begin(blockedNodes), std::end(blockedNodes), kNoNode);
@@ -87,9 +101,16 @@ public:
     // Path from a sphere of the radius at `center` until it touches the
     // trigger.
     Path PathTo(const forevervalidator::Vector3 &center, Memory &memory) const;
+    // The same answer without what queries of places nearby have found out:
+    // slower.
+    Path PathToOnItsOwn(const forevervalidator::Vector3 &center, Memory &memory) const;
     // The same through every node, without the precomputed candidates:
     // slow, for tests.
     Path SearchPathTo(const forevervalidator::Vector3 &center) const;
+
+    // No path from a point is shorter than this, whatever the memory. It
+    // changes by no more than a point moves.
+    double LeastLength(double x, double y, double z) const;
 
     const Stats &stats() const;
 
@@ -105,6 +126,8 @@ public:
 
 private:
     struct Impl;
+    struct Place;
+    class Places;
     static std::vector<std::uint8_t> PackGpuTable(const Impl &impl, bool fillAll);
     std::unique_ptr<const Impl> impl_;
 };

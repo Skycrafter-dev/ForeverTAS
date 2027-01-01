@@ -3,7 +3,7 @@
 // each: resident memory, the viewer's retained preview bytes and, on a GPU
 // backend, the device memory this process uses (nvidia-smi).
 //
-//   forevertas-restart-soak PACKS REPLAY BACKEND SECONDS [ATTEMPTS [approximate]]
+//   forevertas-restart-soak PACKS REPLAY BACKEND SECONDS [ATTEMPTS]
 //
 // Prints a line per restart and, at the end, the growth per restart over the
 // second half of the run.
@@ -78,7 +78,7 @@ struct Sample {
 
 int main(int argc, char **argv) {
     if (argc < 5) {
-        std::cerr << "usage: forevertas-restart-soak PACKS REPLAY BACKEND SECONDS [ATTEMPTS [approximate]]\n";
+        std::cerr << "usage: forevertas-restart-soak PACKS REPLAY BACKEND SECONDS [ATTEMPTS]\n";
         return 2;
     }
     QGuiApplication application(argc, argv);
@@ -91,7 +91,6 @@ int main(int argc, char **argv) {
     const QString backend = QString::fromLocal8Bit(argv[3]);
     const int seconds = std::atoi(argv[4]);
     const QString attempts = argc > 5 ? QString::fromLocal8Bit(argv[5]) : QStringLiteral("200");
-    const bool approximate = argc > 6 && QString::fromLocal8Bit(argv[6]) == QStringLiteral("approximate");
 
     forevertas::app::SearchController controller;
     forevertas::viewer::RaceViewerController viewer;
@@ -124,7 +123,6 @@ int main(int argc, char **argv) {
     controller.previewBaseInputs();
     WaitUntil([&] { return viewer.loaded(); }, 30000);
     controller.setSimulationBackendId(backend);
-    controller.setApproximatePhysics(approximate);
     controller.setSimulationHorizonMs(QStringLiteral("2000"));
     controller.setModifierPassSetting(0, QStringLiteral("minTimeMs"), QStringLiteral("0"));
     controller.setModifierPassSetting(0, QStringLiteral("maxTimeMs"), QStringLiteral("1500"));

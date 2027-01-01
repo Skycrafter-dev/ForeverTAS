@@ -29,6 +29,10 @@ T Require(forevervalidator::DiscriminatedResult<T, Error> result,
 
 }  // namespace
 
+std::string FormatReplayInputScript(const std::vector<SandboxInputEvent> &recordedInputs) {
+    return FormatInputScript(recordedInputs, std::nullopt, InputScriptFormat::RaceRoundTrip);
+}
+
 std::string ExtractReplayInputScript(
         const std::string &packsDirectory,
         const std::string &replayPath) {
@@ -51,7 +55,7 @@ std::string ExtractReplayInputScript(
     Require(
             sandbox.LoadReplay({replay.data(), replay.size()}, identity),
             "loading replay");
-    return FormatInputScript(
+    return FormatReplayInputScript(
             Require(sandbox.ReadInputs(), "reading replay inputs"));
 }
 

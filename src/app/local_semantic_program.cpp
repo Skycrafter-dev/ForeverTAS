@@ -81,7 +81,10 @@ const QList<Frame>& programs(){
   f("(?:go|position (?:the )?playhead) (?:over )?(?:to|at) (?:the )?(?:checkpoint|checkpoint pickup)(?: time| timestamp| moment)?","go at checkpoint time");
   f("go (?:back )?(?:to|at) (?:the )?(?:very )?(?:beginning|starting line|start of (?:the )?(?:race|replay|run))","go to zero");
   f("(?:go|move|put (?:the )?playhead) (?:to|at) (?:exactly )?([0-9]+(?:\\.[0-9]+)?) ?s(?: (?:into|in) (?:the )?(?:run|replay|race))?","go to %1 seconds");
-  f("(?:go|move|rewind) (?:(?:the |my )?(?:timeline|replay|race|playhead) )?(?:back )?(?:by )?([0-9]+(?:\\.[0-9]+)?) ?s(?: back)?","rewind %1 seconds");
+  // Back only when "back" or "rewind" is said: "skip by 10 seconds" is not a rewind.
+  f("rewind (?:(?:the |my )?(?:timeline|replay|race|playhead) )?(?:back )?(?:by )?([0-9]+(?:\\.[0-9]+)?) ?s(?: back)?","rewind %1 seconds");
+  f("(?:go|move) (?:(?:the |my )?(?:timeline|replay|race|playhead) )?back (?:by )?([0-9]+(?:\\.[0-9]+)?) ?s","rewind %1 seconds");
+  f("(?:go|move) (?:(?:the |my )?(?:timeline|replay|race|playhead) )?(?:by )?([0-9]+(?:\\.[0-9]+)?) ?s back","rewind %1 seconds");
   f("(?:return|go) (?:back )?to (?:the |my )?(?:last|previous) (?:jump|playhead position|replay position|place on the timeline)","go back");
   f("(?:let me watch|watch|play|run) (?:this|it|the replay|the race)(?: back)? at (?:half|0\\.5)(?: of)? (?:the )?(?:normal )?(?:playback )?speed","speed 0.5x");
   f("(?:play|watch|run) (?:this|it|the replay|the race) at ([0-9]+(?:\\.[0-9]+)?) ?(?:x|times)(?: (?:the )?normal(?: speed)?)?","speed %1x");

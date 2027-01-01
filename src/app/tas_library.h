@@ -15,6 +15,7 @@
 #include <atomic>
 #include <memory>
 #include <optional>
+#include <vector>
 
 namespace forevertas::app {
 
@@ -34,6 +35,8 @@ public:
 
     // A TAS read or made this session (nullptr when unknown).
     Tas *find(const QString &id) const;
+    // Already indexed native objects only. Voice never opens a directory by module-supplied path.
+    QList<Tas *> knownTasesForComparison(const QString &mapKey) const;
     // A map's TASes, oldest first (read from disk once).
     QList<Tas *> tasesForMap(const QString &mapKey);
     // The TAS id of the map, read if needed (nullptr when it is not there).
@@ -68,8 +71,10 @@ public:
             const QString &name, QString *error, const QVariantMap *expectedRecord = nullptr) const;
     // A TAS of a tab with no map yet, now on a map: saved from now on.
     void adopt(Tas *tas);
-    // Gone for good, with its saved files (the caller closed its tabs).
-    bool remove(const QString &id);
+    // Gone for good, with its saved files (the caller closed its tabs). The
+    // object itself goes once every one of `users` is destroyed: closed tabs
+    // whose work on it is not over yet.
+    bool remove(const QString &id, const std::vector<QObject *> &users = {});
     // The base's inputs at a revision of its lineage ("" when unknown).
     QString baseAt(const Tas *tas, int revision) const;
     // A name not used yet by the map's TASes ("name", "name 2"...).
@@ -96,6 +101,8 @@ private:
     void writeBases(Tas *tas);
     void resetToNewRoot();
 
+    // the results folder the TASes are saved in
+    QString root_;
     QHash<QString, Tas *> tases_;
     // where each TAS's files were last read or written (another results
     // folder: its older revisions are copied from there)

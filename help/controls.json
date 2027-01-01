@@ -9,6 +9,11 @@
   "text": "What later attempts start from once one beats the best.\n\n- **On**: the new best becomes their starting point, so improvements build on each other quickly. It can also lock the search onto a run that is only a little better.\n- **Off**: every attempt starts from the base inputs. The best is remembered, and nothing builds on it until you **Keep** it.\n\nIt never changes the TAS's base by itself.",
   "title": "Build on each new best"
  },
+ "adaptive-escalation.collectAttempts": {
+  "manual": "searching#collect",
+  "text": "How many attempts start from the same run before the search builds on the best one found.\n\n- **0**: every new best becomes the starting point at once.\n- **Any other number**: the search keeps starting from the same run for that many attempts and remembers every improvement. Then the best of them becomes the starting point for the next attempts, and so on. A small early improvement no longer decides where the search goes.\n\nIt counts attempts, not improvements or seconds, so a search repeats the same way on a fast and on a slow computer. With several graphics cards or computers, each one changes to the best run when it reaches the end of a group.\n\n**Share the best every** is not used while this is above 0.",
+  "title": "Attempts before building on the best"
+ },
  "adaptive-escalation.escalateAfterTrees": {
   "manual": "searching#escalation",
   "text": "After this many trees (groups of attempts, see Tree search) without an improvement, the number of changed segments doubles, up to all of them. Any improvement brings it back to one.",
@@ -26,6 +31,11 @@
  },
  "adaptiveEscalationSearchSettings": {
   "same": "adaptive-escalation"
+ },
+ "addAntiTriggerButton": {
+  "manual": "targets#anti-triggers",
+  "text": "Choose one of the map's boxes or shapes. Every attempt whose car touches it is rejected, for the whole run until you give it a shorter time window. Place and resize boxes and shapes in the Triggers panel.",
+  "title": "Add an anti-trigger"
  },
  "addBoxTriggerButton": {
   "manual": "targets#triggers",
@@ -80,6 +90,16 @@
   "text": "The pose's yaw: the car seen from above. Drag round it (Shift: steps of 15°) or scroll over it; the number under it is typed or dragged sideways.",
   "title": "Yaw"
  },
+ "antiTriggerWindow": {
+  "manual": "targets#anti-triggers",
+  "text": "The race time during which touching this box or shape rejects the attempt. Before and after it, the car may go through freely.\n\nA window that covers only the part you care about makes the search faster: attempts have to be followed to the end of it.\n\nThe thin bar is the whole run: click beside the window to move it there, or drag it. The bar under it shows the window up close: drag an end to set it. The times above can be typed, and the clock in each sets it to the time shown. **⋯** sets the window to the full run, from the time shown to the end, or until the search's end.",
+  "title": "Time window of an anti-trigger"
+ },
+ "antiTriggersSection": {
+  "manual": "targets#anti-triggers",
+  "text": "Boxes and shapes the car must not touch. An attempt is rejected as soon as the center of the car touches or crosses one of them during its time window, even between two ticks.\n\nThe switch turns one off without losing its time window. Click a line to change its time window, or to use another box or shape. The bin only takes it off this list: the box stays on the map.",
+  "title": "Anti-triggers"
+ },
  "any.seed": {
   "manual": "passes#seeds",
   "text": "The number this pass's random choices start from.\n\nStart picks a new seed every time unless **Randomize pass seeds on Start** (Search panel) is off. With the same seeds and settings, a search makes the same attempts again when **Build on each new best** is off, or on one thread (Reference, CPU Optimized).",
@@ -99,11 +119,6 @@
   "manual": "viewer#telemetry",
   "text": "Uses this text for the telemetry panel.",
   "title": "Apply"
- },
- "approximateToleranceSlider": {
-  "manual": "physics#approximate",
-  "text": "Before searching, the search scores your base run with both physics. If the approximate score is further than this from the exact one, approximate physics can't follow your run and its \"bests\" would not hold up, so the search stops and says so.\n\nRaise it when small differences don't matter for your target. **Off** (at the far right) never stops: where approximate physics can't follow, its bests can be worse than your base.",
-  "title": "Tolerance"
  },
  "attemptList": {
   "same": "attemptsPanel"
@@ -218,6 +233,11 @@
   "text": "What later attempts start from once one beats the best.\n\n- **On**: the new best becomes their starting point, so improvements build on each other quickly. It can also lock the search onto a run that is only a little better.\n- **Off**: every attempt starts from the base inputs. The best is remembered, and nothing builds on it until you **Keep** it.\n\nIt never changes the TAS's base by itself.",
   "title": "Build on each new best"
  },
+ "basic-brute-force.collectAttempts": {
+  "manual": "searching#collect",
+  "text": "How many attempts start from the same run before the search builds on the best one found.\n\n- **0**: every new best becomes the starting point at once.\n- **Any other number**: the search keeps starting from the same run for that many attempts and remembers every improvement. Then the best of them becomes the starting point for the next attempts, and so on. A small early improvement no longer decides where the search goes.\n\nIt counts attempts, not improvements or seconds, so a search repeats the same way on a fast and on a slow computer. With several graphics cards or computers, each one changes to the best run when it reaches the end of a group.",
+  "title": "Attempts before building on the best"
+ },
  "basicBruteForceSearchSettings": {
   "same": "basic-brute-force"
  },
@@ -256,6 +276,16 @@
   "manual": "searching#setups",
   "text": "Your setups first, then the built-in ones: choose one to use it in this tab. A setup changes only the parts it sets; the tab keeps the rest. **Manage setups** opens the Setups window, where you make, edit, copy and hide setups.",
   "title": "Setups"
+ },
+ "builtInTargetKind": {
+  "manual": "targets#scripted",
+  "text": "Which form of this target the search looks for. Changing it keeps the numbers you set.",
+  "title": "Kind"
+ },
+ "builtInTargetTile": {
+  "manual": "targets#scripted",
+  "text": "A target that comes with ForeverTAS. It is a Custom target already written: Its script shows how, and Save as a target… keeps your own version.",
+  "title": "Built-in target"
  },
  "cameraFocusToolbar": {
   "same": "cameraPanel"
@@ -334,7 +364,7 @@
  },
  "checkpointTimeEventTypeField": {
   "manual": "targets#checkpoints",
-  "text": "The shown run's checkpoints and the finish, each with the time the run reaches it: click one to aim for it. For a checkpoint the run doesn't reach yet, type its number below (and its lap, on maps with laps).",
+  "text": "The map's checkpoints and the finish, each with the time the shown run reaches it: click one to aim for it, also one the run doesn't reach yet. On maps with laps, type the number and the lap below for one of a later lap.",
   "title": "Which checkpoint"
  },
  "checkpointTimeMore": {
@@ -386,6 +416,19 @@
   "text": "Shows or hides your machines' code, the command with it and the groups' invites, all at once. Hidden, they show as dots (for streaming); Copy still copies them. ForeverTAS keeps your choice.",
   "title": "Show or hide codes"
  },
+ "collectAttemptsField": {
+  "same": "basic-brute-force.collectAttempts"
+ },
+ "comparisonOffsetField": {
+  "manual": "viewer#comparison",
+  "text": "Shifts the comparison ghost in time while you watch another run, in seconds. Decimals work, with a point or a comma: 0.35 or 0,35. A negative number moves the ghost ahead: with −0.35, when your run is at 1 s, the comparison is shown at 1.35 s. A positive number holds it back. The button beside the field sets it to 0. No recorded splits, replay inputs, or finish times change.",
+  "title": "Comparison offset (s)"
+ },
+ "compareInputsMenuItem": {
+  "manual": "viewer#comparison",
+  "text": "Paste a driving script or choose the current Base. Its inputs play on this map as a comparison car, without changing your Base.",
+  "title": "Compare with inputs"
+ },
  "compareReplayMenuItem": {
   "manual": "viewer",
   "text": "Plays another replay of this map (a record, say) as a pink car with its trajectory, in time with your runs. Watch it like a run; it can't be driven.",
@@ -425,10 +468,15 @@
   "text": "Rules for the ticks that count, one per line, for example `kmh(car.speed) > 300` (speeds are in m/s; `kmh()` converts), `car.cps >= 3` (checkpoints taken) or `input.brake = 0` (not braking). They work tick by tick: a tick where a rule fails doesn't count for the target. A run with no tick where they all hold has no score.\n\nCombine with `and` (`&&`) and `or` (`||`) on one line; `and` goes before `or`, brackets group. `#` and `//` start comments, `/* ... */` one over several lines. The list of properties beside it shows everything you can use; Ctrl+Space completes the word you're typing.\n\nA line starting `always 2-4.5:` must hold on every tick of that stretch of the race, one starting `once 3-5:` on at least one of them; a run that breaks one has no score.\n\nThe map's boxes, shapes and car poses (Triggers panel) work too: `inside(box1)` holds while the car is in Box 1, `distance(car.position, pose1) < 5` keeps it within 5 m of Pose 1.",
   "title": "Conditions"
  },
+ "conditionsPanel": {
+  "manual": "targets#conditions",
+  "text": "What an attempt has to respect to count, whatever its target. **Rules** are written one per line, such as `car.cps >= 3`. **Anti-triggers** are boxes and shapes of the map that the car must not touch.",
+  "title": "Conditions"
+ },
  "conditionsSection": {
   "manual": "targets#conditions",
   "text": "Rules for the ticks that count: one per line, all must hold on a tick for the target to look at it. Point at the text box for how to write them.",
-  "title": "Conditions"
+  "title": "Rules"
  },
  "confirmCloseTabButton": {
   "manual": "tabs",
@@ -486,7 +534,7 @@
  },
  "copySettingsCodeButton": {
   "manual": "sharing#codes",
-  "text": "Copies this tab's search setup as one line of text: passes and their windows, target and its shape, conditions, search and its settings, search end. Paste it in Discord or anywhere; pasting it in ForeverTAS shows what it sets before applying it.\n\nIt leaves out what belongs to your computer: devices, threads, GPU settings, approximate physics, autorestart.",
+  "text": "Copies this tab's search setup as one line of text: passes and their windows, target and its shape, conditions, search and its settings, search end. Paste it in Discord or anywhere; pasting it in ForeverTAS shows what it sets before applying it.\n\nIt leaves out what belongs to your computer: devices, threads, GPU settings, autorestart.",
   "title": "Copy settings code"
  },
  "copySettingsCodeMenuItem": {
@@ -496,7 +544,7 @@
  },
  "copySetupCodeMenuItem": {
   "manual": "searching#setups",
-  "text": "The parts this setup sets, as a settings code to paste in Discord or into another ForeverTAS. Codes leave out autorestart and physics.",
+  "text": "The parts this setup sets, as a settings code to paste in Discord or into another ForeverTAS. Codes leave out autorestart.",
   "title": "Copy settings code"
  },
  "copyTabRunCodeMenuItem": {
@@ -525,14 +573,19 @@
   "text": "Where the box's centre is, in map coordinates (metres). You can also drag its arrows in the race view.",
   "title": "Box centre"
  },
+ "cuboidRotationSettings": {
+  "manual": "targets#volumes",
+  "text": "How the box is turned, in degrees: its pitch about x, its yaw about y and its roll about z. You can also drag the circles around it in the race view (Ctrl: 15° steps).",
+  "title": "Box rotation"
+ },
  "cuboidSizeSettings": {
   "manual": "targets#volumes",
-  "text": "The box's width, height and length in metres. You can also drag its handles in the race view.",
+  "text": "The box's width, height and length in metres. You can also drag the cubes at its centre in the race view.",
   "title": "Box size"
  },
  "cudaCalibrationCheckBox": {
   "manual": "searching#gpu",
-  "text": "At the start of a search, and of each restart, ForeverTAS tries larger and larger batches on this card (for about ten seconds) and keeps the size that makes the most attempts per second. Off: it uses the number below. With short restarts, turn it off and set the size by hand.",
+  "text": "On unless you turn it off. The first time a setup runs on this card, ForeverTAS tries larger and larger batches (for about ten seconds, and what they find counts) and keeps the size that makes the most attempts per second; later searches and restarts start at that size. Off: it uses the number below.",
   "title": "Calibrate"
  },
  "cudaParallelSampleSettings": {
@@ -663,7 +716,7 @@
  },
  "distance-target.route": {
   "manual": "targets#distance",
-  "text": "Straight line: the gap between the car and the trigger, through walls. Around walls: the shortest way to the trigger that goes around the walls near it, ignoring gravity.",
+  "text": "Straight line: the gap between the car and the trigger, through walls. Around walls: the shortest way to the trigger that goes around the walls near it, ignoring gravity. A trigger that moves is always measured in a straight line.",
   "title": "Measure"
  },
  "distanceEventTypeField": {
@@ -710,6 +763,9 @@
  },
  "dockPanelClose": {
   "same": "dockCloseButton"
+ },
+ "dockPanelCompact": {
+  "same": "dockCompactButton"
  },
  "dockPanelMenuButton": {
   "manual": "panels",
@@ -814,6 +870,9 @@
  },
  "escalationAutoPromoteBestSwitch": {
   "same": "adaptive-escalation.autoPromoteBest"
+ },
+ "escalationCollectAttemptsField": {
+  "same": "adaptive-escalation.collectAttempts"
  },
  "escalationMore": {
   "manual": "searching#escalation",
@@ -936,6 +995,11 @@
   "manual": "viewer#live",
   "text": "Fewer savestate slots (each has a load and a save key).",
   "title": "Fewer savestates"
+ },
+ "fixValidationButton": {
+  "manual": "searching#end",
+  "text": "Shown beside a warning with one clear answer, and does it: extends the search end to where the target ends, chooses Exact physics, or searches on this computer's CPU alone. Its tooltip says which.",
+  "title": "Fix"
  },
  "focusCarButton": {
   "manual": "viewer#camera",
@@ -1102,7 +1166,7 @@
  },
  "hipCalibrationCheckBox": {
   "manual": "searching#gpu",
-  "text": "At the start of a search, and of each restart, ForeverTAS tries larger and larger batches on this card (for about ten seconds) and keeps the size that makes the most attempts per second. Off: it uses the number below. With short restarts, turn it off and set the size by hand.",
+  "text": "On unless you turn it off. The first time a setup runs on this card, ForeverTAS tries larger and larger batches (for about ten seconds, and what they find counts) and keeps the size that makes the most attempts per second; later searches and restarts start at that size. Off: it uses the number below.",
   "title": "Calibrate"
  },
  "hipParallelSampleSettings": {
@@ -1161,7 +1225,7 @@
  },
  "historyDetails": {
   "manual": "results#history",
-  "text": "The row chosen:\n\n- Its result, and its gain on the base it searched from.\n- The cards: the target's other columns (**At**: the moment the result was measured), the approximate result and drift (approximate searches), attempts, time spent and when it ran.\n- Below: its TAS, tab and restart, the base **revision** it searched from (each change of a TAS's base is a revision), the target, settings and passes, and where it was kept.",
+  "text": "The row chosen:\n\n- Its result, and its gain on the base it searched from.\n- The cards: the target's other columns (**At**: the moment the result was measured), attempts, time spent and when it ran.\n- Below: its TAS, tab and restart, the base **revision** it searched from (each change of a TAS's base is a revision), the target, settings and passes, and where it was kept.",
   "title": "Row chosen"
  },
  "historyDetailsFacts": {
@@ -1263,7 +1327,7 @@
  },
  "historySetupButton": {
   "manual": "results#history",
-  "text": "The setup this row's search started with: its passes, target and its place, conditions, search, search end, autorestart and physics, and this restart's pass seeds.\n\n- **Use in this tab** puts all of it into this tab, as using a setup does.\n- **Save as a setup** adds it to your setups (Edit > Setups).\n- **Copy settings code** copies it as a settings code (codes leave out autorestart and physics).\n\nSearches from before this version didn't keep their setup.",
+  "text": "The setup this row's search started with: its passes, target and its place, conditions, search, search end and autorestart, and this restart's pass seeds.\n\n- **Use in this tab** puts all of it into this tab, as using a setup does.\n- **Save as a setup** adds it to your setups (Edit > Setups).\n- **Copy settings code** copies it as a settings code (codes leave out autorestart).\n\nSearches from before this version didn't keep their setup.",
   "title": "Setup it searched with"
  },
  "historyShowAll": {
@@ -1393,9 +1457,14 @@
   "text": "Each attempt inserts at most this many steering inputs. Few (1 or 2) makes small changes that are easy to build on; many makes big jumps that rarely all help at once.",
   "title": "Added per attempt"
  },
+ "input-insertion.steerMinHoldMs": {
+  "manual": "passes#insertion",
+  "text": "The shortest hold for each new steering input. Set this above zero to rule out instant changes and starts too close to the window's end. It cannot exceed **Held up to** or the active pass window. A later insertion can replace part of an earlier one.",
+  "title": "Held at least"
+ },
  "input-insertion.steerMaxHoldMs": {
   "manual": "passes#insertion",
-  "text": "An inserted steering value lasts a random time from 0 up to this (never past the window's end); then the steering goes back to what the original run has at the end of the hold. The run's own steering inputs during the hold are replaced.\n\nWhen the time drawn is 0 (one chance in this many ticks, plus one: 1 in 21 for 200 ms), or this is **0**, the value stays until the run's next steering input.",
+  "text": "An inserted steering value lasts a random time between **Held at least** and this (never past the window's end); then the steering goes back to what the original run has at the end of the hold. The run's own steering inputs during the hold are replaced.\n\nWhen the time drawn is 0 (one chance in this many ticks, plus one: 1 in 21 for 200 ms), or this is **0**, the value stays until the run's next steering input.",
   "title": "Held up to"
  },
  "input-insertion.steerMinCount": {
@@ -1784,10 +1853,15 @@
   "text": "Shows or hides this panel's header (its tabs and buttons), for a cleaner look. Hidden, its content takes the header's place. A click on the panel's top edge does the same.",
   "title": "Header"
  },
+ "panelRevealMenuItem": {
+  "manual": "panels",
+  "text": "Shows this panel: opens it if it is closed, selects its tab or section, and puts it in front of the panels over it.",
+  "title": "Bring to front"
+ },
  "panelShownMenuItem": {
   "manual": "panels",
-  "text": "Shows or closes this panel. Closed, it keeps its place: shown again, it comes back where it was.",
-  "title": "Shown"
+  "text": "Opens or closes this panel. It keeps its place while closed and returns there when reopened.",
+  "title": "Open"
  },
  "panelsLockedMenuItem": {
   "manual": "panels",
@@ -1848,11 +1922,6 @@
   "text": "Your computer runs attempts for this person's searches on the session's map, until you turn it off or leave. Only this session's map reaches it.",
   "title": "Lend my computer"
  },
- "physicsModeCombo": {
-  "manual": "physics#approximate",
-  "text": "- **Exact**: every attempt runs the game's physics exactly. What a search finds is what the game does.\n- **Approximate**: attempts run on a faster, approximate copy of the physics. Each new best is simulated again on exact physics: the result you see is the exact one. The Results and History tables show what the approximate physics expected and the **drift**: how far apart, in millimetres, the two runs ended up.\n\nApproximate makes more attempts per second; when the drift grows large, its bests don't hold up: use Exact.",
-  "title": "Physics"
- },
  "playImprovementSoundButton": {
   "manual": "results",
   "text": "Plays the improvement sound now.",
@@ -1903,6 +1972,16 @@
   "manual": "targets#pose",
   "text": "How close the car gets to a pose you place: a position and an orientation (yaw, pitch and roll), inside the window. Each axis can weigh more or less in the score (the chart).\n\nFor example, the angle into a wall, or how the car lands.",
   "title": "Car pose"
+ },
+ "pose-target.secondaryEnabled": {
+  "manual": "targets#pose",
+  "text": "At or below the weighted pose tolerance, rank qualifying ticks by speed or by earliest time. Every qualifying pose beats every miss.",
+  "title": "Switch goal within pose tolerance"
+ },
+ "poseSecondaryTolerance": {
+  "manual": "targets#pose",
+  "text": "The greatest weighted pose error that still counts for the secondary goal, including an exact match to the tolerance.",
+  "title": "Weighted pose tolerance"
  },
  "pose-target.rotationWeightPercent": {
   "manual": "targets#pose",
@@ -2223,7 +2302,7 @@
  },
  "resultLines": {
   "manual": "results",
-  "text": "The target's score columns, with Approximate and Drift for approximate searches, attempts, time spent and restart.",
+  "text": "The target's score columns, attempts, time spent and restart.",
   "title": "Result"
  },
  "resultsFolderLabel": {
@@ -2452,7 +2531,7 @@
  },
  "setupsDialog": {
   "manual": "searching#setups",
-  "text": "Your setups and the built-in ones. A setup sets some parts of a tab: its passes, target, conditions, search, search end, autorestart or physics. Using it in a tab replaces those parts and leaves the others as the tab has them. Yours are edited here, with the same settings as the panels, and saved as you go; built-in ones can't be changed, but you can make a copy to edit.\n\nWhile this window is open, the race view shows the setup's target (move its box, point or pose there), and this tab's own settings and Start wait until it closes.",
+  "text": "Your setups and the built-in ones. A setup sets some parts of a tab: its passes, target, conditions, search, search end or autorestart. Using it in a tab replaces those parts and leaves the others as the tab has them. Yours are edited here, with the same settings as the panels, and saved as you go; built-in ones can't be changed, but you can make a copy to edit.\n\nWhile this window is open, the race view shows the setup's target (move its box, point or pose there), and this tab's own settings and Start wait until it closes.",
   "title": "Setups"
  },
  "setupsEditingCover": {
@@ -2611,8 +2690,8 @@
   "title": "Speedometer"
  },
  "splitsPanel": {
-  "manual": "viewer",
-  "text": "The selected run's time at each checkpoint and at the finish, as far as the run goes.",
+  "manual": "viewer#splits",
+  "text": "Checkpoint, finish and trigger entry times for the selected run, up to the playhead. Trigger entries use the run's positions without changing its clock. Δ compares entries that can be matched against the comparison run.",
   "title": "Splits"
  },
  "stadiumSphereCheckBox": {
@@ -2867,7 +2946,7 @@
  },
  "timeNeedsConditionsHint": {
   "manual": "targets#time",
-  "text": "The Time target is made of your Conditions: add at least one in the Target panel, under Conditions (for example `car.cps >= 2`), or the search can't start.",
+  "text": "The Time target is made of your Conditions: add at least one in the Conditions panel (for example `car.cps >= 2`), or the search can't start.",
   "title": "No conditions yet"
  },
  "timeWindowEndMode": {
@@ -2912,6 +2991,11 @@
   "manual": "viewer#timeline",
   "text": "The time shown in the race view, out of the selected run's length, and its tick number (100 ticks a second).",
   "title": "Time"
+ },
+ "togetherBuildMap": {
+  "manual": "together",
+  "text": "Builds the session's map here, although it is large. Until then you see the others, but not the map or their cars.",
+  "title": "Build the map"
  },
  "togetherBusy": {
   "manual": "together",
@@ -2960,6 +3044,9 @@
   "manual": "together",
   "text": "What lending your computer does right now, or how the computers lent to you are used.",
   "title": "Lending"
+ },
+ "togetherMapQuestion": {
+  "same": "togetherBuildMap"
  },
  "togetherProblem": {
   "manual": "together",
@@ -3035,6 +3122,11 @@
   "text": "How many segments one attempt changes; **Other segments** decides what the rest do.\n\n**All** changes every segment the passes touch, like Basic bruteforce.",
   "title": "Changed per attempt"
  },
+ "tree.collectAttempts": {
+  "manual": "searching#collect",
+  "text": "How many attempts start from the same run before the search builds on the best one found.\n\n- **0**: every new best becomes the starting point at once.\n- **Any other number**: the search keeps starting from the same run for that many attempts and remembers every improvement. Then the best of them becomes the starting point for the next attempts, and so on. A small early improvement no longer decides where the search goes.\n\nIt counts attempts, not improvements or seconds, so a search repeats the same way on a fast and on a slow computer. With several graphics cards or computers, each one changes to the best run when it reaches the end of a group.\n\n**Share the best every** is not used while this is above 0.",
+  "title": "Attempts before building on the best"
+ },
  "tree.flatWorkerCount": {
   "manual": "searching#tree",
   "text": "On the multi-threaded CPU backend, this many threads run Basic bruteforce instead, and share their best with the tree threads. A mix of both ways of searching.",
@@ -3078,6 +3170,9 @@
  "treeAutoPromoteBestSwitch": {
   "same": "tree.autoPromoteBest"
  },
+ "treeCollectAttemptsField": {
+  "same": "tree.collectAttempts"
+ },
  "treeMore": {
   "manual": "searching#tree",
   "text": "Tree search settings needed less often: other segments, sharing the best, leaves per tree, a random number of changed segments, and CPU workers. The closed line names the ones changed from their defaults.",
@@ -3096,12 +3191,12 @@
  },
  "triggerNameField": {
   "manual": "targets#triggers",
-  "text": "The trigger's name. Conditions use it in lower case without spaces: \"Box 1\" is `box1`.",
+  "text": "The trigger's name. Conditions use it in lower case without spaces: \"Box 1\" is `box1`. A name with accents or signs goes in quotes, as it is written.",
   "title": "Name"
  },
  "triggersPanel": {
   "manual": "targets#triggers",
-  "text": "The map's boxes, shapes and car poses. The Box or shape and Car pose targets use them, and conditions can name them. Every tab on this map has the same ones.\n\nClick a row to edit that trigger. A frame marks the box, the shape and the pose picked for the targets, one of each.",
+  "text": "The map's boxes, shapes and car poses: add, place, resize, rename and remove them here. Every tab on this map has the same ones.\n\nClick a row to edit that trigger. What they are used for is set elsewhere: the Target panel chooses the one the target uses, and the Conditions panel lists the boxes and shapes the car must not touch (anti-triggers).",
   "title": "Triggers"
  },
  "undoKeepButton": {
@@ -3124,11 +3219,6 @@
   "text": "Puts the parts this setup sets into the tab shown; its other parts stay as the tab has them. Edit > Undo takes it back.",
   "title": "Use in this tab"
  },
- "useTriggerButton": {
-  "manual": "targets#triggers",
-  "text": "Picks this trigger for its target (a box or shape for Box or shape, a pose for Car pose) and moves the camera to it. Lit, with the trigger's glyph: the target uses it.",
-  "title": "Use for the target"
- },
  "velocity": {
   "manual": "targets#velocity",
   "text": "The highest speed the run reaches inside the window, in km/h: either its total speed, or its speed along a direction you choose (for example straight towards the next jump), where only the part along it counts.\n\nFor example, more speed out of a start or into a jump.",
@@ -3143,6 +3233,16 @@
   "manual": "targets#velocity",
   "text": "- **Fixed**: one direction, the same everywhere (typed, or copied from the car's travel or heading at the time shown).\n- **Towards a point**: wherever the car is, the direction to a point you place.\n\nOnly the part of the speed along the direction counts.",
   "title": "Direction"
+ },
+ "velocity.holdDropPercent": {
+  "manual": "targets#velocity",
+  "text": "Each later tick may be slower than the first by up to this percentage of the first tick's speed. The score is still the actual lowest speed in the window. For example, 300 km/h followed by 275 km/h passes with 10% allowed drop and scores 275 km/h. A 600 km/h spike that falls back to 250 km/h does not pass at 10%.",
+  "title": "Allowed drop"
+ },
+ "velocity.holdTicks": {
+  "manual": "targets#velocity",
+  "text": "Reject 1-tick ubers. At 1, any eligible tick can win as before. Set 2 or more to count only consecutive eligible ticks that hold speed. Each tick must meet the conditions and any direction-alignment rule. The score is the slowest tick in that window, recorded at confirmation. It can only confirm inside the evaluation window.",
+  "title": "Speed must hold for"
  },
  "velocity.minAlignmentPercent": {
   "manual": "targets#velocity",
@@ -3169,7 +3269,7 @@
  },
  "velocityMore": {
   "manual": "targets#velocity",
-  "text": "Settings needed less often: **Only when heading that way** and how closely. The closed line names the ones changed from their defaults.",
+  "text": "Settings needed less often: **Only when heading that way** and **Reject 1-tick ubers**. The closed line names the ones changed from their defaults.",
   "title": "More"
  },
  "velocityPointPickButton": {
@@ -3205,6 +3305,9 @@
   "text": "How smooth the video is. More makes a larger file.",
   "title": "Frames per second"
  },
+ "videoExportOtherFile": {
+  "same": "videoExportReplace"
+ },
  "videoExportPath": {
   "manual": "viewer#video",
   "text": "Where the MP4 file is saved.",
@@ -3214,6 +3317,11 @@
   "manual": "viewer#video",
   "text": "How far the export has got.",
   "title": "Progress"
+ },
+ "videoExportReplace": {
+  "manual": "viewer#video",
+  "text": "The file exists already. **Replace** exports over it; **Save under another name** keeps it and asks where to save the new video.",
+  "title": "Replace an existing video"
  },
  "videoExportShow": {
   "manual": "viewer#video",

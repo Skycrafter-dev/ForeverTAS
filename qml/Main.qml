@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Controls.impl as ControlsImpl
 import QtQuick.Layouts
 import QtQml.Models
 import QtQuick3D
@@ -88,6 +89,8 @@ ApplicationWindow {
     property var together: null
     // a GPU's own settings: its backend, or "GPU" with its card ticked
     onClosing: close => {
+        // (what is typed is saved with the rest)
+        window.commitDrafts(true)
         dockSpace.flushState()
         window.saveShownView()
         if (windowSaveTimer.running)
@@ -97,11 +100,14 @@ ApplicationWindow {
         if (shutdown && !shutdown.requestClose()) {
             close.accepted = false
             shutdownDialog.open()
+        } else if (shutdown && shutdown.finish()) {
+            close.accepted = false   // (the process ends with the window still there)
         }
     }
     Connections {
         target: window.shutdown
         function onReadyToClose() {
+            // (asked through onClosing, which saves the window as it is now)
             shutdownDialog.close()
             window.close()
         }
@@ -111,7 +117,7 @@ ApplicationWindow {
         objectName: "shutdownDialog"
         parent: Overlay.overlay
         anchors.centerIn: parent
-        width: Math.min(460, window.width - 32)
+        width: Math.min(460, window.uiWidth - 32)
         title: qsTr("Closing ForeverTAS")
         modal: true
         closePolicy: Popup.NoAutoClose
@@ -140,7 +146,7 @@ ApplicationWindow {
         objectName: "previousSessionDialog"
         parent: Overlay.overlay
         anchors.centerIn: parent
-        width: Math.min(480, window.width - 32)
+        width: Math.min(480, window.uiWidth - 32)
         title: window.logs && window.logs.previousSessionCrashed
                ? qsTr("ForeverTAS crashed last time")
                : qsTr("ForeverTAS did not close normally last time")
@@ -189,7 +195,7 @@ ApplicationWindow {
     property string renderMode: savedRenderModeOffered ? savedRenderMode
                                 : inGameAtStart ? "module"
                                 : flatMap.available ? "simplified" : "neutral"
-    ManualWindow {}
+    ManualWindow { id: manualWindow }
     GuideOverlay {}
 
     VideoExportDialog {
@@ -197,13 +203,22 @@ ApplicationWindow {
         objectName: "videoExportDialog"
         parent: Overlay.overlay
         anchors.centerIn: parent
-        width: Math.min(440, window.width - 32)
+        width: Math.min(440, window.uiWidth - 32)
         viewer: window.viewer
     }
     property bool codeEditorExpanded: false
     // In-game draws the map; until its first frame, and for the depth that
     // hides what is behind the map, the Simplified map stands in.
     readonly property bool flatMapShown: renderMode === "simplified" || renderMode === "module"
+    readonly property bool simplifiedGameCar: Preferences.simplifiedGameCar
+    readonly property bool simplifiedGameCarAvailable: renderMode === "simplified" && flatMap.vehicleMeshes.length > 0
+    readonly property bool simplifiedCarShown: simplifiedGameCar && simplifiedGameCarAvailable
+    readonly property bool texturedWireframe: Preferences.texturedWireframe
+    readonly property bool nativeWireframe: renderMode === "module" && moduleRenderView.trackWireframeAvailable
+    // Keep collision lines on the Simplified stand-in until In-game draws,
+    // or when using an older module. Never composite both line sets.
+    readonly property bool texturedWireframeShown: flatMapShown && texturedWireframe
+                                                    && !(nativeWireframe && moduleMapShown)
     // Why the map loaded can't be drawn as picked (In-game, Simplified):
     // said in a notice, the Neutral map drawn meanwhile.
     readonly property string mapDrawProblem: !window.viewer.loaded ? ""
@@ -212,6 +227,24 @@ ApplicationWindow {
           ? moduleRenderView.status : ""
     readonly property bool moduleMapShown: renderMode === "module"
                                            && moduleRenderView.ready
+    Binding {
+        target: window.localControl
+        property: "voiceInGameWireframeReady"
+        value: !!window.viewer && window.viewer.loaded && !window.viewer.loading
+               && window.nativeWireframe && window.moduleMapShown
+        when: !!window.localControl
+        restoreMode: Binding.RestoreNone
+    }
+
+    Binding {
+        target: window.localControl
+        property: "voiceSimplifiedRealCarReady"
+        value: !!window.viewer && window.viewer.loaded && !window.viewer.loading
+               && window.simplifiedGameCarAvailable
+        when: !!window.localControl
+        restoreMode: Binding.RestoreNone
+    }
+
     // The render module draws the selected run's car as the game does,
     // in place of ForeverTAS's.
     property bool moduleGameCar: String(Preferences.uiSetting(
@@ -229,12 +262,13 @@ ApplicationWindow {
         Component.onCompleted: editHistory.setTabSources(historyTab)
     }
 
-    // a new base script into its editor (unless it is being typed)
+    // a new base script into its editor (unless what is typed there is not stored yet)
     Connections {
         target: window.controller
+        function onTriggerRemovalRefused(message) { shareCodeNotice.show(message, true) }
         function onBaseInputScriptChanged() {
-            if (editHistory.restoring || !baseInputScriptArea.activeFocus)
-                window.showBaseInputScript()
+            if (editHistory.restoring || !baseInputScriptArea.modified)
+                window.showBaseInputScript(true)
         }
     }
 
@@ -253,16 +287,52 @@ ApplicationWindow {
         return evaluationOverlay.windowRange("modifier", index)
     }
 
-    function showBaseInputScript() {
-        baseInputScriptArea.text = window.controller.baseInputScript
-        baseInputScriptArea.flickable.contentX = 0
-        baseInputScriptArea.flickable.contentY = 0
+    // The search whose base the editor shows: what is typed there is stored
+    // in it, whichever tab is shown by then.
+    property QtObject baseEditorController: null
+    function showBaseInputScript(keepView) {
+        window.baseEditorController = window.controller
+        const editor = baseInputScriptArea
+        const pane = editor.flickable
+        const script = window.controller.baseInputScript
+        if (keepView) {
+            const origin = editor.replaceTextKeepingView(script)
+            pane.contentX = Math.max(0, Math.min(origin.x, editor.width - pane.width))
+            pane.contentY = Math.max(0, Math.min(origin.y, editor.height - pane.height))
+        } else {
+            editor.text = script
+            pane.contentX = 0
+            pane.contentY = 0
+        }
+        editor.modified = false
     }
 
     function commitBaseInputScript() {
+        const owner = window.baseEditorController
+        if (!owner || !baseInputScriptArea.modified)
+            return
         const script = baseInputScriptArea.text
-        if (window.controller.baseInputScript !== script)
-            window.controller.baseInputScript = script
+        if (owner.baseInputScript !== script)
+            owner.baseInputScript = script
+        // (a TAS whose file cannot be read refuses it: still to be stored)
+        baseInputScriptArea.modified = owner.baseInputScript !== script
+    }
+
+    // Stores what is typed but not stored yet (a base, a whiteboard note, a
+    // number, gates) while the tab it was typed for is still the shown one.
+    // The fields store it as they lose the focus. A dialog's fields are not
+    // the tab's: they keep it, except when the window closes (all).
+    function commitDrafts(all) {
+        window.commitBaseInputScript()
+        whiteboardOverlay.commitTextEntry()
+        const field = window.activeFocusItem
+        if (!field || field === baseInputScriptArea || typeof field.selectAll !== "function")
+            return
+        for (let item = field; !all && item; item = item.parent) {
+            if (item === Overlay.overlay)
+                return
+        }
+        field.focus = false
     }
 
     function focusedTextEditor() {
@@ -309,6 +379,7 @@ ApplicationWindow {
     onActiveChanged: {
         if (!active) {
             window.viewer.releaseManualInputs()
+            window.viewer.cancelRewind()
             viewport.releaseFreeMovement()
         }
     }
@@ -335,9 +406,10 @@ ApplicationWindow {
         window.placeSavedWindow()
         Qt.callLater(window.placeSavedWindow)
         Qt.callLater(function() {
-            window.shownSession = window.session
-            if (!window.restoreView(window.session.viewState) && window.viewer.loaded)
-                viewport.resetCameraFocus()
+            if (window.shownSession !== window.session) {
+                window.shownSession = window.session
+                window.restoreShownView()
+            }
         })
     }
 
@@ -345,6 +417,9 @@ ApplicationWindow {
     // The session shown, kept until the next one is (its camera is saved
     // with it).
     property var shownSession: null
+    // A tab's map loads off the UI thread; its initial camera must wait
+    // for the scene it belongs to, not a previous map or a blank viewport.
+    property var pendingViewRestore: null
     // The camera of the race view, as a tab keeps it.
     function captureView() {
         const p = viewport.freeCameraPosition
@@ -354,12 +429,18 @@ ApplicationWindow {
             orbitDistance: viewport.orbitDistance, fieldOfView: viewport.cameraFieldOfView,
             freeCamera: viewport.freeCamera, orbitalCamera: viewport.orbitalCamera,
             free: [p.x, p.y, p.z], cuboidFocused: viewport.cuboidFocused,
-            focus: [c.x, c.y, c.z], hasObjectFocus: viewport.hasObjectFocus
+            focus: [c.x, c.y, c.z], hasObjectFocus: viewport.hasObjectFocus,
+            mapKey: window.shownSession.viewer.loadedMapKey
         }
     }
-    // False when the state has no camera (a new tab).
+    function hasSavedView(state) {
+        return state && Number.isFinite(state.orbitYaw) && Number.isFinite(state.orbitPitch)
+            && Number.isFinite(state.orbitDistance) && Number.isFinite(state.fieldOfView)
+            && state.free && state.free.length === 3 && Array.from(state.free).every(Number.isFinite)
+            && state.focus && state.focus.length === 3 && Array.from(state.focus).every(Number.isFinite)
+    }
     function restoreView(state) {
-        if (!state || state.orbitYaw === undefined)
+        if (!window.hasSavedView(state) || (state.mapKey && state.mapKey !== window.viewer.loadedMapKey))
             return false
         viewport.releaseFreeMovement()
         viewport.orbitYaw = state.orbitYaw
@@ -374,12 +455,43 @@ ApplicationWindow {
         viewport.hasObjectFocus = state.hasObjectFocus
         return true
     }
+    function restoreShownView() {
+        const tab = window.shownSession
+        const state = tab.viewState
+        const replayPath = tab.controller.replayPath
+        window.pendingViewRestore = null
+        if (window.hasSavedView(state) && replayPath) {
+            if (!tab.viewer.isMapLoaded(Preferences.packsDirectory, replayPath)) {
+                window.pendingViewRestore = {tab: tab, replayPath: replayPath, state: state}
+            } else if (window.restoreView(state)) {
+                return
+            }
+        }
+        viewport.resetCameraFocus()
+    }
+    function sceneReady() {
+        const pending = window.pendingViewRestore
+        if (pending && pending.tab === window.session && pending.replayPath === window.controller.replayPath) {
+            if (!window.viewer.isMapLoaded(Preferences.packsDirectory, pending.replayPath))
+                return
+            window.pendingViewRestore = null
+            if (window.restoreView(pending.state))
+                return
+        } else {
+            window.pendingViewRestore = null
+        }
+        viewport.resetCameraFocus()
+    }
     function saveShownView() {
-        if (window.shownSession)
-            window.shownSession.viewState = window.captureView()
+        const tab = window.shownSession
+        if (!tab || (window.pendingViewRestore && window.pendingViewRestore.tab === tab)
+            || !tab.viewer.isMapLoaded(Preferences.packsDirectory, tab.controller.replayPath))
+            return
+        tab.viewState = window.captureView()
     }
     Connections {
         target: window.tabs
+        function onLeavingCurrent() { window.commitDrafts(false) }
         function onCurrentChanged() {
             if (window.shownSession === window.session)
                 return
@@ -387,10 +499,7 @@ ApplicationWindow {
             window.shownSession = window.session
             window.showBaseInputScript()
             attemptsPanel.canUndoKeep = false
-            if (!window.restoreView(window.session.viewState))
-                viewport.resetCameraFocus()
-            // Undo covers the edits made in the tab shown, since it is.
-            Qt.callLater(editHistory.reset)
+            window.restoreShownView()
         }
     }
 
@@ -398,7 +507,7 @@ ApplicationWindow {
         target: window.viewer
 
         function onSceneChanged() {
-            viewport.resetCameraFocus()
+            window.sceneReady()
         }
     }
 
@@ -511,7 +620,7 @@ ApplicationWindow {
         objectName: "updateDialog"
         anchors.centerIn: parent
         modal: true
-        width: Math.min(560, window.width - 48)
+        width: Math.min(560, window.uiWidth - 48)
         title: qsTr("Update")
         closePolicy: window.updater && window.updater.downloading
                      ? Popup.NoAutoClose : Popup.CloseOnEscape
@@ -609,6 +718,112 @@ ApplicationWindow {
         }
     }
 
+    function pickComparisonReplay() {
+        const owner = window.viewer
+        const context = owner.comparisonSourceContext()
+        if (!context.length) return
+        const path = window.controller.chooseComparisonReplay()
+        if (path.length && window.viewer === owner && owner.comparisonSourceContext() === context)
+            owner.loadComparison(path)
+    }
+    function openComparisonInputs() {
+        if (!window.viewer.isMapLoaded(Preferences.packsDirectory, window.controller.replayPath))
+            return
+        const owner = window.viewer
+        const map = owner.loadedMapKey
+        if (comparisonInputs.owner !== owner || comparisonInputs.map !== map)
+            comparisonScript.text = ""
+        comparisonInputs.owner = owner
+        comparisonInputs.map = map
+        comparisonInputs.context = owner.comparisonSourceContext()
+        if (comparisonInputs.context.length) comparisonInputs.open()
+    }
+    GlassDialog {
+        id: comparisonInputs
+        objectName: "comparisonInputsDialog"
+        property var owner: null
+        property string map: ""
+        property string context: ""
+        anchors.centerIn: parent
+        modal: true
+        width: Math.min(540, window.uiWidth - 40)
+        title: qsTr("Compare with inputs")
+        function applyScript(script, label) {
+            if (owner !== window.viewer || !owner ||
+                !owner.isMapLoaded(Preferences.packsDirectory, window.controller.replayPath)) {
+                close()
+                return
+            }
+            // Reveal the viewer's reason if the document changed behind this dialog.
+            if (owner.loadComparisonInputs(script, label, context, map) || context !== owner.comparisonSourceContext())
+                close()
+        }
+        onOpened: comparisonScript.forceActiveFocus()
+        contentItem: ColumnLayout {
+            spacing: 8
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("Paste a driving script to race it on this map. Your Base stays unchanged.")
+                wrapMode: Text.WordWrap
+                color: AppTheme.textMuted
+            }
+            ScrollView {
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(170, window.uiHeight / 4)
+                clip: true
+                ThemedTextArea {
+                    id: comparisonScript
+                    objectName: "comparisonScriptEditor"
+                    Accessible.name: qsTr("Comparison input script")
+                    placeholderText: qsTr("Paste input script here")
+                    font.family: "monospace"
+                    selectByMouse: true
+                    wrapMode: TextEdit.NoWrap
+                }
+            }
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("To compare a saved run, right-click a result in History or a TAS in TASes.")
+                color: AppTheme.textMuted
+                font.pixelSize: 12
+                wrapMode: Text.WordWrap
+            }
+        }
+        footer: DialogButtonBox {
+            ThemedButton {
+                objectName: "compareCurrentBaseButton"
+                text: qsTr("Use current Base")
+                enabled: window.controller.baseInputScript.length > 0 && !window.controller.baseInputScriptError.length
+                DialogButtonBox.buttonRole: DialogButtonBox.ActionRole
+                onClicked: comparisonInputs.applyScript(window.controller.baseInputScript, qsTr("Current Base"))
+            }
+            ThemedButton {
+                text: qsTr("Cancel")
+                DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
+            }
+            ThemedButton {
+                objectName: "stageVoiceComparisonDraft"
+                visible: !!window.localControl
+                text: qsTr("Keep for voice")
+                enabled: comparisonScript.length > 0 && comparisonInputs.owner === window.viewer && !!window.localControl
+                DialogButtonBox.buttonRole: DialogButtonBox.ActionRole
+                onClicked: {
+                    if (window.localControl.stageComparisonDraft(comparisonScript.text, comparisonInputs.context))
+                        comparisonInputs.close()
+                }
+            }
+            ThemedButton {
+                objectName: "comparePastedInputsButton"
+                text: qsTr("Compare script")
+                enabled: comparisonScript.length > 0
+                highlighted: true
+                DialogButtonBox.buttonRole: DialogButtonBox.ActionRole
+                onClicked: comparisonInputs.applyScript(comparisonScript.text, qsTr("Pasted inputs"))
+            }
+            background: Rectangle { color: AppTheme.panel }
+        }
+    }
+
     GlassDialog {
         id: replaceBaseInputScriptDialog
 
@@ -666,7 +881,7 @@ ApplicationWindow {
         objectName: "telemetryEditorDialog"
         anchors.centerIn: parent
         modal: true
-        width: Math.min(620, window.width - 48)
+        width: Math.min(620, window.uiWidth - 48)
         title: qsTr("Scripted telemetry")
         onOpened: {
             telemetryScriptEditor.text = window.viewer.telemetryScript
@@ -835,7 +1050,7 @@ ApplicationWindow {
         objectName: "saveBaseInputScriptShortcut"
         sequences: [StandardKey.Save]
         context: Qt.ApplicationShortcut
-        enabled: baseInputScriptArea.activeFocus
+        enabled: baseInputScriptArea.activeFocus && !manualWindow.holdsKeys
         onActivated: window.commitBaseInputScript()
     }
 
@@ -843,7 +1058,7 @@ ApplicationWindow {
         objectName: "undoBaseInputScriptShortcut"
         sequences: [StandardKey.Undo]
         context: Qt.ApplicationShortcut
-        enabled: window.canUndoEdit
+        enabled: window.canUndoEdit && !manualWindow.holdsKeys
         onActivated: window.undoEdit()
     }
 
@@ -851,7 +1066,7 @@ ApplicationWindow {
         objectName: "redoEditShortcut"
         sequences: ["Ctrl+Shift+Z", "Ctrl+Y"]
         context: Qt.ApplicationShortcut
-        enabled: window.canRedoEdit
+        enabled: window.canRedoEdit && !manualWindow.holdsKeys
         onActivated: window.redoEdit()
     }
 
@@ -880,7 +1095,7 @@ ApplicationWindow {
     }
 
     function setZoom(value) {
-        AppTheme.zoom = Math.round(Math.max(0.7, Math.min(1.6, value)) * 10) / 10
+        AppTheme.userZoom = Math.round(Math.max(0.7, Math.min(1.6, value)) * 10) / 10
     }
 
     // Opening a file asks which TAS and which tab (OpenRunDialog): a tab
@@ -927,7 +1142,7 @@ ApplicationWindow {
         objectName: "tabNotice"
         parent: Overlay.overlay
         anchors.centerIn: parent
-        width: Math.min(440, window.width - 32)
+        width: Math.min(440, window.uiWidth - 32)
         modal: true
         property string text: ""
         function show(message) {
@@ -952,7 +1167,7 @@ ApplicationWindow {
         id: openRunDialog
         parent: Overlay.overlay
         anchors.centerIn: parent
-        width: Math.min(440, window.width - 32)
+        width: Math.min(440, window.uiWidth - 32)
         tabs: window.tabs
     }
 
@@ -961,7 +1176,7 @@ ApplicationWindow {
         id: shareCodeDialog
         parent: Overlay.overlay
         anchors.centerIn: parent
-        width: Math.min(470, window.width - 32)
+        width: Math.min(470, window.uiWidth - 32)
         tabs: window.tabs
         shareCodes: window.shareCodes
     }
@@ -976,6 +1191,27 @@ ApplicationWindow {
         parent: Overlay.overlay
     }
     onMapDrawProblemChanged: if (mapDrawProblem.length > 0) mapDrawNotice.show(mapDrawProblem, true)
+    // what the map holds that isn't simulated: stays until it is clicked away
+    ShareCodeNotice {
+        id: mapNotice
+        objectName: "mapNotice"
+        stays: true
+        parent: Overlay.overlay
+        y: parent ? parent.height - height - 28 - (mapDrawNotice.visible ? mapDrawNotice.height + 8 : 0) : 0
+    }
+    // what the shown tab's saved setup has to say, once (approximate search is gone)
+    readonly property string setupNote: window.controller.setupNote
+    onSetupNoteChanged: if (setupNote.length > 0) Qt.callLater(window.showSetupNote)
+    function showSetupNote() {
+        if (window.setupNote.length === 0) return
+        shareCodeNotice.show(window.setupNote, false)
+        window.controller.clearSetupNote()
+    }
+    readonly property string mapNote: window.viewer.loaded ? window.viewer.mapNote : ""
+    onMapNoteChanged: {
+        if (mapNote.length > 0) mapNotice.show(mapNote, true)
+        else mapNotice.close()
+    }
     Connections {
         target: window.shareCodes
         function onPasted() { shareCodeDialog.show() }
@@ -1028,7 +1264,7 @@ ApplicationWindow {
                 anchors.centerIn: parent
                 text: qsTr("Drop a run code, a settings code, a replay or a map")
                 color: AppTheme.text
-                font.pixelSize: 18
+                font.pixelSize: 18 * AppTheme.zoom
             }
         }
     }
@@ -1086,8 +1322,9 @@ ApplicationWindow {
             const text = JSON.stringify(position)
             if (position.tas === undefined || text === last)
                 return
-            last = text
-            window.goToPosition(position)
+            // (a tab on another map stays as it is; back on theirs, it goes on)
+            if (window.goToPosition(position))
+                last = text
         }
     }
     // Where this window is, for the others: the shown tab's TAS, its time and the camera (only changes are
@@ -1111,15 +1348,21 @@ ApplicationWindow {
         if (window.together !== null && window.together.following.length > 0)
             window.together.following = ""
     }
-    // Goes where someone is: their time on the timeline, their camera.
+    // Goes where someone is: their time on the timeline, their camera. False
+    // while the shown tab's race view is not on the session's map.
     function goToPosition(position) {
         if (!position || position.tas === undefined)
-            return
+            return false
+        const tas = window.session ? window.session.tas : null
         const camera = position.camera ?? {}
+        if (!tas || tas.mapKey !== window.together.mapKey
+                || (camera.mapKey && camera.mapKey !== window.viewer.loadedMapKey))
+            return false
         if (camera.preset !== undefined)
             window.viewer.cameraPreset = camera.preset
         window.restoreView(camera)
         window.viewer.timeMs = position.time
+        return true
     }
 
     function extractInputs() {
@@ -1154,6 +1397,18 @@ ApplicationWindow {
         property: "panelGaps"
         value: Preferences.panelGaps
     }
+    // The whole interface shrinks with a window smaller than the default
+    // layout's, and grows back with it, up to the zoom chosen.
+    Binding {
+        target: AppTheme
+        property: "zoom"
+        value: DockDefaults.zoomFor(AppTheme.userZoom, window.width, window.height, Preferences.viewerVisible)
+    }
+    // The window's size in the interface's own pixels.
+    readonly property real uiWidth: window.width / AppTheme.zoom
+    readonly property real uiHeight: window.height / AppTheme.zoom
+    onUiWidthChanged: window.fitOverlay()
+    onUiHeightChanged: window.fitOverlay()
     // Zoom, glass look: saved preferences.
     QtObject {
         Component.onCompleted: {
@@ -1174,7 +1429,9 @@ ApplicationWindow {
     }
     function fitOverlay() {
         const overlay = window.Overlay.overlay
-        const w = window.width / AppTheme.zoom, h = window.height / AppTheme.zoom
+        const w = window.uiWidth, h = window.uiHeight
+        if (!overlay)
+            return
         if (overlay.width !== w)
             overlay.width = w
         if (overlay.height !== h)
@@ -1187,10 +1444,7 @@ ApplicationWindow {
     }
     Connections {
         target: AppTheme
-        function onZoomChanged() {
-            lookSaveTimer.restart()
-            window.fitOverlay()
-        }
+        function onUserZoomChanged() { lookSaveTimer.restart() }
         function onDarkeningChanged() { lookSaveTimer.restart() }
         function onBlurChanged() { lookSaveTimer.restart() }
         function onEdgeBendChanged() { lookSaveTimer.restart() }
@@ -1207,7 +1461,7 @@ ApplicationWindow {
     }
     function saveLook() {
         lookSaveTimer.stop()
-        Preferences.setUiSetting("zoom", AppTheme.zoom)
+        Preferences.setUiSetting("zoom", AppTheme.userZoom)
         Preferences.setUiSetting("glassDarkening", AppTheme.darkening)
         Preferences.setUiSetting("glassBlur", AppTheme.blur)
         Preferences.setUiSetting("glassEdgeBend", AppTheme.edgeBend)
@@ -1239,7 +1493,7 @@ ApplicationWindow {
         if (!session)
             return
         if (session.controller.running && Preferences.answer("closeSearchingTab") !== "close") {
-            closeTabDialog.index = index
+            closeTabDialog.session = session
             closeTabDialog.open()
         } else {
             window.tabs.closeTab(index)
@@ -1250,10 +1504,11 @@ ApplicationWindow {
         objectName: "closeTabDialog"
         parent: Overlay.overlay
         anchors.centerIn: parent
-        width: Math.min(420, window.width - 32)
+        width: Math.min(420, window.uiWidth - 32)
         modal: true
-        property int index: -1
-        title: qsTr("Close %1?").arg(window.tabs.tabAt(index) ? window.tabs.tabAt(index).name : "")
+        // The tab asked about, wherever it is by the time of the answer.
+        property QtObject session: null
+        title: qsTr("Close %1?").arg(session ? session.name : "")
         contentItem: ColumnLayout {
             spacing: 8
             Label {
@@ -1286,7 +1541,8 @@ ApplicationWindow {
         onAccepted: {
             if (closeTabRemember.checked)
                 Preferences.setAnswer("closeSearchingTab", "close")
-            window.tabs.closeTab(index)
+            if (session)
+                window.tabs.closeTab(window.tabs.indexOf(session.id))
         }
     }
     // TAS together: ending the session for everyone can't be undone, asked first
@@ -1295,7 +1551,7 @@ ApplicationWindow {
         objectName: "togetherEndDialog"
         parent: Overlay.overlay
         anchors.centerIn: parent
-        width: Math.min(420, window.width - 32)
+        width: Math.min(420, window.uiWidth - 32)
         modal: true
         title: qsTr("End %1 for everyone?").arg(window.together ? window.together.session.name : "")
         contentItem: Label {
@@ -1323,24 +1579,29 @@ ApplicationWindow {
         objectName: "newTabShortcut"
         sequence: "Ctrl+T"
         context: Qt.ApplicationShortcut
+        // (the manual is a window of its own: its keys are not for the tabs)
+        enabled: !manualWindow.holdsKeys
         onActivated: window.tabs.newTab()
     }
     Shortcut {
         objectName: "closeTabShortcut"
         sequences: [StandardKey.Close]
         context: Qt.ApplicationShortcut
+        enabled: !manualWindow.holdsKeys
         onActivated: window.closeTab(window.tabs.currentIndex)
     }
     Shortcut {
         objectName: "nextTabShortcut"
         sequences: ["Ctrl+Tab", "Ctrl+PgDown"]
         context: Qt.ApplicationShortcut
+        enabled: !manualWindow.holdsKeys
         onActivated: window.tabs.nextTab()
     }
     Shortcut {
         objectName: "previousTabShortcut"
         sequences: ["Ctrl+Shift+Tab", "Ctrl+Backtab", "Ctrl+PgUp"]
         context: Qt.ApplicationShortcut
+        enabled: !manualWindow.holdsKeys
         onActivated: window.tabs.previousTab()
     }
 
@@ -1348,12 +1609,15 @@ ApplicationWindow {
         objectName: "fullScreenShortcut"
         sequence: "F11"
         context: Qt.ApplicationShortcut
+        enabled: !manualWindow.holdsKeys
         onActivated: window.toggleFullScreen()
     }
 
     Shortcut {
         objectName: "quitShortcut"
-        sequences: [StandardKey.Quit]
+        // (Qt's own Quit key is Ctrl+Q too, but Windows and some Linux
+        // desktops have none; both at once would be ambiguous)
+        sequence: "Ctrl+Q"
         context: Qt.ApplicationShortcut
         onActivated: window.close()
     }
@@ -1374,14 +1638,14 @@ ApplicationWindow {
         objectName: "zoomInShortcut"
         sequences: [StandardKey.ZoomIn, "Ctrl+="]
         context: Qt.ApplicationShortcut
-        onActivated: window.setZoom(AppTheme.zoom + 0.1)
+        onActivated: window.setZoom(AppTheme.userZoom + 0.1)
     }
 
     Shortcut {
         objectName: "zoomOutShortcut"
         sequences: [StandardKey.ZoomOut]
         context: Qt.ApplicationShortcut
-        onActivated: window.setZoom(AppTheme.zoom - 0.1)
+        onActivated: window.setZoom(AppTheme.userZoom - 0.1)
     }
 
     Shortcut {
@@ -1391,26 +1655,43 @@ ApplicationWindow {
         onActivated: window.setZoom(1.0)
     }
 
-    // View > a panel: whether it shows, its header, floating, collapsed
+    // View > a panel: select and reveal it, or change its open/header/float state.
     // (floating and collapsed are its tab group's)
     component PanelMenu: GlassMenu {
         id: panelMenu
         property string panelId
+        required property int index
+        // Qt normally anchors a cascading submenu to its View row. That
+        // row can still exist after Qt has detached it from the window
+        // (e.g. closing a sibling). Keep the popup in a live window then;
+        // use the actual row again as soon as it is attached.
+        readonly property Item anchorRow: viewMenu.count > index ? viewMenu.itemAt(index) : null
+        Binding {
+            target: panelMenu
+            property: "parent"
+            value: panelMenu.anchorRow?.Window.window ? panelMenu.anchorRow : window.contentItem
+        }
         readonly property bool open: dockSpace.layout.revision >= 0 && dockSpace.layout.isOpen(panelId)
         readonly property string group: dockSpace.layout.revision >= 0 ? dockSpace.layout.groupOf(panelId) : ""
         readonly property bool floating: open && dockSpace.layout.revision >= 0 && dockSpace.layout.isFloating(group)
-        // A submenu's four styled actions have no global shortcuts. Do not
+        // A submenu's styled actions have no global shortcuts. Do not
         // build all of them for every dock panel before View is ever opened.
         property bool actionsCreated: false
         onAboutToShow: {
             if (actionsCreated) return
             actionsCreated = true
-            for (const factory of [shownAction, headerAction, floatingAction, collapsedAction])
+            for (const factory of [revealAction, shownAction, headerAction, floatingAction, collapsedAction])
                 panelMenu.addItem(factory.createObject(panelMenu))
+        }
+        readonly property Component revealAction: ThemedMenuItem {
+            objectName: "panelRevealMenuItem"
+            text: qsTr("Bring to front")
+            enabled: dockSpace.canBringPanelToFront(panelMenu.panelId)
+            onTriggered: dockSpace.bringPanelToFront(panelMenu.panelId)
         }
         readonly property Component shownAction: ThemedMenuItem {
             objectName: "panelShownMenuItem"
-            text: qsTr("Shown")
+            text: qsTr("Open")
             showMark: true
             marked: panelMenu.open
             onTriggered: dockSpace.setOpen(panelMenu.panelId, !panelMenu.open)
@@ -1544,6 +1825,7 @@ ApplicationWindow {
         const step = voiceAnchor("panel:" + panel, 0,
                         () => dockSpace.panelTabItem(panel), () => dockSpace.selectShownPanel(panel))
         step.skip = () => dockSpace.showingPanel(panel)
+        step.opening = () => dockSpace.animating
         steps.push(step)
         return true
     }
@@ -1570,7 +1852,7 @@ ApplicationWindow {
         const data = outcome.data
         const ticket = outcome.ticket
         const committingPlan = outcome.status === "prepared"
-        const windows = [], target = [], setup = []
+        const windows = [], target = [], conditions = [], setup = []
         if (data.seek_needed) {
             if (!voicePanel("inputs", steps)) return false
             steps.push(voiceAnchor("early-checkpoint", 0, () => raceTimeline,
@@ -1600,9 +1882,9 @@ ApplicationWindow {
         if (data.stage_target) target.push(voiceAnchor("plan-target", 0, () => voiceTarget.voiceTarget("velocity"),
             () => { voiceTarget.pendingVoiceId = "velocity"; return true }))
         if (data.condition) {
-            target.push(voiceAnchor("reveal-condition", 0, () => targetScroll,
-                () => window.revealVoiceItem(targetScroll, voiceConditions.voiceConditionEditor)))
-            target.push(voiceAnchor("plan-condition", 0, () => voiceConditions.voiceConditionEditor,
+            conditions.push(voiceAnchor("reveal-condition", 0, () => conditionsScroll,
+                () => window.revealVoiceItem(conditionsScroll, voiceConditions.voiceConditionEditor)))
+            conditions.push(voiceAnchor("plan-condition", 0, () => voiceConditions.voiceConditionEditor,
                 () => { voiceConditions.pendingVoiceLine = data.condition; return true }))
         }
         if (data.choose_cpu || data.choose_algorithm) {
@@ -1627,10 +1909,11 @@ ApplicationWindow {
         }
         if (!appendVoicePlanPanel("passes", windows, steps) ||
             !appendVoicePlanPanel("target", target, steps) ||
+            !appendVoicePlanPanel("conditions", conditions, steps) ||
             !appendVoicePlanPanel("search", setup, steps))
             return false
         if (committingPlan) {
-            if (!voicePanel("results", steps)) return false
+            if (!voicePanel("searchControls", steps)) return false
             steps.push(voiceAnchor("plan-start", 0, () => searchStartControl, () => true))
         }
         // Only actual arrivals count. Navigation may have to be resolved
@@ -1662,6 +1945,7 @@ ApplicationWindow {
         return true
     }
     property bool voiceGuideMenuOwned: false
+    property bool voiceComparisonMenuOwned: false
     // A menu's heading in the menu bar: the cue for commands whose control is in that menu.
     function menuAnchor(menu) {
         for (let i=0; i<menuBar.count; ++i)
@@ -1680,9 +1964,7 @@ ApplicationWindow {
             } else if (id === "replay.open_picker" && window.canOpenMap) {
                 window.openMapOrReplay()
             } else if (id === "replay.compare_picker") {
-                const path = window.controller.chooseComparisonReplay()
-                if (path.length > 0)
-                    window.viewer.loadComparison(path)
+                window.pickComparisonReplay()
             } else if (id === "settings.packs_picker") {
                 packsDialog.open()
             } else if (id === "settings.results_picker") {
@@ -1737,6 +2019,8 @@ ApplicationWindow {
     function closeVoiceGuideMenu() {
         if (voiceGuideMenuOwned)
             helpMenu.close()
+        if (voiceComparisonMenuOwned)
+            fileMenu.close()
     }
     function clearVoicePresentation() {
         const wasPlan = !!voicePlanTicket
@@ -1871,7 +2155,7 @@ ApplicationWindow {
                 "tabs.next": ["", () => tabStrip.tabItem(data.target)],
                 "tabs.previous": ["", () => tabStrip.tabItem(data.target)],
                 "tabs.focus": ["", () => tabStrip.tabItem(data.target)],
-                "search.start": ["results", () => searchStartControl],
+                "search.start": ["searchControls", () => searchStartControl],
                 "search.horizon": ["search", () => horizonField],
                 "tas.add_input": ["base", () => baseInputScriptScroll],
                 "tas.delete_inputs_after": ["base", () => baseInputScriptScroll],
@@ -1940,9 +2224,10 @@ ApplicationWindow {
                 "history.keep_selected": ["history", () => historyPanel.voiceOpenResultControl],
                 "history.share_run": ["history", () => historyPanel.voiceOpenResultControl],
                 "history.copy_inputs": ["history", () => historyPanel.voiceOpenResultControl],
-                "search.clear_condition": ["target", () => voiceConditions.voiceConditionEditor],
+                "search.clear_condition": ["conditions", () => voiceConditions.voiceConditionEditor],
                 "search.randomize_seeds": ["search", () => randomSeedsControl],
-                "search.set_backend": ["search", () => voiceSearchDevices.voiceCpuDetail(false)],
+                "search.set_backend": ["search", () => (data.argument === "cuda" || data.argument === "hip")
+                    ? voiceSearchDevices.voiceDeviceRow(data.argument) : voiceSearchDevices.voiceCpuDetail(false)],
                 "analysis.debug_stop": ["inputs", () => raceTimeline],
                 "analysis.preview_attempts": ["results", () => previewAttemptsControl],
                 "history.open_copy": ["history", () => historyPanel.voiceOpenResultControl],
@@ -1954,12 +2239,12 @@ ApplicationWindow {
                 "app.status": ["", () => tabStrip.tabItem(window.tabs.currentIndex)],
                 "app.undo_voice_edit": ["", () => window.menuAnchor(editMenu)],
                 "app.redo_voice_edit": ["", () => window.menuAnchor(editMenu)],
-                "search.stop": ["results", () => searchStopControl],
+                "search.stop": ["searchControls", () => searchStopControl],
                 "search.status": ["results", () => voiceAttempts],
                 "search.current_best": ["results", () => searchInputs],
                 "search.base_score": ["results", () => evaluateBaseControl],
                 "search.strategy_settings": ["search", () => voiceAlgorithm.settingsItem || voiceAlgorithm],
-                "search.condition": ["target", () => voiceConditions.voiceConditionEditor],
+                "search.condition": ["conditions", () => voiceConditions.voiceConditionEditor],
                 "search.list_options": [data.argument==="target"?"target":"search", () => data.argument==="target"?voiceTarget:voiceAlgorithm],
                 "search.setup_summary": ["search", () => voiceAlgorithm],
                 "search.restart_on_goal": ["search", () => window.findVoiceChild(restartControls,i => i.objectName==="autoRestartGoalCheckBox")],
@@ -1991,8 +2276,17 @@ ApplicationWindow {
                 "results.folder": ["", () => window.menuAnchor(editMenu)],
                 "target": ["target", () => voiceTarget.voiceTarget("volume-entry-time")],
                 "box_place": ["race", () => viewport],
+                "gpu_basic_v1": ["search", () => voiceAlgorithm.voiceTarget("basic-brute-force")],
+                "basic_start_v1": ["search", () => voiceAlgorithm.voiceTarget("basic-brute-force")],
+                "distance_to_finish_configure_v1": ["target", () => voiceTarget.voiceTarget("distance-target")],
                 "box_size": ["race", () => viewport],
-                "condition": ["target", () => voiceConditions.voiceConditionEditor],
+                "condition": ["conditions", () => voiceConditions.voiceConditionEditor],
+                "anti_trigger_v1": ["conditions", () => voiceAntiTriggers.voiceAddControl],
+                "last_improvement_condition_v1": ["conditions", () => voiceConditions.voiceConditionEditor],
+                "checkpoint_collision_distance_v1": ["conditions", () => voiceConditions.voiceConditionEditor],
+                "race_goal_v1": ["target", () => voiceTarget.voiceTarget(data.race_goal)],
+                "trigger_weight_v1": ["target", () => voiceTarget.builtInTargetTileOf("Entry time + speed")],
+                "search_controls_panel_v1": ["", () => window.menuAnchor(viewMenu)],
                 "point_place_v1": ["target", () => voiceTarget.voiceTarget("point-target")],
                 "target_translate_v1": ["race", () => viewport],
                 "target_radial_v1": ["race", () => viewport],
@@ -2029,8 +2323,74 @@ ApplicationWindow {
         }
         return true
     }
+    function addFeatureFieldVisit(steps, field, scroll, row, resolve) {
+        addFoldVisits(steps,resolve,scroll)
+        const reveal=voiceAnchor("reveal-feature:" + field,row,() => scroll,
+                    () => window.revealVoiceItem(scroll,resolve()))
+        reveal.skip=() => actionTrail.liveRect(resolve()).width>0
+        steps.push(reveal)
+        steps.push(voiceAnchor("feature:" + field,row,resolve,() => true))
+    }
     function addProgramRoute(step, steps){
         const key=step.key
+        if (key === "steering_hold_v1") {
+            if (!voicePanel("passes",steps)) return false
+            const number=Number(step.pass_number)
+            if (!Number.isInteger(number) || number<1) return false
+            appendPassSelection(steps,{number:number})
+            const fields=key === "steering_hold_v1" ? step.feature_fields : ["steerMode"]
+            for (const field of fields || [])
+                addFeatureFieldVisit(steps,field,passesScroll,number,() =>
+                    window.voiceOptionControl({number:number,ownerId:"input-insertion",fieldKey:field}))
+            return !!fields && fields.length>0
+        }
+        if (key === "velocity_hold_v1" || key === "pose_secondary_v1") {
+            if (!voicePanel("target",steps)) return false
+            const owner=key === "velocity_hold_v1" ? "velocity" : "pose-target"
+            // When the secondary UI is still off, visit its real enable
+            // control; the atomic edit reveals the next field.
+            const field=key === "velocity_hold_v1" ? step.feature_field : "secondaryEnabled"
+            addFeatureFieldVisit(steps,field,targetScroll,0,() =>
+                window.voiceOptionControl({number:-1,ownerId:owner,fieldKey:field}))
+            return true
+        }
+        if (key === "comparison_inputs_v1") {
+            // The source is already selected/retained; never open a file picker
+            // or manufacture pointer clicks while the native comparison is staged.
+            steps.push(voiceAnchor("comparison:menu",0,() => window.fileMenuAnchor(),() => {
+                const heading=window.fileMenuAnchor()
+                if (!heading || fileMenu.visible) return false
+                window.voiceComparisonMenuOwned=true
+                fileMenu.popup(heading,0,heading.height)
+                return true
+            }))
+            steps.push(voiceAnchor("comparison:inputs",0,() =>
+                window.voiceComparisonMenuOwned && fileMenu.opened && compareInputsMenuItem.enabled ? compareInputsMenuItem : null,
+                () => { if (!window.voiceComparisonMenuOwned) return false; fileMenu.close(); return true }))
+            return true
+        }
+        if (key === "ingame_wireframe_v1" || key === "simplified_real_car_v1") {
+            if (!voicePanel("graphics", steps)) return false
+            steps.push(voiceAnchor("feature:" + key, 0, () => {
+                const control = key === "ingame_wireframe_v1" ? graphicsInspector.voiceInGameWireframeControl
+                                                              : graphicsInspector.voiceSimplifiedRealCarControl
+                return control.visible && control.enabled ? control : null
+            }, () => true))
+            return true
+        }
+        if (key === "trajectory_tail_v1" || key === "comparison_offset_v1") {
+            if (!voicePanel("graphics",steps)) return false
+            const index=key === "comparison_offset_v1" ? 0 : 1
+            const tab=voiceAnchor("graphics-tab",0,() => graphicsInspector.voiceTab(index),
+                                  () => graphicsInspector.selectVoiceTab(index))
+            tab.skip=() => graphicsInspector.currentTab===index
+            steps.push(tab)
+            steps.push(voiceAnchor("feature:" + key,0,() => {
+                const control=index===0 ? graphicsInspector.voiceOffsetControl : graphicsInspector.voiceTailControl
+                return control.voiceControl || control
+            },() => true))
+            return true
+        }
         if(step.rowVisits && step.rowVisits.length)return addCommandPassRoute(key,step,steps)
         if(key==="window"){
             if(!voicePanel("passes",steps))return false
@@ -2046,9 +2406,18 @@ ApplicationWindow {
             if(!(step.passes || []).length)steps.push(voiceAnchor("program-pass-state",0,() => passTools.selector,() => true))
             return true
         }
+        if (key === "distance_to_finish_configure_v1" && step.basic &&
+                !addProgramRoute({key: "basic_start_v1"}, steps)) return false
         const route=voiceRoute(key,step)
         if(!route || !voicePanel(route[0],steps))return false
-        const scroll=route[0]==="target"?targetScroll:route[0]==="search"?searchScroll:route[0]==="results"?resultsScroll:null
+        if (key === "gpu_basic_v1") {
+            const device = () => voiceSearchDevices.voiceDeviceRow(step.backend)
+            const reveal = voiceAnchor("reveal:gpu",0,() => searchScroll,() => window.revealVoiceItem(searchScroll,device()))
+            reveal.skip = () => actionTrail.liveRect(device()).width > 0
+            steps.push(reveal)
+            steps.push(voiceAnchor("program:gpu",0,device,() => true))
+        }
+        const scroll=route[0]==="target"?targetScroll:route[0]==="conditions"?conditionsScroll:route[0]==="search"?searchScroll:route[0]==="results"?resultsScroll:null
         if(scroll){
             const r=voiceAnchor("reveal:"+key,0,() => scroll,() => window.revealVoiceItem(scroll,route[1]()))
             r.skip=() => actionTrail.liveRect(route[1]()).width>0
@@ -2193,9 +2562,11 @@ ApplicationWindow {
                                  "analysis.preview_attempts": resultsScroll, "search.use_cpu": searchScroll,
                                  "settings.cpu_workers": searchScroll, "search.set_strategy": searchScroll}
                 if(!scrolls[key] && route[0]==="target")scrolls[key]=targetScroll
+                if(!scrolls[key] && route[0]==="conditions")scrolls[key]=conditionsScroll
                 if(!scrolls[key] && route[0]==="search" && key!=="search.horizon")scrolls[key]=searchScroll
                 if(!scrolls[key] && route[0]==="results")scrolls[key]=resultsScroll
-                if(key==="search.set_backend" || key==="settings.cpu_workers"){
+                if((key==="search.set_backend" && data.argument!=="cuda" && data.argument!=="hip") ||
+                        key==="settings.cpu_workers"){
                     const detail=() => voiceSearchDevices.voiceCpuDevice()?.detailDisclosure
                     const expose=voiceAnchor("reveal-device-settings",0,() => searchScroll,() => window.revealVoiceItem(searchScroll,detail()))
                     expose.skip=() => voiceSearchDevices.openId==="cpu" || actionTrail.liveRect(detail()).width>0
@@ -2354,7 +2725,7 @@ ApplicationWindow {
         objectName: "preferencesDialog"
         parent: Overlay.overlay
         anchors.centerIn: parent
-        width: Math.min(560, window.width - 32)
+        width: Math.min(560, window.uiWidth - 32)
         mcp: window.mcp
         voiceModules: window.voiceModules
         voiceBar: localVoiceBar
@@ -2379,7 +2750,7 @@ ApplicationWindow {
         objectName: "glassLookPopup"
         parent: Overlay.overlay
         anchors.centerIn: parent
-        width: Math.min(380, window.width - 32)
+        width: Math.min(380, window.uiWidth - 32)
         title: qsTr("Glass look")
         modal: true
         dim: false
@@ -2501,6 +2872,20 @@ ApplicationWindow {
         const local = Qt.vector3d((nx + p.m13) / p.m11, (ny + p.m23) / p.m22, -1)
         return { origin: camera.scenePosition,
                  direction: camera.sceneRotation.times(local).normalized() }
+    }
+    // Inverse of framedRay. Use the same custom off-centre projection when
+    // judging the pixel distance to a collision vertex.
+    function framedPixel(view, point) {
+        const camera = view.camera
+        const p = camera.projection
+        const delta = point.minus(camera.scenePosition)
+        const dot = axis => delta.x * axis.x + delta.y * axis.y + delta.z * axis.z
+        const right = dot(camera.sceneRotation.times(Qt.vector3d(1, 0, 0)))
+        const up = dot(camera.sceneRotation.times(Qt.vector3d(0, 1, 0)))
+        const depth = dot(camera.sceneRotation.times(Qt.vector3d(0, 0, -1)))
+        if (!(depth > 0.0001)) return Qt.point(Infinity, Infinity)
+        return Qt.point((1 + p.m11 * right / depth - p.m13) * view.width / 2,
+                        (1 - p.m22 * up / depth + p.m23) * view.height / 2)
     }
     // What (x, y) of a race view shows, nearest first: pickAll() as drawn.
     function framedPickAll(view, x, y) {
@@ -2652,14 +3037,65 @@ ApplicationWindow {
                 property bool freeCamera: false
                 property bool orbitalCamera: false
                 property bool pointPlacementActive: false
+                property var wheelVertexPlacement: null
+                property string wheelVertexHint: ""
+                readonly property bool wheelVertexPlacementActive: wheelVertexPlacement !== null
+                    && targetMouseEditingAllowed && triggersEditing
+                    && window.viewer === wheelVertexPlacement.viewer && window.viewer.loaded
+                    && !window.viewer.loading && window.viewer.wireframeShown
+                    && window.targetController.poseTargets === wheelVertexPlacement.targets
+                    && wheelVertexPlacement.targets.editedTarget.id === wheelVertexPlacement.id
+                    && wheelVertexPlacement.targets.editedTarget.wheel === wheelVertexPlacement.wheel
+                onWheelVertexPlacementActiveChanged: {
+                    if (!wheelVertexPlacementActive) wheelVertexPlacement = null
+                }
+                onPointPlacementActiveChanged: {
+                    if (pointPlacementActive) wheelVertexPlacement = null
+                }
+                function startWheelVertexPlacement(targets, id, wheel) {
+                    if (wheelVertexPlacementActive) {
+                        wheelVertexPlacement = null
+                        return
+                    }
+                    pointPlacementActive = false
+                    wheelVertexHint = qsTr("Click a wireframe corner. Esc cancels.")
+                    wheelVertexPlacement = { targets, id, wheel, viewer: window.viewer }
+                    if (wheelVertexPlacementActive) manualInputFocus.forceActiveFocus()
+                    else wheelVertexPlacement = null
+                }
+                function pickWheelVertex(x, y) {
+                    if (!wheelVertexPlacementActive) return
+                    const ray = window.framedRay(rasterMapView, x, y)
+                    const candidates = []
+                    for (const point of window.viewer.collisionVerticesAtRay(ray.origin, ray.direction)) {
+                        const pixel = window.framedPixel(rasterMapView, point)
+                        const delta = Math.hypot(pixel.x - x, pixel.y - y)
+                        if (isFinite(delta) && delta <= 12)
+                            candidates.push({ point: point, delta: delta })
+                    }
+                    candidates.sort((a, b) => a.delta - b.delta)
+                    if (candidates.length === 0) {
+                        wheelVertexHint = qsTr("Click closer to a visible wireframe corner.")
+                        return
+                    }
+                    const best = candidates[0]
+                    if (candidates.some(v => v.delta <= best.delta + 1
+                                          && v.point.minus(best.point).length() > 0.001)) {
+                        wheelVertexHint = qsTr("Two corners overlap here. Zoom in or change the view.")
+                        return
+                    }
+                    const pick = wheelVertexPlacement
+                    pick.targets.placeLockedWheelOnVertex(pick.id, pick.wheel, best.point)
+                    wheelVertexPlacement = null
+                }
                 readonly property bool targetMouseEditingAllowed:
                     !window.targetController.running && !Preferences.targetMouseEditingLocked
                 onTargetMouseEditingAllowedChanged: {
                     if (!targetMouseEditingAllowed) {
-                        endCuboidInteraction()
+                        viewport.gizmo.endDrag()
                         endCustomInteraction()
-                        endPoseInteraction()
                         pointPlacementActive = false
+                        wheelVertexPlacement = null
                         cuboidPointerCaptured = false
                         editHistory.endGesture()
                     }
@@ -2674,6 +3110,10 @@ ApplicationWindow {
                         if (window.targetController.running)
                             viewport.pointPlacementActive = false
                     }
+                }
+                Connections {
+                    target: window.viewer
+                    function onSceneChanged() { viewport.wheelVertexPlacement = null }
                 }
                 readonly property vector3d sceneCameraPosition:
                     viewCamera.scenePosition
@@ -2769,18 +3209,16 @@ ApplicationWindow {
                 property real viewRotationTargetYaw: orbitYaw
                 property real viewRotationTargetPitch: orbitPitch
                 property bool viewRotationSmoothing: false
-                property bool cuboidDragActive: false
+                // the handles of the trigger being edited: a car pose's, or a box's
+                readonly property BoxGizmo gizmo:
+                    window.targetController.editedTriggerKind === "pose" ? poseGizmo : boxGizmo
+                readonly property bool cuboidDragActive: gizmo.dragged !== ""
                 property bool cuboidPointerCaptured: false
-                property string cuboidDragKind: ""
-                property string cuboidDragAxis: ""
                 property real cuboidDragX: 0
                 property real cuboidDragY: 0
                 property bool customVertexDragActive: false
                 property int customVertexDragIndex: -1
                 property bool customDepthDragActive: false
-                property bool poseDragActive: false
-                property string poseDragKind: ""
-                property string poseDragAxis: ""
                 property bool exportingWhiteboardImage: false
                 property url whiteboardImageExportUrl: ""
 
@@ -2863,14 +3301,15 @@ ApplicationWindow {
                 }
 
                 function handleCameraPresetKey(event, active) {
+                    const key = raceControls.numberRowKey(event)
                     let preset = 0
-                    if (event.key === Qt.Key_1)
+                    if (key === Qt.Key_1)
                         preset = 1
-                    else if (event.key === Qt.Key_2)
+                    else if (key === Qt.Key_2)
                         preset = 2
-                    else if (event.key === Qt.Key_3)
+                    else if (key === Qt.Key_3)
                         preset = 3
-                    else if (event.key === Qt.Key_7) {
+                    else if (key === Qt.Key_7) {
                         event.accepted = true
                         if (active && !event.isAutoRepeat)
                             enableFreeCamera()
@@ -2891,7 +3330,7 @@ ApplicationWindow {
                 function handleFreeCameraKey(event, active) {
                     if (!freeCamera)
                         return false
-                    const direction = freeMovementForKey(event.key)
+                    const direction = freeMovementForKey(raceControls.latinKey(event))
                     if (direction.length === 0)
                         return false
                     event.accepted = true
@@ -3472,48 +3911,6 @@ ApplicationWindow {
                     return (dx * sx + dy * sy) / lengthSquared
                 }
 
-                function beginCuboidInteraction(kind, axis, x, y) {
-                    if (!targetMouseEditingAllowed)
-                        return false
-                    cuboidDragKind = kind
-                    cuboidDragAxis = axis
-                    cuboidDragX = x
-                    cuboidDragY = y
-                    cuboidDragActive = kind === "move"
-                                       || kind === "resize"
-                    return cuboidDragActive
-                }
-
-                function updateCuboidInteraction(x, y) {
-                    if (!cuboidDragActive || !targetMouseEditingAllowed)
-                        return
-                    const dx = x - cuboidDragX
-                    const dy = y - cuboidDragY
-                    const target = window.targetController.cuboidTargets.editedTarget
-                    const amount = axisDragAmount(target.center, cuboidDragAxis, dx, dy)
-                    if (cuboidDragKind === "resize") {
-                        window.targetController.cuboidTargets.resizeSelected(
-                            cuboidDragAxis, amount)
-                    } else if (cuboidDragAxis === "x") {
-                        window.targetController.cuboidTargets.translateSelected(
-                            amount, 0, 0)
-                    } else if (cuboidDragAxis === "y") {
-                        window.targetController.cuboidTargets.translateSelected(
-                            0, amount, 0)
-                    } else {
-                        window.targetController.cuboidTargets.translateSelected(
-                            0, 0, amount)
-                    }
-                    cuboidDragX = x
-                    cuboidDragY = y
-                }
-
-                function endCuboidInteraction() {
-                    cuboidDragActive = false
-                    cuboidDragKind = ""
-                    cuboidDragAxis = ""
-                }
-
                 function customPlanePoint(x, y) {
                     const target =
                         window.targetController.customVolumeTargets.editedTarget
@@ -3583,51 +3980,6 @@ ApplicationWindow {
                     customVertexDragIndex = -1
                 }
 
-                function beginPoseInteraction(kind, axis, x, y) {
-                    if (!targetMouseEditingAllowed)
-                        return false
-                    poseDragKind = kind
-                    poseDragAxis = axis
-                    cuboidDragX = x
-                    cuboidDragY = y
-                    poseDragActive = kind === "pose-move"
-                                     || kind === "pose-rotate"
-                    return poseDragActive
-                }
-
-                function updatePoseInteraction(x, y) {
-                    if (!poseDragActive || !targetMouseEditingAllowed)
-                        return
-                    const dx = x - cuboidDragX
-                    const dy = y - cuboidDragY
-                    if (poseDragKind === "pose-rotate") {
-                        let degrees = 0
-                        if (poseDragAxis === "yaw")
-                            degrees = dx * 0.5
-                        else if (poseDragAxis === "pitch")
-                            degrees = -dy * 0.5
-                        else
-                            degrees = (dx - dy) * 0.35
-                        window.targetController.poseTargets.rotateSelected(
-                            poseDragAxis, degrees)
-                    } else {
-                        const target = window.targetController.poseTargets.editedTarget
-                        const amount = axisDragAmount(target.position, poseDragAxis, dx, dy)
-                        window.targetController.poseTargets.translateSelected(
-                            poseDragAxis === "x" ? amount : 0,
-                            poseDragAxis === "y" ? amount : 0,
-                            poseDragAxis === "z" ? amount : 0)
-                    }
-                    cuboidDragX = x
-                    cuboidDragY = y
-                }
-
-                function endPoseInteraction() {
-                    poseDragActive = false
-                    poseDragKind = ""
-                    poseDragAxis = ""
-                }
-
                 component CuboidEditorScene: Node {
                     id: cuboidScene
                     property bool interactive: false
@@ -3644,18 +3996,22 @@ ApplicationWindow {
                             required property string targetId
                             required property vector3d targetCenter
                             required property vector3d targetSize
+                            required property quaternion targetRotation
                             required property bool targetSelected
                             readonly property int targetIndex: index
                             readonly property var layerStyle:
                                 window.visualStyle("target:cuboid:" + targetId,
                                                    { color: "#55a7d8",
-                                                     opacity: 0.13,
+                                                     opacity: 0.3,
                                                      throughBlocks:
                                                          Preferences.drawTargetsThroughBlocks })
                             readonly property bool targetActive:
                                 viewport.triggersEditing
                                 && targetIndex === window.targetController.cuboidTargets.editedIndex
+                            readonly property color shownColor: targetActive
+                                ? Qt.lighter(layerStyle.color, 1.25) : layerStyle.color
                             position: targetCenter
+                            rotation: targetRotation
                             visible: layerStyle.visible
                                      && (cuboidScene.throughPass
                                          ? layerStyle.throughBlocks
@@ -3677,147 +4033,20 @@ ApplicationWindow {
                                 receivesShadows: false
                                 materials: DefaultMaterial {
                                     lighting: DefaultMaterial.NoLighting
-                                    diffuseColor: cuboidRoot.targetActive
-                                        ? Qt.lighter(cuboidRoot.layerStyle.color, 1.25)
-                                        : cuboidRoot.layerStyle.color
+                                    diffuseColor: cuboidRoot.shownColor
                                     opacity: cuboidRoot.targetActive
-                                        ? Math.min(1, cuboidRoot.layerStyle.opacity * 2.08)
+                                        ? Math.min(1, cuboidRoot.layerStyle.opacity * 1.7)
                                         : cuboidRoot.layerStyle.opacity
                                     cullMode: Material.NoCulling
                                 }
                             }
-
-                            Node {
-                                visible: cuboidRoot.targetActive
-                                         && !window.targetController.running
-                                readonly property real barLength:
-                                    Math.max(1.6,
-                                             viewport.orbitDistance * 0.055)
-                                readonly property real thickness:
-                                    Math.max(0.12,
-                                             viewport.orbitDistance * 0.005)
-                                readonly property real handleSize:
-                                    Math.max(0.34,
-                                             viewport.orbitDistance * 0.014)
-
-                                Model {
-                                    property int targetIndex:
-                                        cuboidRoot.targetIndex
-                                    property string editorKind: "move"
-                                    property string editorAxis: "x"
-                                    source: "#Cube"
-                                    x: cuboidRoot.targetSize.x / 2
-                                       + parent.barLength / 2
-                                    scale: Qt.vector3d(
-                                        parent.barLength / 100,
-                                        parent.thickness / 100,
-                                        parent.thickness / 100)
-                                    pickable: cuboidScene.interactive
-                                    materials: DefaultMaterial {
-                                        lighting:
-                                            DefaultMaterial.NoLighting
-                                        diffuseColor: "#e55353"
-                                    }
-                                }
-                                Model {
-                                    property int targetIndex:
-                                        cuboidRoot.targetIndex
-                                    property string editorKind: "move"
-                                    property string editorAxis: "y"
-                                    source: "#Cube"
-                                    y: cuboidRoot.targetSize.y / 2
-                                       + parent.barLength / 2
-                                    scale: Qt.vector3d(
-                                        parent.thickness / 100,
-                                        parent.barLength / 100,
-                                        parent.thickness / 100)
-                                    pickable: cuboidScene.interactive
-                                    materials: DefaultMaterial {
-                                        lighting:
-                                            DefaultMaterial.NoLighting
-                                        diffuseColor: "#62c96b"
-                                    }
-                                }
-                                Model {
-                                    property int targetIndex:
-                                        cuboidRoot.targetIndex
-                                    property string editorKind: "move"
-                                    property string editorAxis: "z"
-                                    source: "#Cube"
-                                    z: cuboidRoot.targetSize.z / 2
-                                       + parent.barLength / 2
-                                    scale: Qt.vector3d(
-                                        parent.thickness / 100,
-                                        parent.thickness / 100,
-                                        parent.barLength / 100)
-                                    pickable: cuboidScene.interactive
-                                    materials: DefaultMaterial {
-                                        lighting:
-                                            DefaultMaterial.NoLighting
-                                        diffuseColor: "#4c86e8"
-                                    }
-                                }
-
-                                Model {
-                                    objectName: "cuboidResizeHandleX"
-                                    property int targetIndex:
-                                        cuboidRoot.targetIndex
-                                    property string editorKind: "resize"
-                                    property string editorAxis: "x"
-                                    source: "#Cube"
-                                    x: cuboidRoot.targetSize.x / 2
-                                       + parent.barLength
-                                    scale: Qt.vector3d(
-                                        parent.handleSize / 100,
-                                        parent.handleSize / 100,
-                                        parent.handleSize / 100)
-                                    pickable: cuboidScene.interactive
-                                    materials: DefaultMaterial {
-                                        lighting:
-                                            DefaultMaterial.NoLighting
-                                        diffuseColor: "#ff7770"
-                                    }
-                                }
-                                Model {
-                                    objectName: "cuboidResizeHandleY"
-                                    property int targetIndex:
-                                        cuboidRoot.targetIndex
-                                    property string editorKind: "resize"
-                                    property string editorAxis: "y"
-                                    source: "#Cube"
-                                    y: cuboidRoot.targetSize.y / 2
-                                       + parent.barLength
-                                    scale: Qt.vector3d(
-                                        parent.handleSize / 100,
-                                        parent.handleSize / 100,
-                                        parent.handleSize / 100)
-                                    pickable: cuboidScene.interactive
-                                    materials: DefaultMaterial {
-                                        lighting:
-                                            DefaultMaterial.NoLighting
-                                        diffuseColor: "#87e58e"
-                                    }
-                                }
-                                Model {
-                                    objectName: "cuboidResizeHandleZ"
-                                    property int targetIndex:
-                                        cuboidRoot.targetIndex
-                                    property string editorKind: "resize"
-                                    property string editorAxis: "z"
-                                    source: "#Cube"
-                                    z: cuboidRoot.targetSize.z / 2
-                                       + parent.barLength
-                                    scale: Qt.vector3d(
-                                        parent.handleSize / 100,
-                                        parent.handleSize / 100,
-                                        parent.handleSize / 100)
-                                    pickable: cuboidScene.interactive
-                                    materials: DefaultMaterial {
-                                        lighting:
-                                            DefaultMaterial.NoLighting
-                                        diffuseColor: "#78a6ff"
-                                    }
-                                }
+                            // as thick on screen near and far, never most of a thin box
+                            BoxEdges {
+                                size: cuboidRoot.targetSize
+                                thickness: Math.min(
+                                    0.0025 * viewCamera.scenePosition.minus(cuboidRoot.targetCenter).length(),
+                                    0.1 * Math.min(size.x, size.y, size.z))
+                                color: Qt.lighter(cuboidRoot.shownColor, 1.35)
                             }
                         }
                     }
@@ -4058,6 +4287,41 @@ ApplicationWindow {
                     }
                 }
 
+                // Chassis-local geometry exported by a newer render module. Keep the
+                // physical run pose, styles and camera visibility of the owning node.
+                component SimplifiedGameCar: Repeater3D {
+                    id: gameCar
+                    objectName: "simplifiedGameCar"
+                    required property var layerStyle
+                    property bool throughBlocks: false
+                    // The render module has the race's own car only; another
+                    // one that the map put there shows as its shapes.
+                    property int carNumber: 0
+                    property vector3d size: Qt.vector3d(1, 1, 1)
+                    readonly property bool shown: window.simplifiedCarShown && carNumber === 0
+                    readonly property var shapes: shown ? [] : window.viewer.carShapes(window.viewer.cars[carNumber] ?? [], size)
+                    model: shown ? flatMap.vehicleMeshes : []
+                    delegate: Model {
+                        required property var modelData
+                        objectName: "simplifiedGameCarModel"
+                        scale: gameCar.size
+                        geometry: modelData.geometry
+                        castsShadows: false
+                        receivesShadows: false
+                        materials: PrincipledMaterial {
+                            readonly property bool transparent: modelData.translucent || gameCar.layerStyle.opacity < 1
+                            lighting: PrincipledMaterial.NoLighting
+                            vertexColorsEnabled: true
+                            baseColor: gameCar.layerStyle.color
+                            opacity: gameCar.layerStyle.opacity
+                            alphaMode: transparent ? PrincipledMaterial.Blend : PrincipledMaterial.Opaque
+                            depthDrawMode: transparent ? Material.NeverDepthDraw : Material.OpaqueOnlyDepthDraw
+                            cullMode: gameCar.throughBlocks || modelData.doubleSided
+                                      ? Material.NoCulling : Material.BackFaceCulling
+                        }
+                    }
+                }
+
                 // Every restart's latest improvement car, drawn with one
                 // instanced call per render mode however many restarts.
                 component ImprovementCars: Node {
@@ -4067,10 +4331,10 @@ ApplicationWindow {
                                            { color: "#ffffff", opacity: 1 })
 
                     // Instance transforms do not participate in Qt's sort against the map.
-                    // Clip each fragment on the actual translucent plane: far-side pieces
+                    // Clip each fragment on the water's plane: far-side pieces
                     // blend before the surface; near-side pieces after it.
                     readonly property bool layered: visible && window.renderMode === "simplified"
-                        && !layerStyle.throughBlocks && Number.isFinite(flatMap.translucentY)
+                        && !layerStyle.throughBlocks && Number.isFinite(flatMap.waterY)
                     Repeater3D {
                         model: improvementCarsNode.layered ? 2 : 0
                         delegate: Model {
@@ -4091,7 +4355,7 @@ ApplicationWindow {
                                 depthDrawMode: Material.NeverDepthDraw
                                 property color layerColor: improvementCarsNode.layerStyle.color
                                 property real layerOpacity: improvementCarsNode.layerStyle.opacity
-                                property real surfaceY: flatMap.translucentY
+                                property real surfaceY: flatMap.waterY
                                 property real side: (viewport.sceneCameraPosition.y >= surfaceY ? 1 : -1)
                                 property bool drawNear: nearSide
                                 vertexShader: "qrc:/materials/restart_layer.vert"
@@ -4202,170 +4466,17 @@ ApplicationWindow {
                                                 opacity: poseRoot.targetActive
                                                     ? Math.min(1, poseRoot.layerStyle.opacity * 2.28)
                                                     : poseRoot.layerStyle.opacity
+                                                // A closed translucent hull shows one surface.
+                                                // Blending its back faces too adds false bands
+                                                // where map geometry cuts the rear surface.
                                                 cullMode:
-                                                    Material.NoCulling
+                                                    Material.BackFaceCulling
                                             }
                                         }
                                     }
                                 }
                             }
 
-                            Node {
-                                id: poseHandleRoot
-
-                                visible: poseRoot.targetActive
-                                         && !window.targetController.running
-                                readonly property real barLength:
-                                    Math.max(
-                                        1.8,
-                                        viewport.orbitDistance * 0.05)
-                                readonly property real thickness:
-                                    Math.max(
-                                        0.12,
-                                        viewport.orbitDistance * 0.004)
-                                readonly property real rotationHandleSize:
-                                    Math.max(
-                                        0.5,
-                                        viewport.orbitDistance * 0.018)
-
-                                Repeater3D {
-                                    model: [
-                                        {
-                                            "axis": "x",
-                                            "position":
-                                                Qt.vector3d(
-                                                    1.6
-                                                    + poseHandleRoot
-                                                          .barLength
-                                                      / 2,
-                                                    0,
-                                                    0),
-                                            "scale": Qt.vector3d(
-                                                poseHandleRoot.barLength
-                                                / 100,
-                                                poseHandleRoot.thickness
-                                                / 100,
-                                                poseHandleRoot.thickness
-                                                / 100),
-                                            "color": "#e36d6d"
-                                        },
-                                        {
-                                            "axis": "y",
-                                            "position":
-                                                Qt.vector3d(
-                                                    0,
-                                                    1.1
-                                                    + poseHandleRoot
-                                                          .barLength
-                                                      / 2,
-                                                    0),
-                                            "scale": Qt.vector3d(
-                                                poseHandleRoot.thickness
-                                                / 100,
-                                                poseHandleRoot.barLength
-                                                / 100,
-                                                poseHandleRoot.thickness
-                                                / 100),
-                                            "color": "#6ed47b"
-                                        },
-                                        {
-                                            "axis": "z",
-                                            "position":
-                                                Qt.vector3d(
-                                                    0,
-                                                    0,
-                                                    3.2
-                                                    + poseHandleRoot
-                                                          .barLength
-                                                      / 2),
-                                            "scale": Qt.vector3d(
-                                                poseHandleRoot.thickness
-                                                / 100,
-                                                poseHandleRoot.thickness
-                                                / 100,
-                                                poseHandleRoot.barLength
-                                                / 100),
-                                            "color": "#669cf0"
-                                        }
-                                    ]
-
-                                    delegate: Model {
-                                        required property var modelData
-                                        objectName:
-                                            "poseTargetMoveHandle"
-                                        property int targetIndex:
-                                            poseRoot.targetIndex
-                                        property string editorKind:
-                                            "pose-move"
-                                        property string editorAxis:
-                                            modelData.axis
-                                        position: modelData.position
-                                        scale: modelData.scale
-                                        source: "#Cube"
-                                        pickable:
-                                            poseScene.interactive
-                                        materials: DefaultMaterial {
-                                            lighting:
-                                                DefaultMaterial.NoLighting
-                                            diffuseColor: modelData.color
-                                        }
-                                    }
-                                }
-
-                                Repeater3D {
-                                    model: [
-                                        {
-                                            "axis": "pitch",
-                                            "position":
-                                                Qt.vector3d(-2.3, 0, 0),
-                                            "color": "#ffadad"
-                                        },
-                                        {
-                                            "axis": "yaw",
-                                            "position":
-                                                Qt.vector3d(0, -1.8, 0),
-                                            "color": "#a9efb2"
-                                        },
-                                        {
-                                            "axis": "roll",
-                                            "position":
-                                                Qt.vector3d(0, 0, -3.9),
-                                            "color": "#a8c7ff"
-                                        }
-                                    ]
-
-                                    delegate: Model {
-                                        required property var modelData
-                                        objectName:
-                                            "poseTargetRotationHandle"
-                                        property int targetIndex:
-                                            poseRoot.targetIndex
-                                        property string editorKind:
-                                            "pose-rotate"
-                                        property string editorAxis:
-                                            modelData.axis
-                                        position: modelData.position
-                                        scale: Qt.vector3d(
-                                            poseHandleRoot
-                                                  .rotationHandleSize
-                                            / 100,
-                                            poseHandleRoot
-                                                  .rotationHandleSize
-                                            / 100,
-                                            poseHandleRoot
-                                                  .rotationHandleSize
-                                            / 100)
-                                        source: "#Sphere"
-                                        pickable:
-                                            poseScene.interactive
-                                        materials: DefaultMaterial {
-                                            lighting:
-                                                DefaultMaterial.NoLighting
-                                            diffuseColor: modelData.color
-                                        }
-                                    }
-                                }
-                            }
                         }
                     }
                 }
@@ -4382,14 +4493,17 @@ ApplicationWindow {
                     active: window.renderMode === "module" && viewport.visible
                             && window.viewer.loaded
                     packsDirectory: window.viewer.loadedPacksDirectory
-                    mapPath: window.viewer.loadedReplayPath
+                    mapPath: window.viewer.mapFile
+                    mapWorld: window.viewer.mapWorld
+                    recordedFrames: window.viewer.recordedFrames
                     // another replay of the map, or a tab on a map still
                     // loaded, loads nothing
-                    mapKey: window.viewer.loadedMapKey
-                    keptMapKeys: window.tabs.mapKeys
+                    mapKey: window.viewer.loadedLookKey
+                    keptMapKeys: window.tabs.mapLookKeys
                     viewer: window.viewer
                     raceTimeMs: window.viewer.presentationTimeMs
                     showCar: window.moduleGameCar
+                    showTrackWireframe: window.nativeWireframe && window.texturedWireframe
                     // The 3D view's map meshes show this frame: draw them
                     // again with it.
                     onFrameChanged: rasterMapView.update()
@@ -4527,21 +4641,14 @@ ApplicationWindow {
                     // In-game's first frame.
                     FlatMap {
                         id: flatMap
-                        // Order against the shared horizontal translucent surface, without
-                        // assuming a game-specific water height or magic vertex colour.
-                        readonly property real translucentY: {
-                            let lo = Infinity, hi = -Infinity
-                            for (const mesh of meshes) {
-                                if (mesh.planarMinY === undefined) continue
-                                lo = Math.min(lo, mesh.planarMinY)
-                                hi = Math.max(hi, mesh.planarMaxY)
-                            }
-                            return Number.isFinite(lo) && hi - lo < 0.003 ? (hi + lo) * 0.5 : NaN
-                        }
+                        objectName: "flatMapData"
                         packsDirectory: window.viewer.loadedPacksDirectory
-                        mapPath: window.viewer.loadedReplayPath
-                        mapKey: window.viewer.loadedMapKey
-                        keptMapKeys: window.tabs.mapKeys
+                        mapPath: window.viewer.mapFile
+                        mapWorld: window.viewer.mapWorld
+                        recordedFrames: window.viewer.recordedFrames
+                        raceTimeMs: window.viewer.presentationTimeMs
+                        mapKey: window.viewer.loadedLookKey
+                        keptMapKeys: window.tabs.mapLookKeys
                         active: window.flatMapShown && window.viewer.loaded
                     }
 
@@ -4553,6 +4660,9 @@ ApplicationWindow {
                             objectName: "flatMapModel"
                             visible: window.viewer.loaded && window.flatMapShown
                             geometry: modelData.geometry
+                            // (a block that moves)
+                            position: modelData.motion ? modelData.motion.position : Qt.vector3d(0, 0, 0)
+                            rotation: modelData.motion ? modelData.motion.rotation : Qt.quaternion(1, 0, 0, 0)
                             castsShadows: false
                             receivesShadows: false
                             materials: window.moduleMapShown ? [moduleScreenMaterial] : [flatMaterial]
@@ -4589,6 +4699,7 @@ ApplicationWindow {
                     }
 
                     Model {
+                        id: trackFilledModel
                         objectName: "trackFilledModel"
                         visible: window.viewer.loaded
                                  && (window.renderMode === "neutral"
@@ -4609,11 +4720,37 @@ ApplicationWindow {
                         }
                     }
 
+                    // The same of the blocks that move, where they are now.
+                    Repeater3D {
+                        model: window.viewer.movingTrackParts
+
+                        delegate: Node {
+                            required property var modelData
+                            objectName: "movingTrackPart"
+                            position: modelData.place.position
+                            rotation: modelData.place.rotation
+
+                            Model {
+                                visible: trackFilledModel.visible
+                                geometry: modelData.filled
+                                materials: trackFilledModel.materials
+                            }
+                            Model {
+                                visible: trackWireModel.visible || texturedWireModel.visible
+                                geometry: modelData.wire
+                                castsShadows: false
+                                receivesShadows: false
+                                materials: trackWireModel.visible ? trackWireModel.materials : texturedWireModel.materials
+                            }
+                        }
+                    }
+
                     // each edge in the colours of its ends: how many triangles meet there
+                    // (In-game draws the same wire: moduleRenderView)
                     Binding {
                         target: window.viewer
                         property: "wireframeShown"
-                        value: window.renderMode === "wireframe"
+                        value: window.renderMode === "wireframe" || (window.flatMapShown && window.texturedWireframe)
                     }
                     Binding {
                         target: window.viewer
@@ -4621,6 +4758,7 @@ ApplicationWindow {
                         value: Preferences.stadiumSphere
                     }
                     Model {
+                        id: trackWireModel
                         objectName: "trackWireModel"
                         visible: window.viewer.loaded
                                  && window.renderMode === "wireframe"
@@ -4636,18 +4774,44 @@ ApplicationWindow {
                         }
                     }
 
+                    Model {
+                        id: texturedWireModel
+                        objectName: "texturedTrackWireModel"
+                        visible: window.viewer.loaded && window.texturedWireframeShown
+                        geometry: visible ? window.viewer.trackWireGeometry : null
+                        // Move along each camera ray, not across the image.
+                        // A tiny pull stops coplanar collision edges from
+                        // flickering against the textured depth surface.
+                        readonly property real pull: 0.00018
+                        position: visible ? viewport.sceneCameraPosition.times(pull) : Qt.vector3d(0, 0, 0)
+                        scale: Qt.vector3d(1 - pull, 1 - pull, 1 - pull)
+                        castsShadows: false
+                        receivesShadows: false
+                        materials: DefaultMaterial {
+                            lighting: DefaultMaterial.NoLighting
+                            vertexColorsEnabled: true
+                            diffuseColor: "white"
+                            opacity: 0.82
+                            lineWidth: 1
+                            cullMode: Material.NoCulling
+                            depthDrawMode: Material.NeverDepthDraw
+                        }
+                    }
+
                     Repeater3D {
                         id: sceneTrajectoryRows
+                        objectName: "sceneTrajectoryRows"
                         // The live improvement's name/number changes for every best.
                         // Replacing a QVariantList model destroys every 3D delegate.
                         // Keep the slots; their bindings still follow each current row.
                         readonly property var pathRows: window.viewer.trajectoryPaths
                         model: pathRows.length
 
-                        delegate: Model {
+                        delegate: TrajectoryPathModel {
                             required property int index
-                            readonly property var pathRow: sceneTrajectoryRows.pathRows[index] ?? ({})
-                            readonly property var layerStyle:
+                            raceViewer: window.viewer
+                            pathRow: sceneTrajectoryRows.pathRows[index] ?? ({})
+                            layerStyle:
                                 window.visualStyle(pathRow.visualId,
                                                    { color: pathRow.color,
                                                      opacity: pathRow.opacity,
@@ -4658,17 +4822,6 @@ ApplicationWindow {
                                      && (pathRow.visible ?? true)
                                      && layerStyle.visible
                                      && !layerStyle.throughBlocks
-                            geometry: pathRow.geometry ?? null
-                            castsShadows: false
-                            receivesShadows: false
-                            materials: DefaultMaterial {
-                                lighting: DefaultMaterial.NoLighting
-                                vertexColorsEnabled: pathRow.vertexColors ?? false
-                                diffuseColor: layerStyle.color
-                                opacity: layerStyle.opacity
-                                lineWidth: layerStyle.width
-                                cullMode: Material.NoCulling
-                            }
                         }
                     }
 
@@ -4844,8 +4997,7 @@ ApplicationWindow {
                                         start.y + direction.y * length,
                                         start.z + direction.z * length)
                         visible: window.viewer.loaded
-                                 && window.targetController.evaluationTargetId
-                                    === "velocity"
+                                 && evaluationOverlay.showsVelocityDirection
                                  && layerStyle.visible
                                  && !layerStyle.throughBlocks
                         geometry: visible
@@ -4907,14 +5059,20 @@ ApplicationWindow {
                             position: runPose ? runPose.position : Qt.vector3d(0, 0, 0)
                             rotation: runPose ? runPose.rotation : Qt.quaternion(1, 0, 0, 0)
 
+                            SimplifiedGameCar {
+                                id: runCarRootModel
+                                layerStyle: runCarRoot.layerStyle
+                                carNumber: runPose?.carNumber ?? 0
+                                size: runPose?.carSize ?? Qt.vector3d(1, 1, 1)
+                            }
+
                             Repeater3D {
-                                model: window.viewer.carEllipsoids.length
+                                model: runCarRootModel.shapes.length
 
                                 delegate: Node {
                                     required property int index
                                     readonly property var ellipsoid:
-                                        window.viewer.carEllipsoids[
-                                            index]
+                                        runCarRootModel.shapes[index]
 
                                     objectName: "runCarEllipsoidNode"
                                     position: ellipsoid.position
@@ -4984,13 +5142,21 @@ ApplicationWindow {
                         position: window.viewer.carPosition
                         rotation: window.viewer.carRotation
 
+                        SimplifiedGameCar {
+                            id: selectedRunCarRootModel
+                            layerStyle: selectedRunCarRoot.layerStyle
+                            carNumber: window.viewer.carNumber
+                            size: window.viewer.carSize
+                        }
+
                         Repeater3D {
-                            model: window.viewer.carEllipsoids.length
+                            objectName: "selectedRunCarEllipsoids"
+                            model: selectedRunCarRootModel.shapes.length
 
                             delegate: Node {
                                 required property int index
                                 readonly property var ellipsoid:
-                                    window.viewer.carEllipsoids[index]
+                                    selectedRunCarRootModel.shapes[index]
 
                                 objectName: "selectedRunCarEllipsoidNode"
                                 position: ellipsoid.position
@@ -5094,16 +5260,18 @@ ApplicationWindow {
 
                     Repeater3D {
                         id: throughTrajectoryRows
+                        objectName: "throughTrajectoryRows"
                         // The live improvement's name/number changes for every best.
                         // Replacing a QVariantList model destroys every 3D delegate.
                         // Keep the slots; their bindings still follow each current row.
                         readonly property var pathRows: window.viewer.trajectoryPaths
                         model: pathRows.length
 
-                        delegate: Model {
+                        delegate: TrajectoryPathModel {
                             required property int index
-                            readonly property var pathRow: throughTrajectoryRows.pathRows[index] ?? ({})
-                            readonly property var layerStyle:
+                            raceViewer: window.viewer
+                            pathRow: throughTrajectoryRows.pathRows[index] ?? ({})
+                            layerStyle:
                                 window.visualStyle(pathRow.visualId,
                                                    { color: pathRow.color,
                                                      opacity: pathRow.opacity,
@@ -5114,17 +5282,6 @@ ApplicationWindow {
                             visible: layerStyle.throughBlocks
                                      && layerStyle.visible
                                      && (pathRow.visible ?? true)
-                            geometry: pathRow.geometry ?? null
-                            castsShadows: false
-                            receivesShadows: false
-                            materials: DefaultMaterial {
-                                lighting: DefaultMaterial.NoLighting
-                                vertexColorsEnabled: pathRow.vertexColors ?? false
-                                diffuseColor: layerStyle.color
-                                opacity: layerStyle.opacity
-                                lineWidth: layerStyle.width
-                                cullMode: Material.NoCulling
-                            }
                         }
                     }
 
@@ -5160,12 +5317,20 @@ ApplicationWindow {
                                 ? window.viewer.carRotation
                                 : modelData.rotation
 
+                            SimplifiedGameCar {
+                                id: throughCarModel
+                                layerStyle: throughCar.layerStyle
+                                carNumber: modelData?.carNumber ?? 0
+                                size: modelData?.carSize ?? Qt.vector3d(1, 1, 1)
+                                throughBlocks: true
+                            }
+
                             Repeater3D {
-                                model: window.viewer.carEllipsoids.length
+                                model: throughCarModel.shapes.length
                                 delegate: Node {
                                     required property int index
                                     readonly property var ellipsoid:
-                                        window.viewer.carEllipsoids[index]
+                                        throughCarModel.shapes[index]
                                     position: ellipsoid.position
                                     rotation: ellipsoid.rotation
                                     scale: ellipsoid.radii
@@ -5220,6 +5385,59 @@ ApplicationWindow {
                         throughPass: true
                         interactive: viewport.targetMouseEditingAllowed
                     }
+                }
+
+                BoxGizmo {
+                    id: boxGizmo
+                    objectName: "boxGizmo"
+                    anchors.fill: parent
+                    z: 1.6
+                    readonly property var boxes: window.targetController.cuboidTargets
+                    readonly property var box: boxes.editedTarget
+                    sourceCamera: viewCamera
+                    boxCenter: box.center ?? Qt.vector3d(0, 0, 0)
+                    boxSize: box.size ?? Qt.vector3d(1, 1, 1)
+                    boxRotation: box.rotation ?? Qt.quaternion(1, 0, 0, 0)
+                    active: viewport.gizmo === boxGizmo
+                            && window.viewer.loaded && viewport.triggersEditing
+                            && viewport.targetMouseEditingAllowed
+                            && boxes.editedIndex >= 0 && box.center !== undefined
+                            && window.visualStyle("target:cuboid:" + box.id,
+                                                  { color: "#55a7d8", opacity: 0.3,
+                                                    throughBlocks: false }).visible
+                    onMoved: center => boxes.moveSelectedTo(center.x, center.y, center.z)
+                    onTurned: rotation => boxes.rotateSelectedTo(rotation)
+                    onResized: size => {
+                        for (const axis of ["x", "y", "z"]) {
+                            if (size[axis] !== boxSize[axis])
+                                boxes.resizeSelected(axis, size[axis] - boxSize[axis])
+                        }
+                    }
+                }
+
+                BoxGizmo {
+                    id: poseGizmo
+                    objectName: "poseGizmo"
+                    anchors.fill: parent
+                    z: 1.6
+                    readonly property var poses: window.targetController.poseTargets
+                    readonly property var pose: poses.editedTarget
+                    resizable: false
+                    sourceCamera: viewCamera
+                    boxCenter: pose.position ?? Qt.vector3d(0, 0, 0)
+                    boxRotation: pose.rotation ?? Qt.quaternion(1, 0, 0, 0)
+                    active: viewport.gizmo === poseGizmo
+                            && window.viewer.loaded && viewport.triggersEditing
+                            && viewport.targetMouseEditingAllowed
+                            && poses.editedIndex >= 0 && pose.position !== undefined
+                            && window.visualStyle("target:pose:" + pose.id,
+                                                  { color: "#65a7d8", opacity: 0.36,
+                                                    throughBlocks: false }).visible
+                    // (by how far: a locked wheel's point goes along)
+                    onMoved: center => poses.translateSelected(center.x - boxCenter.x,
+                                                               center.y - boxCenter.y,
+                                                               center.z - boxCenter.z)
+                    onTurned: rotation => poses.turnSelectedTo(rotation)
                 }
 
                 WhiteboardPlanes {
@@ -5334,6 +5552,11 @@ ApplicationWindow {
 
                     Keys.priority: Keys.BeforeItem
                     Keys.onPressed: event => {
+                        if (event.key === Qt.Key_Escape && viewport.wheelVertexPlacementActive) {
+                            viewport.wheelVertexPlacement = null
+                            event.accepted = true
+                            return
+                        }
                         viewport.handleCameraPresetKey(event, true)
                         if (!event.accepted)
                             viewport.handleFreeCameraKey(event, true)
@@ -5354,8 +5577,10 @@ ApplicationWindow {
                             && window.viewer.manualDriving) {
                             window.viewer.releaseManualInputs()
                         }
-                        if (!activeFocus)
+                        if (!activeFocus) {
+                            raceControls.releaseKeys()
                             viewport.releaseFreeMovement()
+                        }
                     }
 
                     onPressed: mouse => {
@@ -5364,6 +5589,11 @@ ApplicationWindow {
                         manualInputFocus.forceActiveFocus()
                         previousX = mouse.x
                         previousY = mouse.y
+                        if (viewport.wheelVertexPlacementActive) {
+                            viewport.pickWheelVertex(mouse.x, mouse.y)
+                            viewport.cuboidPointerCaptured = true
+                            return
+                        }
                         viewport.beginViewRotation()
                         if (window.targetController.customVolumeDrawing
                             && viewport.targetMouseEditingAllowed) {
@@ -5410,6 +5640,11 @@ ApplicationWindow {
                             viewport.cuboidPointerCaptured = true
                             return
                         }
+                        // the box's or pose's handles are in front of everything
+                        if (viewport.gizmo.beginDrag(mouse.x, mouse.y)) {
+                            viewport.cuboidPointerCaptured = true
+                            return
+                        }
                         const hit = viewport.editorPick(view, mouse.x, mouse.y)
                         if (hit && hit.targetIndex !== undefined
                             && viewport.targetMouseEditingAllowed) {
@@ -5419,11 +5654,6 @@ ApplicationWindow {
                                    === 0) {
                                 window.targetController.editTrigger(
                                     "pose", hit.targetIndex)
-                                viewport.beginPoseInteraction(
-                                    hit.editorKind,
-                                    hit.editorAxis,
-                                    mouse.x,
-                                    mouse.y)
                             } else if (hit.editorKind
                                 && hit.editorKind.indexOf("custom-")
                                    === 0) {
@@ -5444,14 +5674,6 @@ ApplicationWindow {
                                 window.targetController.editTrigger(
                                     "box", hit.targetIndex)
                             }
-                            if (hit.editorKind === "move"
-                                || hit.editorKind === "resize") {
-                                viewport.beginCuboidInteraction(
-                                    hit.editorKind,
-                                    hit.editorAxis,
-                                    mouse.x,
-                                    mouse.y)
-                            }
                             return
                         }
                     }
@@ -5467,11 +5689,11 @@ ApplicationWindow {
                         const move = pendingMove
                         pendingMove = null
                         if (move)
-                            moveTo(move.x, move.y)
+                            moveTo(move.x, move.y, move.snap)
                     }
-                    function moveTo(x, y) {
+                    function moveTo(x, y, snap) {
                         if (viewport.cuboidDragActive) {
-                            viewport.updateCuboidInteraction(x, y)
+                            viewport.gizmo.dragTo(x, y, snap)
                             previousX = x
                             previousY = y
                             return
@@ -5479,12 +5701,6 @@ ApplicationWindow {
                         if (viewport.customVertexDragActive
                             || viewport.customDepthDragActive) {
                             viewport.updateCustomInteraction(x, y)
-                            previousX = x
-                            previousY = y
-                            return
-                        }
-                        if (viewport.poseDragActive) {
-                            viewport.updatePoseInteraction(x, y)
                             previousX = x
                             previousY = y
                             return
@@ -5498,13 +5714,19 @@ ApplicationWindow {
                     }
                     onPositionChanged: mouse => {
                         if (mouse.buttons & Qt.LeftButton)
-                            pendingMove = Qt.point(mouse.x, mouse.y)
+                            // (Ctrl: a box or pose turns in steps)
+                            pendingMove = { x: mouse.x, y: mouse.y,
+                                            snap: (mouse.modifiers & Qt.ControlModifier) !== 0 }
+                        else
+                            viewport.gizmo.hover(mouse.x, mouse.y)
                     }
+                    onExited: viewport.gizmo.hovered = ""
+                    cursorShape: viewport.wheelVertexPlacementActive ? Qt.CrossCursor
+                                 : viewport.gizmo.lit !== "" ? Qt.PointingHandCursor : Qt.ArrowCursor
                     onReleased: {
                         applyPendingMove()
-                        viewport.endCuboidInteraction()
+                        viewport.gizmo.endDrag()
                         viewport.endCustomInteraction()
-                        viewport.endPoseInteraction()
                         viewport.cuboidPointerCaptured = false
                         if (window.viewer.manualDriving
                             || window.viewer.takeOverOnInput
@@ -5514,9 +5736,8 @@ ApplicationWindow {
                     }
                     onCanceled: {
                         pendingMove = null
-                        viewport.endCuboidInteraction()
+                        viewport.gizmo.endDrag()
                         viewport.endCustomInteraction()
-                        viewport.endPoseInteraction()
                         viewport.cuboidPointerCaptured = false
                         editHistory.endGesture()
                     }
@@ -5650,8 +5871,8 @@ ApplicationWindow {
     Item {
         id: ui
         objectName: "uiLayer"
-        width: window.width / AppTheme.zoom
-        height: window.height / AppTheme.zoom
+        width: window.uiWidth
+        height: window.uiHeight
         scale: AppTheme.zoom
         transformOrigin: Item.TopLeft
 
@@ -5668,6 +5889,21 @@ ApplicationWindow {
             savedState: String(Preferences.uiSetting("layout", ""))
             onStateSaved: state => Preferences.setUiSetting("layout", state)
             defaultLayout: window.defaultLayout
+
+            Binding {
+                target: window.localControl
+                property: "voiceDockLayout"
+                value: dockSpace.layout
+                when: !!window.localControl
+                restoreMode: Binding.RestoreNone
+            }
+            Binding {
+                target: window.localControl
+                property: "voiceDockReady"
+                value: dockSpace.ready && !dockSpace.dragFrame && !dockSpace.splitting && !dockSpace.maximizedPanel
+                when: !!window.localControl
+                restoreMode: Binding.RestoreNone
+            }
 
             // following someone in TAS together: said over the race view, with a way to stop
             Rectangle {
@@ -5933,6 +6169,7 @@ ApplicationWindow {
                 objectName: "graphicsPanel"
                 panelId: "graphics"
                 title: qsTr("Graphics")
+                minimumContentWidth: 260
 
                 GraphicsInspector {
                     id: graphicsInspector
@@ -5948,7 +6185,12 @@ ApplicationWindow {
                     moduleRenderProblem: moduleRenderView.problem
                     moduleRenderLoading: moduleRenderView.loading
                     moduleRenderLoadingSeconds: moduleRenderView.loadingSeconds
+                    simplifiedGameCar: window.simplifiedGameCar
+                    simplifiedGameCarAvailable: window.simplifiedGameCarAvailable
+                    onSimplifiedGameCarRequested: show => Preferences.setUiSetting("simplifiedGameCar", show)
                     moduleGameCar: window.moduleGameCar
+                    texturedWireframe: window.texturedWireframe
+                    onTexturedWireframeRequested: show => Preferences.setUiSetting("texturedWireframe", show)
                     onModuleGameCarRequested: show => {
                         window.moduleGameCar = show
                         Preferences.setUiSetting("moduleGameCar", show)
@@ -6001,6 +6243,33 @@ ApplicationWindow {
                                 color: AppTheme.viewerOverlayMuted
                                 font.pixelSize: 11
                                 elide: Text.ElideRight
+                            }
+
+                            Label {
+                                objectName: "replayVerdictLabel"
+                                Layout.fillWidth: true
+                                visible: text.length > 0
+                                text: window.viewer.replayVerdictLabel
+                                color: AppTheme.viewerOverlayMuted
+                                font.pixelSize: 11
+                                elide: Text.ElideRight
+                                HoverHandler { id: replayVerdictHover }
+                                ToolTip.visible: replayVerdictHover.hovered && ToolTip.text.length > 0
+                                ToolTip.text: window.viewer.replayVerdictText
+                            }
+
+                            Label {
+                                id: tmUnlimiterLabel
+                                objectName: "tmUnlimiterLabel"
+                                Layout.fillWidth: true
+                                visible: window.viewer.loaded && window.viewer.mapBuiltAsWithTMUnlimiter
+                                text: qsTr("Map built as with TMUnlimiter")
+                                color: AppTheme.viewerOverlayMuted
+                                font.pixelSize: 11
+                                elide: Text.ElideRight
+                                HoverHandler { id: tmUnlimiterHover }
+                                ToolTip.visible: tmUnlimiterHover.hovered
+                                ToolTip.text: qsTr("The TMUnlimiter mod changes the ground under some blocks, and this map is built as the mod builds it. The game without the mod builds it differently.")
                             }
                         }
 
@@ -6224,6 +6493,8 @@ ApplicationWindow {
                 panelId: "telemetry"
                 title: qsTr("Scripted telemetry")
                 available: Preferences.viewerVisible && window.viewer.loaded
+                // every line of it (a floating group grows to show them)
+                minimumContentHeight: scriptedTelemetryText.implicitHeight + 12
 
                 Rectangle {
                     id: scriptedTelemetry
@@ -6295,6 +6566,12 @@ ApplicationWindow {
                     color: "transparent"
                     clip: true
 
+                    Binding {
+                        target: window.viewer
+                        property: "previewSplitsEnabled"
+                        value: checkpointSplitOverlay.visible
+                    }
+
                     Rectangle {
                         id: checkpointSplitHeader
                         objectName: "checkpointSplitHeader"
@@ -6313,6 +6590,17 @@ ApplicationWindow {
                             font.pixelSize: 12
                             font.weight: Font.DemiBold
                         }
+
+                        Label {
+                            visible: window.viewer.previewHasComparison
+                            anchors.right: parent.right
+                            anchors.rightMargin: 12
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: "Δ"
+                            color: AppTheme.viewerOverlayMuted
+                            font.pixelSize: 11
+                            Accessible.name: qsTr("Time difference against the comparison run")
+                        }
                     }
 
                     ListView {
@@ -6322,7 +6610,7 @@ ApplicationWindow {
                         anchors.left: parent.left
                         anchors.right: parent.right
                         anchors.bottom: parent.bottom
-                        model: window.viewer.checkpointSplits
+                        model: checkpointSplitOverlay.visible ? window.viewer.previewSplitRows : []
                         boundsBehavior: Flickable.StopAtBounds
                         clip: true
 
@@ -6343,7 +6631,7 @@ ApplicationWindow {
                             anchors.fill: parent
                             anchors.margins: 12
                             visible: checkpointSplitList.count === 0
-                            text: qsTr("Checkpoint times show here as the run passes them.")
+                            text: qsTr("Checkpoint, finish and trigger times show here as the run passes them.")
                             color: AppTheme.viewerOverlayMuted
                             wrapMode: Text.WordWrap
                             horizontalAlignment: Text.AlignHCenter
@@ -6378,11 +6666,21 @@ ApplicationWindow {
                                 anchors.verticalCenter: parent.verticalCenter
                                 spacing: 8
 
+                                ControlsImpl.IconImage {
+                                    objectName: "triggerSplitIcon_" + index
+                                    visible: !!modelData.trigger
+                                    source: modelData.shape ? "qrc:/icons/pentagon.svg" : "qrc:/icons/box.svg"
+                                    Layout.preferredWidth: 13
+                                    Layout.preferredHeight: 13
+                                    color: AppTheme.viewerOverlayMuted
+                                }
+
                                 Label {
                                     objectName:
                                         "checkpointSplitLabel_" + index
                                     Layout.fillWidth: true
                                     text: modelData.label
+                                    Accessible.name: modelData.trigger ? qsTr("Trigger %1").arg(text) : text
                                     color: modelData.isFinish
                                            ? "#8ee1ac"
                                            : AppTheme.viewerOverlayText
@@ -6404,6 +6702,20 @@ ApplicationWindow {
                                     font.family: "monospace"
                                     font.pixelSize: 11
                                     font.weight: Font.DemiBold
+                                }
+
+                                Label {
+                                    objectName: "checkpointSplitDelta_" + index
+                                    visible: window.viewer.previewHasComparison
+                                    Layout.preferredWidth: 64
+                                    horizontalAlignment: Text.AlignRight
+                                    text: modelData.delta ?? "—"
+                                    color: AppTheme.viewerOverlayMuted
+                                    font.family: "monospace"
+                                    font.pixelSize: 11
+                                    Accessible.name: modelData.delta !== undefined
+                                                     ? qsTr("Comparison difference %1").arg(text)
+                                                     : qsTr("No matching comparison split")
                                 }
                             }
                         }
@@ -6632,7 +6944,7 @@ ApplicationWindow {
                             down: window.viewer.rewinding
                             palette.buttonText: AppTheme.viewerOverlayText
                             ToolTip.visible: hovered
-                            ToolTip.text: qsTr("Rewind while held (%1)").arg(raceControls.keyText("rewind"))
+                            ToolTip.text: { raceControls.revision; return qsTr("Rewind while held (%1)").arg(raceControls.keyText("rewind")) }
                             onPressed: window.viewer.beginRewind()
                             onReleased: window.viewer.endRewind()
                             onCanceled: window.viewer.endRewind()
@@ -6675,7 +6987,7 @@ ApplicationWindow {
                                 icon.source: "qrc:/icons/minus.svg"
                                 enabled: window.viewer.playbackSpeed > 0.011
                                 ToolTip.visible: hovered
-                                ToolTip.text: qsTr("Slower (%1)").arg(raceControls.keyText("slower"))
+                                ToolTip.text: { raceControls.revision; return qsTr("Slower (%1)").arg(raceControls.keyText("slower")) }
                                 onClicked: window.viewer.slower()
                             }
                             Label {
@@ -6700,7 +7012,7 @@ ApplicationWindow {
                                 icon.source: "qrc:/icons/plus.svg"
                                 enabled: window.viewer.playbackSpeed < 49.9
                                 ToolTip.visible: hovered
-                                ToolTip.text: qsTr("Faster (%1)").arg(raceControls.keyText("faster"))
+                                ToolTip.text: { raceControls.revision; return qsTr("Faster (%1)").arg(raceControls.keyText("faster")) }
                                 onClicked: window.viewer.faster()
                             }
                         }
@@ -6789,8 +7101,8 @@ ApplicationWindow {
                             implicitHeight: 24
                             font.pixelSize: 11
                             ToolTip.visible: hovered
-                            ToolTip.text: qsTr("Ends the drive: it stays in Driven runs. %1 plays the inputs from the start instead.")
-                                          .arg(raceControls.keyText("restart"))
+                            ToolTip.text: { raceControls.revision; return qsTr("Ends the drive: it stays in Driven runs. %1 plays the inputs from the start instead.")
+                                          .arg(raceControls.keyText("restart")) }
                             onClicked: window.viewer.stopManualDrive()
                         }
                     }
@@ -6803,6 +7115,7 @@ ApplicationWindow {
                 panelId: "attempts"
                 title: qsTr("Driven runs")
                 available: Preferences.viewerVisible
+                minimumContentWidth: 200
                 // The base inputs before the last Keep, for Undo.
                 property string inputsBeforeKeep: ""
                 property bool canUndoKeep: false
@@ -6823,8 +7136,8 @@ ApplicationWindow {
                     Label {
                         Layout.fillWidth: true
                         visible: attemptList.count === 0
-                        text: qsTr("Play the inputs (%1) and press a driving key to take over. Every race you drive is kept here; Keep makes one the base inputs.")
-                              .arg(raceControls.keyText("pause"))
+                        text: { raceControls.revision; return qsTr("Play the inputs (%1) and press a driving key to take over. Every race you drive is kept here; Keep makes one the base inputs.")
+                              .arg(raceControls.keyText("pause")) }
                         wrapMode: Text.WordWrap
                         color: AppTheme.textMuted
                         font.pixelSize: 11
@@ -6971,7 +7284,8 @@ ApplicationWindow {
 
                                 objectName: "replayInputStatusSection"
                                 visible: (!!window.controller.replayInputFailure.reason
-                                             || window.controller.replayInputStatusText.length > 0)
+                                             || window.controller.replayInputStatusText.length > 0
+                                             || window.viewer.replayVerdictText.length > 0)
                                 Layout.fillWidth: true
                                 Layout.leftMargin: 20
                                 Layout.rightMargin: 20
@@ -6996,6 +7310,16 @@ ApplicationWindow {
                                            || text.indexOf(qsTr("discarded")) >= 0
                                            ? AppTheme.error
                                            : AppTheme.success
+                                    wrapMode: Text.WordWrap
+                                    font.pixelSize: 11
+                                }
+
+                                Label {
+                                    objectName: "replayVerdictText"
+                                    Layout.fillWidth: true
+                                    visible: text.length > 0
+                                    text: window.viewer.replayVerdictText
+                                    color: AppTheme.textMuted
                                     wrapMode: Text.WordWrap
                                     font.pixelSize: 11
                                 }
@@ -7220,6 +7544,15 @@ ApplicationWindow {
                                 Layout.rightMargin: 20
                                 title: qsTr("Evaluation")
 
+                                Label {
+                                    objectName: "heldSearchFeatureNotice"
+                                    Layout.fillWidth: true
+                                    visible: text.length > 0
+                                    text: window.controller.releaseHoldNotice
+                                    color: AppTheme.error
+                                    wrapMode: Text.WordWrap
+                                }
+
                                 AlgorithmSelector {
                                     id: voiceTarget
                                     objectName: "evaluationTargetSelector"
@@ -7238,16 +7571,89 @@ ApplicationWindow {
                                 }
                             }
 
+                            Item {
+                                Layout.fillWidth: true
+                                Layout.preferredHeight: 16
+                            }
+                        }
+                    }
+                }
+            }
+
+            DockPanel {
+                id: conditionsPanel
+                objectName: "conditionsPanel"
+                panelId: "conditions"
+                // (its rows are made to fit from this width)
+                minimumContentWidth: 280
+                title: qsTr("Conditions")
+
+                Rectangle {
+                    enabled: !window.setupsEditing
+
+                    SetupsEditingCover {
+                        visible: window.setupsEditing
+                    }
+
+                    anchors.fill: parent
+                    color: AppTheme.panel
+
+                    ScrollView {
+                        id: conditionsScroll
+                        objectName: "conditionsScroll"
+                        anchors.fill: parent
+                        clip: true
+                        contentWidth: availableWidth
+                        ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+                        PanelWheelRedirector {
+                            objectName: "conditionsWheelRedirector"
+                            parent: conditionsScroll.parent
+                            anchors.fill: parent
+                            flickable: conditionsScroll.contentItem
+                        }
+
+                        ColumnLayout {
+                            width: conditionsScroll.availableWidth
+                            spacing: 14
+
+                            Item {
+                                Layout.fillWidth: true
+                                Layout.preferredHeight: 12
+                            }
+
                             ConfigurationSection {
                                 objectName: "conditionsSection"
                                 Layout.fillWidth: true
                                 Layout.leftMargin: 20
                                 Layout.rightMargin: 20
-                                title: qsTr("Conditions")
+                                title: qsTr("Rules")
 
                                 ConditionsEditor {
                                     id: voiceConditions
                                     controller: window.controller
+                                    locked: window.setupsEditing
+                                }
+                            }
+
+                            ConfigurationSection {
+                                objectName: "antiTriggersSection"
+                                Layout.fillWidth: true
+                                Layout.leftMargin: 20
+                                Layout.rightMargin: 20
+                                title: qsTr("Anti-triggers")
+
+                                Label {
+                                    // (compact hides the section's own title)
+                                    visible: Density.compact
+                                    text: qsTr("Anti-triggers")
+                                    color: AppTheme.textMuted
+                                    font.pixelSize: 11
+                                }
+                                AntiTriggersEditor {
+                                    id: voiceAntiTriggers
+                                    objectName: "antiTriggersEditor"
+                                    controller: window.controller
+                                    viewer: window.viewer
                                     locked: window.setupsEditing
                                 }
                             }
@@ -7500,11 +7906,6 @@ ApplicationWindow {
                                 Layout.rightMargin: 20
                                 spacing: 6
 
-                                PhysicsModeSettings {
-                                    controller: window.controller
-                                    viewer: window.viewer
-                                    locked: window.setupsEditing
-                                }
                                 Label {
                                     objectName: "computeModuleStatus"
                                     Layout.fillWidth: true
@@ -7705,6 +8106,94 @@ ApplicationWindow {
             }
 
             DockPanel {
+                id: searchControlsPanel
+                objectName: "searchControlsPanel"
+                panelId: "searchControls"
+                title: qsTr("Search controls")
+                minimumContentWidth: 180
+                minimumContentHeight: searchControls.implicitHeight + 10
+
+                ColumnLayout {
+                    id: searchControls
+                    anchors.fill: parent
+                    anchors.leftMargin: 12
+                    anchors.rightMargin: 12
+                    anchors.topMargin: 5
+                    anchors.bottomMargin: 5
+                    spacing: 3
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        ThemedButton {
+                            id: searchStartControl
+                            objectName: "startSearchButton"
+                            Layout.fillWidth: true
+                            text: qsTr("Start")
+                            highlighted: true
+                            enabled: window.controller.canStart && !window.setupsEditing
+                            // Include a focused Base draft, and keep a manual
+                            // drive as an attempt before launching search.
+                            onClicked: {
+                                if (window.viewer.manualDriving)
+                                    window.viewer.stopManualDrive()
+                                window.commitBaseInputScript()
+                                window.controller.startSearch()
+                            }
+                        }
+
+                        ThemedButton {
+                            id: searchStopControl
+                            objectName: "stopSearchButton"
+                            Layout.fillWidth: true
+                            text: window.controller.stopping ? qsTr("Stopping...") : qsTr("Stop")
+                            enabled: window.controller.running && !window.controller.stopping
+                            onClicked: window.controller.stopSearch()
+                        }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+                        visible: window.controller.validationMessage.length > 0 && !window.controller.running
+
+                        // a warning with one clear answer
+                        ThemedButton {
+                            objectName: "fixValidationButton"
+                            readonly property var fix: window.controller.validationFix
+                            visible: Object.keys(fix).length > 0
+                            implicitHeight: 28
+                            leftPadding: 8
+                            rightPadding: 8
+                            text: qsTr("Fix")
+                            font.pixelSize: 12
+                            ToolTip.visible: hovered
+                            ToolTip.delay: 400
+                            ToolTip.text: (fix.horizonMs ?? 0) > 0
+                                ? qsTr("Extend the search end to %1, where the target ends").arg(
+                                      DurationDisplay.text(fix.horizonMs, DurationDisplay.unit))
+                                : qsTr("Search on this computer's CPU alone")
+                            onClicked: window.controller.applyValidationFix()
+                        }
+
+                        Label {
+                            Layout.fillWidth: true
+                            objectName: "searchValidationMessage"
+                            text: window.controller.validationMessage
+                            color: AppTheme.error
+                            elide: Text.ElideRight
+                            font.pixelSize: 12
+                            HoverHandler { id: validationHover }
+                            ToolTip.visible: validationHover.hovered
+                            ToolTip.delay: 400
+                            ToolTip.text: text
+                        }
+                    }
+                }
+            }
+
+            DockPanel {
                 id: resultsPanel
                 objectName: "resultsPanel"
                 panelId: "results"
@@ -7739,53 +8228,6 @@ ApplicationWindow {
                             Item {
                                 Layout.fillWidth: true
                                 Layout.preferredHeight: 12
-                            }
-
-                            Label {
-                                Layout.fillWidth: true
-                                Layout.leftMargin: 20
-                                Layout.rightMargin: 20
-                                visible: text.length > 0 && !window.controller.running
-                                text: window.controller.validationMessage
-                                color: AppTheme.error
-                                wrapMode: Text.WordWrap
-                                font.pixelSize: 12
-                            }
-
-                            RowLayout {
-                                Layout.fillWidth: true
-                                Layout.leftMargin: 20
-                                Layout.rightMargin: 20
-                                spacing: 8
-
-                                ThemedButton {
-                                    id: searchStartControl
-                                    objectName: "startSearchButton"
-                                    Layout.fillWidth: true
-                                    text: qsTr("Start")
-                                    highlighted: true
-                                    enabled: window.controller.canStart && !window.setupsEditing
-                                    // (what is typed in the base counts, however the click took the keyboard;
-                                    // a drive going on ends, kept as an attempt)
-                                    onClicked: {
-                                        if (window.viewer.manualDriving)
-                                            window.viewer.stopManualDrive()
-                                        window.commitBaseInputScript()
-                                        window.controller.startSearch()
-                                    }
-                                }
-
-                                ThemedButton {
-                                    id: searchStopControl
-                                    objectName: "stopSearchButton"
-                                    Layout.fillWidth: true
-                                    text: window.controller.stopping
-                                          ? qsTr("Stopping...")
-                                          : qsTr("Stop")
-                                    enabled: window.controller.running
-                                             && !window.controller.stopping
-                                    onClicked: window.controller.stopSearch()
-                                }
                             }
 
                             RowLayout {
@@ -8205,6 +8647,7 @@ ApplicationWindow {
             GlassMenu {
                 id: fileMenu
                 objectName: "fileMenu"
+                onClosed: window.voiceComparisonMenuOwned=false
                 title: qsTr("&File")
 
                 ThemedMenuItem {
@@ -8249,11 +8692,14 @@ ApplicationWindow {
                                                           : qsTr("Compare with a replay...")
                     enabled: window.viewer.loaded && !window.viewer.loading
                              && !window.viewer.comparisonLoading
-                    onTriggered: {
-                        const path = window.controller.chooseComparisonReplay()
-                        if (path.length > 0)
-                            window.viewer.loadComparison(path)
-                    }
+                    onTriggered: window.pickComparisonReplay()
+                }
+                ThemedMenuItem {
+                    id: compareInputsMenuItem
+                    objectName: "compareInputsMenuItem"
+                    text: qsTr("Compare with inputs…")
+                    enabled: window.viewer.loaded && !window.viewer.loading && !window.viewer.comparisonLoading
+                    onTriggered: window.openComparisonInputs()
                 }
                 ThemedMenuItem {
                     objectName: "removeComparisonMenuItem"
@@ -8395,7 +8841,7 @@ ApplicationWindow {
 
                 // Keep View and its shortcuts live. Its dock submenus are
                 // user-interface objects, not the dock model; make their
-                // shells on first opening, keeping the declared display order.
+                // shells on first opening, sorted by their visible labels.
                 onAboutToShow: panelMenuList.active = true
                 Instantiator {
                     id: panelMenuList
@@ -8405,9 +8851,11 @@ ApplicationWindow {
                         {key: "graphics", label: qsTr("Graphics")},
                         {key: "base", label: qsTr("Base")},
                         {key: "target", label: qsTr("Target")},
+                        {key: "conditions", label: qsTr("Conditions")},
                         {key: "triggers", label: qsTr("Triggers")},
                         {key: "passes", label: qsTr("Passes")},
                         {key: "search", label: qsTr("Search")},
+                        {key: "searchControls", label: qsTr("Search controls")},
                         {key: "results", label: qsTr("Results")},
                         {key: "history", label: qsTr("History")},
                         {key: "tases", label: qsTr("TASes")},
@@ -8424,7 +8872,7 @@ ApplicationWindow {
                         {key: "whiteboard", label: qsTr("Whiteboard")},
                         {key: "liveTas", label: qsTr("TAS together")},
                         {key: "help", label: qsTr("Help")}
-                    ]
+                    ].sort((a, b) => a.label.localeCompare(b.label))
                     delegate: PanelMenu {
                         required property var modelData
                         panelId: modelData.key
@@ -8434,10 +8882,18 @@ ApplicationWindow {
                     // Instantiator owns the submenu and destroys it. Detach
                     // without asking Menu to delete the same QObject.
                     onObjectRemoved: (index, menu) => {
-                        if (viewMenu.menuAt(index) === menu) viewMenu.takeMenu(index)
+                        // A translated label can change the sorted model.
+                        // Remove by identity in case rows have shifted.
+                        for (let row = 0; row < viewMenu.count; ++row) {
+                            if (viewMenu.menuAt(row) !== menu) continue
+                            viewMenu.takeMenu(row)
+                            break
+                        }
                     }
                 }
+                MenuSeparator { objectName: "viewPanelMenuSeparator" }
                 ThemedMenuItem {
+                    objectName: "viewDrawingsMenuItem"
                     text: qsTr("Drawings")
                     showMark: true
                     marked: whiteboardOverlay.drawingListOpen
@@ -8473,17 +8929,17 @@ ApplicationWindow {
                 ThemedMenuItem {
                     text: qsTr("Zoom in")
                     shortcutText: "Ctrl++"
-                    enabled: AppTheme.zoom < 1.6
-                    onTriggered: window.setZoom(AppTheme.zoom + 0.1)
+                    enabled: AppTheme.userZoom < 1.6
+                    onTriggered: window.setZoom(AppTheme.userZoom + 0.1)
                 }
                 ThemedMenuItem {
                     text: qsTr("Zoom out")
                     shortcutText: "Ctrl+-"
-                    enabled: AppTheme.zoom > 0.7
-                    onTriggered: window.setZoom(AppTheme.zoom - 0.1)
+                    enabled: AppTheme.userZoom > 0.7
+                    onTriggered: window.setZoom(AppTheme.userZoom - 0.1)
                 }
                 ThemedMenuItem {
-                    text: qsTr("Reset zoom (%1%)").arg(Math.round(AppTheme.zoom * 100))
+                    text: qsTr("Reset zoom (%1%)").arg(Math.round(AppTheme.userZoom * 100))
                     shortcutText: "Ctrl+0"
                     onTriggered: window.setZoom(1.0)
                 }
@@ -8568,7 +9024,7 @@ ApplicationWindow {
                         : " (no item)"))
             }
             window.logs.note("menu bar: " + menus.join(", ") + "; " + Math.round(menuBar.width)
-                             + " wide, zoom " + AppTheme.zoom)
+                             + " wide, zoom " + AppTheme.userZoom + ", drawn at " + AppTheme.zoom.toFixed(3))
         }
     }
 

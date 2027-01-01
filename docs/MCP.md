@@ -34,6 +34,10 @@ that only your user account can reach.
   so; the relay never opens a second window.
 - If ForeverTAS closes while a call runs, that call fails; the next one opens
   it again.
+- On Windows, a client left open does not get in the way of a ForeverTAS
+  update: its relay goes on running (its files move to `replaced` in the
+  ForeverTAS folder until the next update). While the setup is open, calls fail
+  with a message saying so. Restart the client to get the new version's tools.
 
 Set `FOREVERTAS_MCP_NO_LAUNCH=1` in the client's environment for the relay to
 only ever use a window that is already open.

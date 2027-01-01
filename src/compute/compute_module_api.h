@@ -22,13 +22,12 @@ struct GpuStatus {
     int computeMinor = 0;
     // why not ready (the driver's words)
     std::string diagnostic;
-    // the twin (Approximate physics) runs on this GPU
-    bool approximate = false;
 };
 
 struct SearchOutcome {
     enum class Kind { Done, NoEligibleEvaluation, Cancelled, Failed };
     Kind kind = Kind::Failed;
+    std::optional<AttemptWindowCounts> attemptWindow = std::nullopt;
     std::optional<SearchResult> result;
     std::string message;
 };

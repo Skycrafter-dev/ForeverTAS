@@ -2,13 +2,17 @@
 
 #include "app/compute_modules.h"
 #include "app/remote/remote_codec.h"
+#include "app/remote/ordered_wire.h"
+#include "app/remote/search_capabilities.h"
 #include "app/remote/group_search.h"
+#include "app/remote/keep_alive.h"
 #include "app/remote/remote_groups.h"
 #include "app/remote/remote_hub.h"
 #include "app/numeric_locale.h"
 #include "app/search_worker.h"
 #include "diagnostics/diagnostics_log.h"
 #include "searches/pack_files.h"
+#include "searches/search_thread.h"
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -39,6 +43,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <limits>
 #include <thread>
 #include <iostream>
 
@@ -54,15 +59,48 @@ struct RemoteWorker::Job {
     }
     std::optional<SearchRequest> request;
     SearchRunControl control;
-    std::thread thread;
+    SearchThread thread;
     std::atomic<bool> stop{false};
     std::atomic<bool> cancel{false};
     std::mutex lock;
     std::condition_variable claimed;
+    bool ordered = false;
+    bool claimBlocks = true;
+    bool waitingForLease = false;
+    bool leaseArrived = false;
+    std::optional<OrderedCpuAttempt> receivedLease;
+    std::optional<OrderedCpuAttempt> activeLease;
+    std::string leaseError;
+    void requestStop() {
+        {
+            const std::lock_guard<std::mutex> guard(lock);
+            stop = true;
+        }
+        claimed.notify_all();
+    }
+    void requestCancel() {
+        {
+            // Change the wait predicate under the same lock as its reader,
+            // so cancellation cannot pass between the last check and sleep.
+            const std::lock_guard<std::mutex> guard(lock);
+            cancel.store(true);
+        }
+        claimed.notify_all();
+    }
     // id blocks claimed ahead, per block size (a round trip never stalls the search)
     std::map<std::uint32_t, std::deque<std::uint64_t>> blocks;
     std::map<std::uint32_t, int> asked;
+    // How many to have ahead: more when the threads run out of them while an
+    // answer is on its way.
+    struct Ahead {
+        std::size_t blocks = 1u;
+        std::uint64_t answers = 0u;
+        std::uint64_t raisedAt = 0u;
+        std::size_t waiting = 0u;
+    };
+    std::map<std::uint32_t, Ahead> ahead;
     std::optional<std::vector<SandboxInputEvent>> offered;
+    std::atomic<std::uint64_t> offeredRevision{0u};
     std::chrono::steady_clock::time_point lastStatistics{};
     // what the console shows (the worker's own window: a notebook, a terminal)
     std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
@@ -94,8 +132,7 @@ RemoteWorker::~RemoteWorker() {
         jobs.swap(jobs_);
     }
     for (auto &[id, job] : jobs) {
-        job->cancel = true;
-        job->claimed.notify_all();
+        job->requestCancel();
         if (job->thread.joinable()) job->thread.join();
     }
 }
@@ -165,7 +202,9 @@ void RemoteWorker::connectTo(const QUrl &url) {
                           {"gpus", lends_.value("gpus")},
                           {"cpu", lends_.value("cpu")},
                           {"machine", lends_.value("machine")},
-                          {"packs", packs_}};
+                          {"packs", packs_},
+                          {kExtendedSearchFeature, true},
+                          {"searchCapabilities", SearchCapabilities()}};
         // (lent in TAS together: whose machine it is, as the room's address says)
         if (const QString lender = QUrlQuery(address_).queryItemValue(QStringLiteral("lender")); !lender.isEmpty())
             hello.insert(QStringLiteral("lender"), lender.left(64));
@@ -173,6 +212,7 @@ void RemoteWorker::connectTo(const QUrl &url) {
         if (group_ && busy_) send(QJsonObject{{"type", "busy"}});
     });
     connect(socket, &QWebSocket::textMessageReceived, this, &RemoteWorker::received);
+    KeepAlive(socket, group_);
     // a connection that never opens (a network that drops it silently) is given up after a while
     QTimer::singleShot(20000, socket, [socket, opened] {
         if (!*opened) socket->abort();
@@ -193,11 +233,19 @@ void RemoteWorker::connectTo(const QUrl &url) {
         {
             std::lock_guard<std::mutex> guard(lock_);
             for (auto &[id, job] : jobs_) {
-                job->cancel = true;
-                job->claimed.notify_all();
+                job->requestCancel();
             }
         }
         groupSearch_.reset();   // (its count cannot be handed in: the relay credits its speed x time)
+        // (its search is over: the later connections' searches may run; an ordered one frees it below)
+        if (holding_ && desk_ != nullptr && orderedBrokerSearch_.isEmpty()) {
+            holding_ = false;
+            desk_->done(this);
+        }
+        if (!orderedBrokerSearch_.isEmpty()) {
+            orderedBrokerStopping_ = true;
+            finishOrderedBrokerLease();
+        }
         emit finished();
     });
     socket->open(url);
@@ -206,7 +254,68 @@ void RemoteWorker::connectTo(const QUrl &url) {
 // A group's messages: a job (this machine's part of a search), a better overall best, a new waiting period, stop.
 void RemoteWorker::groupMessage(const QString &type, const QJsonObject &message) {
     const QString search = message.value("search").toString();
+    if (type == QLatin1String("ordered-reserve")) {
+        if (search.isEmpty() || !orderedBrokerSearch_.isEmpty())
+            return;
+        if (holding_ || (desk_ && !desk_->take(this))) {
+            send(QJsonObject{{"type", "error"}, {"search", search}, {"message", "The worker is already searching."}});
+            return;
+        }
+        orderedBrokerSearch_ = search;
+        brokerWindowShare_ = message.value("windowShare").toBool();
+        orderedBrokerStopping_ = false;
+        orderedBrokerIterations_ = 0u;
+        orderedBrokerStarted_ = std::chrono::steady_clock::now();
+        holding_ = desk_ != nullptr;
+        send(QJsonObject{{"type", "ordered-ready"}, {"search", search}, {"slot", message.value("slot")}});
+        return;
+    }
+    if (type == QLatin1String("ordered-command")) {
+        if (search.isEmpty() || search != orderedBrokerSearch_) return;
+        const auto packet = message.value("message").toObject();
+        const auto command = packet.value("type").toString();
+        if (command == QLatin1String("job")) {
+            bool alreadyRunning;
+            {
+                std::lock_guard<std::mutex> guard(lock_);
+                alreadyRunning = !jobs_.empty();
+            }
+            const bool validMode = brokerWindowShare_ ?
+                     packet.value("windowShare").toBool() && !packet.value("ordered").toBool() :
+                     packet.value("ordered").toBool() && !packet.value("windowShare").toBool();
+            if (alreadyRunning || orderedBrokerStopping_ || !validMode) {
+                send(QJsonObject{{"type", "error"}, {"job", packet.value("job")}, {"kind", "failed"},
+                                 {"message", "This worker cannot start another ordered job."}});
+                return;
+            }
+        }
+        receivedJob(command, packet);
+        return;
+    }
+    if (type == QLatin1String("stop") && !search.isEmpty() && search == orderedBrokerSearch_) {
+        orderedBrokerStopping_ = true;
+        {
+            std::lock_guard<std::mutex> guard(lock_);
+            for (const auto &[id, task] : jobs_) task->requestStop();
+        }
+        finishOrderedBrokerLease();
+        return;
+    }
     if (type == QLatin1String("job")) {
+        if (!orderedBrokerSearch_.isEmpty()) {
+            send(QJsonObject{{"type", "error"}, {"search", search}, {"message", "This worker holds an ordered job."}});
+            return;
+        }
+        const auto needed = message.value("job").toObject().value("requiresSearch").toObject();
+        if (!needed.isEmpty()) {
+            const auto missing = MissingSearchCapabilities(SearchCapabilities(), needed);
+            if (!missing.isEmpty()) {
+                send(QJsonObject{{"type", "error"}, {"search", search},
+                                 {"message", QStringLiteral("This worker needs support for: %1")
+                                                 .arg(missing.join(QStringLiteral(", "))) }});
+                return;
+            }
+        }
         groupSearch_.reset();   // (a previous one has handed in its count already, or is dropped)
         // the same game: every pack both sides have is the same file
         const QJsonObject theirs = message.value("job").toObject().value("packs").toObject();
@@ -293,25 +402,57 @@ void RemoteWorker::setBusy(bool busy) {
 
 void RemoteWorker::yieldSearch() {
     if (groupSearch_) groupSearch_->stop();
-    std::lock_guard<std::mutex> guard(lock_);
-    for (auto &[id, job] : jobs_) job->stop = true;
+    {
+        std::lock_guard<std::mutex> guard(lock_);
+        for (auto &[id, job] : jobs_) job->requestStop();
+    }
+    holding_ = false;
+    if (!orderedBrokerSearch_.isEmpty()) {
+        orderedBrokerStopping_ = true;
+        finishOrderedBrokerLease();
+    }
+}
+
+void RemoteWorker::finishOrderedBrokerLease() {
+    if (orderedBrokerSearch_.isEmpty() || !orderedBrokerStopping_) return;
+    {
+        std::lock_guard<std::mutex> guard(lock_);
+        if (!jobs_.empty()) return;
+    }
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - orderedBrokerStarted_).count();
+    send(QJsonObject{{"type", "final"}, {"search", orderedBrokerSearch_},
+                     {"iterations", static_cast<double>(orderedBrokerIterations_)}, {"seconds", seconds}});
+    orderedBrokerSearch_.clear();
+    if (holding_ && desk_) desk_->done(this);
     holding_ = false;
 }
 
 void RemoteWorker::send(const QJsonObject &message) {
-    const QString text = QString::fromUtf8(QJsonDocument(message).toJson(QJsonDocument::Compact));
-    QMetaObject::invokeMethod(this, [this, text] {
-        if (socket_ != nullptr) socket_->sendTextMessage(text);
+    QMetaObject::invokeMethod(this, [this, message] {
+        if (socket_ == nullptr) return;
+        QJsonObject packet = message;
+        if (group_ && message.contains("job")) {
+            if (orderedBrokerSearch_.isEmpty()) return;
+            packet = QJsonObject{{"type", "ordered-event"}, {"search", orderedBrokerSearch_}, {"message", message}};
+        }
+        socket_->sendTextMessage(QString::fromUtf8(QJsonDocument(packet).toJson(QJsonDocument::Compact)));
     }, Qt::QueuedConnection);
 }
 
 void RemoteWorker::received(const QString &text) {
+    if (text == QLatin1String("pong")) return;
     const QJsonObject message = QJsonDocument::fromJson(text.toUtf8()).object();
     const QString type = message.value("type").toString();
-    if (group_) {
-        groupMessage(type, message);
-        return;
+    // (what others send is theirs: a message that makes no sense is left aside, never the end of this process)
+    try {
+        if (group_) groupMessage(type, message);
+        else receivedJob(type, message);
+    } catch (const std::exception &error) {
+        diagnostics::Log("remote worker: a %s message was ignored: %s", qUtf8Printable(type.left(40)), error.what());
     }
+}
+
+void RemoteWorker::receivedJob(const QString &type, const QJsonObject &message) {
     if (type == QLatin1String("job")) {
         start(message);
         return;
@@ -330,20 +471,38 @@ void RemoteWorker::received(const QString &text) {
     }
     if (type == QLatin1String("claimed")) {
         std::lock_guard<std::mutex> guard(job->lock);
-        const auto count = static_cast<std::uint32_t>(message.value("count").toDouble());
-        job->blocks[count].push_back(message.value("first").toString().toULongLong());
-        --job->asked[count];
+        // (only what was asked for)
+        const auto asked = job->asked.find(static_cast<std::uint32_t>(
+                std::clamp<qint64>(message.value("count").toInteger(), 0, std::numeric_limits<std::uint32_t>::max())));
+        if (asked == job->asked.end() || asked->second <= 0) return;
+        job->blocks[asked->first].push_back(message.value("first").toString().toULongLong());
+        --asked->second;
+        ++job->ahead[asked->first].answers;
+        job->claimed.notify_all();
+    } else if (type == QLatin1String("ordered-lease")) {
+        std::lock_guard<std::mutex> guard(job->lock);
+        if (!job->ordered || !job->waitingForLease || job->leaseArrived) return;
+        try {
+            const auto payload = message.value("lease");
+            if (!payload.isNull()) {
+                if (!payload.isObject()) throw std::runtime_error("remote: malformed ordered lease");
+                job->receivedLease = DecodeOrderedLease(payload.toObject(), *job->request);
+            }
+        } catch (const std::exception &error) {
+            job->leaseError = error.what();
+        }
+        job->leaseArrived = true;
         job->claimed.notify_all();
     } else if (type == QLatin1String("baseline")) {
         std::lock_guard<std::mutex> guard(job->lock);
         job->offered = message.contains("inputs")
                 ? std::optional(DecodeEvents(message.value("inputs").toArray()))
                 : std::nullopt;
+        ++job->offeredRevision;
     } else if (type == QLatin1String("stop")) {
-        job->stop = true;
+        job->requestStop();
     } else if (type == QLatin1String("cancel")) {
-        job->cancel = true;
-        job->claimed.notify_all();
+        job->requestCancel();
     }
 }
 
@@ -353,6 +512,14 @@ void RemoteWorker::start(const QJsonObject &message) {
     const auto fail = [&](const QString &why) {
         send(QJsonObject{{"type", "error"}, {"job", job->id}, {"kind", "failed"}, {"message", why}});
     };
+    {
+        // (not answered with an error: under that id, it would end the search that runs)
+        std::lock_guard<std::mutex> guard(lock_);
+        if (job->id.isEmpty() || jobs_.count(job->id) != 0) {
+            diagnostics::Log("remote worker: a second search named %s was refused", qUtf8Printable(job->id.left(40)));
+            return;
+        }
+    }
     // the same game: every pack both sides have is the same file
     const QJsonObject theirs = message.value("packs").toObject();
     for (auto it = theirs.begin(); it != theirs.end(); ++it) {
@@ -363,7 +530,7 @@ void RemoteWorker::start(const QJsonObject &message) {
     }
     job->folder = QDir(QDir::tempPath()).filePath(
             QStringLiteral("ForeverTAS-job-%1").arg(QRandomGenerator::system()->generate64(), 16, 16, QLatin1Char('0')));
-    const QString replayPath = QDir(job->folder).filePath(QFileInfo(message.value("replayName").toString()).fileName());
+    const QString replayPath = QDir(job->folder).filePath(ReplayFileName(message.value("replayName").toString()));
     QFile replay(replayPath);
     if (!QDir().mkpath(job->folder) || !replay.open(QIODevice::WriteOnly) ||
         replay.write(QByteArray::fromBase64(message.value("replay").toString().toLatin1())) < 0) {
@@ -374,14 +541,42 @@ void RemoteWorker::start(const QJsonObject &message) {
     try {
         job->request.emplace(DecodeRequest(message.value("request").toObject(), packDirectory_.toStdString(),
                                            replayPath.toStdString()));
+        // (a computer of a build that still had approximate search asks for it: the same search, exact)
+        if (message.value("request").toObject().value("approximate").toBool())
+            diagnostics::Log("remote: job %s asks for approximate search, which is gone: it runs on exact physics",
+                             qUtf8Printable(job->id));
         DecodeShare(message.value("share").toObject(), &job->control);
+        const bool extended = RequestNeedsExtendedSearch(*job->request);
+        job->ordered = message.value("ordered").toBool();
+        job->claimBlocks = !extended || message.value("claimBlocks").toBool();
+        job->control.recordWindowClock = job->request->condition && AttemptWindowNeedsClock(*job->request) &&
+            !job->request->condition->UsesLastImprovementState();
+        const bool usesReference = job->request->condition && job->request->condition->UsesLastImprovementState();
+        if (message.value("windowShare").toBool() !=
+            bool(!usesReference && job->request->condition && job->request->condition->WindowsUseAttemptContext()))
+            throw std::runtime_error("attempt-window share requires explicit negotiation");
+        if (message.value("windowShare").toBool() &&
+            (!extended || !job->request->condition || !job->request->condition->WindowsUseAttemptContext() || usesReference ||
+             !MissingSearchCapabilities(SearchCapabilities(),SearchRequirements(*job->request)).isEmpty()))
+            throw std::runtime_error("this worker does not support the requested attempt-window share");
+        if (job->ordered != usesReference || (job->ordered && (!extended || job->claimBlocks)))
+            throw std::runtime_error("this job needs a negotiated ordered search");
+        if (job->ordered) {
+            if (const char *why = LastImprovementSearchRestriction(*job->request, true))
+                throw std::invalid_argument(why);
+        }
         // what this machine lends: a CPU device runs on at most the threads it lends
         if (IsGpuBackend(job->request->backend)) {
-            if (lends_.value("gpus").toArray().isEmpty()) throw std::runtime_error("this machine lends no GPU");
+            const QJsonArray gpus = lends_.value("gpus").toArray();
+            const QString backend = QString::fromStdString(std::string(PhysicsBackendId(job->request->backend)));
+            if (std::none_of(gpus.cbegin(), gpus.cend(), [&](const QJsonValue &device) {
+                    return device.toObject().value("backend") == backend;
+                })) throw std::runtime_error("this machine does not lend the requested GPU backend");
         } else {
             const int threads = lends_.value("cpu").toObject().value("threads").toInt();
             if (threads <= 0) throw std::runtime_error("this machine lends no CPU");
-            job->request->parallelSampleCount = static_cast<std::uint32_t>(
+            // (an ordered job runs one attempt at a time)
+            job->request->parallelSampleCount = job->ordered ? 1u : static_cast<std::uint32_t>(
                     std::clamp<qint64>(job->request->parallelSampleCount, 1, threads));
             job->request->backend = job->request->parallelSampleCount > 1u ? PhysicsBackend::MultiThreadedCpu
                                                                             : PhysicsBackend::OptimizedCpu;
@@ -396,24 +591,71 @@ void RemoteWorker::start(const QJsonObject &message) {
     control.cancellationRequested = [j] { return j->cancel.load(); };
     control.stopRequested = [j] { return j->stop.load(); };
     control.beginIteration = [j] { return !j->stop.load() && !j->cancel.load(); };
-    control.claimIterations = [this, j, id](std::uint32_t count) -> std::uint64_t {
-        std::unique_lock<std::mutex> guard(j->lock);
-        auto ask = [&] {
-            ++j->asked[count];
-            send(QJsonObject{{"type", "claim"}, {"job", id}, {"count", static_cast<double>(count)}});
+    if (job->ordered) {
+        control.leaseOrderedCpuAttempt = [this, j, id]() -> std::optional<OrderedCpuAttempt> {
+            std::unique_lock<std::mutex> guard(j->lock);
+            if (j->cancel) throw SearchCancelled();
+            if (j->stop) return std::nullopt;
+            if (j->activeLease) throw std::logic_error("ordered device did not finish its previous lease");
+            j->waitingForLease = true;
+            j->leaseArrived = false;
+            j->receivedLease.reset();
+            send(QJsonObject{{"type", "ordered-claim"}, {"job", id}});
+            j->claimed.wait(guard, [&] { return j->leaseArrived || j->stop.load() || j->cancel.load(); });
+            j->waitingForLease = false;
+            if (j->cancel) throw SearchCancelled();
+            if (j->stop) return std::nullopt;
+            if (!j->leaseError.empty()) throw std::runtime_error(j->leaseError);
+            j->activeLease = std::move(j->receivedLease);
+            return j->activeLease;
         };
-        if (j->blocks[count].empty() && j->asked[count] == 0) ask();
+        control.attemptCompleted = [this, j, id](std::optional<std::uint64_t> index,
+                                                 std::optional<SearchLiveUpdate> row) {
+            QJsonValue payload = row ? QJsonValue(EncodeOrderedSample(*row)) : QJsonValue();
+            if (index) {
+                if (!j->activeLease || j->activeLease->id != *index)
+                    throw std::logic_error("ordered device completed an unleased attempt");
+                send(QJsonObject{{"type", "ordered-attempt"}, {"job", id}, {"id", QString::number(*index)},
+                                 {"epoch", QString::number(j->activeLease->epoch)}, {"row", payload}});
+                j->activeLease.reset();
+            } else {
+                send(QJsonObject{{"type", "ordered-seed"}, {"job", id}, {"row", payload}});
+            }
+        };
+    } else if (job->claimBlocks) control.claimIterations = [this, j, id](std::uint32_t count) -> std::uint64_t {
+        // (blocks of the CPU threads: a graphics card's are seconds of work)
+        constexpr std::uint32_t largestThreadBlock = 256u;
+        constexpr std::size_t mostAhead = 64u;
+        std::unique_lock<std::mutex> guard(j->lock);
+        Job::Ahead &ahead = j->ahead[count];
+        const auto ask = [&] {
+            while (j->blocks[count].size() + static_cast<std::size_t>(j->asked[count]) <
+                   std::max<std::size_t>(ahead.waiting, 1u) + ahead.blocks - 1u) {
+                ++j->asked[count];
+                send(QJsonObject{{"type", "claim"}, {"job", id}, {"count", static_cast<double>(count)}});
+            }
+        };
+        if (j->cancel.load()) throw SearchCancelled();
+        if (count <= largestThreadBlock && j->blocks[count].empty() && j->asked[count] != 0 &&
+            ahead.answers != ahead.raisedAt) {
+            ahead.raisedAt = ahead.answers;
+            ahead.blocks = std::min(ahead.blocks * 2u, mostAhead);
+        }
+        ++ahead.waiting;
+        ask();
         j->claimed.wait(guard, [&] { return !j->blocks[count].empty() || j->cancel.load(); });
-        if (j->blocks[count].empty()) throw SearchCancelled();
+        --ahead.waiting;
+        if (j->cancel.load()) throw SearchCancelled();
         const std::uint64_t first = j->blocks[count].front();
         j->blocks[count].pop_front();
-        if (j->blocks[count].empty() && j->asked[count] == 0) ask();   // the next block, ahead
+        ask();   // the next ones, ahead
         return first;
     };
     control.promotedBaselineInputs = [j]() -> std::optional<std::vector<SandboxInputEvent>> {
         std::lock_guard<std::mutex> guard(j->lock);
         return j->offered;
     };
+    control.promotedBaselineRevision = [j] { return j->offeredRevision.load(); };
     control.liveChanged = [this, id](const SearchLiveUpdate &live) {
         send(QJsonObject{{"type", "live"}, {"job", id}, {"live", EncodeLive(live)}});
     };
@@ -450,16 +692,22 @@ void RemoteWorker::start(const QJsonObject &message) {
         std::lock_guard<std::mutex> guard(lock_);
         jobs_[id] = job;
     }
-    if (desk_ != nullptr) desk_->take(this);   // (a room is first in the desk's order)
+    if (!group_ && desk_ != nullptr) desk_->take(this);   // (the ordered group already reserved its one slot)
     diagnostics::Log("remote worker: %s started", qUtf8Printable(id));
     Print(job->started, "a search began");
-    job->thread = std::thread([this, job] {
+    job->thread = SearchThread([this, job] {
         QJsonObject outcome{{"job", job->id}};
+        std::uint64_t iterations = 0u;
         try {
             const SearchResult result = runSearch_(*job->request, &job->control);
+            iterations = result.iterations;
             outcome.insert("type", "result");
-            outcome.insert("result", EncodeResult(result));
-        } catch (const NoEligibleEvaluation &) {
+            outcome.insert("result", EncodeResult(result, RequestNeedsExtendedSearch(*job->request)));
+        } catch (const NoEligibleEvaluation &e) {
+            if (const auto &x = e.attemptWindow) {
+                iterations = x->iterations;
+                if (job->request->condition && job->request->condition->WindowsUseAttemptContext()) outcome.insert("attemptWindowCounts", QJsonArray{QString::number(x->iterations), QString::number(x->evaluatorCalls), QString::number(x->mutations)});
+            }
             outcome.insert("type", "error");
             outcome.insert("kind", "no-eligible");
         } catch (const SearchCancelled &) {
@@ -478,7 +726,7 @@ void RemoteWorker::start(const QJsonObject &message) {
         diagnostics::Log("remote worker: %s %s", qUtf8Printable(job->id),
                          qUtf8Printable(outcome.value("type").toString()));
         // forget it on the worker's thread (its own thread cannot join itself)
-        QMetaObject::invokeMethod(this, [this, id = job->id] {
+        QMetaObject::invokeMethod(this, [this, id = job->id, iterations] {
             std::shared_ptr<Job> done;
             {
                 std::lock_guard<std::mutex> guard(lock_);
@@ -488,7 +736,10 @@ void RemoteWorker::start(const QJsonObject &message) {
                 jobs_.erase(found);
             }
             if (done->thread.joinable()) done->thread.join();
-            if (desk_ != nullptr) desk_->done(this);
+            if (group_) {
+                orderedBrokerIterations_ += iterations;
+                finishOrderedBrokerLease();
+            } else if (desk_ != nullptr) desk_->done(this);
         }, Qt::QueuedConnection);
     });
 }
@@ -522,6 +773,31 @@ QUrl WorkerUrl(const QString &codeOrUrl) {
     return url;
 }
 
+void KeepLending(std::vector<LentConnection> &connections, QObject *context, std::function<void(bool)> ended,
+                 int reconnectMs) {
+    for (std::size_t index = 0; index < connections.size(); ++index) {
+        // (each ends by its own state: what these answers take is copied, not a reference to this loop's)
+        const auto finished = [&connections, index, ended, reconnectMs] {
+            LentConnection &connection = connections[index];
+            RemoteWorker *const worker = connection.worker.get();
+            if (!connection.lending || worker->lastCloseCode() == 4003 || !worker->joined()) {
+                connection.over = true;   // (a room that ended, a group left, a code never let in)
+                if (std::all_of(connections.begin(), connections.end(), [](const LentConnection &c) { return c.over; }))
+                    ended(std::any_of(connections.begin(), connections.end(),
+                                      [](const LentConnection &c) { return c.worker->joined(); }));
+                return;
+            }
+            std::cout << "ForeverTAS worker: " << connection.label.toStdString() << ": connecting again in "
+                      << reconnectMs / 1000 << " s" << std::endl;
+            QTimer::singleShot(reconnectMs, worker, [&connections, index] {
+                connections[index].worker->connectTo(connections[index].address);
+            });
+        };
+        QObject::connect(connections[index].worker.get(), &RemoteWorker::finished, context, finished);
+        connections[index].worker->connectTo(connections[index].address);
+    }
+}
+
 int RunRemoteWorker(int argc, char **argv, const QString &version) {
 #if defined(_WIN32)
     // a GUI program started from a console: its messages go there (unless they go to a pipe or a file already:
@@ -546,13 +822,16 @@ int RunRemoteWorker(int argc, char **argv, const QString &version) {
     QCoreApplication::setApplicationName(QStringLiteral("ForeverTAS"));
     QString url, packs, name, lend = QStringLiteral("gpu,cpu");   // (url: --worker's codes)
     int cpuThreads = -1;   // -1: all but what the GPUs need
-    for (int i = 1; i + 1 < argc; ++i) {
-        const QString argument = QString::fromLocal8Bit(argv[i]);
-        if (argument == QLatin1String("--worker")) url = QString::fromLocal8Bit(argv[i + 1]);
-        else if (argument == QLatin1String("--packs")) packs = QString::fromLocal8Bit(argv[i + 1]);
-        else if (argument == QLatin1String("--name")) name = QString::fromLocal8Bit(argv[i + 1]);
-        else if (argument == QLatin1String("--lend")) lend = QString::fromLocal8Bit(argv[i + 1]).toLower();
-        else if (argument == QLatin1String("--cpu-threads")) cpuThreads = QString::fromLocal8Bit(argv[i + 1]).toInt();
+    // (not argv: on Windows it lacks the letters the system code page has not, in a folder's name or a person's)
+    const QStringList arguments = application.arguments();
+    for (qsizetype i = 1; i + 1 < arguments.size(); ++i) {
+        const QString &argument = arguments[i];
+        const QString &value = arguments[i + 1];
+        if (argument == QLatin1String("--worker")) url = value;
+        else if (argument == QLatin1String("--packs")) packs = value;
+        else if (argument == QLatin1String("--name")) name = value;
+        else if (argument == QLatin1String("--lend")) lend = value.toLower();
+        else if (argument == QLatin1String("--cpu-threads")) cpuThreads = value.toInt();
     }
     // what it lends to, in order: a pairing code (its room) first, then groups' invites as given, the public pool
     // last; or, lent from the window, the groups' addresses (with this member's credentials: never on the command
@@ -625,19 +904,12 @@ int RunRemoteWorker(int argc, char **argv, const QString &version) {
               << " CPU thread(s), packs " << packs.toStdString() << std::endl;
 
     // each target its connection; groups' invites (and the public pool) are joined as a member first
-    struct Connection {
-        std::unique_ptr<RemoteWorker> worker;
-        QUrl address;
-        QString label;
-        bool lending = false;   // a group's: connects again after a drop, until it leaves the group
-        bool over = false;
-    };
-    std::vector<Connection> connections;
+    std::vector<LentConnection> connections;
     MachineDesk desk;
     QNetworkAccessManager network;
     if (!name.isEmpty()) SetMemberName(name);
     for (const QString &target : targets) {
-        Connection connection;
+        LentConnection connection;
         const QString group = lent.isEmpty() ? GroupOfInvite(target) : QString();
         if (!lent.isEmpty()) {
             connection.address = QUrl(target);
@@ -685,26 +957,7 @@ int RunRemoteWorker(int argc, char **argv, const QString &version) {
         connections.push_back(std::move(connection));
     }
     if (connections.empty()) return 1;
-    for (std::size_t index = 0; index < connections.size(); ++index) {
-        RemoteWorker *const worker = connections[index].worker.get();
-        QObject::connect(worker, &RemoteWorker::finished, &application, [&, index] {
-            Connection &connection = connections[index];
-            if (!connection.lending || worker->lastCloseCode() == 4003 || !worker->joined()) {
-                connection.over = true;   // (a room that ended, a group left, a code never let in)
-                if (std::all_of(connections.begin(), connections.end(), [](const Connection &c) { return c.over; })) {
-                    const bool anyJoined = std::any_of(connections.begin(), connections.end(),
-                                                       [](const Connection &c) { return c.worker->joined(); });
-                    application.exit(anyJoined ? 0 : 1);
-                }
-                return;
-            }
-            std::cout << "ForeverTAS worker: " << connection.label.toStdString() << ": connecting again in 10 s" << std::endl;
-            QTimer::singleShot(10000, worker, [&connections, index] {
-                connections[index].worker->connectTo(connections[index].address);
-            });
-        });
-        worker->connectTo(connections[index].address);
-    }
+    KeepLending(connections, &application, [&application](bool anyJoined) { application.exit(anyJoined ? 0 : 1); });
     return application.exec();
 }
 

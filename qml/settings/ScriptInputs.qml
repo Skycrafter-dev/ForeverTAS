@@ -16,6 +16,8 @@ ColumnLayout {
     property int fromLine: 1
     property int toLine: 0
     property bool running: false
+    // whose map's boxes and shapes an input can choose from
+    property var controller
     signal scriptEdited(string script)
 
     readonly property var values: ScriptBank.inputValues(script, inputs, fromLine, toLine)
@@ -24,15 +26,19 @@ ColumnLayout {
     spacing: 6
 
     Repeater {
-        model: root.values
+        // (counted, not the list itself: a changed value keeps the rows, with
+        // the slider or number box being dragged)
+        model: root.values.length
 
         delegate: ColumnLayout {
             id: input
-            required property var modelData
+            required property int index
+            readonly property var modelData: root.values[index] ?? {}
             readonly property bool slider: modelData.as === "slider"
+            readonly property bool trigger: modelData.as === "trigger" && !!root.controller
             readonly property bool numeric: !isNaN(Number(modelData.value))
-            readonly property string label: modelData.unit ? modelData.name + " (" + modelData.unit + ")"
-                                                           : modelData.name
+            readonly property string title: modelData.label ?? modelData.name ?? ""
+            readonly property string label: modelData.unit ? title + " (" + modelData.unit + ")" : title
             Layout.fillWidth: true
             spacing: 0
 
@@ -40,10 +46,10 @@ ColumnLayout {
                 visible: input.slider && input.numeric
                 sliderObjectName: "scriptInputSlider_" + input.modelData.name
                 label: input.label
-                value: input.modelData.value
+                value: input.modelData.value ?? ""
                 running: root.running
-                from: Number(input.modelData.min)
-                to: Number(input.modelData.max)
+                from: Number(input.modelData.min ?? 0)
+                to: Number(input.modelData.max ?? 100)
                 stepSize: Math.max(0.001, Math.abs(Number(input.modelData.max) - Number(input.modelData.min)) / 200)
                 decimals: 3
                 onEdited: value => root.scriptEdited(
@@ -53,7 +59,7 @@ ColumnLayout {
                 visible: !input.slider && input.numeric
                 fieldObjectName: "scriptInputField_" + input.modelData.name
                 label: input.label
-                value: input.modelData.value
+                value: input.modelData.value ?? ""
                 running: root.running
                 integer: false
                 decimals: 3
@@ -61,9 +67,36 @@ ColumnLayout {
                 onEdited: value => root.scriptEdited(
                               ScriptBank.setLet(root.script, input.modelData.name, value, root.fromLine, root.toLine))
             }
+            // one of the map's boxes and shapes
+            Loader {
+                active: input.trigger
+                visible: active
+                Layout.fillWidth: true
+                sourceComponent: ColumnLayout {
+                    spacing: 4
+                    Label {
+                        Layout.fillWidth: true
+                        text: input.label
+                        wrapMode: Text.WordWrap
+                    }
+                    StyledComboBox {
+                        objectName: "scriptInputTrigger_" + input.modelData.name
+                        Layout.fillWidth: true
+                        model: root.controller.entryTriggers
+                        textRole: "name"
+                        valueRole: "condition"
+                        selectedValue: input.modelData.value ?? ""
+                        // (a name the map doesn't have: shown as written)
+                        displayText: currentIndex >= 0 ? currentText : input.modelData.value ?? ""
+                        enabled: !root.running
+                        onActivated: root.scriptEdited(
+                            ScriptBank.setLet(root.script, input.modelData.name, currentValue, root.fromLine, root.toLine))
+                    }
+                }
+            }
             // a vector or an expression: as text
             RowLayout {
-                visible: !input.numeric
+                visible: !input.numeric && !input.trigger
                 Layout.fillWidth: true
                 Label {
                     Layout.fillWidth: true
@@ -71,7 +104,7 @@ ColumnLayout {
                 }
                 ThemeControls.ThemedTextField {
                     Layout.preferredWidth: 160
-                    text: input.modelData.value
+                    text: input.modelData.value ?? ""
                     enabled: !root.running
                     selectByMouse: true
                     font.family: "monospace"

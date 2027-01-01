@@ -26,7 +26,7 @@ struct Settings {
 
 // std::shuffle produces different sequences with MSVC and libstdc++.
 void ShuffleIndices(std::vector<std::size_t> &indices,
-                    std::mt19937 &random) {
+                    ModifierRandomEngine &random) {
     const std::size_t count = indices.size();
     if (count <= 1u) return;
     const std::uint64_t generatorRange = UINT32_MAX;
@@ -60,9 +60,9 @@ std::optional<Settings> ParseSettings(const OptionSettings &settings) {
     const auto maximumCount = ParseUnsignedDecimal32(settings.at("maxCount"));
     const auto maximumShift = ParseSignedDecimal(settings.at("maxTimeShiftMs"));
     const auto deltaMinimum =
-            ParseNormalizedAnalogInput(settings.at("steerDeltaMin"));
+            ParseSteeringChange(settings.at("steerDeltaMin"));
     const auto deltaMaximum =
-            ParseNormalizedAnalogInput(settings.at("steerDeltaMax"));
+            ParseSteeringChange(settings.at("steerDeltaMax"));
     const auto absoluteMinimum =
             ParseNormalizedAnalogInput(settings.at("steerAbsoluteMin"));
     const auto absoluteMaximum =
@@ -110,7 +110,7 @@ public:
             return {ApplyInputWindowPatch(request.baselineInputs, patch), 0u};
         }
 
-        std::mt19937 random = ModifierRandom(
+        ModifierRandomEngine random = ModifierRandom(
                 settings_.window.seed, request.iterationIndex, request.passIndex);
         ShuffleIndices(eligibleIndices, random);
         const std::uint32_t requested = RandomInteger(
@@ -133,7 +133,7 @@ public:
                     request,
                     std::min<std::int64_t>(originalTimeMs, event.timeMs));
         }
-        NormalizeInputEvents(inputs, request.tickDurationMs);
+        NormalizeInputEvents(inputs, request.AlignmentTickMs());
         const std::size_t mutationCount =
                 EffectiveInputChangeCount(cachedWindowInputs_, inputs);
         MutationWindowPatch patch{
@@ -145,6 +145,15 @@ public:
         }
         return {ApplyInputWindowPatch(request.baselineInputs, patch),
                 mutationCount};
+    }
+
+    std::uint32_t RandomSeed() const override { return settings_.window.seed; }
+
+    std::unique_ptr<InputMutator> WithinTimes(
+            const MutationTimeRange &range) const override {
+        Settings part = settings_;
+        if (!ClipModifierWindow(part.window, range)) return nullptr;
+        return std::make_unique<ExistingEventPerturbationMutator>(part);
     }
 
     std::int64_t EarliestMutationTimeMs() const override {
@@ -185,7 +194,7 @@ private:
             }
         }
 
-        std::mt19937 random = ModifierRandom(
+        ModifierRandomEngine random = ModifierRandom(
                 settings_.window.seed, request.iterationIndex, request.passIndex);
         std::uint32_t remaining = SegmentSlotCount(request, 0u);
         const std::size_t attemptLimit =
@@ -215,7 +224,7 @@ private:
         }
         NormalizeMutableInputEvents(inputs,
                                     request.baselineInputs,
-                                    request.tickDurationMs,
+                                    request.AlignmentTickMs(),
                                     request.mutableFromTimeMs);
         return {inputs,
                 EffectiveInputChangeCount(request.baselineInputs, inputs)};
@@ -237,7 +246,7 @@ private:
                 (settings_.toggleBrake && IsBrakeAction(event.action));
     }
 
-    void PerturbValue(SandboxInputEvent &event, std::mt19937 &random) const {
+    void PerturbValue(SandboxInputEvent &event, ModifierRandomEngine &random) const {
         if ((IsSteerAction(event.action) &&
              event.value.kind == forevervalidator::experimental::
                      PhysicsSandboxInputValueKind::Analog)) {

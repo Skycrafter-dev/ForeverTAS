@@ -112,6 +112,7 @@ ScrollView {
                 spacing: 10
                 Label {
                     visible: !card.group.isPublic
+                    textFormat: Text.PlainText
                     text: card.group.name
                     font.pixelSize: 14
                     font.weight: Font.DemiBold
@@ -205,6 +206,7 @@ ScrollView {
                         }
                         Label {
                             Layout.fillWidth: true
+                            textFormat: Text.PlainText
                             text: modelData.name + (modelData.you ? qsTr(" (you)") : "")
                             font.weight: modelData.you ? Font.DemiBold : Font.Normal
                             color: AppTheme.text
@@ -398,6 +400,7 @@ ScrollView {
                         anchors.margins: 10
                         spacing: 4
                         Label {
+                            textFormat: Text.PlainText
                             text: machineCard.modelData.name
                             font.weight: Font.DemiBold
                             color: AppTheme.text

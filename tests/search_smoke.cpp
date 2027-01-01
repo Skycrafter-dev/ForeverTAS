@@ -22,9 +22,12 @@
 #include <cmath>
 #include <exception>
 #include <filesystem>
+#include <functional>
 #include <iostream>
+#include <iterator>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <thread>
 
@@ -556,8 +559,7 @@ bool RunBackend(const char *packsDirectory,
         request.backend = backend;
 #if FOREVERVALIDATOR_HAS_CUDA
         if (backend == forevertas::PhysicsBackend::Cuda) {
-            request.parallelSampleCount =
-                    forevertas::kDefaultCudaParallelSampleCount;
+            request.parallelSampleCount = 256u;
         }
 #endif
         const forevertas::SearchResult result =
@@ -1226,6 +1228,109 @@ bool CheckSandboxCloneAndWindowParity(
     return restored.timeMs == 500u;
 }
 
+// Replacing a window of inputs must give the run of the whole new input list,
+// also when analog and digital inputs of the same control follow each other:
+// a later analog event does not release a key, it only hides it until the next
+// key event.
+bool CheckMixedInputWindowParity(const char *packsDirectory,
+                                 const char *replayPath) {
+    using namespace forevervalidator;
+    using namespace forevervalidator::experimental;
+    using Action = PhysicsSandboxInputAction;
+    const ReplayIdentity identity{replayPath};
+    const AssetBytes replay = Require(
+            forevertas::ReadReplayFileUtf8(replayPath, identity),
+            "reading mixed-input replay");
+    PhysicsSandboxOptions options;
+    options.backend = SimulationBackend::OptimizedCpu;
+    options.tickDurationMs = forevertas::kSearchTickDurationMs;
+    options.timelineMode = PhysicsSandboxTimelineMode::Canonical;
+    options.simulationHorizonMs = 3000u;
+    PhysicsSandbox source = Require(
+            CreatePhysicsSandbox(
+                    Require(OpenInstalledPackDirectory(packsDirectory),
+                            "opening mixed-input Packs"),
+                    options),
+            "creating mixed-input sandbox");
+    Require(source.LoadReplay({replay.data(), replay.size()}, identity),
+            "loading mixed-input replay");
+    std::vector<PhysicsSandboxInputEvent> beforeStart;
+    for (const PhysicsSandboxInputEvent &event : Require(
+                 source.ReadInputs(), "reading mixed-input canonical inputs")) {
+        if (event.timeMs <= 0 && event.action == Action::RaceRunning) {
+            beforeStart.push_back(event);
+        }
+    }
+
+    const auto press = [](std::int32_t timeMs, Action action) {
+        PhysicsSandboxInputEvent event;
+        event.timeMs = timeMs;
+        event.action = action;
+        event.value.kind = PhysicsSandboxInputValueKind::Switch;
+        event.value.switchState = PhysicsSandboxSwitchState::Pressed;
+        return event;
+    };
+    const auto analog = [](std::int32_t timeMs, Action action, int value) {
+        PhysicsSandboxInputEvent event;
+        event.timeMs = timeMs;
+        event.action = action;
+        event.value.kind = PhysicsSandboxInputValueKind::Analog;
+        event.value.analog = value;
+        return event;
+    };
+    struct Case {
+        const char *name;
+        std::vector<PhysicsSandboxInputEvent> base;
+        std::vector<PhysicsSandboxInputEvent> window;
+    };
+    // Each window is 100 to 300 ms.
+    const std::vector<Case> cases{
+            {"accelerate key before analog gas",
+             {press(100, Action::Accelerate), analog(600, Action::Gas, -30000),
+              press(1200, Action::Brake)},
+             {}},
+            {"analog gas before the accelerate key",
+             {analog(100, Action::Gas, -30000), press(600, Action::Accelerate),
+              analog(1200, Action::Gas, 0), press(1500, Action::Brake)},
+             {analog(200, Action::Gas, 30000)}},
+            {"left key before analog steering",
+             {press(100, Action::SteerLeft), press(150, Action::Accelerate),
+              analog(600, Action::Steer, 20000),
+              press(1200, Action::SteerRight)},
+             {press(150, Action::Accelerate)}},
+    };
+    for (const Case &entry : cases) {
+        std::vector<PhysicsSandboxInputEvent> base = beforeStart;
+        base.insert(base.end(), entry.base.begin(), entry.base.end());
+        std::vector<PhysicsSandboxInputEvent> changed = beforeStart;
+        changed.insert(changed.end(), entry.window.begin(), entry.window.end());
+        for (const PhysicsSandboxInputEvent &event : entry.base) {
+            if (event.timeMs > 300) changed.push_back(event);
+        }
+        Require(source.ReplaceInputs(base), "applying mixed base inputs");
+        PhysicsSandbox full = Require(
+                ClonePhysicsSandbox(source), "cloning full mixed sandbox");
+        PhysicsSandbox window = Require(
+                ClonePhysicsSandbox(source), "cloning window mixed sandbox");
+        Require(full.ReplaceInputs(changed), "applying whole mixed inputs");
+        Require(window.ReplaceInputWindow(100, 300, entry.window),
+                "applying mixed input window");
+        for (std::uint32_t tick = 0u; tick < 300u; ++tick) {
+            const PhysicsSandboxStateView fullState = Require(
+                    full.AdvanceTicks(1u), "advancing full mixed sandbox");
+            const PhysicsSandboxStateView windowState = Require(
+                    window.AdvanceTicks(1u), "advancing window mixed sandbox");
+            if (!SameSandboxState(fullState, windowState)) {
+                std::cerr << "replaced window ran other controls than its "
+                             "inputs (" << entry.name << ") at "
+                          << fullState.timeMs << " ms\n";
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool CheckResizableCanonicalHorizon(const char *packsDirectory,
                                     const char *replayPath) {
     using namespace forevervalidator;
@@ -1754,8 +1859,10 @@ double IndependentTrajectoryScore(
     return score;
 }
 
+// A quarter (0 to 3) of the shapes: every attempt of every search is replayed.
 bool CheckTreeSearchMatchesIndependentReplays(const char *packsDirectory,
-                                              const char *replayPath) {
+                                              const char *replayPath,
+                                              std::size_t quarter) {
     std::vector<std::unique_ptr<forevertas::InputMutator>> passes;
     for (const auto &registration : forevertas::ModifierRegistry()) {
         passes.push_back(registration.create(
@@ -1785,11 +1892,11 @@ bool CheckTreeSearchMatchesIndependentReplays(const char *packsDirectory,
              forevertas::TreeSegmentChoice::Bandit},
             {6u, 0u, 1u, false, true, 0u, false, false, 0u, 100u,
              forevertas::TreeSegmentChoice::Late}};
-    for (const forevertas::TreeSearchSettings &shape : shapes)
+    for (std::size_t shape = quarter; shape < shapes.size(); shape += 4u)
     for (const bool autoPromoteBest : {false, true}) {
         PhysicsSandbox sandbox =
                 CreateReplayInputSandbox(packsDirectory, replayPath);
-        forevertas::TreeSearchSettings settings = shape;
+        forevertas::TreeSearchSettings settings = shapes[shape];
         settings.autoPromoteBest = autoPromoteBest;
         std::vector<std::pair<std::uint64_t, forevertas::SearchLiveUpdate>>
                 attempts;
@@ -2018,15 +2125,25 @@ bool CheckGpuSegmentSearch(const char *packs, const char *replay,
 }
 
 int main(int argc, char **argv) {
+    // A last argument part=N/M: every M-th check from the N-th, so that a test takes at most a minute.
+    std::size_t part = 0u, parts = 1u;
+    if (const std::string last = argv[argc - 1]; argc > 3 && last.rfind("part=", 0) == 0) {
+        const std::size_t slash = last.find('/');
+        part = std::stoul(last.substr(5)) - 1u;
+        parts = slash == std::string::npos ? 0u : std::stoul(last.substr(slash + 1u));
+        if (part >= parts) return 2;
+        --argc;
+    }
     const bool gpuSegmentsOnly = argc == 4 && std::string_view(argv[1]) == "--gpu-segments-only";
     const bool hipSegmentsOnly = argc == 4 && std::string_view(argv[1]) == "--hip-segments-smoke";
     const bool finishExportOnly = argc == 4 && std::string_view(argv[1]) == "--finish-export-only";
     const bool multiThreadedOnly = argc == 4 && std::string_view(argv[1]) == "--multi-threaded-cpu-only";
+    const bool mixedInputWindowOnly = argc == 4 && std::string_view(argv[1]) == "--mixed-input-window-only";
     const bool scriptedTargetOnly = argc == 4 && std::string_view(argv[1]) == "--scripted-target-only";
     const bool inputAfterHorizonOnly =
             argc == 4 &&
             std::string_view(argv[1]) == "--input-after-horizon-only";
-    if ((!inputAfterHorizonOnly && !finishExportOnly && !multiThreadedOnly && !scriptedTargetOnly && !gpuSegmentsOnly && !hipSegmentsOnly && argc != 3 && argc != 5) ||
+    if ((!inputAfterHorizonOnly && !finishExportOnly && !multiThreadedOnly && !mixedInputWindowOnly && !scriptedTargetOnly && !gpuSegmentsOnly && !hipSegmentsOnly && argc != 3 && argc != 5) ||
         (inputAfterHorizonOnly && argc != 4)) {
         std::cerr << "expected Packs directory, replay path, and optional "
                      "paired replay/challenge paths\n";
@@ -2052,67 +2169,57 @@ int main(int argc, char **argv) {
         }
         if (finishExportOnly) return CheckFinishExport(argv[2], argv[3]) ? 0 : 1;
         if (multiThreadedOnly) return CheckMultiThreadedCpuBackend(argv[2], argv[3]) ? 0 : 1;
+        if (mixedInputWindowOnly) return CheckMixedInputWindowParity(argv[2], argv[3]) ? 0 : 1;
         if (scriptedTargetOnly) return CheckScriptedTargetIntegration(argv[2], argv[3]) ? 0 : 1;
         if (inputAfterHorizonOnly) {
             return CheckInputAfterHorizonAccepted(argv[2], argv[3])
                     ? 0
                     : 1;
         }
-        if (!CheckAutoPromoteSemantics(argv[1], argv[2]) ||
-            !CheckScriptedTargetIntegration(argv[1], argv[2]) ||
-            !CheckEquivalentResultPrefersFewerInputs(argv[1], argv[2]) ||
-            !CheckModifierWindowClampedToHorizon(argv[1], argv[2]) ||
-            !CheckStatisticsWithoutEligibleBest(argv[1], argv[2]) ||
-            !CheckCanonicalHorizonAndLateInputs(argv[1], argv[2]) ||
-            !CheckPairedCanonicalFixtures(argv[1], argv[2]) ||
-            (argc == 5 && !CheckStandaloneChallengeFixture(
-                    argv[1], argv[3], argv[4])) ||
+        const char *const packs = argv[1], *const replay = argv[2];
+        const std::function<bool()> checks[] = {
+            [&] { return CheckAutoPromoteSemantics(packs, replay); },
+            [&] { return CheckScriptedTargetIntegration(packs, replay); },
+            [&] { return CheckEquivalentResultPrefersFewerInputs(packs, replay); },
+            [&] { return CheckModifierWindowClampedToHorizon(packs, replay); },
+            [&] { return CheckStatisticsWithoutEligibleBest(packs, replay); },
+            [&] { return CheckCanonicalHorizonAndLateInputs(packs, replay); },
+            [&] { return CheckPairedCanonicalFixtures(packs, replay); },
+            [&] { return argc != 5 || CheckStandaloneChallengeFixture(packs, argv[3], argv[4]); },
 #if FOREVERVALIDATOR_HAS_CUDA
-            !CheckCudaAutoPromoteAcrossBatches(argv[1], argv[2]) ||
+            [&] { return CheckCudaAutoPromoteAcrossBatches(packs, replay); },
 #endif
-            !CheckCachedScriptIsolation(argv[1], argv[2]) ||
-            !CheckCachedHorizonIsolation(argv[1], argv[2]) ||
-            !CheckKeyboardSteeringBaseline(argv[1], argv[2]) ||
-            !CheckKeyboardSteeringPhysicsParity(argv[1], argv[2]) ||
-            !CheckSandboxCloneAndWindowParity(argv[1], argv[2]) ||
-            !CheckResizableCanonicalHorizon(argv[1], argv[2]) ||
-            !CheckMultiThreadedCpuBackend(argv[1], argv[2]) ||
-            !CheckTreeSearchMatchesIndependentReplays(argv[1], argv[2]) ||
-            !CheckTreeSearchBackends(argv[1], argv[2]) ||
-            !CheckStuntTargetBackend(
-                    argv[1],
-                    argv[2],
-                    forevertas::PhysicsBackend::Reference) ||
-            !CheckStuntTargetBackend(
-                    argv[1],
-                    argv[2],
-                    forevertas::PhysicsBackend::OptimizedCpu) ||
-            !RunBackend(argv[1],
-                        argv[2],
-                        forevertas::PhysicsBackend::Reference) ||
-            !RunBackend(argv[1],
-                        argv[2],
-                        forevertas::PhysicsBackend::OptimizedCpu)
+            [&] { return CheckCachedScriptIsolation(packs, replay); },
+            [&] { return CheckCachedHorizonIsolation(packs, replay); },
+            [&] { return CheckKeyboardSteeringBaseline(packs, replay); },
+            [&] { return CheckKeyboardSteeringPhysicsParity(packs, replay); },
+            [&] { return CheckSandboxCloneAndWindowParity(packs, replay); },
+            [&] { return CheckMixedInputWindowParity(packs, replay); },
+            [&] { return CheckResizableCanonicalHorizon(packs, replay); },
+            [&] { return CheckMultiThreadedCpuBackend(packs, replay); },
+            [&] { return CheckTreeSearchMatchesIndependentReplays(packs, replay, 0u); },
+            [&] { return CheckTreeSearchMatchesIndependentReplays(packs, replay, 1u); },
+            [&] { return CheckTreeSearchMatchesIndependentReplays(packs, replay, 2u); },
+            [&] { return CheckTreeSearchMatchesIndependentReplays(packs, replay, 3u); },
+            [&] { return CheckTreeSearchBackends(packs, replay); },
+            [&] { return CheckStuntTargetBackend(packs, replay, forevertas::PhysicsBackend::Reference); },
+            [&] { return CheckStuntTargetBackend(packs, replay, forevertas::PhysicsBackend::OptimizedCpu); },
+            [&] { return RunBackend(packs, replay, forevertas::PhysicsBackend::Reference); },
+            [&] { return RunBackend(packs, replay, forevertas::PhysicsBackend::OptimizedCpu); },
 #if FOREVERVALIDATOR_HAS_CUDA
-            || !CheckStuntTargetBackend(
-                    argv[1],
-                    argv[2],
-                    forevertas::PhysicsBackend::Cuda)
-            || !RunBackend(argv[1],
-                           argv[2],
-                           forevertas::PhysicsBackend::Cuda)
+            [&] { return CheckStuntTargetBackend(packs, replay, forevertas::PhysicsBackend::Cuda); },
+            [&] { return RunBackend(packs, replay, forevertas::PhysicsBackend::Cuda); },
 #endif
 #if FOREVERVALIDATOR_HAS_HIP
-            || !CheckStuntTargetBackend(
-                    argv[1],
-                    argv[2],
-                    forevertas::PhysicsBackend::Hip)
-            || !RunBackend(argv[1],
-                           argv[2],
-                           forevertas::PhysicsBackend::Hip)
+            [&] { return CheckStuntTargetBackend(packs, replay, forevertas::PhysicsBackend::Hip); },
+            [&] { return RunBackend(packs, replay, forevertas::PhysicsBackend::Hip); },
 #endif
-        ) {
-            return 1;
+        };
+        for (std::size_t index = part; index < std::size(checks); index += parts) {
+            const auto start = std::chrono::steady_clock::now();
+            if (!checks[index]()) return 1;
+            std::cout << "check " << index << ": "
+                      << std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() << " s\n";
         }
         return 0;
     } catch (const std::exception &error) {

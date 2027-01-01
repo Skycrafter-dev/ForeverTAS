@@ -201,16 +201,6 @@ QStringList PlatformSteamRoots() {
     return ReadSteamLibraryRoots(roots);
 }
 
-void AddSteamPatterns(QStringList &patterns, const QString &libraryRoot) {
-    const QString common = QDir(libraryRoot).filePath(
-            QStringLiteral("steamapps/common"));
-    AddNativeInstallPatterns(patterns, common);
-
-    const QString compatPrefix = QDir(libraryRoot).filePath(
-            QStringLiteral("steamapps/compatdata/*/pfx"));
-    AddWineInstallPatterns(patterns, compatPrefix);
-}
-
 bool IsUsefulMountedRoot(const QString &path) {
 #ifdef Q_OS_WIN
     return !path.isEmpty();
@@ -237,6 +227,22 @@ bool IsUsablePacksDirectory(const QString &path) {
                    {QStringLiteral("*.pak")},
                    QDir::Files | QDir::Readable)
             .size() >= 2;
+}
+
+QStringList SteamLibraryPacksDirectorySearchPatterns(const QString &libraryRoot) {
+    if (libraryRoot.isEmpty()) return {};
+    QStringList patterns;
+    const QString common = QDir(libraryRoot).filePath(
+            QStringLiteral("steamapps/common"));
+    AddNativeInstallPatterns(patterns, common);
+    // Steam also retains the original directory name after updating
+    // TrackMania United to United Forever.
+    patterns.push_back(QDir(common).filePath(QStringLiteral("TrackMania United/Packs")));
+
+    const QString compatPrefix = QDir(libraryRoot).filePath(
+            QStringLiteral("steamapps/compatdata/*/pfx"));
+    AddWineInstallPatterns(patterns, compatPrefix);
+    return patterns;
 }
 
 QStringList DefaultPacksDirectorySearchPatterns() {
@@ -293,7 +299,7 @@ QStringList DefaultPacksDirectorySearchPatterns() {
 #endif
 
     for (const QString &steamRoot : PlatformSteamRoots()) {
-        AddSteamPatterns(patterns, steamRoot);
+        patterns.append(SteamLibraryPacksDirectorySearchPatterns(steamRoot));
     }
 
     for (const QStorageInfo &storage : QStorageInfo::mountedVolumes()) {
@@ -301,9 +307,9 @@ QStringList DefaultPacksDirectorySearchPatterns() {
             continue;
         }
         const QString root = storage.rootPath();
-        AddSteamPatterns(patterns, root);
-        AddSteamPatterns(
-                patterns, QDir(root).filePath(QStringLiteral("SteamLibrary")));
+        patterns.append(SteamLibraryPacksDirectorySearchPatterns(root));
+        patterns.append(SteamLibraryPacksDirectorySearchPatterns(
+                QDir(root).filePath(QStringLiteral("SteamLibrary"))));
         AddWineInstallPatterns(
                 patterns, QDir(root).filePath(QStringLiteral("Games/*")));
     }

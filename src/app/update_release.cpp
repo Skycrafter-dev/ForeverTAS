@@ -1,5 +1,9 @@
 #include "app/update_release.h"
 
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -138,6 +142,29 @@ QVector<ComputeModuleRelease> ChooseComputeModules(const QVector<ComputeModuleRe
         }
     }
     return chosen;
+}
+
+QString FailedModuleRecord(const ComputeModuleRelease &module, const QDateTime &when) {
+    return QStringList{module.id, QString::fromLatin1(module.sha256.toHex()),
+                       when.toUTC().toString(Qt::ISODate)}.join(QLatin1Char(' '));
+}
+
+bool TryModuleAgain(const QString &failedRecord, const ComputeModuleRelease &module, const QDateTime &now) {
+    const QStringList failed = failedRecord.split(QLatin1Char(' '));
+    if (failed.size() != 3 || failed.at(0) != module.id ||
+        failed.at(1) != QString::fromLatin1(module.sha256.toHex())) {
+        return true;
+    }
+    const QDateTime when = QDateTime::fromString(failed.at(2), Qt::ISODate);
+    // (a clock set back since: not kept waiting for it)
+    return !when.isValid() || when > now || when.daysTo(now) >= 7;
+}
+
+void RemoveOldInstallers(const QString &folder, const QString &keep) {
+    const QDateTime recent = QDateTime::currentDateTime().addSecs(-3600);
+    for (const QFileInfo &file : QDir(folder).entryInfoList(QDir::Files | QDir::Hidden)) {
+        if (file.fileName() != keep && file.lastModified() < recent) QFile::remove(file.absoluteFilePath());
+    }
 }
 
 } // namespace forevertas::app

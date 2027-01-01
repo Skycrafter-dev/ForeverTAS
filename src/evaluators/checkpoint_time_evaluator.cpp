@@ -53,6 +53,13 @@ public:
         }
         return std::nullopt;
     }
+
+    std::size_t WorseTicks(const forevervalidator::experimental::PhysicsSandboxTicks &ticks,
+                           std::size_t first, std::size_t last,
+                           const EvaluationSample &) const override {
+        return ticks.QuietTicks(first, last);
+    }
+
 private:
     Settings settings_;
     bool reported_ = false;
@@ -65,6 +72,8 @@ public:
                         std::uint32_t tickDurationMs) const override {
         return {tickDurationMs, horizonMs};
     }
+    bool ReadsDriveOnly() const override { return true; }
+
     std::unique_ptr<IterationEvaluationSession> CreateSession() const override {
         return std::make_unique<CheckpointTimeSession>(settings_);
     }

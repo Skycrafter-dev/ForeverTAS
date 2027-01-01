@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import ForeverTAS.Viewer 1.0
 
 ThemedTextField {
     id: control
@@ -23,6 +24,8 @@ ThemedTextField {
         validationFailed ? AppTheme.error
                          : activeFocus ? AppTheme.focus : fieldBorderColor
     property bool validationFailed: false
+    property string syncedText: ""
+    property bool commitPending: false
 
     signal edited(string value)
 
@@ -32,10 +35,10 @@ ThemedTextField {
     rightPadding: suffixLabel.visible ? suffixLabel.width + 11 : 8
     horizontalAlignment: TextInput.AlignRight
     selectByMouse: true
-    inputMethodHints: Qt.ImhFormattedNumbersOnly
+    inputMethodHints: Qt.ImhPreferNumbers
+    // Lexical only: an unfinished calculation is an editable draft.
     validator: RegularExpressionValidator {
-        regularExpression: control.integer ? /^[+-]?[0-9]+$/ :
-                           /^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)$/
+        regularExpression: /^[0-9eE+*\x2f().,\s−×÷-]+$/
     }
     color: enabled ? fieldTextColor : fieldDisabledTextColor
     font.family: "monospace"
@@ -43,15 +46,14 @@ ThemedTextField {
     Accessible.description: qsTr("Exact numeric value")
 
     function parsedText(candidate) {
-        const trimmed = candidate.trim()
+        const trimmed = NumberDisplay.withDecimalPoint(candidate.trim())
         if (trimmed.length === 0)
             return NaN
-        const expression = control.integer
-                ? /^[+-]?\d+$/
-                : /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/
-        if (!expression.test(trimmed))
-            return NaN
-        return Number(trimmed)
+        const plain = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/
+        if (plain.test(trimmed))
+            return !control.integer || /^[+-]?\d+$/.test(trimmed) ? Number(trimmed) : NaN
+        const calculation = NumberDisplay.calculate(trimmed)
+        return calculation.valid ? calculation.value : NaN
     }
 
     function isValidText(candidate) {
@@ -81,11 +83,15 @@ ThemedTextField {
         return Number(number.toFixed(control.displayDecimals)).toString()
     }
 
+    function setSynchronizedText(value) {
+        if (control.text !== value)
+            control.text = value
+        control.syncedText = value
+    }
+
     function synchronizeText(force) {
-        if ((force || !control.activeFocus)
-                && control.text !== control.persistedText()) {
-            control.text = control.persistedText()
-        }
+        if (force || !control.activeFocus)
+            control.setSynchronizedText(control.persistedText())
     }
 
     function synchronizeConfiguration() {
@@ -95,6 +101,8 @@ ThemedTextField {
     }
 
     function commitText() {
+        if (control.text === control.syncedText)
+            return !control.validationFailed
         if (!control.enabled || !control.isValidText(control.text)) {
             control.validationFailed = control.enabled
             if (!control.enabled)
@@ -104,24 +112,37 @@ ThemedTextField {
 
         const canonical = control.formatNumber(
                     control.parsedText(control.text))
-        control.text = canonical
+        control.setSynchronizedText(canonical)
         control.validationFailed = false
         const persisted = Number(control.value)
         if (!Number.isFinite(persisted)
                 || persisted !== Number(canonical)) {
+            control.commitPending = true
             control.edited(canonical)
         }
         return true
     }
 
-    onValueChanged: synchronizeConfiguration()
+    onValueChanged: {
+        commitPending = false
+        synchronizeConfiguration()
+    }
     onFromChanged: synchronizeConfiguration()
     onToChanged: synchronizeConfiguration()
     onIntegerChanged: synchronizeConfiguration()
-    onActiveFocusChanged: synchronizeText(true)
+    onActiveFocusChanged: {
+        // Focus can change before TextInput emits editingFinished.
+        if (!activeFocus && text !== syncedText) {
+            if (!commitText())
+                synchronizeText(true)
+        } else if (!commitPending) {
+            synchronizeText(true)
+        }
+    }
     onEnabledChanged: {
         if (!enabled) {
             validationFailed = false
+            commitPending = false
             synchronizeText(true)
         }
     }
@@ -133,10 +154,8 @@ ThemedTextField {
             focus = false
     }
     onEditingFinished: {
-        if (!commitText()) {
+        if (!commitText() && !activeFocus)
             synchronizeText(true)
-            validationFailed = false
-        }
     }
     Keys.onEscapePressed: event => {
         validationFailed = false
@@ -170,11 +189,11 @@ ThemedTextField {
     ToolTip.visible: validationFailed
     ToolTip.text: maximumEnabled
                   ? (integer
-                     ? qsTr("Enter a whole number from %1 to %2.")
+                     ? qsTr("Enter a whole number or calculation from %1 to %2.")
                            .arg(from).arg(to)
-                     : qsTr("Enter a number from %1 to %2.")
+                     : qsTr("Enter a number or calculation from %1 to %2.")
                            .arg(from).arg(to))
                   : (integer
-                     ? qsTr("Enter a whole number of at least %1.").arg(from)
-                     : qsTr("Enter a number of at least %1.").arg(from))
+                     ? qsTr("Enter a whole number or calculation of at least %1.").arg(from)
+                     : qsTr("Enter a number or calculation of at least %1.").arg(from))
 }

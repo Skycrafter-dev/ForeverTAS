@@ -16,6 +16,8 @@ set(allowed
     "src/viewer/race_viewer_controller.cpp|context\\.durationMs = durationMs_"
     # FtrmVideoSettings::durationMs: the export stops where the shown run ends
     "src/viewer/video_export_process.cpp|settings\\.durationMs"
+    # FtrmVideoSettings::durationMs: the module probe's test video, as long as its command line says
+    "src/render_module/render_module_probe.cpp|settings\\.durationMs"
     # RaceViewerController::durationMs: the shown run's length (MCP race_view)
     "src/app/mcp_bridge.cpp|race\\.durationMs\\(\\)"
     # ReplayEventSnapshot/ReplayEventRun::durationMs: the shown run's length

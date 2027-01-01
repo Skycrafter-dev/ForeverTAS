@@ -46,7 +46,11 @@ enum {
     FTRM_STEER_RIGHT = 3,
     FTRM_STEER = 4,
     FTRM_GAS = 5,
-    FTRM_RESPAWN = 6
+    FTRM_RESPAWN = 6,
+    /* Keys that only the scripts of a TMUnlimiter map read. */
+    FTRM_HORN = 7,
+    FTRM_TMUNLIMITER_KEY1 = 8,
+    FTRM_TMUNLIMITER_KEY2 = 9
 };
 
 typedef struct FtrmControl {
@@ -105,6 +109,72 @@ typedef int (*FtrmPrepareFunction)(FtrmModule *module, const char *mapPath,
                                    int useCurrentContext, char *error,
                                    int errorSize);
 
+/* The world a map is built as. TMUnlimiter, a mod of the running game,
+ * builds some maps otherwise than the game alone: a replay driven with it
+ * needs its world. */
+#define FTRM_WORLD_GAME 0
+#define FTRM_WORLD_TMUNLIMITER 1
+/* As version 1.3.0.2 of the mod, which turns blocks slightly otherwise. */
+#define FTRM_WORLD_TMUNLIMITER_1302 2
+/* As version 1.3 of the mod, which creates the blocks in the opposite order. */
+#define FTRM_WORLD_TMUNLIMITER_13 3
+/* As version 2.0 of the mod runs a map of an older version. */
+#define FTRM_WORLD_TMUNLIMITER_20 4
+/* As the game alone builds it, but in the size that the map says: the game
+ * gives every map the size of its decoration and removes blocks outside. */
+#define FTRM_WORLD_MAP_SIZE 5
+/* Optional on API 4 (ftrm_set_map_world): the world of the maps prepared
+ * from now on; the game's until told otherwise. Call it before ftrm_prepare,
+ * on its thread. Returns 1 on success, 0 for a world the module lacks. A
+ * module without this function only builds the game's world: the host must
+ * not draw a TMUnlimiter map with it. */
+typedef int (*FtrmSetMapWorldFunction)(FtrmModule *module, int world);
+
+/* When the frames of the run shown on a TMUnlimiter map were drawn: the mod
+ * runs the map's clips and moves its blocks once per frame, on a clock that a
+ * replay does not store. ForeverValidator finds it from the replay's ghost. */
+typedef struct FtrmRecordedFrames {
+    /* What the race's clock showed when the race started, if clockKnown; else
+     * as long as the countdown takes. */
+    int clockKnown;
+    unsigned clockAtStartMs;
+    /* For each clip the car started, how many ticks later it began. */
+    const unsigned char *clipStartDelays;
+    int clipStartDelayCount;
+    /* Race times (ms) of the ticks, in order, that were not their frame's
+     * last. */
+    const int *ticksWithoutFrame;
+    int tickWithoutFrameCount;
+    /* Race times (ms) of the ticks, in order, after which more than one frame
+     * was drawn: an entry for each further one. */
+    const int *ticksWithMoreFrames;
+    int tickWithMoreFramesCount;
+    /* 1: driven with version 2.0.0 or 2.0.1 of the mod, which took the car's
+     * body for one on the ground whenever it was worked out again. */
+    int bodyAsOnGround;
+    /* The random numbers that the map's scripts got, as far as the recording
+     * tells them. */
+    const unsigned short *scriptDraws;
+    int scriptDrawCount;
+    /* The memory that the try before left to the map's scripts; none when
+     * they have the values from the map's loading. */
+    const unsigned *scriptStart;
+    int scriptStartCount;
+    /* The start line that the car starts from. */
+    unsigned startLine;
+    /* The keys for the map's scripts that the player used before the race
+     * started, three numbers each: the race time (ms, below 0), the key (0 the
+     * horn, 1 and 2 TMUnlimiter's), and 1 for pressed or 0 for released. */
+    const int *countdownKeys;
+    int countdownKeyCount;
+    /* How long the race's countdown took (ms); 0: as long as usual. */
+    unsigned countdownMs;
+} FtrmRecordedFrames;
+/* Optional on API 4 (ftrm_set_recorded_frames): the frames of the runs shown
+ * on the maps prepared from now on (null: none are known). Call it before
+ * ftrm_prepare, on its thread. */
+typedef void (*FtrmSetRecordedFramesFunction)(FtrmModule *module, const FtrmRecordedFrames *frames);
+
 /* The calls below need the host's OpenGL 3.3+ context current, the same
  * one each time, on the thread that owns it. */
 
@@ -115,6 +185,26 @@ typedef int (*FtrmUploadFunction)(FtrmModule *module, char *error,
 typedef void (*FtrmSetControlsFunction)(FtrmModule *module,
                                         const FtrmControl *controls,
                                         int count);
+/* Optional API 4 extension. Call on the same thread as the draws, after
+ * upload. Shows the track's wire (ftrm_set_track_wire) over the textured
+ * frame. */
+typedef void (*FtrmSetTrackWireframeFunction)(FtrmModule *module, int enabled);
+/* A part of the track's wire: lines in the colours of their points, in the
+ * world, hidden behind the scene. */
+typedef struct FtrmWirePart {
+    /* 0: stays where it is; 1 + a moving block's index among the map's
+     * motions (ForeverValidator's numbering): moves with that block */
+    unsigned int motion;
+    const float *points; /* x, y, z, r, g, b, a each */
+    int pointCount;
+    const unsigned int *lines; /* two indices a line */
+    int indexCount;
+} FtrmWirePart;
+/* Optional API 4 extension, with ftrm_set_track_wireframe. Call on the same
+ * thread as the draws, after upload. The wire the map shows with it
+ * (ForeverTAS: the Wireframe view's); count 0 removes it. Returns 1 on
+ * success. */
+typedef int (*FtrmSetTrackWireFunction)(FtrmModule *module, const FtrmWirePart *parts, int count);
 /* Draws a frame into framebuffer (of width x height pixels, with depth),
  * leaving OpenGL state modified. Returns 1 on success. */
 typedef int (*FtrmRenderFunction)(FtrmModule *module, const FtrmFrame *frame,
@@ -273,15 +363,32 @@ typedef struct FtrmFlatVertex {
 /* Both sides of its triangles show; otherwise only the side its normals
  * point to (counter-clockwise seen from there), as the game culls. */
 #define FTRM_FLAT_DOUBLE_SIDED 2
+/* Optional: vertices are in the selected car's chassis-local frame. */
+#define FTRM_FLAT_VEHICLE 4
 
 typedef struct FtrmFlatMap FtrmFlatMap;
 typedef FtrmFlatMap *(*FtrmFlatMapCreateFunction)(const char *packsDirectory, const char *mapPath,
                                                   char *error, int errorSize);
+/* Optional entry point; the existing creator never emits vehicle batches. */
+typedef FtrmFlatMapCreateFunction FtrmFlatMapCreateWithVehicleFunction;
+/* Optional on API 4 (ftrm_flat_map_create_in_world): the same with the
+ * FTRM_WORLD_* the map is built as, and the vehicle when withVehicle is set.
+ * Null for a world the module lacks. */
+typedef FtrmFlatMap *(*FtrmFlatMapCreateInWorldFunction)(const char *packsDirectory, const char *mapPath,
+                                                         int world, int withVehicle, char *error, int errorSize);
 typedef int (*FtrmFlatMapMeshCountFunction)(const FtrmFlatMap *map);
 /* Returns 1 with the mesh's vertices, their count and its FTRM_FLAT_*
  * flags, 0 for no such mesh. */
 typedef int (*FtrmFlatMapMeshFunction)(const FtrmFlatMap *map, int index, const FtrmFlatVertex **vertices,
                                        int *vertexCount, int *flags);
+/* Optional on API 4 (ftrm_flat_map_mesh_motion): 0 for a mesh that stays where
+ * its vertices are, else the number of the motion that moves it. */
+typedef int (*FtrmFlatMapMeshMotionFunction)(const FtrmFlatMap *map, int index);
+/* Optional on API 4 (ftrm_flat_map_motion): where a motion has taken its
+ * meshes at a race time: the columns x, y, z of the rotation, then the
+ * translation. frames may be null. Returns 0 for no such motion. */
+typedef int (*FtrmFlatMapMotionFunction)(const FtrmFlatMap *map, int motion, int raceTimeMs,
+                                         const FtrmRecordedFrames *frames, float transform[12]);
 typedef void (*FtrmFlatMapDestroyFunction)(FtrmFlatMap *map);
 
 /* No OpenGL; frees the module. */
@@ -332,6 +439,20 @@ typedef int (*FtrmExportVideoFunction)(const FtrmVideoSettings *settings,
                                        FtrmVideoProgress progress, void *user,
                                        const volatile int *cancel,
                                        char *error, int errorSize);
+/* Optional on API 4 (ftrm_export_video_in_world): the same, with the
+ * FTRM_WORLD_* the map is built as. */
+typedef int (*FtrmExportVideoInWorldFunction)(const FtrmVideoSettings *settings, int world,
+                                              FtrmVideoProgress progress, void *user,
+                                              const volatile int *cancel,
+                                              char *error, int errorSize);
+
+/* Optional on API 4 (ftrm_export_video_with_frames): the same, with when the
+ * run's frames were drawn (null: not known). */
+typedef int (*FtrmExportVideoWithFramesFunction)(const FtrmVideoSettings *settings, int world,
+                                                 const FtrmRecordedFrames *frames,
+                                                 FtrmVideoProgress progress, void *user,
+                                                 const volatile int *cancel,
+                                                 char *error, int errorSize);
 
 /* --- Version 4: the host's window draws on the module's own device -------
  *

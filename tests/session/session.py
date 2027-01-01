@@ -488,7 +488,7 @@ class Session:
         return self.item(name)
 
     def move_start_search(self):
-        self.click_item(self.results_button("startSearchButton"))
+        self.click_item(self.item("startSearchButton"))
         took = self.wait_for(lambda: self.search()["running"], START_BUDGET_MS / 1000 * 3)
         if took is None:
             self.find("search", "Start did not start a search", self.search().get("status_text", ""))
@@ -497,7 +497,7 @@ class Session:
             self.find("slow", f"Start took over {START_BUDGET_MS} ms to start the search", f"{took:.0f} ms")
 
     def move_stop_search(self):
-        self.click_item(self.results_button("stopSearchButton"))
+        self.click_item(self.item("stopSearchButton"))
         took = self.wait_for(lambda: not self.search()["running"], 30)
         if took is None:
             self.find("slow stop", "the search did not stop within 30 s of Stop")
@@ -508,7 +508,7 @@ class Session:
     def move_keep_best(self):
         status = self.desk.app.tool("get_status", {"include_inputs": True})
         best = status.get("best_script", "")
-        self.results_button("startSearchButton")
+        self.results_button("keepInputsButton")
         keep = [item for item in self.desk.items(name="keepInputsButton") if item["reaches"]]
         if not keep:
             return

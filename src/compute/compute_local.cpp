@@ -1,4 +1,5 @@
 #include "compute/compute_local.h"
+#include "compute/gpu_restart_state.h"
 #include "diagnostics/diagnostics_log.h"
 #include "searches/gpu_recovery.h"
 
@@ -11,11 +12,6 @@
 namespace forevertas::compute {
 namespace {
 
-#if FOREVERVALIDATOR_HAS_TWIN
-[[maybe_unused]] constexpr bool kTwin = true;
-#else
-[[maybe_unused]] constexpr bool kTwin = false;
-#endif
 #if FOREVERVALIDATOR_HAS_CUDA
 [[maybe_unused]] constexpr bool kCuda = true;
 #else
@@ -26,6 +22,8 @@ namespace {
 #else
 [[maybe_unused]] constexpr bool kHip = false;
 #endif
+
+GpuRestartState restartState;
 
 }  // namespace
 
@@ -42,6 +40,10 @@ bool LocalHas(PhysicsBackend backend) noexcept {
 
 void LocalStatus(PhysicsBackend backend, GpuStatus *out) {
     *out = {};
+    if (const auto failed = restartState.Failure(backend)) {
+        out->diagnostic = *failed;
+        return;
+    }
 #if FOREVERVALIDATOR_HAS_CUDA
     if (backend == PhysicsBackend::Cuda) {
         const forevervalidator::CudaBackendDiagnostics cuda =
@@ -51,8 +53,6 @@ void LocalStatus(PhysicsBackend backend, GpuStatus *out) {
         out->computeMajor = cuda.computeCapabilityMajor;
         out->computeMinor = cuda.computeCapabilityMinor;
         out->diagnostic = cuda.diagnostic;
-        // the twin's GPU engine is built for CUDA when there is CUDA
-        out->approximate = kTwin && out->ready;
         return;
     }
 #endif
@@ -64,8 +64,6 @@ void LocalStatus(PhysicsBackend backend, GpuStatus *out) {
         out->ready = hip.IsReady();
         out->deviceName = hip.deviceName;
         out->diagnostic = hip.diagnostic;
-        // ... and for HIP in builds without CUDA
-        out->approximate = kTwin && !kCuda && out->ready;
         return;
     }
 #endif
@@ -77,11 +75,8 @@ void LocalRunSearch(const SearchRequest &request, const SearchRunControl *contro
                     SearchOutcome *out) {
     *out = {};
     try {
-        // An error that leaves the device unusable for the rest of the
-        // process (CUDA: an illegal memory access, a launch failure...): no
-        // reset brings it back, only starting the app again.
-        static std::optional<std::string> unusable;
-        if (unusable) throw std::runtime_error(std::string(kGpuNeedsRestart) + " (" + *unusable + ")");
+        if (const auto failed = restartState.Failure(request.backend))
+            throw std::runtime_error(*failed);
         InjectGpuFaultOnce(request.backend);
         // HIP works on the calling thread's card: the strongest, not HIP's first
         if (request.backend == PhysicsBackend::Hip) forevervalidator::UseStrongestHipDevice();
@@ -92,17 +87,20 @@ void LocalRunSearch(const SearchRequest &request, const SearchRunControl *contro
         } catch (const NoEligibleEvaluation &) {
             throw;
         } catch (const std::exception &error) {
-            unusable = GpuStickyError(request.backend);
-            if (!unusable && std::string(error.what()).find(kGpuDriverReset) != std::string::npos)
+            if (!IsGpuBackend(request.backend)) throw;
+            auto unusable = GpuStickyError(request.backend);
+            if (!unusable && std::string_view(error.what()).find(kGpuDriverReset) != std::string_view::npos)
                 unusable = "the driver reset the card";
             if (!unusable) throw;
-            diagnostics::Log("gpu: the search failed and left the device unusable until the app starts again "
-                             "(%s; %s)", unusable->c_str(), error.what());
-            throw std::runtime_error(std::string(kGpuNeedsRestart) + " (" + *unusable + "; " + error.what() + ")");
+            const auto message = std::string(kGpuNeedsRestart) + " (" + *unusable + "; " + error.what() + ")";
+            restartState.Record(request.backend, message);
+            diagnostics::Log("gpu: %s", message.c_str());
+            throw std::runtime_error(message);
         }
         out->kind = SearchOutcome::Kind::Done;
     } catch (const NoEligibleEvaluation &error) {
         out->kind = SearchOutcome::Kind::NoEligibleEvaluation;
+        out->attemptWindow = error.attemptWindow;
         out->message = error.what();
     } catch (const SearchCancelled &) {
         out->kind = SearchOutcome::Kind::Cancelled;

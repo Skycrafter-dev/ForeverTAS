@@ -73,6 +73,8 @@ struct LocalVoice::State {
     bool monitoring=false, permitNext=false;
     VoiceOverlapTail monitorTail; // bounded RAM only, during the previous final
     VoiceActivityGate gate;
+    bool clipped=false; // a command was cut by lost input: the next monitoring starts at a pause, not in its rest
+    void resetGate(){if(clipped)gate.missedInput();else gate.reset();}
     VoiceInputMeter captureMeter;
     quint64 decodedFrames=0;
     qreal level=0;
@@ -134,6 +136,11 @@ LocalVoice::LocalVoice(const QString &modelDirectory, QObject *parent)
 }
 
 LocalVoice::~LocalVoice() {
+    shutDown();
+    if (d_->audio) SDL_QuitSubSystem(SDL_INIT_AUDIO);
+}
+
+void LocalVoice::shutDown() {
     ++d_->generation;
     closeDevice();
     d_->worker.clear();
@@ -143,7 +150,6 @@ LocalVoice::~LocalVoice() {
     d_->worker.waitForDone();
     d_->io.waitForDone();
     d_->closers.waitForDone();
-    if (d_->audio) SDL_QuitSubSystem(SDL_INIT_AUDIO);
 }
 
 QObject* LocalVoice::modelInstaller()const{return d_->installer;}
@@ -352,7 +358,7 @@ void LocalVoice::pressToTalk(){
 
 void LocalVoice::discardMonitorTail(){
     d_->monitorTail.clear();
-    if(!listening())d_->gate.reset();
+    if(!listening())d_->resetGate();
 }
 void LocalVoice::monitor(){
     if (finishing() || listening()) return;
@@ -361,7 +367,7 @@ void LocalVoice::monitor(){
         d_->permitNext=true;
         bool overflow=false;
         const auto data=d_->monitorTail.take(overflow);
-        if(overflow){d_->gate.reset();emit failed(QStringLiteral("Next utterance overlapped processing for too long. Please repeat it."));return;}
+        if(overflow){d_->gate.missedInput();emit failed(QStringLiteral("Next utterance overlapped processing for too long. Please repeat it."));return;}
         for(qsizetype offset=0;offset<data.size() && monitoring();offset+=kMaxFrame)
             routeAudio(data.mid(offset,kMaxFrame),false);
         return;
@@ -369,7 +375,7 @@ void LocalVoice::monitor(){
     if(capturing())return;
     if (!ready() && !preparing()) prepare();
     if (!openInput(false)) return; // monitor mode never writes audio, even in a test build
-    d_->gate.reset(); d_->monitoring=true; d_->permitNext=true; emit stateChanged();
+    d_->resetGate(); d_->clipped=false; d_->monitoring=true; d_->permitNext=true; emit stateChanged();
 }
 
 bool LocalVoice::routeAudio(QByteArray pcm,bool freshFromMicrophone){
@@ -399,12 +405,27 @@ bool LocalVoice::routeAudio(QByteArray pcm,bool freshFromMicrophone){
     return d_->monitoring;
 }
 
+// The app did not read the microphone in time (it was busy) and part of the sound is gone. The microphone is fine:
+// only a command that was being said is lost with it. True: go on reading.
+bool LocalVoice::missedAudio(){
+    if(listening()){
+        // (no word of the microphone: LocalVoiceControl.qml mutes always-listening for a lost device)
+        d_->clipped=monitoring();
+        reject(tr("ForeverTAS was busy and missed part of that. Please say it again."));
+        return false;
+    }
+    d_->monitorTail.missedInput();
+    d_->gate.missedInput();
+    return monitoring();
+}
+
 void LocalVoice::readAudio() {
     if (!listening() && !monitoring()) return;
 #ifdef FOREVERTAS_VOICE_PULSE
     if(d_->pulse){
-        QString error;const auto packet=d_->pulse->take(error);
+        QString error;bool missed=false;const auto packet=d_->pulse->take(error,&missed);
         if(!error.isEmpty()){reject(error);return;}
+        if(missed&&!missedAudio())return;
         for(qsizetype offset=0;offset<packet.size();offset+=kMaxFrame)
             if(!routeAudio(packet.mid(offset,kMaxFrame),true))return;
         return;
@@ -412,6 +433,9 @@ void LocalVoice::readAudio() {
 #endif
     if(!d_->stream)return;
     if(d_->converter){drainNative(false);return;}
+    if(!listening() && SDL_GetAudioStreamAvailable(d_->stream)>10*kMaxFrame){
+        SDL_ClearAudioStream(d_->stream);missedAudio();return;
+    }
     // Bound a single UI turn too. Excess backlog is never treated as a
     // complete command. At normal cadence each read has about 20 ms of PCM.
     for (int i = 0; i < 10; ++i) {
@@ -422,7 +446,7 @@ void LocalVoice::readAudio() {
         pcm.resize(received);
         if (!routeAudio(std::move(pcm),true) || received < kMaxFrame) return;
     }
-    reject(QStringLiteral("Audio fell behind. Try a shorter command."));
+    if(listening())missedAudio();  // (else the rest is read on the next turn)
 }
 
 void LocalVoice::drainNative(bool atEnd) {
@@ -431,7 +455,8 @@ void LocalVoice::drainNative(bool atEnd) {
     const int stride=d_->format.channels*int(SDL_AUDIO_BYTESIZE(d_->format.format));
     const int available=SDL_GetAudioStreamAvailable(d_->stream);
     if(stride<=0||available<0||available>d_->format.freq*stride) {
-        reject(QStringLiteral("Native microphone capture fell behind."));return;
+        if(stride<=0||available<0){reject(QStringLiteral("Could not read the microphone."));return;}
+        SDL_ClearAudioStream(d_->stream);SDL_ClearAudioStream(d_->converter);missedAudio();return;
     }
     QByteArray packet(std::max(stride,(16384/stride)*stride),Qt::Uninitialized);
     int left=available;
@@ -510,7 +535,7 @@ bool LocalVoice::feedPcm(QByteArray pcm) {
 void LocalVoice::closeDevice(bool background) {
     d_->poll.stop();
     d_->timeout.stop();
-    d_->monitoring=false; d_->permitNext=false; discardMonitorTail(); d_->gate.reset(); updateLevel(0);
+    d_->monitoring=false; d_->permitNext=false; discardMonitorTail(); d_->resetGate(); updateLevel(0);
     auto *converter=std::exchange(d_->converter,nullptr);
     auto *stream=std::exchange(d_->stream,nullptr);
     const auto native=std::exchange(d_->nativeDevice,0u);

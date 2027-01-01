@@ -1,0 +1,60 @@
+{
+    "approximate": true,
+    "approximateTolerance": 5,
+    "backend": "multi-threaded-cpu",
+    "baseInputs": [
+        [
+            "0",
+            1,
+            1,
+            1,
+            0,
+            1
+        ]
+    ],
+    "calibrate": false,
+    "horizonMs": 7000,
+    "modifiers": [
+        {
+            "id": "input-deletion",
+            "settings": {
+                "accelerateEnabled": "false",
+                "accelerateMaxCount": "1",
+                "brakeEnabled": "false",
+                "brakeMaxCount": "1",
+                "maxTimeMs": "5990",
+                "minTimeMs": "1000",
+                "seed": "111",
+                "steerEnabled": "true",
+                "steerMaxCount": "2"
+            }
+        }
+    ],
+    "parallelSampleCount": 4,
+    "search": {
+        "id": "basic-brute-force",
+        "settings": {
+            "autoPromoteBest": "true",
+            "collectAttempts": "0"
+        }
+    },
+    "target": {
+        "id": "velocity",
+        "settings": {
+            "alignmentEnabled": "false",
+            "directionMode": "fixed",
+            "directionX": "1",
+            "directionY": "0",
+            "directionZ": "0",
+            "holdDropPercent": "0",
+            "holdTicks": "1",
+            "maxTimeMs": "6000",
+            "minAlignmentPercent": "-100",
+            "minTimeMs": "1000",
+            "mode": "total",
+            "x": "0",
+            "y": "0",
+            "z": "0"
+        }
+    }
+}

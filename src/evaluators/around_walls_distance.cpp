@@ -3,6 +3,7 @@
 #include <forevervalidator/experimental/around_walls_table.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -11,6 +12,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <queue>
 #include <stdexcept>
@@ -21,6 +23,8 @@
 
 namespace forevertas {
 namespace {
+
+namespace table = forevervalidator::experimental::around_walls;
 
 namespace sandbox = forevervalidator::experimental;
 
@@ -293,6 +297,8 @@ struct WallPlane {
     Box box;
     Vec center;
     double bound = 0.0;
+    // Not a sliver: the closest point on it comes out exact but for rounding.
+    bool isSound = false;
 };
 
 WallPlane PlaneOf(const Triangle &t) {
@@ -303,6 +309,9 @@ WallPlane PlaneOf(const Triangle &t) {
     plane.center = (t.a + t.b + t.c) * (1.0 / 3.0);
     plane.bound = std::max({Length(t.a - plane.center), Length(t.b - plane.center),
                             Length(t.c - plane.center)});
+    const double longest = std::max({Length(t.b - t.a), Length(t.c - t.b), Length(t.a - t.c)});
+    plane.isSound = plane.normal && longest < 1e4 &&
+                    Length(Cross(t.b - t.a, t.c - t.a)) > 0.02 * longest;
     return plane;
 }
 
@@ -335,6 +344,12 @@ bool Stops(Vec p, Vec q, double radius, const Box &reach, const Triangle &t,
     // Not crossing: the nearest points are an end against the triangle or
     // an edge against the segment; only an edge can be nearer on the way.
     if (PointSegmentDistance(plane.center, p, q) >= plane.bound + radius) return false;
+    // Along a segment the distance to a triangle falls and then rises: still
+    // falling at q, or already rising at p, that end is the nearest.
+    if (plane.isSound && (Dot(q - p, q - ClosestOnTriangle(q, t)) <= 0.0 ||
+                          Dot(q - p, p - ClosestOnTriangle(p, t)) >= 0.0)) {
+        return false;
+    }
     const double edges = std::min({SegmentSegmentDistance(p, q, t.a, t.b),
                                    SegmentSegmentDistance(p, q, t.b, t.c),
                                    SegmentSegmentDistance(p, q, t.c, t.a)});
@@ -426,17 +441,48 @@ public:
         return kNoWall;
     }
 
-    // Distance to the first wall along a ray (unit direction), or infinity.
-    double RayHit(Vec origin, Vec direction) const {
-        double best = kInfinity;
-        if (nodes_.empty()) return best;
+    // Visits the walls that may come this near to the segment from p to q,
+    // until one visit says to stop.
+    template <class Visit>
+    bool ForEachNear(Vec p, Vec q, double distance, const Visit &visit) const {
+        if (nodes_.empty()) return false;
+        const Vec step = q - p;
+        const auto invert = [](double v) { return std::fabs(v) < 1e-12 ? 0.0 : 1.0 / v; };
+        const Vec inverse{invert(step.x), invert(step.y), invert(step.z)};
         std::uint32_t stack[64];
         int depth = 0;
         stack[depth++] = 0u;
         while (depth > 0) {
             const std::uint32_t index = stack[--depth];
             const Node &node = nodes_[index];
-            if (!node.box.RayEnter(origin, direction, best)) continue;
+            if (!node.box.Segment(p, step, inverse, distance)) continue;
+            if (node.count != 0u) {
+                for (std::uint32_t i = node.first; i < node.first + node.count; ++i) {
+                    if (visit(i)) return true;
+                }
+                continue;
+            }
+            stack[depth++] = node.right;
+            stack[depth++] = index + 1u;
+        }
+        return false;
+    }
+
+    // Distance to the first wall along a ray (unit direction), or infinity.
+    double RayHit(Vec origin, Vec direction) const {
+        double best = kInfinity;
+        if (nodes_.empty()) return best;
+        // A child with where the ray enters it, which the best so far may have come before since.
+        struct Entered {
+            std::uint32_t index;
+            double at;
+        } stack[64];
+        int depth = 0;
+        if (const auto root = nodes_[0].box.RayEnter(origin, direction, best)) stack[depth++] = {0u, *root};
+        while (depth > 0) {
+            const auto [index, at] = stack[--depth];
+            if (at > best) continue;
+            const Node &node = nodes_[index];
             if (node.count != 0u) {
                 for (std::uint32_t i = node.first; i < node.first + node.count; ++i) {
                     best = std::min(best, RayDistance(origin, direction, triangles_[i]));
@@ -449,12 +495,13 @@ public:
             const auto toRight = nodes_[node.right].box.RayEnter(origin, direction, best);
             if (toLeft && toRight) {
                 const bool leftFirst = *toLeft <= *toRight;
-                stack[depth++] = leftFirst ? node.right : left;
-                stack[depth++] = leftFirst ? left : node.right;
+                const Entered entered[2] = {{left, *toLeft}, {node.right, *toRight}};
+                stack[depth++] = entered[leftFirst ? 1 : 0];
+                stack[depth++] = entered[leftFirst ? 0 : 1];
             } else if (toLeft) {
-                stack[depth++] = left;
+                stack[depth++] = {left, *toLeft};
             } else if (toRight) {
-                stack[depth++] = node.right;
+                stack[depth++] = {node.right, *toRight};
             }
         }
         return best;
@@ -708,6 +755,10 @@ std::vector<Vec> SampleTrigger(const std::vector<Triangle> &trigger,
 // keeps its few best nodes; a query tries the ones of the corners around
 // it, and searches every node only when none of those is in sight.
 constexpr double kGridCell = 2.0;
+// A grid of more corners than this (walls counted far from the trigger)
+// gets bigger cells instead, kGridCellStep at a time.
+constexpr double kMaximumGridCorners = 1048576.0;
+constexpr double kGridCellStep = 0.5;
 constexpr int kOuterResolution = 24;
 constexpr double kBands[] = {0.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0,
                              256.0, 512.0, 1024.0, 2048.0, 4096.0};
@@ -773,24 +824,49 @@ std::size_t SightTexel(Vec d) {
                    kSightResolution + cell(v);
 }
 
-void MeasureSight(const Walls &walls, Vec origin, std::uint16_t *texels) {
-    constexpr int n = kSightResolution;
-    const auto depth = [&](int face, double u, double v) {
-        return walls.RayHit(origin, FaceDirection(face, u, v));
-    };
-    for (int face = 0; face < 6; ++face) {
-        double corners[n + 1][n + 1];
-        for (int i = 0; i <= n; ++i) {
-            for (int j = 0; j <= n; ++j) {
-                corners[i][j] = depth(face, 2.0 * i / n - 1.0, 2.0 * j / n - 1.0);
+// The rays of MeasureSight: a face's texels have four corners and a middle; faces share the corners on their edges.
+struct SightRays {
+    static constexpr int n = kSightResolution;
+    std::vector<Vec> directions;
+    std::uint16_t corners[6][n + 1][n + 1];
+    std::uint16_t middles[6][n][n];
+
+    SightRays() {
+        std::map<std::array<int, 3>, std::uint16_t> known;
+        for (int face = 0; face < 6; ++face) {
+            const int side = face % 2 == 0 ? n : 0;
+            for (int i = 0; i <= n; ++i) {
+                for (int j = 0; j <= n; ++j) {
+                    const std::array<int, 3> at = face / 2 == 0 ? std::array<int, 3>{side, i, j}
+                            : face / 2 == 1                     ? std::array<int, 3>{i, side, j}
+                                                                : std::array<int, 3>{i, j, side};
+                    const auto [found, isNew] = known.try_emplace(at, static_cast<std::uint16_t>(directions.size()));
+                    if (isNew) directions.push_back(FaceDirection(face, 2.0 * i / n - 1.0, 2.0 * j / n - 1.0));
+                    corners[face][i][j] = found->second;
+                }
+            }
+            for (int i = 0; i < n; ++i) {
+                for (int j = 0; j < n; ++j) {
+                    middles[face][i][j] = static_cast<std::uint16_t>(directions.size());
+                    directions.push_back(FaceDirection(face, (2.0 * i + 1.0) / n - 1.0, (2.0 * j + 1.0) / n - 1.0));
+                }
             }
         }
+    }
+};
+
+void MeasureSight(const Walls &walls, Vec origin, std::uint16_t *texels) {
+    static const SightRays rays;
+    constexpr int n = kSightResolution;
+    double depths[6 * ((n + 1) * (n + 1) + n * n)];
+    for (std::size_t ray = 0u; ray < rays.directions.size(); ++ray) depths[ray] = walls.RayHit(origin, rays.directions[ray]);
+    for (int face = 0; face < 6; ++face) {
+        const auto &corners = rays.corners[face];
         for (int i = 0; i < n; ++i) {
             for (int j = 0; j < n; ++j) {
                 const double farthest = std::max(
-                        {corners[i][j], corners[i + 1][j], corners[i][j + 1],
-                         corners[i + 1][j + 1],
-                         depth(face, (2.0 * i + 1.0) / n - 1.0, (2.0 * j + 1.0) / n - 1.0)});
+                        {depths[corners[i][j]], depths[corners[i + 1][j]], depths[corners[i][j + 1]],
+                         depths[corners[i + 1][j + 1]], depths[rays.middles[face][i][j]]});
                 texels[(static_cast<std::size_t>(face) * n + i) * n + j] =
                         farthest >= (kSightOpen - 1) * kSightUnit
                                 ? kSightOpen
@@ -809,8 +885,9 @@ bool Hidden(const std::uint16_t *texels, Vec from, Vec to) {
 // Runs body(begin, end) over chunks of [0, count) on a few threads.
 class Workers {
 public:
-    Workers() {
-        const unsigned count = std::max(1u, std::thread::hardware_concurrency());
+    // threads: 0 is as many as the processor has.
+    explicit Workers(unsigned threads = 0u) {
+        const unsigned count = std::max(1u, threads != 0u ? threads : std::thread::hardware_concurrency());
         for (unsigned i = 1; i < count; ++i) {
             threads_.emplace_back([this] { Loop(); });
         }
@@ -884,7 +961,177 @@ private:
 
 }  // namespace
 
+namespace {
+
+// Queries come from the same few places again and again, the way a search's
+// attempts drive. A place is a cube of this size; what holds for all of it is
+// found out once. Where that leaves much to do, its eighths find out more.
+// The answers stay those of a query on its own.
+constexpr double kPlaceSize = kGridCell;
+constexpr double kSmallestPlace = 0.1;
+constexpr std::size_t kPlaceWork = 3000u;   // walls tried before it is split
+// More than rounding makes of any length here.
+constexpr double kPlaceMargin = 1e-4;
+// Past these coordinates, or with a trigger's nearest points this far apart,
+// nothing is kept.
+constexpr double kPlaceFarthest = 1e6;
+constexpr double kPlaceTriggerSpread = 8.0;
+constexpr std::size_t kPlacesKept = 32768u;
+constexpr std::size_t kPlaceCachesKept = 16u;
+constexpr std::size_t kLeastKept = 262144u;
+
+// The points around a middle, as a box and as a ball.
+struct Region {
+    Vec middle;
+    double radius = 0.0;
+    Box box;
+};
+
+Region RegionOf(const Box &box) {
+    return {(box.minimum + box.maximum) * 0.5, Length(box.maximum - box.minimum) * 0.5, box};
+}
+
+// The least and the most of a plane's side over a box.
+std::pair<double, double> SidesOf(const Box &box, const WallPlane &plane) {
+    const Vec middle = (box.minimum + box.maximum) * 0.5;
+    const Vec half = (box.maximum - box.minimum) * 0.5;
+    const double side = Dot(*plane.normal, middle) - plane.offset;
+    const double spread = std::fabs(plane.normal->x) * half.x + std::fabs(plane.normal->y) * half.y +
+                          std::fabs(plane.normal->z) * half.z;
+    return {side - spread, side + spread};
+}
+
+double SegmentTriangleDistance(Vec p, Vec q, const Triangle &t) {
+    if (Crosses(p, q, t)) return 0.0;
+    return std::min({SegmentSegmentDistance(p, q, t.a, t.b), SegmentSegmentDistance(p, q, t.b, t.c),
+                     SegmentSegmentDistance(p, q, t.c, t.a), PointTriangleDistance(p, t),
+                     PointTriangleDistance(q, t)});
+}
+
+// Whether every segment from the point to the box crosses the triangle well
+// inside it. The points whose segments do are a cone cut off by a plane, so
+// the box's corners tell.
+bool AlwaysCrosses(Vec from, const Box &to, const Triangle &t, const WallPlane &plane) {
+    if (!plane.normal) return false;
+    constexpr double inside = 1e-4;
+    const double room = kCrossingTolerance + kPlaceMargin;
+    const double side = Dot(*plane.normal, from) - plane.offset;
+    if (std::fabs(side) < room) return false;
+    const Vec e1 = t.b - t.a;
+    const Vec e2 = t.c - t.a;
+    const Vec s = from - t.a;
+    const Vec qv = Cross(s, e1);
+    for (int corner = 0; corner < 8; ++corner) {
+        const Vec q{corner & 1 ? to.maximum.x : to.minimum.x, corner & 2 ? to.maximum.y : to.minimum.y,
+                    corner & 4 ? to.maximum.z : to.minimum.z};
+        const double other = Dot(*plane.normal, q) - plane.offset;
+        if ((other > 0.0) == (side > 0.0) || std::fabs(other) < room) return false;
+        const Vec direction = q - from;
+        const Vec h = Cross(direction, e2);
+        const double a = Dot(e1, h);
+        if (std::fabs(a) < 1e-6) return false;
+        const double u = Dot(s, h) / a;
+        const double v = Dot(direction, qv) / a;
+        if (u < inside || v < inside || u + v > 1.0 - inside) return false;
+    }
+    return true;
+}
+
+// Whether Hidden says so of every point of the box.
+bool AlwaysHidden(const std::uint16_t *texels, Vec from, const Box &to) {
+    const double nearest = to.DistanceTo(from);
+    const Vec low = to.minimum - from;
+    const Vec high = to.maximum - from;
+    constexpr double slop = 1e-9;
+    for (int axis = 0; axis < 3; ++axis) {
+        const int second = axis == 0 ? 1 : 0;
+        const int third = axis == 2 ? 1 : 2;
+        const auto least = [&](int other) {
+            const double a = Component(low, other);
+            const double b = Component(high, other);
+            return a > 0.0 ? a : b < 0.0 ? -b : 0.0;
+        };
+        for (int sign = 0; sign < 2; ++sign) {
+            // (the axis' own size, where it is the largest)
+            const double most = sign == 0 ? Component(high, axis) : -Component(low, axis);
+            const double fewest = std::max({sign == 0 ? Component(low, axis) : -Component(high, axis),
+                                            least(second), least(third)});
+            if (most <= 0.0 || most < fewest - slop) continue;
+            if (fewest <= slop) return false;
+            const auto cells = [&](int other) {
+                const double a = Component(low, other);
+                const double b = Component(high, other);
+                const double smallest = a >= 0.0 ? a / most : a / fewest;
+                const double largest = b >= 0.0 ? b / fewest : b / most;
+                const auto cell = [](double c) {
+                    return std::clamp(static_cast<int>(std::floor((c + 1.0) * 0.5 * kSightResolution)), 0,
+                                      kSightResolution - 1);
+                };
+                return std::pair<int, int>{cell(std::clamp(smallest, -1.0, 1.0) - slop),
+                                           cell(std::clamp(largest, -1.0, 1.0) + slop)};
+            };
+            const auto [firstU, lastU] = cells(second);
+            const auto [firstV, lastV] = cells(third);
+            const int face = axis * 2 + sign;
+            for (int u = firstU; u <= lastU; ++u) {
+                for (int v = firstV; v <= lastV; ++v) {
+                    const std::uint16_t depth = texels[(face * kSightResolution + u) * kSightResolution + v];
+                    if (depth == kSightOpen || nearest <= depth * kSightUnit + kPlaceMargin) return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+// What can stop the sweeps between two regions, as far as it is the same for
+// all of their points.
+enum class Sweeps : std::uint8_t { Unknown, Stopped, Clear, Tested };
+
+// Tested: only the walls added to the list can stop one. forEach visits the
+// walls to try, as Walls::ForEachNear.
+template <class ForEach>
+Sweeps FindSweeps(const Walls &all, const Region &from, const Region &to, double radius,
+                  std::vector<std::uint32_t> &list, const ForEach &forEach) {
+    const double slack = std::max(from.radius, to.radius) + kPlaceMargin;
+    Box reach = from.box;
+    reach.Add(to.box);
+    reach = reach.Grown(radius + kPlaceMargin);
+    const Vec p = from.middle;
+    const Vec q = to.middle;
+    const std::size_t before = list.size();
+    const bool isPoint = from.radius == 0.0;
+    const bool isStopped = forEach(p, q, radius + slack, [&](std::uint32_t wall) {
+        const Triangle &t = all.triangles()[wall];
+        const WallPlane &plane = all.planes()[wall];
+        if (!plane.box.Overlaps(reach)) return false;
+        if (plane.normal) {
+            const auto [lowFrom, highFrom] = SidesOf(from.box, plane);
+            const auto [lowTo, highTo] = SidesOf(to.box, plane);
+            const double off = radius + kPlaceMargin;
+            if ((lowFrom >= off && lowTo >= off) || (highFrom <= -off && highTo <= -off)) return false;
+        }
+        if (PointSegmentDistance(plane.center, p, q) >= plane.bound + radius + slack) return false;
+        if (SegmentTriangleDistance(p, q, t) >= radius + slack) return false;
+        if (isPoint && AlwaysCrosses(p, to.box, t, plane)) return true;
+        list.push_back(wall);
+        return false;
+    });
+    if (isStopped) {
+        list.resize(before);
+        return Sweeps::Stopped;
+    }
+    return list.size() == before ? Sweeps::Clear : Sweeps::Tested;
+}
+
+}  // namespace
+
 struct AroundWallsDistance::Impl {
+    // Tells the graph's places from another's.
+    const std::uint64_t number = [] {
+        static std::atomic<std::uint64_t> last{0u};
+        return ++last;
+    }();
     double radius = 0.0;
     std::vector<Triangle> trigger;
     Walls walls{{}};
@@ -901,6 +1148,7 @@ struct AroundWallsDistance::Impl {
     // Candidate tables: inner grid corners first, then outer ones.
     Box box;
     Vec center;
+    double cell = kGridCell;
     int cells[3] = {0, 0, 0};
     std::size_t outerStart = 0u;
     std::size_t floorStart = 0u;
@@ -969,7 +1217,7 @@ struct AroundWallsDistance::Impl {
         return (static_cast<std::size_t>(i) * (cells[1] + 1) + j) * (cells[2] + 1) + k;
     }
     Vec InnerPoint(int i, int j, int k) const {
-        return box.minimum + Vec{i * kGridCell, j * kGridCell, k * kGridCell};
+        return box.minimum + Vec{i * cell, j * cell, k * cell};
     }
     std::size_t OuterCorner(int face, int u, int v, int band) const {
         return outerStart +
@@ -1001,7 +1249,7 @@ struct AroundWallsDistance::Impl {
             for (int axis = 0; axis < 3; ++axis) {
                 base[axis] = std::clamp(
                         static_cast<int>((Component(p, axis) - Component(box.minimum, axis)) /
-                                         kGridCell),
+                                         cell),
                         0, cells[axis] - 1);
             }
             for (int c = 0; c < 8; ++c) {
@@ -1033,12 +1281,12 @@ struct AroundWallsDistance::Impl {
             u = direction.x / az;
             v = direction.y / az;
         }
-        const auto cell = [](double c) {
+        const auto outer = [](double c) {
             return std::clamp(static_cast<int>((c + 1.0) * 0.5 * kOuterResolution), 0,
                               kOuterResolution - 1);
         };
-        const int i = cell(u);
-        const int j = cell(v);
+        const int i = outer(u);
+        const int j = outer(v);
         for (int c = 0; c < 8; ++c) {
             corners[c] = OuterCorner(face, i + (c & 1), j + (c >> 1 & 1), band + (c >> 2 & 1));
         }
@@ -1106,12 +1354,358 @@ struct AroundWallsDistance::Impl {
     }
 };
 
+// What queries from the points of one small cube have in common.
+struct AroundWallsDistance::Place {
+    // A node a query may go through, and the sweeps from it to here.
+    struct Way {
+        std::uint32_t node = kNoNode;
+        std::uint32_t first = 0u;   // in walls
+        std::uint32_t count = 0u;
+        Sweeps sweeps = Sweeps::Unknown;
+    };
+
+    const Impl &impl;
+    // The one this is an eighth of.
+    Place *const whole = nullptr;
+    Region here;
+    // The candidates: the corners' and floor points' nodes, and then those
+    // that only a query's memory brought.
+    std::vector<Way> ways;
+    std::size_t known = 0u;
+    // One of the corners or floor points sees the trigger.
+    bool direct = false;
+    // How many walls queries here have tried, and the eighths once those
+    // are too many.
+    std::size_t work = 0u;
+    std::unique_ptr<std::array<std::unique_ptr<Place>, 8>> eighths;
+
+    Place(const Impl &graph, Vec p, const Box &box) : impl(graph), here(RegionOf(box)) {
+        std::size_t corners[8];
+        impl.CornersAround(p, corners);
+        std::size_t floorPoints[kFloorPoints];
+        const int floorCount = impl.FloorPointsAround(p, floorPoints);
+        const auto add = [&](std::size_t corner) {
+            const Impl::CornerFound found = impl.Corner(corner);
+            direct |= found.direct;
+            for (const std::uint32_t node : found.nodes) {
+                if (node != kNoNode) WayThrough(node);
+            }
+        };
+        for (const std::size_t corner : corners) add(corner);
+        for (int i = 0; i < floorCount; ++i) add(floorPoints[i]);
+        known = ways.size();
+    }
+    Place(Place &all, const Box &box)
+        : impl(all.impl), whole(&all), here(RegionOf(box)),
+          ways(all.ways.begin(), all.ways.begin() + static_cast<std::ptrdiff_t>(all.known)),
+          known(all.known), direct(all.direct) {
+        for (Way &way : ways) {
+            if (way.sweeps == Sweeps::Tested) way.sweeps = Sweeps::Unknown;
+        }
+    }
+
+    // The smallest place kept for p, which is in this one.
+    Place &At(Vec p, std::size_t &count) {
+        Place *place = this;
+        while (true) {
+            if (!place->eighths) {
+                if (place->work < kPlaceWork ||
+                    place->here.box.maximum.x - place->here.box.minimum.x < 2.0 * kSmallestPlace) {
+                    return *place;
+                }
+                place->eighths = std::make_unique<std::array<std::unique_ptr<Place>, 8>>();
+            }
+            const Vec middle = place->here.middle;
+            const bool x = p.x >= middle.x;
+            const bool y = p.y >= middle.y;
+            const bool z = p.z >= middle.z;
+            std::unique_ptr<Place> &eighth = (*place->eighths)[(x ? 1u : 0u) + (y ? 2u : 0u) + (z ? 4u : 0u)];
+            if (!eighth) {
+                Box box = place->here.box;
+                (x ? box.minimum : box.maximum).x = middle.x;
+                (y ? box.minimum : box.maximum).y = middle.y;
+                (z ? box.minimum : box.maximum).z = middle.z;
+                eighth = std::make_unique<Place>(*place, box);
+                ++count;
+            }
+            place = eighth.get();
+        }
+    }
+    Place &Largest() { return whole != nullptr ? whole->Largest() : *this; }
+
+    std::size_t WayThrough(std::uint32_t node) {
+        for (std::size_t i = 0u; i < ways.size(); ++i) {
+            if (ways[i].node == node) return i;
+        }
+        Way way;
+        way.node = node;
+        ways.push_back(way);
+        return ways.size() - 1u;
+    }
+
+    // Whether the way's node is out of sight of p, a point of the place.
+    bool IsStopped(std::size_t index, Vec p) {
+        Way &way = ways[index];
+        if (way.sweeps == Sweeps::Unknown) {
+            FindOut(way, NodeRegion(way.node), here,
+                    whole != nullptr && index < known ? &whole->ways[index] : nullptr);
+        }
+        return Stop(way, impl.nodes[way.node], p);
+    }
+    bool IsHidden(std::uint32_t node, Vec p) const {
+        return Hidden(&impl.sight[node * kSightTexels], impl.nodes[node], p);
+    }
+
+    // As Impl::ClosestOnTrigger, and whether a sphere moving there is stopped.
+    Vec ClosestOnTrigger(Vec p) {
+        if (!isTriggerKnown) FindTrigger();
+        Vec best;
+        double bestDistance = kInfinity;
+        for (const std::uint32_t triangle : trigger) {
+            const Vec closest = ClosestOnTriangle(p, impl.trigger[triangle]);
+            const double distance = Length(p - closest);
+            if (distance < bestDistance) {
+                bestDistance = distance;
+                best = closest;
+            }
+        }
+        return best;
+    }
+    bool IsTriggerStopped(Vec p, Vec closest) {
+        return toTrigger.sweeps == Sweeps::Unknown ? impl.walls.Blocked(p, closest, impl.radius)
+                                                   : Stop(toTrigger, p, closest);
+    }
+
+    // Whether a node, in sight or not, comes before this one.
+    bool IsAnyNearer(Vec p, std::pair<double, std::uint32_t> last) const {
+        for (std::uint32_t node = 0u; node < impl.nodes.size(); ++node) {
+            if (std::make_pair(impl.Key(p, node), node) < last) return true;
+        }
+        return false;
+    }
+
+    // Whether a node in sight of p comes before this one.
+    bool IsAnyBefore(Vec p, std::pair<double, std::uint32_t> last) {
+        FindSeen();
+        for (Way &way : seen) {
+            if (!(std::make_pair(impl.Key(p, way.node), way.node) < last) || IsHidden(way.node, p)) continue;
+            if (way.sweeps == Sweeps::Unknown) FindOut(way, NodeRegion(way.node), here, nullptr);
+            if (!Stop(way, impl.nodes[way.node], p)) return true;
+        }
+        return false;
+    }
+
+    // As Impl::Search for one node.
+    int Search(Vec p, bool &inSight, std::uint32_t *found, int sweeps) {
+        inSight = !IsTriggerStopped(p, ClosestOnTrigger(p));
+        FindSeen();
+        thread_local std::vector<std::pair<double, std::uint32_t>> heap;
+        heap.clear();
+        for (std::uint32_t i = 0u; i < seen.size(); ++i) heap.push_back({impl.Key(p, seen[i].node), i});
+        // (seen is in the nodes' order, so ties go to the lower node too)
+        const auto later = std::greater<>();
+        std::make_heap(heap.begin(), heap.end(), later);
+        while (!heap.empty() && sweeps > 0) {
+            std::pop_heap(heap.begin(), heap.end(), later);
+            Way &way = seen[heap.back().second];
+            heap.pop_back();
+            if (IsHidden(way.node, p)) continue;
+            --sweeps;
+            if (way.sweeps == Sweeps::Unknown) FindOut(way, NodeRegion(way.node), here, nullptr);
+            if (Stop(way, impl.nodes[way.node], p)) continue;
+            *found = way.node;
+            return 1;
+        }
+        return 0;
+    }
+
+private:
+    void FindSeen() {
+        if (isSearched) return;
+        isSearched = true;
+        for (std::uint32_t node = 0u; node < impl.nodes.size(); ++node) {
+            if (AlwaysHidden(&impl.sight[node * kSightTexels], impl.nodes[node], here.box)) continue;
+            Way way;
+            way.node = node;
+            seen.push_back(way);
+        }
+    }
+    Region NodeRegion(std::uint32_t node) const {
+        return {impl.nodes[node], 0.0, {impl.nodes[node], impl.nodes[node]}};
+    }
+
+    // before: the same way of the whole.
+    void FindOut(Way &way, const Region &from, const Region &to, const Way *before) {
+        way.first = static_cast<std::uint32_t>(walls.size());
+        if (before != nullptr && before->sweeps == Sweeps::Tested) {
+            way.sweeps = FindSweeps(impl.walls, from, to, impl.radius, walls,
+                                    [&](Vec, Vec, double, const auto &visit) {
+                                        const auto first = whole->walls.begin() + before->first;
+                                        return std::any_of(first, first + before->count, visit);
+                                    });
+        } else {
+            way.sweeps = FindSweeps(impl.walls, from, to, impl.radius, walls,
+                                    [&](Vec p, Vec q, double distance, const auto &visit) {
+                                        return impl.walls.ForEachNear(p, q, distance, visit);
+                                    });
+        }
+        way.count = static_cast<std::uint32_t>(walls.size()) - way.first;
+    }
+
+    // As Walls::Blocked, for two points of the regions.
+    bool Stop(const Way &way, Vec p, Vec q) {
+        if (way.sweeps != Sweeps::Tested) return way.sweeps == Sweeps::Stopped;
+        const double radius = impl.radius;
+        Box reach;
+        reach.Add(p);
+        reach.Add(q);
+        reach = reach.Grown(radius);
+        const auto first = walls.begin() + way.first;
+        for (std::uint32_t i = 0u; i < way.count; ++i) {
+            const std::uint32_t wall = first[i];
+            const Triangle &t = impl.walls.triangles()[wall];
+            const WallPlane &plane = impl.walls.planes()[wall];
+            if (!Stops(p, q, radius, reach, t, plane)) continue;
+            work += i + 1u;
+            // (it stops most of them)
+            std::swap(first[i], first[0]);
+            // The tree's boxes let through what is a little nearer.
+            return Stops(p, q, radius - 1e-6, reach, t, plane) || impl.walls.Blocked(p, q, radius);
+        }
+        work += way.count;
+        return false;
+    }
+
+    void FindTrigger() {
+        isTriggerKnown = true;
+        std::vector<double> distances;
+        double nearest = kInfinity;
+        for (const Triangle &t : impl.trigger) {
+            distances.push_back(PointTriangleDistance(here.middle, t));
+            nearest = std::min(nearest, distances.back());
+        }
+        // Each triangle's closest point moves no farther than the query's.
+        Box box;
+        for (std::uint32_t i = 0u; i < distances.size(); ++i) {
+            if (distances[i] > nearest + 2.0 * here.radius + kPlaceMargin) continue;
+            trigger.push_back(i);
+            box.Add(ClosestOnTriangle(here.middle, impl.trigger[i]));
+        }
+        if (trigger.empty() || Length(box.maximum - box.minimum) > kPlaceTriggerSpread) return;
+        FindOut(toTrigger, here, RegionOf(box.Grown(here.radius + kPlaceMargin)), nullptr);
+    }
+
+    std::vector<std::uint32_t> walls;
+    // The trigger's triangles that can be the closest one, and the sweeps to
+    // where on them (Unknown: too far apart).
+    bool isTriggerKnown = false;
+    std::vector<std::uint32_t> trigger;
+    Way toTrigger;
+    // For Search: every node but those hidden from all of the place.
+    bool isSearched = false;
+    std::vector<Way> seen;
+};
+
+// The places a thread's queries came from lately, for one graph.
+class AroundWallsDistance::Places {
+public:
+    // The place of p, or none where nothing is kept.
+    static Place *At(const Impl &impl, Vec p) {
+        if (!IsKept(p)) return nullptr;
+        Places &places = Of(impl);
+        return &places.Whole(impl, p).At(p, places.count_);
+    }
+    static double LeastLength(const Impl &impl, Vec p) {
+        if (!IsKept(p)) return -kInfinity;
+        return Of(impl).Least(impl, p);
+    }
+
+    explicit Places(std::uint64_t number) : number_(number) {}
+
+private:
+    static bool IsKept(Vec p) {
+        return std::fabs(p.x) < kPlaceFarthest && std::fabs(p.y) < kPlaceFarthest && std::fabs(p.z) < kPlaceFarthest;
+    }
+    static Places &Of(const Impl &impl) {
+        thread_local std::vector<std::unique_ptr<Places>> caches;   // the latest last
+        if (caches.empty() || caches.back()->number_ != impl.number) {
+            const auto found = std::find_if(caches.begin(), caches.end(), [&](const auto &places) {
+                return places->number_ == impl.number;
+            });
+            if (found != caches.end()) {
+                std::rotate(found, found + 1, caches.end());
+            } else {
+                if (caches.size() == kPlaceCachesKept) caches.erase(caches.begin());
+                caches.push_back(std::make_unique<Places>(impl.number));
+            }
+        }
+        return *caches.back();
+    }
+
+    double Least(const Impl &impl, Vec p) {
+        const VoxelKey voxel = VoxelOf(p, 1.0);
+        const Vec middle{static_cast<double>(voxel.x) + 0.5, static_cast<double>(voxel.y) + 0.5,
+                         static_cast<double>(voxel.z) + 0.5};
+        if (least_.size() > kLeastKept) least_.clear();
+        const auto [found, isNew] = least_.try_emplace(voxel, 0.0);
+        if (isNew) {
+            double least = Length(middle - impl.ClosestOnTrigger(middle)) - impl.radius;
+            for (std::uint32_t node = 0u; node < impl.nodes.size(); ++node) {
+                least = std::min(least, impl.Key(middle, node));
+            }
+            found->second = least;
+        }
+        return found->second - Length(p - middle) - kPlaceMargin;
+    }
+
+    struct Key {
+        std::size_t corner = 0u;   // the first around it, which tells the others
+        VoxelKey voxel{};          // the first that FloorPointsAround looks in
+        bool operator==(const Key &other) const { return corner == other.corner && voxel == other.voxel; }
+    };
+    struct KeyHash {
+        std::size_t operator()(const Key &key) const { return VoxelHash()(key.voxel) * 31u + key.corner; }
+    };
+
+    Place &Whole(const Impl &impl, Vec p) {
+        std::size_t corners[8];
+        impl.CornersAround(p, corners);
+        const Vec offset = Vec{kGridCell, kGridCell, kGridCell} * 0.5;
+        const Key key{corners[0], VoxelOf(p - offset, kGridCell)};
+        if (last_ != nullptr && lastKey_ == key && count_ <= kPlacesKept) return *last_;
+        if (count_ > kPlacesKept) {
+            places_.clear();
+            count_ = 0u;
+        }
+        auto found = places_.find(key);
+        if (found == places_.end()) {
+            const Vec low = Vec{static_cast<double>(key.voxel.x), static_cast<double>(key.voxel.y),
+                                static_cast<double>(key.voxel.z)} * kPlaceSize + offset;
+            const Box box = Box{low, low + Vec{kPlaceSize, kPlaceSize, kPlaceSize}}.Grown(kPlaceMargin);
+            found = places_.emplace(key, std::make_unique<Place>(impl, p, box)).first;
+            ++count_;
+        }
+        lastKey_ = key;
+        last_ = found->second.get();
+        return *last_;
+    }
+
+    const std::uint64_t number_;
+    std::unordered_map<Key, std::unique_ptr<Place>, KeyHash> places_;
+    std::size_t count_ = 0u;   // with the eighths
+    // LeastLength from the middles of cubes of 1 m.
+    std::unordered_map<VoxelKey, double, VoxelHash> least_;
+    Key lastKey_{};
+    Place *last_ = nullptr;
+};
+
 AroundWallsDistance::AroundWallsDistance(
         const std::vector<sandbox::PhysicsSandboxCollisionTriangle> &map,
         const std::vector<sandbox::PhysicsSandboxCollisionTriangle> &trigger,
         const std::vector<sandbox::PhysicsSandboxCollisionTriangle> &notWalls,
         double radius,
-        double reach) {
+        double reach,
+        unsigned threads) {
     const auto started = std::chrono::steady_clock::now();
     auto impl = std::make_unique<Impl>();
     impl->radius = radius;
@@ -1146,7 +1740,7 @@ AroundWallsDistance::AroundWallsDistance(
     // Dijkstra from the trigger samples over the points in sight of each
     // other. A pair is swept only when it would shorten the farther point's
     // path.
-    Workers workers;
+    Workers workers(threads);
     std::vector<std::uint16_t> sight(placed.size() * kSightTexels);
     workers.For(placed.size(), [&](std::size_t begin, std::size_t end) {
         for (std::size_t i = begin; i < end; ++i) {
@@ -1204,9 +1798,15 @@ AroundWallsDistance::AroundWallsDistance(
     }
     impl->box = box;
     impl->center = (box.minimum + box.maximum) * 0.5;
-    for (int axis = 0; axis < 3; ++axis) {
-        impl->cells[axis] = std::max(1, static_cast<int>(std::ceil(
-                (Component(box.maximum, axis) - Component(box.minimum, axis)) / kGridCell)));
+    for (;; impl->cell += kGridCellStep) {
+        double corners = 1.0;
+        for (int axis = 0; axis < 3; ++axis) {
+            const double cells = std::max(1.0, std::ceil(
+                    (Component(box.maximum, axis) - Component(box.minimum, axis)) / impl->cell));
+            corners *= cells + 1.0;
+            if (corners <= kMaximumGridCorners) impl->cells[axis] = static_cast<int>(cells);
+        }
+        if (corners <= kMaximumGridCorners) break;
     }
     impl->outerStart = impl->InnerCorner(impl->cells[0], impl->cells[1], impl->cells[2]) + 1u;
     impl->floorStart =
@@ -1241,6 +1841,11 @@ AroundWallsDistance::AroundWallsDistance(
     impl->corners = std::make_unique<Impl::CornerCell[]>(impl->floorStart + floors.size());
     impl->floors = std::move(floors);
     impl->stats.nodes = impl->nodes.size();
+    impl->stats.corners = impl->floorStart + impl->floors.size();
+    impl->stats.gridCell = impl->cell;
+    // (the walls' share is small; the table is packed when a GPU asks)
+    impl->stats.bytes = impl->stats.corners * (sizeof(Impl::CornerCell) + sizeof(table::Corner)) +
+            2u * impl->nodes.size() * (sizeof(Vec) + sizeof(double) + kSightTexels * sizeof(std::uint16_t));
     impl->stats.sweeps = sweeps;
     impl->stats.buildSeconds = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - started).count();
@@ -1282,7 +1887,8 @@ std::shared_ptr<const AroundWallsDistance> AroundWallsDistance::Shared(
         const std::vector<sandbox::PhysicsSandboxCollisionTriangle> &trigger,
         const std::vector<sandbox::PhysicsSandboxCollisionTriangle> &notWalls,
         double radius,
-        double reach) {
+        double reach,
+        unsigned threads) {
     // Only what lies near the trigger shapes the graph.
     Box triggerBox;
     for (const auto &t : trigger) triggerBox.Add(BoxOf({Of(t.a), Of(t.b), Of(t.c)}));
@@ -1303,22 +1909,125 @@ std::shared_ptr<const AroundWallsDistance> AroundWallsDistance::Shared(
     // Most recently used last.
     static std::vector<std::pair<std::uint64_t, std::shared_ptr<const AroundWallsDistance>>>
             graphs;
-    std::lock_guard<std::mutex> lock(mutex);
-    const auto found = std::find_if(graphs.begin(), graphs.end(),
-                                    [&](const auto &entry) { return entry.first == key; });
-    std::shared_ptr<const AroundWallsDistance> graph;
-    if (found != graphs.end()) {
-        graph = found->second;
+    const auto take = [&]() -> std::shared_ptr<const AroundWallsDistance> {
+        const auto found = std::find_if(graphs.begin(), graphs.end(),
+                                        [&](const auto &entry) { return entry.first == key; });
+        if (found == graphs.end()) return nullptr;
+        auto graph = std::move(found->second);
         graphs.erase(found);
-    } else {
-        graph = std::make_shared<const AroundWallsDistance>(map, trigger, notWalls, radius, reach);
-        if (graphs.size() == kSharedGraphs) graphs.erase(graphs.begin());
+        return graph;
+    };
+    std::unique_lock<std::mutex> lock(mutex);
+    std::shared_ptr<const AroundWallsDistance> graph = take();
+    if (!graph) {
+        // Others are built or taken meanwhile. (Two threads after the same one build it twice; the first stays.)
+        lock.unlock();
+        auto built = std::make_shared<const AroundWallsDistance>(map, trigger, notWalls, radius, reach, threads);
+        lock.lock();
+        graph = take();
+        if (!graph) graph = std::move(built);
     }
     graphs.push_back({key, graph});
+    std::size_t bytes = 0u;
+    for (const auto &entry : graphs) bytes += entry.second->stats().bytes;
+    while (graphs.size() > 1u && (graphs.size() > kSharedGraphs || bytes > kSharedBytes)) {
+        bytes -= graphs.front().second->stats().bytes;
+        graphs.erase(graphs.begin());
+    }
     return graph;
 }
 
 AroundWallsDistance::Path AroundWallsDistance::PathTo(
+        const forevervalidator::Vector3 &point, Memory &memory) const {
+    const Impl &impl = *impl_;
+    const Vec center = Of(point);
+    const auto at = [](Vec v) {
+        return forevervalidator::Vector3{static_cast<float>(v.x), static_cast<float>(v.y),
+                                         static_cast<float>(v.z)};
+    };
+    Place *const place = Places::At(impl, center);
+    if (place == nullptr) {
+        memory.isUnsure |= memory.isUnknown;
+        return PathToOnItsOwn(point, memory);
+    }
+    // PathToOnItsOwn has what each step is for.
+    const bool remembers = !memory.isUnknown && memory.node < impl.nodes.size();
+    const std::size_t remembered = remembers ? place->WayThrough(memory.node) : 0u;
+    if (place->direct) {
+        const Vec closest = place->ClosestOnTrigger(center);
+        if (!place->IsTriggerStopped(center, closest)) {
+            return {std::max(0.0, Length(center - closest) - impl.radius), at(closest), true};
+        }
+    }
+    const std::vector<Place::Way> &ways = place->ways;
+    std::pair<double, std::uint32_t> candidates[(8 + kFloorPoints) * kCornerNodes + 1];
+    std::size_t numbers[(8 + kFloorPoints) * kCornerNodes + 1];
+    std::size_t count = 0u;
+    const auto measure = [&] {
+        count = place->known;
+        for (std::size_t i = 0u; i < count; ++i) {
+            candidates[i] = {impl.Key(center, ways[i].node), ways[i].node};
+            numbers[i] = i;
+        }
+        if (remembers && remembered >= place->known) {
+            candidates[count] = {impl.Key(center, memory.node), memory.node};
+            numbers[count++] = remembered;
+        }
+    };
+    const auto cheapest = [&] {
+        return static_cast<std::size_t>(std::min_element(candidates, candidates + count) - candidates);
+    };
+    measure();
+    while (count != 0u) {
+        const std::size_t i = cheapest();
+        const double length = candidates[i].first;
+        const std::uint32_t node = candidates[i].second;
+        if (ways[numbers[i]].sweeps != Sweeps::Stopped && !place->IsHidden(node, center) &&
+            !place->IsStopped(numbers[i], center)) {
+            if (memory.isUnknown) {
+                memory.isUnsure |= place->Largest().IsAnyBefore(center, candidates[i]);
+                memory.isUnknown = false;
+            }
+            memory.node = node;
+            return {std::max(0.0, length), at(impl.nodes[node]), false};
+        }
+        --count;
+        candidates[i] = candidates[count];
+        numbers[i] = numbers[count];
+    }
+    bool inSight = false;
+    std::uint32_t found = kNoNode;
+    if (place->Largest().Search(center, inSight, &found, kFallbackSweeps) != 0 && !inSight) {
+        memory.isUnsure |= memory.isUnknown;
+        memory.node = found;
+        return {std::max(0.0, impl.Key(center, found)), at(impl.nodes[found]), false};
+    }
+    const Vec closest = place->ClosestOnTrigger(center);
+    const Path straight{std::max(0.0, Length(center - closest) - impl.radius), at(closest), inSight};
+    // (another node may be the one remembered unless none is in sight)
+    const auto isOther = [&](std::pair<double, std::uint32_t> last) {
+        return memory.isUnknown &&
+               (place->Largest().IsAnyBefore(center, {kInfinity, kNoNode}) || place->IsAnyNearer(center, last));
+    };
+    if (inSight) {
+        memory.isUnsure |= isOther({-kInfinity, 0u});
+        return straight;
+    }
+    measure();
+    memory.isUnsure |= memory.isUnknown && count == 0u;
+    if (count != 0u) {
+        const std::size_t i = cheapest();
+        memory.isUnsure |= isOther(candidates[i]);
+        return {std::max(0.0, candidates[i].first), at(impl.nodes[candidates[i].second]), false};
+    }
+    return straight;
+}
+
+double AroundWallsDistance::LeastLength(double x, double y, double z) const {
+    return Places::LeastLength(*impl_, {x, y, z});
+}
+
+AroundWallsDistance::Path AroundWallsDistance::PathToOnItsOwn(
         const forevervalidator::Vector3 &point, Memory &memory) const {
     const Impl &impl = *impl_;
     const Vec center = Of(point);
@@ -1428,7 +2137,6 @@ AroundWallsDistance::Path AroundWallsDistance::SearchPathTo(
 
 namespace {
 
-namespace table = forevervalidator::experimental::around_walls;
 // The GPU's query is this one: same constants.
 static_assert(table::kSightResolution == kSightResolution &&
               table::kSightTexels == static_cast<int>(kSightTexels) &&
@@ -1485,6 +2193,7 @@ std::vector<std::uint8_t> AroundWallsDistance::PackGpuTable(const Impl &impl, bo
     const auto &tree = impl.walls.tree();
     table::Header header;
     header.radius = impl.radius;
+    header.cell = impl.cell;
     for (int axis = 0; axis < 3; ++axis) {
         header.boxMinimum[axis] = Component(impl.box.minimum, axis);
         header.boxMaximum[axis] = Component(impl.box.maximum, axis);

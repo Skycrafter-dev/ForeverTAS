@@ -15,8 +15,10 @@
 // written as a search writes them.
 //
 //   forevertas-history-tests
+#include "app/app_preferences.h"
 #include "app/app_settings.h"
 #include "app/history_model.h"
+#include "app/result_table.h"
 #include "app/search_controller.h"
 #include "app/search_session_store.h"
 #include "app/setup_library.h"
@@ -29,6 +31,8 @@
 
 #include "viewer/race_timeline_item.h"
 
+#include <QAbstractItemModelTester>
+#include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
@@ -41,6 +45,7 @@
 #include <QQmlEngine>
 #include <QQmlExpression>
 #include <QJSValue>
+#include <QMouseEvent>
 #include <QQuickItem>
 #include <QQuickStyle>
 #include <QQuickWindow>
@@ -54,6 +59,7 @@
 #include <cmath>
 #include <cstdio>
 #include <functional>
+#include <random>
 
 using namespace forevertas::app;
 using forevertas::tests::FixtureRestart;
@@ -123,6 +129,94 @@ void AddRestart(const QString &directory, qint64 from, qint64 restart, double re
     cycle.insert(QStringLiteral("score"), result);
     cycle.insert(QStringLiteral("restart"), restart);
     forevertas::tests::WriteJson(path(restart), cycle);
+}
+
+void TestDistanceMissHistory() {
+    using namespace forevertas;
+    TasLibrary library;
+    TabManager tabs(library);
+    tabs.restore();
+    Tas *const tas = MakeTas(library, QStringLiteral("Distance checks"), QStringLiteral("0.00 press up\\n"));
+    tabs.openTas(tas->id(), false);
+    auto &model = *tabs.history();
+    FixtureSession fixture;
+    fixture.mapKey = kMap;
+    fixture.tasId = tas->id();
+    fixture.tasName = tas->name();
+    fixture.tabId = tabs.current()->id();
+    fixture.restarts = {{0}, {1}, {2}};
+    const QString missDir = WriteSession(fixture);
+    const QString reachDir = WriteSession(fixture);
+    SearchRequest request{"", ""};
+    request.evaluationTarget = {kDistanceTargetEvaluationId,
+                                FindEvaluationTarget(kDistanceTargetEvaluationId)->defaultSettings};
+    const QJsonArray cols = QJsonArray::fromVariantList(SearchSessionStore::TargetColumns(
+            request.evaluationTarget.id, request.evaluationTarget.settings));
+    const auto replace = [](const QString &path, const QJsonObject &patch) {
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly)) qFatal("Could not read Distance History fixture");
+        auto object = QJsonDocument::fromJson(file.readAll()).object();
+        file.close();
+        for (auto it = patch.begin(); it != patch.end(); ++it) object.insert(it.key(), it.value());
+        forevertas::tests::WriteJson(path, object);
+    };
+    const auto distance = [](int checkpoints, double metres) {
+        return QJsonArray{QJsonValue(), checkpoints, metres, 4600};
+    };
+    for (const QString &dir : {missDir, reachDir}) {
+        replace(dir + QStringLiteral("/session.json"),
+                {{"targetId", kDistanceTargetEvaluationId}, {"targetLabel", "Distance"}});
+        const QJsonObject common{{"targetId", kDistanceTargetEvaluationId}, {"columns", cols}};
+        for (int i = 0; i != 3; ++i)
+            replace(dir + QStringLiteral("/restart-00000%1.json").arg(i), common);
+        replace(dir + QStringLiteral("/restart-000000.json"),
+                {{"metrics", distance(0, 8.25)}, {"score", 1e12 + 1e6 + 8.25},
+                 {"base", QJsonObject{{"metrics", distance(0, 12.25)}}}});
+        replace(dir + QStringLiteral("/restart-000001.json"),
+                {{"metrics", distance(1, 1.0)}, {"score", 1e12 + 2e6 + 1.0},
+                 {"base", QJsonObject{{"metrics", distance(0, 3.0)}}}});
+        replace(dir + QStringLiteral("/restart-000002.json"),
+                {{"metrics", dir == missDir ? QJsonArray{QJsonValue(), QJsonValue(), QJsonValue(), QJsonValue()}
+                                            : QJsonArray{4321, 0, 0, 4330}},
+                 {"score", dir == missDir ? QJsonValue() : QJsonValue(4321)}});
+    }
+    // A summary written by a previously installed version skipped the misses.
+    SearchSessionStore::SaveSummary(missDir,
+                                    {{"upTo", 2}, {"restarts", 3}, {"resultLabel", "Reached at"},
+                                     {"resultKind", "time"}, {"better", "lower"}});
+    model.setHistoryShown(true);
+    WaitRead(model);
+    const auto search = [&model](const QString &key) {
+        auto &searches = *model.searches();
+        return searches.get(searches.indexOfKey(key));
+    };
+    Check(search(missDir).value(QStringLiteral("best")).toDouble() == 8.25 &&
+                  search(missDir).value(QStringLiteral("bestRestart")).toInt() == 0,
+          "miss-only History summary uses ranked remaining distance from existing records");
+    Check(search(reachDir).value(QStringLiteral("best")).toDouble() == 4321.0 &&
+                  search(reachDir).value(QStringLiteral("resultLabel")).toString() == QLatin1String("Reached at"),
+          "when a later restart reaches the target, show its reach time, not the miss distance");
+    Check(model.bestOfTas(tas->id()).value(QStringLiteral("session")).toString() == reachDir,
+          "a smaller distance miss never outranks a successful reach in the TAS overview");
+    model.setSearch(missDir);
+    WaitRead(model);
+    const int miss = RowOf(model, missDir, 0);
+    const int fromAnotherCheckpoint = RowOf(model, missDir, 1);
+    const int unscored = RowOf(model, missDir, 2);
+    Check(miss >= 0 && Role(model, miss, "resultLabel").toString() == QLatin1String("Distance remaining") &&
+                  Role(model, miss, "resultKind").toString() == QLatin1String("distance") &&
+                  Role(model, miss, "result").toDouble() == 8.25 &&
+                  Role(model, miss, "resultCellUnit").toString().contains(QLatin1String("m")) &&
+                  Role(model, miss, "gain").toDouble() == 4.0,
+          "History renders a miss in metres and compares it to its base at the same progress level");
+    Check(fromAnotherCheckpoint >= 0 && !Role(model, fromAnotherCheckpoint, "gain").isValid() &&
+                  unscored >= 0 && !Role(model, unscored, "result").isValid(),
+          "do not compare metres across checkpoint counts or turn an unscored run into zero distance");
+    model.reload();
+    WaitRead(model);
+    Check(search(missDir).value(QStringLiteral("best")).toDouble() == 8.25 &&
+                  SearchSessionStore::Summary(missDir).value(QStringLiteral("distanceDisplayV1")).toBool(),
+          "result survives a reload of the new summary cache");
 }
 
 void TestModel() {
@@ -390,6 +484,7 @@ void TestModel() {
     QObject::connect(&searches, &QAbstractItemModel::modelAboutToBeReset, [&resets] { ++resets; });
     QObject::connect(&searches, &QAbstractItemModel::rowsInserted, [&inserted] { ++inserted; });
     QObject::connect(&searches, &QAbstractItemModel::layoutChanged, [&moved] { ++moved; });
+    QObject::connect(&searches, &QAbstractItemModel::rowsMoved, [&moved] { ++moved; });
     const int before = searches.count();
     FixtureSession third = first;
     third.createdMsAgo = 1000;
@@ -436,6 +531,13 @@ void TestPanel() {
     other.restarts = {{0, 99.0, 98.0, 1, 5000, 20000, QStringLiteral("other\n"), 1000}};
     WriteSession(other);
 
+    auto &prefs = AppPreferences::Instance();
+    const QString searchSortKey = QStringLiteral("historySort/v1/searches");
+    const QString restartSortKey = QStringLiteral("historySort/v1/restarts");
+    const QVariant previousSearchSort = prefs.uiSetting(searchSortKey, QStringLiteral("{}"));
+    const QVariant previousRestartSort = prefs.uiSetting(restartSortKey, QStringLiteral("{}"));
+    prefs.setUiSetting(searchSortKey, QStringLiteral(R"({"key":"raceAt","ascending":false})"));
+    prefs.setUiSetting(restartSortKey, QStringLiteral("{"));
     QQmlEngine engine;
     engine.rootContext()->setContextProperty(QStringLiteral("theTabs"), &tabs);
     QQmlComponent component(&engine);
@@ -500,6 +602,17 @@ void TestPanel() {
     WaitRead(model);
     Check(model.search() == directory && model.count() == 2 && panel->property("opened").toBool(),
           "a search clicked: its restarts");
+    const auto columns = [&](const char *which) {
+        QStringList ids;
+        for (const QVariant &column : panel->property(which).toList())
+            ids.append(column.toMap().value(QStringLiteral("id")).toString());
+        return ids;
+    };
+    Check(columns("layoutColumns").value(1) == QStringLiteral("when") &&
+                  model.sortKey() == QStringLiteral("when") && !model.sortAscending() &&
+                  searches.sortKey() == QStringLiteral("when") && !searches.sortAscending() &&
+                  Role(model, 0, "restart").toLongLong() == 1,
+          "invalid saved preferences: When is the first data column, latest restart first (not best result)");
     // refreshes of the rows (a restart saved, a filter, a reading again) keep
     // the columns: the rows' cells are not made again each time
     QQmlExpression keepColumns(QQmlEngine::contextForObject(panel), panel,
@@ -550,28 +663,116 @@ void TestPanel() {
     Check(v->property("previewInputScript").toString() == QStringLiteral("base\n") &&
                   v->property("previewingHistory").toBool(),
           "Base it searched from: its run in the race view");
-    // keys: the next row
+    // Keys move in the current visible order; the earlier #0 is second.
     auto *const table = qobject_cast<QQuickItem *>(Find(window.get(), QStringLiteral("historyTable")));
     qobject_cast<QQuickWindow *>(window.get())->requestActivate();
     if (table) table->forceActiveFocus();
-    QKeyEvent down(QEvent::KeyPress, Qt::Key_Down, Qt::NoModifier);
-    QCoreApplication::sendEvent(qobject_cast<QQuickWindow *>(window.get()), &down);
+    QKeyEvent up(QEvent::KeyPress, Qt::Key_Up, Qt::NoModifier);
+    QCoreApplication::sendEvent(qobject_cast<QQuickWindow *>(window.get()), &up);
     Settle();
-    Check(panel->property("selectedKey").toString() != directory + QStringLiteral("#0") &&
-                  v->property("previewInputScript").toString().startsWith(QStringLiteral("winner")),
-          "Down chooses the next row");
-    const auto columns = [&](const char *which) {
-        QStringList ids;
-        for (const QVariant &column : panel->property(which).toList())
-            ids.append(column.toMap().value(QStringLiteral("id")).toString());
-        return ids;
+    Check(panel->property("selectedKey").toString() == directory + QStringLiteral("#1") &&
+                  v->property("previewInputScript").toString() == QStringLiteral("winner1\n"),
+          "Up chooses the newer restart in the visible order");
+    auto *const quickWindow = qobject_cast<QQuickWindow *>(window.get());
+    const QString layoutKey = QStringLiteral("resultColumns/v1/history-restarts");
+    const QVariant previousLayout = prefs.uiSetting(layoutKey, QStringLiteral("{}"));
+    prefs.setUiSetting(layoutKey, QStringLiteral("{}"));
+    quickWindow->setWidth(330);
+    Settle();
+    auto *const scrollbar = qobject_cast<QQuickItem *>(Find(window.get(), QStringLiteral("historyRestartHorizontalScrollBar")));
+    auto *const copy = qobject_cast<QQuickItem *>(Find(window.get(), QStringLiteral("historyCopyButton")));
+    Check(columns("layoutColumns").contains(QStringLiteral("result")) &&
+                  columns("layoutColumns").contains(QStringLiteral("gain")) &&
+                  columns("layoutColumns").contains(QStringLiteral("elapsed")) &&
+                  columns("layoutColumns").contains(QStringLiteral("raceAt")) &&
+                  scrollbar && scrollbar->isVisible() && scrollbar->property("active").toBool(),
+          "narrow, a search's restarts: retain every chosen column and show a scrollbar without hover");
+    const auto centre = [](QQuickItem *item) {
+        return item->mapToScene(QPointF(item->width() / 2, item->height() / 2));
     };
-    qobject_cast<QQuickWindow *>(window.get())->setWidth(330);
+    if (table && copy) {
+        const QPointF copyPosition = centre(copy);
+        table->setProperty("contentX", table->property("contentWidth").toDouble() - table->width());
+        Settle();
+        Check(table->property("contentX").toDouble() > 0 && copy->isEnabled() && centre(copy) == copyPosition,
+              "Copy stays reachable at the same position while the restart table scrolls");
+        table->setProperty("contentX", 0);
+    }
+    quickWindow->setWidth(410);
     Settle();
-    Check(columns("layoutColumns").contains(QStringLiteral("result")) && columns("layoutColumns").contains(QStringLiteral("gain")) &&
-                  !columns("layoutColumns").contains(QStringLiteral("elapsed")),
-          "narrow, a search's restarts: result and gain stay");
-    qobject_cast<QQuickWindow *>(window.get())->setWidth(900);
+    const auto mouse = [&](QEvent::Type type, QPointF at, Qt::MouseButton changed, Qt::MouseButtons buttons) {
+        QMouseEvent event(type, at, at, quickWindow->mapToGlobal(at), changed, buttons, Qt::NoModifier);
+        QCoreApplication::sendEvent(quickWindow, &event);
+    };
+    const auto click = [&](QQuickItem *item) {
+        if (!item) return;
+        const QPointF p = centre(item);
+        mouse(QEvent::MouseButtonPress, p, Qt::LeftButton, Qt::LeftButton);
+        mouse(QEvent::MouseButtonRelease, p, Qt::LeftButton, Qt::NoButton);
+        Settle();
+    };
+    auto *const when = qobject_cast<QQuickItem *>(Find(window.get(), QStringLiteral("historyHeader_when")));
+    auto *const at = qobject_cast<QQuickItem *>(Find(window.get(), QStringLiteral("historyHeader_raceAt")));
+    auto *const result = qobject_cast<QQuickItem *>(Find(window.get(), QStringLiteral("historyHeader_result")));
+    Check(when && at && result, "History has distinct recorded time, race time and score headers");
+    click(when);
+    Check(model.sortKey() == QStringLiteral("when") && model.sortAscending() &&
+                  Role(model, 0, "restart").toLongLong() == 0,
+          "click When: oldest first using recorded time");
+    click(result);
+    const auto savedSort = [&](const QString &key) {
+        return QJsonDocument::fromJson(prefs.uiSetting(key, QString()).toString().toUtf8()).object();
+    };
+    const auto restartSort = savedSort(restartSortKey);
+    Check(model.sortKey() == QStringLiteral("result") && !model.sortAscending() &&
+                  Role(model, 0, "restart").toLongLong() == 0 &&
+                  restartSort.value(QStringLiteral("key")).toString() == QStringLiteral("result") &&
+                  restartSort.value(QStringLiteral("ascending")) == QJsonValue(false) &&
+                  searches.sortKey() == QStringLiteral("when"),
+          "click Result: best first; preference is persisted independently of searches");
+    if (at && when) {
+        const QString sort = model.sortKey();
+        const bool ascending = model.sortAscending();
+        const auto from = centre(at);
+        const auto to = when->mapToScene(QPointF(5, when->height() / 2));
+        mouse(QEvent::MouseButtonPress, from, Qt::LeftButton, Qt::LeftButton);
+        for (int step = 1; step <= 8; ++step) {
+            mouse(QEvent::MouseMove, from + (to - from) * (step / 8.0), Qt::NoButton, Qt::LeftButton);
+            Settle(5);
+        }
+        mouse(QEvent::MouseButtonRelease, to, Qt::LeftButton, Qt::NoButton);
+        Settle();
+        Check(columns("layoutColumns").value(1) == QStringLiteral("raceAt") &&
+                      model.sortKey() == sort && model.sortAscending() == ascending,
+              "dragging History's At header moves the column without changing the order of the rows");
+        auto *const firstHeader = qobject_cast<QQuickItem *>(Find(window.get(), QStringLiteral("historyHeader_raceAt")));
+        if (firstHeader) {
+            const auto click = centre(firstHeader);
+            mouse(QEvent::MouseButtonPress, click, Qt::RightButton, Qt::RightButton);
+            mouse(QEvent::MouseButtonRelease, click, Qt::RightButton, Qt::NoButton);
+            Settle(75);
+        }
+        auto *const columnMenu = Find(window.get(), QStringLiteral("historyRestartColumnMenu"));
+        auto *const elapsed = columnMenu ? qobject_cast<QQuickItem *>(
+                Find(columnMenu, QStringLiteral("toggleResultColumn_elapsed"))) : nullptr;
+        Check(columnMenu && columnMenu->property("opened").toBool() && elapsed,
+              "right-clicking History's header exposes the shared column menu");
+        if (elapsed) {
+            QMetaObject::invokeMethod(elapsed, "triggered");
+            QMetaObject::invokeMethod(columnMenu, "close");
+            Settle();
+            const auto saved = QJsonDocument::fromJson(prefs.uiSetting(layoutKey, QString()).toString().toUtf8()).object();
+            Check(!columns("layoutColumns").contains(QStringLiteral("elapsed")) &&
+                          saved.value(QStringLiteral("hidden")).toArray().contains(QStringLiteral("elapsed")) &&
+                          saved.value(QStringLiteral("order")).toArray().at(0).toString() == QStringLiteral("raceAt"),
+                  "History saves the visibility and its order independently of Current Best");
+        }
+    }
+    quickWindow->setWidth(900);
+    Settle();
+    Check(scrollbar && !scrollbar->isVisible(), "no scrollbar at all once the selected columns fit");
+    prefs.setUiSetting(layoutKey, previousLayout);
+    Settle();
     // back to the searches
     QKeyEvent backspace(QEvent::KeyPress, Qt::Key_Backspace, Qt::NoModifier);
     QCoreApplication::sendEvent(qobject_cast<QQuickWindow *>(window.get()), &backspace);
@@ -579,6 +780,15 @@ void TestPanel() {
     Check(model.search().isEmpty() && !panel->property("opened").toBool() && model.count() == 0 &&
                   panel->property("selectedSearchKey").toString() == directory,
           "Backspace: back to the searches, the one opened still chosen");
+    auto *const searchIndex = qobject_cast<QQuickItem *>(Find(window.get(), QStringLiteral("historyHeader_search")));
+    click(searchIndex);
+    click(searchIndex);
+    const auto searchSort = savedSort(searchSortKey);
+    Check(searchIndex && searches.sortKey() == QStringLiteral("search") && searches.sortAscending() &&
+                  searchSort.value(QStringLiteral("key")).toString() == QStringLiteral("search") &&
+                  searchSort.value(QStringLiteral("ascending")) == QJsonValue(true) &&
+                  model.sortKey() == QStringLiteral("result"),
+          "searches retain their own clicked sort and direction without overwriting restart order");
     // every TAS, one click away; the TAS column then
     auto *const all = Find(window.get(), QStringLiteral("historyAllTases"));
     QMetaObject::invokeMethod(all, "clicked");
@@ -630,6 +840,16 @@ void TestPanel() {
     panel->setProperty("visible", false);
     Settle();
     Check(!model.historyShown(), "the panel hidden: History is not shown");
+    model.setSortOrder(QStringLiteral("base"), true);
+    searches.setSortOrder(QStringLiteral("best"), false);
+    std::unique_ptr<QObject> reopened(component.create());
+    Settle();
+    Check(reopened && model.sortKey() == QStringLiteral("result") && !model.sortAscending() &&
+                  searches.sortKey() == QStringLiteral("search") && searches.sortAscending(),
+          "re-created History restores both sorts, independent of temporary model state");
+    reopened.reset();
+    prefs.setUiSetting(searchSortKey, previousSearchSort);
+    prefs.setUiSetting(restartSortKey, previousRestartSort);
 }
 
 // A view reads the rows shown at any time: also between a change of the
@@ -759,6 +979,82 @@ void TestListingSaveRace() {
     Check(present,"a completed session notified during listing still appears without reopening History");
 }
 
+// What the list tells of its changes, done to a copy, gives the list: restarts come, change their result and are sorted
+// at random. Those few changes are never told as a whole new order (a view goes back to its top then).
+void TestChangesTold() {
+    TasLibrary library;
+    TabManager tabs(library);
+    tabs.restore();
+    Tas *const tas = MakeTas(library, QStringLiteral("Wall line"), QStringLiteral("0.00 press up\n"));
+    tabs.openTas(tas->id(), false);
+    HistoryModel &model = *tabs.history();
+    FixtureSession session;
+    session.mapKey = kMap;
+    session.tasId = tas->id();
+    session.tasName = tas->name();
+    session.tabId = tabs.current()->id();
+    for (int i = 0; i < 12; ++i) session.restarts.push_back({i, 100.0 + i, 90.0, 1, 5000, 20000, QStringLiteral("0.00 press up\n"), 60000 - i * 1000});
+    const QString directory = WriteSession(session);
+    model.setHistoryShown(true);
+    WaitRead(model);
+    model.setSearch(directory);
+    WaitRead(model);
+    const QAbstractItemModelTester tester(&model, QAbstractItemModelTester::FailureReportingMode::Fatal);
+    const auto line = [&model](int row) {
+        return Role(model, row, "key").toString() + u' ' + Role(model, row, "resultText").toString();
+    };
+    const auto list = [&] {
+        QStringList lines;
+        for (int row = 0; row < model.count(); ++row) lines.push_back(line(row));
+        return lines;
+    };
+    QStringList copy = list();
+    int orders = 0, moves = 0, inserts = 0;
+    QObject context;
+    QObject::connect(&model, &QAbstractItemModel::rowsInserted, &context, [&](const QModelIndex &, int first, int last) {
+        ++inserts;
+        for (int row = first; row <= last; ++row) copy.insert(row, line(row));
+    });
+    QObject::connect(&model, &QAbstractItemModel::rowsRemoved, &context, [&](const QModelIndex &, int first, int last) {
+        copy.remove(first, last - first + 1);
+    });
+    QObject::connect(&model, &QAbstractItemModel::rowsMoved, &context, [&](const QModelIndex &, int from, int, const QModelIndex &, int to) {
+        ++moves;
+        copy.move(from, to > from ? to - 1 : to);
+    });
+    QObject::connect(&model, &QAbstractItemModel::layoutChanged, &context, [&] { ++orders; copy = list(); });
+    QObject::connect(&model, &QAbstractItemModel::modelReset, &context, [&] { ++orders; copy = list(); });
+    QObject::connect(&model, &QAbstractItemModel::dataChanged, &context, [&](const QModelIndex &first, const QModelIndex &last) {
+        for (int row = first.row(); row <= last.row(); ++row) copy[row] = line(row);
+    });
+    std::mt19937 random(7);
+    const auto below = [&random](unsigned n) { return static_cast<int>(random() % n); };
+    qint64 next = 12;
+    bool same = true;
+    int unexpected = 0;
+    for (int step = 0; step < 150; ++step) {
+        const bool sort = step % 15 == 14;
+        orders = 0;
+        if (sort) {
+            const QStringList keys{QStringLiteral("when"), QStringLiteral("result"), QStringLiteral("restart")};
+            model.setSortOrder(keys.at(below(3)), below(2) == 0);
+        } else {
+            // up to four at once: new ones, or a changed result
+            for (int changes = 1 + below(4); changes > 0; --changes) {
+                const qint64 restart = below(2) == 0 ? next++ : 1 + below(static_cast<unsigned>(next - 1));
+                AddRestart(directory, 0, restart, 50.0 + below(1000) / 7.0);
+            }
+            model.reload();
+        }
+        WaitRead(model);
+        if (copy != list() || model.count() != next) same = false;
+        if (!sort) unexpected += orders;
+    }
+    Check(same, "changes told, done to a copy, give the list");
+    Check(unexpected == 0 && moves > 20 && inserts > 50, "a restart that comes or changes is not told as a new order");
+    std::printf("     %d moves, %d inserts, %d new orders\n", moves, inserts, unexpected);
+}
+
 void TestRowsReadBeforeRefresh() {
     TasLibrary library;
     TabManager tabs(library);
@@ -841,6 +1137,45 @@ void TestRowsReadBeforeRefresh() {
 }
 
 // What the TASes panel does, through the tabs.
+// A TAS no tab shows: its kept restarts are read from its file once, not at each refresh (twice a second in a search).
+void TestKeptRowsReadOnce() {
+    TasLibrary library;
+    TabManager tabs(library);
+    tabs.restore();
+    Tas *const shown = MakeTas(library, QStringLiteral("Shown"), QStringLiteral("0.00 press up\n"));
+    Tas *const closed = MakeTas(library, QStringLiteral("Closed"), QStringLiteral("0.00 press up\n"));
+    tabs.openTas(shown->id(), false);
+    HistoryModel &model = *tabs.history();
+    FixtureSession session;
+    session.mapKey = kMap;
+    session.tasId = shown->id();
+    session.tasName = shown->name();
+    session.restarts = {{0, 105.0, 100.0, 1, 5000, 20000, QStringLiteral("0.00 press up\n0.50 press left\n"), 3000000}};
+    const QString directory = WriteSession(session);
+    closed->setBase(QStringLiteral("0.00 press up\n0.50 press left\n"),
+                    {QStringLiteral("keep"), {}, {}, {{QStringLiteral("session"), directory}, {QStringLiteral("restart"), 0}}, {}});
+    library.flush();
+    model.setHistoryShown(true);
+    model.reload();
+    WaitRead(model);
+    model.setSearch(directory);
+    WaitRead(model);
+    const auto keptBy = [&] {
+        const QVariantList kept = Role(model, RowOf(model, directory, 0), "kept").toList();
+        return kept.isEmpty() ? QString() : kept.first().toMap().value(QStringLiteral("tasName")).toString();
+    };
+    Check(keptBy() == QStringLiteral("Closed"), "a row kept by a TAS no tab shows says so");
+    const QString record = library.directory(closed) + QStringLiteral("/tas.json");
+    Check(QFile::rename(record, record + QStringLiteral(".away")), "the TAS was saved");
+    shown->setName(QStringLiteral("Shown again"));   // a refresh
+    Settle();
+    Check(keptBy() == QStringLiteral("Closed"), "a refresh reads no TAS's file again");
+    Check(QFile::rename(record + QStringLiteral(".away"), record), "the fixture's TAS is back");
+    closed->setName(QStringLiteral("Renamed"));
+    Settle();
+    Check(keptBy() == QStringLiteral("Renamed"), "a TAS changed is read again");
+}
+
 void TestTasesActions() {
     TasLibrary library;
     TabManager tabs(library);
@@ -892,11 +1227,9 @@ void TestSearchSetupAndBase() {
     controller->addModifierPass(QString::fromLatin1(forevertas::kInputDeletionModifierId));
     controller->setModifierPassSetting(0, QStringLiteral("seed"), QStringLiteral("111"));
     controller->setSimulationHorizonMs(QStringLiteral("7000"));
-    controller->setApproximatePhysics(true);
     const QVariantMap started = SetupLibrary::SearchSetup(*controller);
-    Check(!started.value(QStringLiteral("code")).toString().isEmpty() &&
-                  started.value(QStringLiteral("physics")).toMap().value(QStringLiteral("approximate")).toBool(),
-          "a search's setup: its settings code, autorestart and physics");
+    Check(!started.value(QStringLiteral("code")).toString().isEmpty() && started.contains(QStringLiteral("autorestart")),
+          "a search's setup: its settings code and autorestart");
 
     // restart 0 searched from the first revision (only the TAS has it),
     // restart 1 from the second (the session's copy) with other seeds
@@ -950,13 +1283,11 @@ void TestSearchSetupAndBase() {
           "setup it searched with: named after its TAS, search and restart");
 
     controller->setSimulationHorizonMs(QStringLiteral("9000"));
-    controller->setApproximatePhysics(false);
     controller->setModifierPassSetting(0, QStringLiteral("seed"), QStringLiteral("333"));
     Check(setups->useSearchSetup(setup, tabs.currentIndex()) && controller->simulationHorizonMs() == QStringLiteral("7000") &&
-                  controller->approximatePhysics() &&
                   controller->modifierPasses().first().toMap().value(QStringLiteral("settings")).toMap()
                                   .value(QStringLiteral("seed")).toString() == QStringLiteral("222"),
-          "use in this tab: its end, physics and the restart's seed");
+          "use in this tab: its end and the restart's seed");
     const QString id = setups->saveSearchSetup(setup);
     bool listed = false;
     for (const QVariant &own : setups->own())
@@ -985,6 +1316,73 @@ void TestSearchSetupAndBase() {
           "an older search: no setup, no base");
 }
 
+void TestScoringTickSpeed() {
+    using namespace forevertas;
+    QTemporaryDir root;
+    Check(root.isValid(), "temporary scoring-speed history store");
+    if (!root.isValid()) return;
+
+    SearchRequest request("Packs", "lap.Replay.Gbx");
+    SearchLiveUpdate live;
+    live.bestScore = 1233.5;
+    live.bestEvaluationTimeMs = 1233.5;
+    live.bestState.timeMs = 1240u;
+    live.bestState.car.linearSpeed = {3.0f, 4.0f, 12.0f};
+    live.bestEvaluationDescription = "A real winner's scored tick";
+    const auto columnsOf = [](const QVariantMap &row) {
+        return row.value(QStringLiteral("columns")).toList();
+    };
+    const auto metricsOf = [](const QVariantMap &row) {
+        return row.value(QStringLiteral("metrics")).toList();
+    };
+    const auto showsSpeed = [&](const QVariantMap &row) {
+        const auto columns = columnsOf(row);
+        const auto metrics = metricsOf(row);
+        if (columns.size() < 2 || columns.size() != metrics.size()) return false;
+        const auto speed = columns.last().toMap();
+        return speed.value(QStringLiteral("scoringTickSpeed")).toBool() &&
+               speed.value(QStringLiteral("kind")).toString() == QStringLiteral("speed") &&
+               speed.value(QStringLiteral("better")).toString().isEmpty() &&
+               metrics.first().toDouble() == live.bestScore &&
+               metrics.last().toDouble() == 13.0 &&
+               ResultFormat::format(QStringLiteral("speed"), metrics.last(), 1) == QStringLiteral("46.8") &&
+               ResultFormat::unit(QStringLiteral("speed")) == QStringLiteral("km/h");
+    };
+    for (const char *id : {kPointTargetEvaluationId, kPoseTargetEvaluationId,
+                           kVolumeEntryEvaluationId, kCustomVolumeEntryEvaluationId}) {
+        request.evaluationTarget = {id, FindEvaluationTarget(id)->defaultSettings};
+        const auto restarted = SearchSessionStore::LiveRow(request, 5u, live);
+        Check(showsSpeed(restarted), "live point/pose/entry row shows the scored snapshot speed in km/h");
+        Check(SearchSessionStore::TargetColumns(id, request.evaluationTarget.settings).size() + 1 ==
+                      columnsOf(restarted).size(),
+              "informational speed is not an auto-restart objective");
+        const QString path = root.path() + QLatin1Char('/') + QString::fromLatin1(id);
+        QDir().mkpath(path);
+        SearchSessionStore::SaveAbortedCycle({{}, {}, path}, request, 5u, live);
+        const auto restored = SearchSessionStore::Cycle(path, 5u);
+        Check(showsSpeed(restored) && !restored.value(QStringLiteral("running")).toBool(),
+              "persisted History keeps the same scoring speed and primary result");
+    }
+
+    request.evaluationTarget = {kPointTargetEvaluationId,
+                                FindEvaluationTarget(kPointTargetEvaluationId)->defaultSettings};
+    const auto unscored = metricsOf(SearchSessionStore::LiveRow(request, 0u, SearchLiveUpdate{}));
+    Check(!unscored.isEmpty() && unscored.last().isNull(), "no score does not pretend the car was stationary");
+    live.bestState.car.linearSpeed = {0.0f, 0.0f, 0.0f};
+    const auto stopped = metricsOf(SearchSessionStore::LiveRow(request, 0u, live));
+    Check(!stopped.isEmpty() && !stopped.last().isNull() && stopped.last().toDouble() == 0.0,
+          "genuine stopped scoring speed remains zero");
+
+    request.evaluationTarget = {kVolumeEntryEvaluationId,
+                                FindEvaluationTarget(kVolumeEntryEvaluationId)->defaultSettings};
+    request.evaluationTarget.settings["measure"] = "speed";
+    Check(columnsOf(SearchSessionStore::LiveRow(request, 5u, live)).size() == 2,
+          "fastest-entry target does not get a duplicate speed column");
+    request.evaluationTarget = {kVelocityEvaluationId, FindEvaluationTarget(kVelocityEvaluationId)->defaultSettings};
+    Check(columnsOf(SearchSessionStore::LiveRow(request, 5u, live)).size() == 2,
+          "primary Speed target is unchanged");
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -1000,11 +1398,19 @@ int main(int argc, char **argv) {
         const auto mode=QString::fromLocal8Bit(argv[1]);
         if (mode==QStringLiteral("--live-page")) { TestLivePageLimit(); return failures==0?0:1; }
         if (mode==QStringLiteral("--listing-save")) { TestListingSaveRace(); return failures==0?0:1; }
+        if (mode==QStringLiteral("--scoring-tick-speed")) { TestScoringTickSpeed(); return failures==0?0:1; }
+        if (mode==QStringLiteral("--changes")) { TestChangesTold(); return failures==0?0:1; }
+        if (mode==QStringLiteral("--distance-miss")) { TestDistanceMissHistory(); return failures==0?0:1; }
     }
     {
         QTemporaryDir root;
         UseFixtureRoot(root);
         TestModel();
+    }
+    {
+        QTemporaryDir root;
+        UseFixtureRoot(root);
+        TestKeptRowsReadOnce();
     }
     {
         QTemporaryDir root;

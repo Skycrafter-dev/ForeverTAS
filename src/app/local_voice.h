@@ -37,6 +37,9 @@ public:
     static QString modelPath(const QString &applicationDirectory, const QString &overridePath);
     explicit LocalVoice(const QString &modelDirectory, QObject *parent = nullptr);
     ~LocalVoice() override;
+    // What must be over before the process ends (the destructor's work, once): for an app that ends without
+    // destroying this (main.cpp).
+    void shutDown();
 
     QObject* modelInstaller()const;
     void setOptionalInstaller(QObject* installer,std::function<QString()> verifiedLocation, std::function<QString()> verifiedFallback = {});
@@ -94,6 +97,7 @@ private:
     bool startUtterance(bool allowPreparing);
     void updateLevel(qreal rms);
     void readAudio();
+    bool missedAudio();
     void drainNative(bool atEnd);
     void saveCapture(const QString &event);
     void closeDevice(bool background = false);

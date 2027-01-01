@@ -6,15 +6,24 @@
 #include <QWindow>
 
 #if defined(Q_OS_LINUX)
+#include "diagnostics/diagnostics_log.h"
+
+#include <QApplication>
 #include <QCoreApplication>
 #include <QDBusConnection>
+#include <QDBusError>
 #include <QDBusMessage>
 #include <QDBusObjectPath>
+#include <QDBusPendingCallWatcher>
+#include <QDBusPendingReply>
+#include <QDBusServiceWatcher>
 #include <QEventLoop>
+#include <QFileDialog>
 #include <QUrl>
 #include <QVariantMap>
 
 #include <atomic>
+#include <optional>
 
 #if __has_include(<QtGui/private/qdesktopunixservices_p.h>)
 #include <QtGui/private/qdesktopunixservices_p.h>
@@ -37,10 +46,12 @@ class PortalResponse final : public QObject {
 
 public:
     QString selectedPath;
+    bool answered = false;   // (it can come before anything waits for it)
     QEventLoop loop;
 
 public slots:
     void HandleResponse(uint response, const QVariantMap &results) {
+        answered = true;
         if (response == 0u) {
             const QStringList uris =
                     results.value(QStringLiteral("uris")).toStringList();
@@ -79,13 +90,18 @@ QByteArray PortalPathBytes(const QString &path) {
 
 enum class PortalDialogKind { OpenFile, OpenDirectory, SaveFile };
 
-QString OpenPortalDialog(const QString &title,
-                         const QString &initialPath,
-                         PortalDialogKind kind) {
+// The desktop's dialog; empty when cancelled, none when the desktop has no
+// file dialog to offer (no session bus, no portal, one that fails).
+std::optional<QString> OpenPortalDialog(const QString &title,
+                                        const QString &initialPath,
+                                        PortalDialogKind kind) {
     const bool directory = kind == PortalDialogKind::OpenDirectory;
     const bool save = kind == PortalDialogKind::SaveFile;
     QDBusConnection connection = QDBusConnection::sessionBus();
-    if (!connection.isConnected()) return {};
+    if (!connection.isConnected()) {
+        diagnostics::Log("file dialog: no session bus");
+        return std::nullopt;
+    }
 
     static std::atomic_uint64_t sequence{0u};
     const QString token = QStringLiteral("forevertas_%1_%2")
@@ -106,7 +122,8 @@ QString OpenPortalDialog(const QString &title,
                 QStringLiteral("Response"),
                 &response,
                 SLOT(HandleResponse(uint,QVariantMap)))) {
-        return {};
+        diagnostics::Log("file dialog: the desktop's cannot be listened to");
+        return std::nullopt;
     }
 
     const QFileInfo initial(initialPath);
@@ -136,9 +153,17 @@ QString OpenPortalDialog(const QString &title,
             kFileChooserInterface,
             save ? QStringLiteral("SaveFile") : QStringLiteral("OpenFile"));
     message << PortalParentWindow() << title << options;
-    const QDBusMessage reply = connection.call(message);
-    if (reply.type() == QDBusMessage::ErrorMessage ||
-        reply.arguments().isEmpty()) {
+    // (the window goes on meanwhile: a portal that does not answer takes 25 s to fail)
+    QDBusPendingCallWatcher pending(connection.asyncCall(message));
+    if (!pending.isFinished()) {
+        QEventLoop waiting;
+        QObject::connect(&pending, &QDBusPendingCallWatcher::finished, &waiting, &QEventLoop::quit);
+        waiting.exec();
+    }
+    const QDBusPendingReply<QDBusObjectPath> reply = pending;
+    if (reply.isError()) {
+        diagnostics::Log("file dialog: the desktop has none (%s: %s)", qUtf8Printable(reply.error().name()),
+                         qUtf8Printable(reply.error().message()));
         connection.disconnect(
                 kPortalService,
                 requestPath,
@@ -146,12 +171,10 @@ QString OpenPortalDialog(const QString &title,
                 QStringLiteral("Response"),
                 &response,
                 SLOT(HandleResponse(uint,QVariantMap)));
-        return {};
+        return std::nullopt;
     }
 
-    const QString returnedPath = qvariant_cast<QDBusObjectPath>(
-                                         reply.arguments().front())
-                                         .path();
+    const QString returnedPath = reply.value().path();
     if (returnedPath != requestPath) {
         connection.disconnect(
                 kPortalService,
@@ -167,11 +190,14 @@ QString OpenPortalDialog(const QString &title,
                     QStringLiteral("Response"),
                     &response,
                     SLOT(HandleResponse(uint,QVariantMap)))) {
-            return {};
+            return std::nullopt;
         }
     }
 
-    response.loop.exec();
+    // (the desktop's service gone with its dialog: no answer will come)
+    QDBusServiceWatcher service(kPortalService, connection, QDBusServiceWatcher::WatchForUnregistration);
+    QObject::connect(&service, &QDBusServiceWatcher::serviceUnregistered, &response.loop, &QEventLoop::quit);
+    if (!response.answered) response.loop.exec();
     connection.disconnect(
             kPortalService,
             returnedPath,
@@ -182,6 +208,36 @@ QString OpenPortalDialog(const QString &title,
     return response.selectedPath;
 }
 
+// Qt's own dialog, for a desktop without one.
+QString OpenOwnDialog(const QString &title, const QString &initialPath, PortalDialogKind kind,
+                      const QString &filterName = {}, const QString &extension = {}) {
+    if (qobject_cast<QApplication *>(QCoreApplication::instance()) == nullptr) return {};
+    QFileDialog dialog(nullptr, title);
+    dialog.setOption(QFileDialog::DontUseNativeDialog);
+    dialog.setFileMode(kind == PortalDialogKind::OpenDirectory ? QFileDialog::Directory
+                       : kind == PortalDialogKind::SaveFile    ? QFileDialog::AnyFile
+                                                               : QFileDialog::ExistingFile);
+    if (kind == PortalDialogKind::OpenDirectory) dialog.setOption(QFileDialog::ShowDirsOnly);
+    if (kind == PortalDialogKind::SaveFile) {
+        dialog.setAcceptMode(QFileDialog::AcceptSave);
+        if (!extension.isEmpty()) {
+            dialog.setNameFilter(QStringLiteral("%1 (*.%2)").arg(filterName, extension));
+            dialog.setDefaultSuffix(extension);
+        }
+    }
+    const QFileInfo initial(initialPath);
+    if (!initialPath.isEmpty()) {
+        dialog.setDirectory(kind == PortalDialogKind::OpenDirectory || initial.isDir() ? initial.absoluteFilePath()
+                                                                                       : initial.absolutePath());
+        if (kind != PortalDialogKind::OpenDirectory && !initial.isDir()) dialog.selectFile(initial.fileName());
+    }
+    // over the window it belongs to
+    dialog.winId();
+    if (dialog.windowHandle() != nullptr) dialog.windowHandle()->setTransientParent(QGuiApplication::focusWindow());
+    if (dialog.exec() != QDialog::Accepted || dialog.selectedFiles().isEmpty()) return {};
+    return dialog.selectedFiles().constFirst();
+}
+
 }  // namespace
 
 SystemFileDialogBackend ActiveSystemFileDialogBackend() {
@@ -190,20 +246,22 @@ SystemFileDialogBackend ActiveSystemFileDialogBackend() {
 
 QString OpenSystemDirectoryDialog(const QString &title,
                                   const QString &initialDirectory) {
-    return OpenPortalDialog(title, initialDirectory,
-                            PortalDialogKind::OpenDirectory);
+    const std::optional<QString> chosen = OpenPortalDialog(title, initialDirectory, PortalDialogKind::OpenDirectory);
+    return chosen ? *chosen : OpenOwnDialog(title, initialDirectory, PortalDialogKind::OpenDirectory);
 }
 
 QString OpenSystemFileDialog(const QString &title,
                              const QString &initialPath) {
-    return OpenPortalDialog(title, initialPath, PortalDialogKind::OpenFile);
+    const std::optional<QString> chosen = OpenPortalDialog(title, initialPath, PortalDialogKind::OpenFile);
+    return chosen ? *chosen : OpenOwnDialog(title, initialPath, PortalDialogKind::OpenFile);
 }
 
 QString OpenSystemSaveDialog(const QString &title,
                              const QString &initialPath,
-                             const QString &,
-                             const QString &) {
-    return OpenPortalDialog(title, initialPath, PortalDialogKind::SaveFile);
+                             const QString &filterName,
+                             const QString &extension) {
+    const std::optional<QString> chosen = OpenPortalDialog(title, initialPath, PortalDialogKind::SaveFile);
+    return chosen ? *chosen : OpenOwnDialog(title, initialPath, PortalDialogKind::SaveFile, filterName, extension);
 }
 
 }  // namespace forevertas::app

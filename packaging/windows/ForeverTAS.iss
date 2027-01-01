@@ -39,6 +39,9 @@ Name: "{autodesktop}\ForeverTAS"; Filename: "{app}\ForeverTAS.exe"; Tasks: deskt
 [Tasks]
 Name: desktopicon; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"
 
+[UninstallDelete]
+Type: filesandordirs; Name: "{app}\replaced"
+
 [Run]
 Filename: "{app}\ForeverTAS.exe"; Description: "Launch ForeverTAS"; Flags: nowait postinstall skipifsilent
 Filename: "{app}\ForeverTAS.exe"; Flags: nowait skipifnotsilent
@@ -80,6 +83,13 @@ function OpenQueryProcess(Access: Cardinal; Inherit: Integer; Pid: Cardinal): In
   external 'OpenProcess@kernel32.dll stdcall';
 function QueryImage(Process: Integer; Flags: Cardinal; Buffer: String; var Count: Cardinal): Integer;
   external 'QueryFullProcessImageNameW@kernel32.dll stdcall';
+
+// While this setup is open, forevertas-mcp.exe does not start ForeverTAS (src/app/mcp_protocol.cpp, McpSetupRunning).
+function InitializeSetup: Boolean;
+begin
+  CreateMutex('ForeverTAS-setup');
+  Result := True;
+end;
 
 // Only query an image path for same-named candidates. No WMI service, remote provider,
 // elevation or process control. The local snapshot loop respects the caller's deadline.
@@ -126,12 +136,26 @@ begin
   end;
 end;
 
-// In use = the app still runs from it, or another process holds the file (a sharing or lock violation). Any other
-// refusal, such as a read-only file nobody runs (access denied), is no reason to wait: the install reports it.
-function ExecutableFree(const Path: String; Deadline: Int64): Boolean;
+// Another process holds the file (a sharing or lock violation). Any other refusal, such as a read-only file nobody runs
+// (access denied), is no reason to wait: the install reports it.
+function FileInUse(const Path: String): Boolean;
 var
   Handle: Integer;
   Error: Integer;
+begin
+  Result := False;
+  Handle := CreateFile(Path, GENERIC_WRITE, 0, 0, OPEN_EXISTING, 0, 0);
+  if Handle <> INVALID_HANDLE_VALUE then
+  begin
+    CloseHandle(Handle);
+    Exit;
+  end;
+  Error := DLLGetLastError();
+  Result := (Error = ERROR_SHARING_VIOLATION) or (Error = ERROR_LOCK_VIOLATION);
+end;
+
+// In use = the app still runs from it, or another process holds the file.
+function ExecutableFree(const Path: String; Deadline: Int64): Boolean;
 begin
   Result := True;
   if not FileExists(Path) then Exit;
@@ -140,22 +164,78 @@ begin
     Result := False;
     Exit;
   end;
-  Handle := CreateFile(Path, GENERIC_WRITE, 0, 0, OPEN_EXISTING, 0, 0);
-  if Handle <> INVALID_HANDLE_VALUE then
-  begin
-    CloseHandle(Handle);
-    Exit;
-  end;
-  Error := DLLGetLastError();
-  Result := (Error <> ERROR_SHARING_VIOLATION) and (Error <> ERROR_LOCK_VIOLATION);
+  Result := not FileInUse(Path);
 end;
 
-function PrepareToInstall(var NeedsRestart: Boolean): String;
+// An AI assistant keeps the forevertas-mcp.exe it started running for as long as it is open, also when ForeverTAS is
+// closed. That program and the DLLs it uses are in use then, and Windows replaces no such file. It does let one be
+// renamed: each moves to {app}\replaced, where the running program goes on using it, and a copy takes its place at once
+// (the folder is whole at every moment) for this setup to replace. The next setup deletes what was left there.
+var
+  MovedCount: Integer;
+
+procedure MoveAside(const Path, Kept: String);
+var
+  Moved: String;
+begin
+  if not ForceDirectories(Kept) then Exit;
+  MovedCount := MovedCount + 1;
+  Moved := Kept + '\' + IntToStr(MovedCount) + '-' + ExtractFileName(Path);
+  if not RenameFile(Path, Moved) then
+  begin
+    Log('In use, and could not be moved aside: ' + Path);
+    Exit;
+  end;
+  if FileCopy(Moved, Path, True) then
+    Log('In use, moved aside: ' + Path)
+  else if not RenameFile(Moved, Path) then
+    Log('Moved aside, and could not be put back: ' + Path);
+end;
+
+procedure MoveProgramsInUseAside(const Folder, Replaced, Kept: String);
+var
+  Found: TFindRec;
+  Path, Extension: String;
+begin
+  if not FindFirst(Folder + '\*', Found) then Exit;
+  try
+    repeat
+      Path := Folder + '\' + Found.Name;
+      if (Found.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then
+      begin
+        if (Found.Name <> '.') and (Found.Name <> '..') and (CompareText(Path, Replaced) <> 0) then
+          MoveProgramsInUseAside(Path, Replaced, Kept);
+      end
+      else begin
+        Extension := Lowercase(ExtractFileExt(Found.Name));
+        // (ForeverTAS.exe itself is closed, by the wait below or by Setup's own page)
+        if ((Extension = '.dll') or (Extension = '.exe')) and (CompareText(Found.Name, 'ForeverTAS.exe') <> 0) then
+          // (a read-only file refuses before it says whether it is in use)
+          if ((Found.Attributes and 1) <> 0) or FileInUse(Path) then MoveAside(Path, Kept);
+      end;
+    until not FindNext(Found);
+  finally
+    FindClose(Found);
+  end;
+end;
+
+procedure FreeFilesOfMcpServers;
+var
+  App, Replaced: String;
+begin
+  App := ExpandConstant('{app}');
+  Replaced := App + '\replaced';
+  // (what an assistant still open uses stays)
+  if DirExists(Replaced) then DelTree(Replaced, True, True, True);
+  if ProcessRunning(App + '\forevertas-mcp.exe', WaitClock + 10000) then
+    MoveProgramsInUseAside(App, Replaced, Replaced + '\' + IntToStr(WaitClock));
+end;
+
+procedure WaitForApp;
 var
   Exe: String;
   Started, Deadline, Remaining, Elapsed: Int64;
 begin
-  Result := '';
   // Hand-launched installs use the ordinary close-applications page.
   if not WizardSilent then Exit;
   Exe := ExpandConstant('{app}\ForeverTAS.exe');
@@ -170,4 +250,11 @@ begin
   end;
   Elapsed := WaitClock - Started;
   if Elapsed > 0 then Log(Format('Waited %d ms for ForeverTAS.exe to close.', [Elapsed]));
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := '';
+  WaitForApp;
+  FreeFilesOfMcpServers;
 end;

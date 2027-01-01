@@ -15,7 +15,8 @@ inline constexpr char kMcpServerName[] = "forevertas";
 inline constexpr char kMcpDefaultProtocolVersion[] = "2025-06-18";
 
 // The app's local socket (a named pipe on Windows), one per user: other users'
-// ForeverTAS never take it, and theirs is never reachable from here.
+// ForeverTAS never take it, and theirs is never reachable from here. The same
+// whatever environment the process was started with.
 QString McpSocketName();
 
 // The file a running ForeverTAS window holds (whether MCP is on or not), so
@@ -23,6 +24,8 @@ QString McpSocketName();
 QString McpPresenceLockPath();
 // Whether a ForeverTAS window holds it now.
 bool McpAppRunning();
+// Whether ForeverTAS's setup is open (an update; Windows only).
+bool McpSetupRunning();
 
 // Where the bridge writes files given without a folder (CSV, screenshots).
 QString McpOutputDirectory();

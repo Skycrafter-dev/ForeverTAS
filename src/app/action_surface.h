@@ -76,8 +76,8 @@ struct Exclusion {
 
 struct ContextValue {
     QString name;
-    QString type;          // list, bool, integer, number, time_ms, string
-    QJsonObject item;      // list: field -> type
+    QString type;          // list, object, bool, integer, number, time_ms, string
+    QJsonObject item;      // list item / object: field -> type
 };
 
 // The surface objects: name, meta-object, scope.

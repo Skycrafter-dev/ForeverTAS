@@ -61,6 +61,9 @@ class RemoteSearch final : public QObject {
 public:
     explicit RemoteSearch(QObject *parent = nullptr);
     ~RemoteSearch() override;
+    // What must be over before the process ends (the destructor's work, once): for an app that ends without
+    // destroying this (main.cpp).
+    void shutDown();
 
     bool open() const { return open_; }
     void setOpen(bool open);
@@ -112,6 +115,8 @@ public:
     QStringList roomLending() const { return lendRooms_; }
     // The lent machine runs (for a group or a room).
     bool lenderRunning() const;
+    // ForeverTAS closes: nothing is lent any more.
+    void endLending();
     // Why this computer lends nothing now though it would ("" when nothing stops it): it searches on its GPU,
     // nothing is set to lend, no Packs folder.
     QString lenderProblem() const { return lenderProblem_; }
@@ -156,7 +161,6 @@ private:
     bool open_ = false;
     RemoteHub sessionHub_;
     bool sessionOpen_ = false;
-    bool sessionClosing_ = false;   // (closed on purpose: once it has, it opens again if wanted by then)
     QString sessionMapKey_;
     QString status_;
     QSet<QString> unused_;
@@ -182,6 +186,7 @@ private:
     QString groupMessage_;
     QString packsDirectory_;
     QString lenderApp_;
+    bool lendingOver_ = false;
     QProcess *lender_ = nullptr;
     QString lenderProblem_;   // what the lending process said it cannot lend ("": nothing)
     QStringList lentTo_;   // the groups it lends to ("room:CODE": a room)

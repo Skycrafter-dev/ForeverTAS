@@ -1,7 +1,9 @@
 #ifndef FOREVERTAS_VIEWER_RENDER_MODULE_VIEW_H
 #define FOREVERTAS_VIEWER_RENDER_MODULE_VIEW_H
 
+#include "viewer/recorded_frames.h"
 #include "viewer/render_module_api.h"
+#include "viewer/track_wire.h"
 
 #include <QElapsedTimer>
 #include <QPointer>
@@ -47,6 +49,12 @@ class RenderModuleView : public QQuickItem {
     Q_PROPERTY(bool active READ active WRITE setActive NOTIFY activeChanged)
     Q_PROPERTY(QString packsDirectory READ packsDirectory WRITE
                        setPacksDirectory NOTIFY sourceChanged)
+    // What the map is built as: FTRM_WORLD_* (RaceViewerController's
+    // mapWorld); set along with the map.
+    Q_PROPERTY(int mapWorld READ mapWorld WRITE setMapWorld NOTIFY sourceChanged)
+    // When the recording's frames were drawn; set along with the map.
+    Q_PROPERTY(forevertas::viewer::RecordedFrames recordedFrames READ recordedFrames WRITE setRecordedFrames
+                       NOTIFY sourceChanged)
     Q_PROPERTY(QString mapPath READ mapPath WRITE setMapPath NOTIFY
                        sourceChanged)
     // The race view's controller: the module drives its selected run.
@@ -58,6 +66,9 @@ class RenderModuleView : public QQuickItem {
     // Whether the module draws the selected run's car.
     Q_PROPERTY(bool showCar READ showCar WRITE setShowCar NOTIFY
                        frameChanged)
+    Q_PROPERTY(bool trackWireframeAvailable READ trackWireframeAvailable CONSTANT)
+    Q_PROPERTY(bool showTrackWireframe READ showTrackWireframe WRITE
+                       setShowTrackWireframe NOTIFY frameChanged)
     Q_PROPERTY(QVector3D cameraPosition READ cameraPosition WRITE
                        setCameraPosition NOTIFY frameChanged)
     Q_PROPERTY(QVector3D cameraTarget READ cameraTarget WRITE
@@ -70,7 +81,7 @@ class RenderModuleView : public QQuickItem {
                        frameChanged)
     Q_PROPERTY(float clipFar READ clipFar WRITE setClipFar NOTIFY
                        frameChanged)
-    // The map's identity (the viewer's loadedMapKey): another replay of
+    // The map's identity (the viewer's loadedLookKey): another replay of
     // the same map loads nothing. Empty: the map path stands for it.
     Q_PROPERTY(QString mapKey READ mapKey WRITE setMapKey NOTIFY sourceChanged)
     // The maps the other tabs show: kept loaded, so going back to them
@@ -108,6 +119,10 @@ public:
     void setPacksDirectory(const QString &directory);
     QString mapPath() const;
     void setMapPath(const QString &path);
+    int mapWorld() const { return mapWorld_; }
+    void setMapWorld(int value);
+    RecordedFrames recordedFrames() const { return recordedFrames_; }
+    void setRecordedFrames(const RecordedFrames &value);
     QString mapKey() const { return mapKey_; }
     void setMapKey(const QString &key);
     QStringList keptMapKeys() const { return keptMapKeys_; }
@@ -118,6 +133,9 @@ public:
     void setRaceTimeMs(double timeMs);
     bool showCar() const;
     void setShowCar(bool show);
+    bool trackWireframeAvailable() const;
+    bool showTrackWireframe() const;
+    void setShowTrackWireframe(bool show);
     QVector3D cameraPosition() const;
     void setCameraPosition(const QVector3D &position);
     QVector3D cameraTarget() const;
@@ -171,13 +189,16 @@ private:
     QStringList keptIdentities() const;
     void frameDrawn(quint64 source);
     void frameFailed(quint64 source, const QString &error);
+    void imageFailed(quint64 source, const QString &error);
     void refreshControls();
+    void refreshTrackWire();
     void cleanup();
     void reloadLater();
     // Eco mode: no map stays loaded but the one shown, none once another
     // view is chosen.
     void ecoModeChanged();
     void letGoOfMaps();
+    void letGoOfPrepared();
     // The graphics card was lost and the module's device replaced
     // (render_module_library.h): the maps are loaded again on the new one.
     void deviceReplaced();
@@ -194,17 +215,27 @@ private:
     bool active_ = false;
     QString packsDirectory_;
     QString mapPath_;
+    int mapWorld_ = 0;   // FTRM_WORLD_GAME
+    RecordedFrames recordedFrames_;
     QString mapKey_;
     QStringList keptMapKeys_;
     // The map shown (packs + map key), and those the renderer holds.
     QString identity_;
     QSet<QString> loaded_;
+    // Bumped when loaded_ is forgotten; the renderer has it since its last sync.
+    quint64 round_ = 1;
     bool sourceCheckQueued_ = false;
     QString loadingIdentity_;
     QString preparedIdentity_;
     QPointer<RaceViewerController> viewer_;
+    // The viewer's wire (refreshTrackWire), the map it is for (as identity_)
+    // and its revision.
+    std::shared_ptr<const TrackWire> trackWire_;
+    QString trackWireIdentity_;
+    quint64 trackWireRevision_ = 0;
     double raceTimeMs_ = 0.0;
     bool showCar_ = true;
+    bool showTrackWireframe_ = false;
     QVector3D cameraPosition_{};
     QVector3D cameraTarget_{0.0f, 0.0f, 1.0f};
     QVector3D cameraUp_{0.0f, 1.0f, 0.0f};
@@ -218,6 +249,7 @@ private:
     bool loading_ = false;
     QElapsedTimer loadingClock_;
     QTimer loadingTick_;
+    QTimer imageRetry_;
     // When the map was last loaded again after a failed frame.
     QElapsedTimer reloadedAfterFailure_;
     QSize frameSize_;

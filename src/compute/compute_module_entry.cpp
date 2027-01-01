@@ -1,4 +1,4 @@
-// The one symbol a GPU module exports (only built into modules).
+// Entry points exported by a device compute module.
 #include "compute/compute_local.h"
 #include "diagnostics/diagnostics_log.h"
 #include "forevertas_compute_abi.h"
@@ -39,4 +39,8 @@ const compute::ModuleApi kApi{
 
 FOREVERTAS_COMPUTE_EXPORT const forevertas::compute::ModuleApi *ForeverTasComputeModule() {
     return &kApi;
+}
+
+FOREVERTAS_COMPUTE_EXPORT void ForeverTasReleaseGpuCaches() {
+    forevertas::DropCachedGpuSandboxes(kBackend);
 }

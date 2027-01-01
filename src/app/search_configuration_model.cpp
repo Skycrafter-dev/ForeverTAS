@@ -4,6 +4,8 @@
 
 #include "input_timeline_time.h"
 #include "searches/algorithm_registry.h"
+#include "searches/release_search_features.h"
+#include "searches/search_runner.h"
 
 #include <QByteArray>
 #include <QJsonArray>
@@ -109,16 +111,14 @@ SearchConfigurationModel::SearchConfigurationModel(SetupStore &store) : store_(s
 }
 
 void SearchConfigurationModel::reload() {
-    const OptionConfiguration defaultSearch =
-            DefaultSearchAlgorithmConfiguration();
-    const OptionConfiguration defaultEvaluation =
-            DefaultEvaluationTargetConfiguration();
+    reloadVoiceSelections(true);
+    loadModifierPasses();
+}
 
+void SearchConfigurationModel::reloadVoiceSelections(bool includeTarget, bool restorePasses) {
+    const OptionConfiguration defaultSearch = DefaultSearchAlgorithmConfiguration();
     searchAlgorithmId_ = StoredValue(store_,
             kSearchAlgorithmKey, QString::fromStdString(defaultSearch.id));
-    evaluationTargetId_ = StoredValue(store_,
-            kEvaluationTargetKey,
-            QString::fromStdString(defaultEvaluation.id));
 
     if (const SearchAlgorithmRegistration *const registration =
                 FindSearchAlgorithm(searchAlgorithmId_.toStdString())) {
@@ -132,6 +132,12 @@ void SearchConfigurationModel::reload() {
         searchAlgorithmId_ = QString::fromStdString(defaultSearch.id);
     }
 
+    loadSearchAlgorithmSettings();
+    if (restorePasses) loadModifierPasses();
+    if (!includeTarget) return;
+    const OptionConfiguration defaultEvaluation = DefaultEvaluationTargetConfiguration();
+    evaluationTargetId_ = StoredValue(store_,
+            kEvaluationTargetKey, QString::fromStdString(defaultEvaluation.id));
     if (const EvaluationTargetRegistration *const registration =
                 FindEvaluationTarget(evaluationTargetId_.toStdString())) {
         const QString canonical = QString::fromStdString(registration->id);
@@ -159,6 +165,16 @@ QVariantList SearchConfigurationModel::modifierOptions() const {
 
 QVariantList SearchConfigurationModel::evaluationTargetOptions() const {
     return OptionList(EvaluationTargetRegistry());
+}
+
+QString SearchConfigurationModel::releaseHoldNotice(const QString &conditionScript) const {
+    if (const auto *reason = release_search::HeldScriptFeature(conditionScript.toStdString()))
+        return QString::fromLatin1(reason);
+    if (evaluationTargetId_ == QLatin1String(kScriptedTargetEvaluationId))
+        if (const auto *reason = release_search::HeldScriptFeature(
+                    evaluationTargetSettings_.value(QStringLiteral("script")).toString().toStdString()))
+            return QString::fromLatin1(reason);
+    return {};
 }
 
 QString SearchConfigurationModel::searchAlgorithmId() const {
@@ -290,6 +306,24 @@ bool SearchConfigurationModel::setEvaluationTargetSetting(
                 QStringLiteral("evaluation"), evaluationTargetId_, key, value);
     }
     return true;
+}
+
+void SearchConfigurationModel::reloadLocalFeatureEvaluationSelection() {
+    const auto option = StoredValue(store_, kEvaluationTargetKey,
+            QString::fromStdString(DefaultEvaluationTargetConfiguration().id));
+    const auto *const registered = FindEvaluationTarget(option.toStdString());
+    evaluationTargetId_ = QString::fromStdString(registered ? registered->id : DefaultEvaluationTargetConfiguration().id);
+    loadEvaluationTargetSettings();
+}
+
+void SearchConfigurationModel::reloadLocalFeatureTargetFields(const QStringList &keys) {
+    const auto *const registration = FindEvaluationTarget(evaluationTargetId_.toStdString());
+    if (!registration) return;
+    const auto stored = LoadOptionSettings(store_, QStringLiteral("evaluation"), *registration);
+    // Geometry belongs to the selected trigger; don't reload it (or the
+    // strategy) when rewriting a few independent evaluation options.
+    for (const auto &key : keys)
+        if (stored.contains(key)) evaluationTargetSettings_.insert(key, stored.value(key));
 }
 
 bool SearchConfigurationModel::addModifierPass(const QString &id) {
@@ -493,6 +527,13 @@ bool SearchConfigurationModel::restoreModifierWindows(const QVariantList &wanted
     return true;
 }
 
+bool SearchConfigurationModel::restoreModifierPasses(const QVariantList &recorded) {
+    if (recorded.isEmpty() || recorded == modifierPasses_) return false;
+    modifierPasses_ = recorded;
+    persistModifierPasses();
+    return true;
+}
+
 bool SearchConfigurationModel::setModifierPassSetting(
         int index,
         const QString &key,
@@ -563,9 +604,11 @@ QString SettingsProblem(const QString &where, const Registration &registration,
 
 SearchConfigurationValidation SearchConfigurationModel::validate(
         std::uint32_t tickDurationMs,
-        std::uint32_t simulationHorizonMs, bool baselineOnly) const {
+        std::uint32_t simulationHorizonMs, bool baselineOnly,
+        const SearchConfigurationModel *strategyPreview) const {
+    const auto &strategy = strategyPreview ? *strategyPreview : *this;
     const SearchAlgorithmRegistration *const searchRegistration =
-            FindSearchAlgorithm(baselineOnly ? DefaultSearchAlgorithmConfiguration().id : searchAlgorithmId_.toStdString());
+            FindSearchAlgorithm(baselineOnly ? DefaultSearchAlgorithmConfiguration().id : strategy.searchAlgorithmId_.toStdString());
     if (searchRegistration == nullptr) {
         return {{}, QStringLiteral("Choose a search.")};
     }
@@ -576,7 +619,7 @@ SearchConfigurationValidation SearchConfigurationModel::validate(
     }
 
     const OptionSettings searchSettings =
-            baselineOnly ? DefaultSearchAlgorithmConfiguration().settings : ToOptionSettings(searchAlgorithmSettings_);
+            baselineOnly ? DefaultSearchAlgorithmConfiguration().settings : ToOptionSettings(strategy.searchAlgorithmSettings_);
     const auto resolvedEvaluation = ResolveHorizonWindowSettings(
             ToOptionSettings(evaluationTargetSettings_), tickDurationMs, simulationHorizonMs, false);
     if (!resolvedEvaluation) return {{}, QStringLiteral("Target: choose when it ends.")};
@@ -659,12 +702,15 @@ SearchConfigurationValidation SearchConfigurationModel::validate(
                             "The target's time window ends before it starts.")};
     }
     if (plan.endTimeMs > simulationHorizonMs) {
+        const std::int64_t tick = tickDurationMs;
+        const std::int64_t fixingHorizonMs = (plan.endTimeMs + tick - 1) / tick * tick;
         return {{},
                 QStringLiteral(
-                        "The target goes on until %1 ms, past the simulation horizon "
-                        "(%2 ms). Lengthen the horizon or end the target earlier.")
+                        "The target goes on until %1 ms, past the search end (%2 ms). "
+                        "Extend the search end or end the target earlier.")
                         .arg(plan.endTimeMs)
-                        .arg(simulationHorizonMs)};
+                        .arg(simulationHorizonMs),
+                fixingHorizonMs <= kMaximumSimulationHorizonMs ? fixingHorizonMs : 0};
     }
 
     return {SearchComponentConfiguration{

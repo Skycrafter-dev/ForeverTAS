@@ -20,8 +20,12 @@ QtObject {
     // are then drawn as plain dark sheets.
     property bool glassAvailable: true
 
-    // View > Zoom scales every panel, menu and popup (not the race view).
-    property real zoom: 1.0
+    // View > Zoom: the size the user chose for every panel, menu and popup
+    // (not the race view).
+    property real userZoom: 1.0
+    // The size they are drawn at: smaller in a small window, so that the
+    // layout still fits (Main sets it, with DockDefaults.zoomFor).
+    property real zoom: userZoom
     // View > Glass look.
     property real darkening: defaultDarkening   // how much the glass darkens what is behind it
     property real blur: defaultBlur             // how blurred the race view is through the glass

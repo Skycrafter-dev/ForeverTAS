@@ -10,6 +10,8 @@ namespace {
 
 constexpr std::uint64_t kMinimumMemoryHeadroomBytes =
         512ull * 1024ull * 1024ull;
+// Where others hold most of the card.
+constexpr std::uint64_t kLeastMemoryHeadroomBytes = 64ull * 1024ull * 1024ull;
 // What stays free beside what the card already holds for others (the
 // desktop, other programs): growth room for them and the driver.
 constexpr double kMemoryHeadroomFraction = 0.06;
@@ -66,6 +68,11 @@ void CudaCalibrationSafetyPlanner::Observe(
             profile.residentDeviceBytes);
     existing->reservationBytesPerCandidate = std::max(
             existing->reservationBytesPerCandidate, profile.reservationBytesPerCandidate);
+    existing->bytesPerCandidate = std::max(existing->bytesPerCandidate, profile.bytesPerCandidate);
+    existing->bytesPerLane = std::max(existing->bytesPerLane, profile.bytesPerLane);
+    existing->sessionBytes = profile.sessionBytes;
+    existing->lanes = profile.lanes;
+    existing->mostLanes = profile.mostLanes;
     existing->kernelMilliseconds = std::max(
             existing->kernelMilliseconds,
             profile.kernelMilliseconds);
@@ -81,6 +88,10 @@ void CudaCalibrationSafetyPlanner::Observe(
             profile.simulationTheoreticalOccupancy;
 }
 
+std::uint64_t GpuMemoryKeptFree(std::uint64_t totalBytes, std::uint64_t ours) {
+    return std::max(kLeastMemoryHeadroomBytes, std::min(totalBytes / 100u * 15u, ours / 4u));
+}
+
 CudaCalibrationSafetyDecision CudaCalibrationSafetyPlanner::Evaluate(
         std::uint32_t candidateBatchSize,
         std::uint32_t currentBatchCapacity,
@@ -92,12 +103,20 @@ CudaCalibrationSafetyDecision CudaCalibrationSafetyPlanner::Evaluate(
         return Unsafe(
                 "CUDA calibration has no measured device profile");
     }
-    if (limits.totalMemoryBytes == 0u || limits.freeMemoryBytes == 0u) {
+    // A size that ran in a session as large as this one takes nothing more
+    // from the card: safe however little other programs leave free.
+    const bool alreadyHeld =
+            candidateBatchSize <= currentBatchCapacity &&
+            std::any_of(profiles_.begin(), profiles_.end(),
+                        [&](const CudaCalibrationBatchProfile &profile) {
+                            return profile.batchSize >= candidateBatchSize;
+                        });
+    if (limits.totalMemoryBytes == 0u ||
+        (limits.freeMemoryBytes == 0u && !alreadyHeld)) {
         return Unsafe("GPU memory limits are incomplete");
     }
     if (limits.requireCudaExecutionLimits) {
-        if (limits.totalMemoryBytes == 0u || limits.freeMemoryBytes == 0u ||
-            limits.maximumThreadsPerBlock == 0u ||
+        if (limits.maximumThreadsPerBlock == 0u ||
             limits.maximumGridDimensionX == 0u ||
             limits.registersPerBlock == 0u ||
             limits.registersPerMultiprocessor == 0u ||
@@ -155,11 +174,20 @@ CudaCalibrationSafetyDecision CudaCalibrationSafetyPlanner::Evaluate(
     }
 
     CudaCalibrationSafetyDecision result;
-    result.reservedMemoryHeadroomBytes = std::max(
-            kMinimumMemoryHeadroomBytes,
-            SaturatingCeil(
-                    static_cast<double>(limits.totalMemoryBytes) *
-                    kMemoryHeadroomFraction));
+    // (never more than FV leaves: a card whose others leave little is searched with what there is)
+    result.reservedMemoryHeadroomBytes = std::min(
+            std::max(
+                    kMinimumMemoryHeadroomBytes,
+                    SaturatingCeil(
+                            static_cast<double>(limits.totalMemoryBytes) *
+                            kMemoryHeadroomFraction)),
+            GpuMemoryKeptFree(limits.totalMemoryBytes, SaturatingAdd(limits.freeMemoryBytes, limits.heldMemoryBytes)));
+    if (alreadyHeld) {
+        result.predictedKernelMilliseconds =
+                PredictKernelMilliseconds(candidateBatchSize);
+        result.safe = true;
+        return result;
+    }
     if (limits.freeMemoryBytes <= result.reservedMemoryHeadroomBytes) {
         return Unsafe(
                 "CUDA free memory is already inside the required "
@@ -171,12 +199,11 @@ CudaCalibrationSafetyDecision CudaCalibrationSafetyPlanner::Evaluate(
                                ? EstimateResidentBytes(
                                          candidateBatchSize)
                                : EstimateTransientReservationBytes(
-                                         candidateBatchSize))
+                                         candidateBatchSize, currentBatchCapacity))
                     : 0u;
-    const std::uint64_t localWorkingSetBytes =
-            EstimateLocalWorkingSetBytes(candidateBatchSize, limits);
-    result.requiredTransientBytes =
-            SaturatingAdd(reservationBytes, localWorkingSetBytes);
+    // (Not the kernels' stacks: the driver takes them for all threads that the card can run when a kernel is launched for the first time,
+    // be it for one attempt, and keeps them. What is free now is free beside them.)
+    result.requiredTransientBytes = reservationBytes;
     const std::uint64_t usableMemory =
             limits.freeMemoryBytes - result.reservedMemoryHeadroomBytes;
     if ((candidateBatchSize > currentBatchCapacity &&
@@ -224,7 +251,11 @@ std::optional<std::uint32_t> CudaCalibrationSafetyPlanner::LargestFittingBatch(
                                            (largest->batchCapacity - smallest->batchCapacity));
         kept = std::max(0.0, static_cast<double>(largest->residentDeviceBytes) - perAttempt * largest->batchCapacity);
     }
+    const bool stated = StatedBytes(largest->batchCapacity, 0u).has_value();
     const auto sessionBytes = [&](std::uint32_t batch) {
+        if (stated)
+            return SaturatingCeil(*StatedBytes(batch, growth ? largest->batchCapacity : 0u) *
+                                  (cautious ? kAllocationEstimateMargin : 1.0));
         return SaturatingCeil(((growth ? 0.0 : kept) + perAttempt * batch) *
                               (cautious ? kAllocationEstimateMargin : 1.0));
     };
@@ -242,6 +273,56 @@ std::optional<std::uint32_t> CudaCalibrationSafetyPlanner::LargestFittingBatch(
             over = middle;
     }
     return fits;
+}
+
+std::uint64_t CudaCalibrationSafetyPlanner::BytesToStart(
+        std::uint32_t attempts, std::uint64_t stackBytes, std::uint64_t totalBytes) const {
+    constexpr std::uint64_t step = 64ull << 20u;
+    for (std::uint64_t left = step; left <= totalBytes; left += step) {
+        const std::uint64_t kept = GpuMemoryKeptFree(totalBytes, left);
+        const std::optional<std::uint32_t> fits = left > kept ? LargestFittingBatch(attempts, left - kept) : 0u;
+        if (!fits) return 0u;
+        if (*fits >= attempts) return (left + stackBytes + step - 1u) / step * step;
+    }
+    return 0u;
+}
+
+std::optional<double> CudaCalibrationSafetyPlanner::StatedBytes(
+        std::uint32_t capacity, std::uint32_t grownFrom) const {
+    double most = 0.0;
+    for (const CudaCalibrationBatchProfile &profile : profiles_) {
+        if (profile.sessionBytes[0] != 0u) {
+            // (between two of the sizes told on the line through them, beyond the last on its own)
+            const auto held = [&profile](std::uint32_t size) {
+                const std::size_t last = profile.sessionBytes.size() - 1u;
+                std::size_t at = 0u;
+                while (at + 1u < last && (std::uint64_t{2} << at) <= size) ++at;
+                const double from = static_cast<double>(profile.sessionBytes[at]), to = static_cast<double>(profile.sessionBytes[at + 1u]);
+                const double width = static_cast<double>(std::uint64_t{1} << at);
+                return from + (to - from) * (static_cast<double>(size) - width) / width;
+            };
+            most = std::max(most, grownFrom == 0u ? held(capacity) : std::max(1.0, held(capacity) - held(grownFrom)));
+            continue;
+        }
+        if (profile.bytesPerCandidate == 0u) return std::nullopt;
+        const double perCandidate = static_cast<double>(profile.bytesPerCandidate);
+        const double perLane = static_cast<double>(profile.bytesPerLane);
+        const double lanes = std::min(capacity, profile.mostLanes);
+        double bytes = 0.0;
+        if (grownFrom != 0u) {
+            bytes = perCandidate * capacity;
+            if (lanes != static_cast<double>(std::min(grownFrom, profile.mostLanes))) bytes += perLane * lanes;
+        } else {
+            // (never less than its candidates and lanes alone)
+            bytes = std::max(static_cast<double>(profile.residentDeviceBytes) +
+                                     perCandidate * (static_cast<double>(capacity) - profile.batchCapacity) +
+                                     perLane * (lanes - profile.lanes),
+                             perCandidate * capacity + perLane * lanes);
+        }
+        most = std::max(most, bytes);
+    }
+    if (profiles_.empty()) return std::nullopt;
+    return most;
 }
 
 const CudaCalibrationBatchProfile &
@@ -275,7 +356,9 @@ CudaCalibrationSafetyPlanner::ProfileForBatchSize(
 
 std::uint64_t
 CudaCalibrationSafetyPlanner::EstimateTransientReservationBytes(
-        std::uint32_t candidateBatchSize) const {
+        std::uint32_t candidateBatchSize, std::uint32_t currentBatchCapacity) const {
+    if (const std::optional<double> stated = StatedBytes(candidateBatchSize, currentBatchCapacity))
+        return SaturatingCeil(*stated * kAllocationEstimateMargin);
     double maximumBytesPerCandidate = 0.0;
     std::uint64_t fixedAllowance = 0;
     for (const auto &profile : profiles_)
@@ -318,6 +401,8 @@ std::uint64_t CudaCalibrationSafetyPlanner::EstimateResidentBytes(
     if (profiles_.empty()) {
         return 0u;
     }
+    if (const std::optional<double> stated = StatedBytes(candidateBatchSize, 0u))
+        return SaturatingCeil(*stated * kAllocationEstimateMargin);
     std::uint64_t reservationBound = 0;
     std::uint64_t retainedBytes = 0;
     for (const auto &profile : profiles_) {
@@ -365,37 +450,6 @@ std::uint64_t CudaCalibrationSafetyPlanner::EstimateResidentBytes(
             (maximumFixedBytes +
              maximumBytesPerCandidate * candidateBatchSize) *
             kAllocationEstimateMargin);
-}
-
-std::uint64_t
-CudaCalibrationSafetyPlanner::EstimateLocalWorkingSetBytes(
-        std::uint32_t candidateBatchSize,
-        const CudaCalibrationDeviceLimits &limits) const {
-    if (!limits.requireCudaExecutionLimits) {
-        return 0u;
-    }
-
-    if (profiles_.empty()) {
-        return 0u;
-    }
-    const CudaCalibrationBatchProfile &profile =
-            ProfileForBatchSize(candidateBatchSize);
-    if (profile.simulationLocalBytesPerThread == 0u) {
-        return 0u;
-    }
-    const long double maximumResidentThreads =
-            static_cast<long double>(
-                    profile.simulationActiveBlocksPerMultiprocessor) *
-            profile.simulationThreadsPerBlock *
-            limits.multiprocessorCount;
-    const long double residentThreads = std::min(
-            static_cast<long double>(candidateBatchSize),
-            maximumResidentThreads);
-    return SaturatingCeil(
-            static_cast<double>(
-                    residentThreads *
-                    profile.simulationLocalBytesPerThread *
-                    kAllocationEstimateMargin));
 }
 
 double CudaCalibrationSafetyPlanner::PredictKernelMilliseconds(

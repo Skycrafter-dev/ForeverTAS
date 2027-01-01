@@ -3,11 +3,13 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
+#include <QHash>
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QRegularExpression>
 #include <QStandardPaths>
 
+#include <algorithm>
 
 namespace forevertas::viewer {
 
@@ -75,6 +77,65 @@ QStringList DebuggerTerminalArguments(DebuggerTerminalPlatform platform, const Q
     QString command = quote(lldb);
     for (const auto &argument : arguments) command += QLatin1Char(' ') + quote(argument);
     return {QStringLiteral("-qefc"), command, QStringLiteral("/dev/null")};
+}
+
+namespace {
+
+bool IsWordLetter(QChar letter) {
+    const char16_t c = letter.unicode();
+    return (c >= u'a' && c <= u'z') || (c >= u'A' && c <= u'Z') || (c >= u'0' && c <= u'9') || c == u'_';
+}
+
+bool HasOnItsOwn(QStringView line, QStringView name) {
+    for (qsizetype at = line.indexOf(name); at >= 0; at = line.indexOf(name, at + 1)) {
+        const qsizetype end = at + name.size();
+        if ((at == 0 || !IsWordLetter(line[at - 1])) && (end == line.size() || !IsWordLetter(line[end]))) return true;
+    }
+    return false;
+}
+
+} // namespace
+
+// A pause has hundreds of variables and the engine a few hundred thousand lines: each line's words are looked up once,
+// and only names that are not one word ("[0]") are searched for.
+QStringList InlineValuesByLine(const std::vector<InlineVariable> &variables, const QStringList &lines) {
+    constexpr std::size_t kShown = 3;
+    // (the first three variables of a name are all that can show)
+    QHash<QStringView, std::vector<std::size_t>> words, others;
+    for (std::size_t index = 0; index < variables.size(); ++index) {
+        const QString &name = variables[index].name;
+        if (name.isEmpty() || name == QStringLiteral("this")) continue;
+        auto &same = (std::all_of(name.cbegin(), name.cend(), IsWordLetter) ? words : others)[name];
+        if (same.size() < kShown) same.push_back(index);
+    }
+    QStringList result;
+    result.reserve(lines.size());
+    std::vector<std::size_t> found;
+    for (const QString &text : lines) {
+        const QStringView line(text);
+        found.clear();
+        const auto add = [&found](const std::vector<std::size_t> &same) { found.insert(found.end(), same.begin(), same.end()); };
+        for (qsizetype at = 0; at < line.size() && !words.isEmpty();) {
+            if (!IsWordLetter(line[at])) {
+                ++at;
+                continue;
+            }
+            const qsizetype begin = at;
+            while (at < line.size() && IsWordLetter(line[at])) ++at;
+            if (const auto same = words.constFind(line.sliced(begin, at - begin)); same != words.cend()) add(*same);
+        }
+        for (auto same = others.cbegin(); same != others.cend(); ++same)
+            if (HasOnItsOwn(line, same.key())) add(*same);
+        std::sort(found.begin(), found.end());
+        found.erase(std::unique(found.begin(), found.end()), found.end());
+        QStringList values;
+        for (std::size_t shown = 0; shown < std::min(found.size(), kShown); ++shown) {
+            const InlineVariable &variable = variables[found[shown]];
+            values.push_back(variable.name + QStringLiteral(" = ") + variable.value);
+        }
+        result.push_back(values.join(QStringLiteral("   ")));
+    }
+    return result;
 }
 
 QString ProbeDebuggerTools(const DebuggerTools &tools, const QString &worker, int timeoutMs) {

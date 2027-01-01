@@ -6,7 +6,7 @@ namespace forevertas::app {
 namespace {
 
 OptionConfiguration Search(bool improveBase) {
-    return {kBasicBruteForceSearchId, {{"autoPromoteBest", improveBase ? "true" : "false"}}};
+    return {kBasicBruteForceSearchId, {{"autoPromoteBest", improveBase ? "true" : "false"}, {"collectAttempts", "0"}}};
 }
 
 std::vector<BuiltInSetup> Make() {

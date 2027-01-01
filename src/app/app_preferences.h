@@ -10,9 +10,19 @@
 
 #include <optional>
 
+#include <array>
+
 class QThread;
 
 namespace forevertas::app {
+
+enum class GraphicsViewOption : size_t { InGameWireframe, SimplifiedRealCar };
+
+struct GraphicsViewPreference {
+    bool enabled = false;
+    quint64 revision = 0;
+    quint64 externalRevision = 0;
+};
 
 // What holds for every tab (docs/TABS.md): where the game is, this
 // computer's processor threads and graphics cards and how they batch, the
@@ -48,10 +58,6 @@ class AppPreferences final : public QObject {
     Q_PROPERTY(bool multipleGpus READ multipleGpus NOTIFY computeBackendsChanged)
     Q_PROPERTY(QString cudaCardName READ cudaCardName NOTIFY computeBackendsChanged)
     Q_PROPERTY(QString hipCardName READ hipCardName NOTIFY computeBackendsChanged)
-    Q_PROPERTY(bool approximatePhysicsAvailable READ approximatePhysicsAvailable NOTIFY
-                       computeBackendsChanged)
-    // The twin on CPU threads (the multi-threaded CPU backend, two workers or more).
-    Q_PROPERTY(bool approximatePhysicsCpuAvailable READ approximatePhysicsCpuAvailable CONSTANT)
     // The panels shown compact (smaller text and spacing), by panel id.
     Q_PROPERTY(QStringList compactPanels READ compactPanels NOTIFY compactPanelsChanged)
     // The questions a "Remember my choice" box answers once for all, as
@@ -80,6 +86,9 @@ class AppPreferences final : public QObject {
     Q_PROPERTY(bool tabGhosts READ tabGhosts WRITE setTabGhosts NOTIFY tabGhostsChanged)
     // The checkpoints' numbers over the race view.
     Q_PROPERTY(bool checkpointNumbers READ checkpointNumbers WRITE setCheckpointNumbers NOTIFY checkpointNumbersChanged)
+    Q_PROPERTY(bool texturedWireframe READ texturedWireframe NOTIFY graphicsViewChanged)
+    Q_PROPERTY(bool simplifiedGameCar READ simplifiedGameCar NOTIFY graphicsViewChanged)
+    Q_PROPERTY(int trajectoryTailMs READ trajectoryTailMs WRITE setTrajectoryTailMs NOTIFY trajectoryTailMsChanged)
     // Panels stay where they are: none dragged elsewhere or floating.
     Q_PROPERTY(bool panelsLocked READ panelsLocked WRITE setPanelsLocked NOTIFY panelsLockedChanged)
     // Space around and between the panels (off: edge to edge, square)
@@ -103,7 +112,7 @@ class AppPreferences final : public QObject {
     Q_PROPERTY(QString resultsFolder READ resultsFolder NOTIFY resultsSavingChanged)
     Q_PROPERTY(bool resultsFolderChosen READ resultsFolderChosen NOTIFY resultsSavingChanged)
     Q_PROPERTY(QString resultFileName READ resultFileName WRITE setResultFileName NOTIFY
-                       resultsSavingChanged)
+                       resultFileNameChanged)
 
 public:
     static AppPreferences &Instance();
@@ -121,22 +130,19 @@ public:
     bool hipCalibrationEnabled() const { return hipCalibrationEnabled_; }
     bool cudaAvailable() const { return cudaAvailable_; }
     bool hipAvailable() const { return hipAvailable_; }
-    // The twin (Approximate physics) runs on that card.
-    bool cudaApproximate() const { return cudaApproximate_; }
-    bool hipApproximate() const { return hipApproximate_; }
     QString cudaStatusText() const { return cudaStatusText_; }
     QString hipStatusText() const { return hipStatusText_; }
     bool multipleGpus() const;
     QString cudaCardName() const { return cudaCardName_; }
     QString hipCardName() const { return hipCardName_; }
-    bool approximatePhysicsAvailable() const { return cudaApproximate_ || hipApproximate_; }
-    bool approximatePhysicsCpuAvailable() const;
     QString improvementSound() const { return improvementSound_; }
     bool drawTargetsThroughBlocks() const { return drawTargetsThroughBlocks_; }
     bool voiceFeedbackEnabled() const { return voiceFeedbackEnabled_; }
     QString voiceFeedbackNotice() const { return voiceFeedbackNotice_; }
     void setVoiceFeedbackEnabled(bool enabled);
     Q_INVOKABLE void beginVoiceFeedback();
+    // Every row of the feedback log accepted so far is written (for an app that ends without its aboutToQuit).
+    static void FlushVoiceFeedback();
     Q_INVOKABLE QString feedbackModuleVersion() const;
     Q_INVOKABLE void recordVoiceFeedback(const QString &source,const QString &engine,const QString &version,
         const QString &transcript,const QString &command,const QString &status,const QString &message,
@@ -150,6 +156,14 @@ public:
     QString ecoModeNote() const;
     bool tabGhosts() const { return tabGhosts_; }
     bool checkpointNumbers() const { return checkpointNumbers_; }
+    static constexpr int kMaxTrajectoryTailMs = 120000;
+    int trajectoryTailMs() const { return trajectoryTailMs_; }
+    GraphicsViewPreference graphicsViewPreference(GraphicsViewOption option) const {
+        return graphicsView_[static_cast<size_t>(option)];
+    }
+    bool texturedWireframe() const { return graphicsViewPreference(GraphicsViewOption::InGameWireframe).enabled; }
+    bool simplifiedGameCar() const { return graphicsViewPreference(GraphicsViewOption::SimplifiedRealCar).enabled; }
+    bool applyLocalGraphicsView(GraphicsViewOption option, bool expected, bool wanted, quint64 externalRevision);
     bool panelsLocked() const { return panelsLocked_; }
     void setPanelsLocked(bool value);
     bool panelGaps() const { return panelGaps_; }
@@ -177,6 +191,8 @@ public slots:
     void setCpuWorkerCount(const QString &value);
     void setCudaParallelSampleCount(const QString &value);
     void setHipParallelSampleCount(const QString &value);
+    // The number a search's calibration chose: kept beside calibration's own setting.
+    void noteCalibratedSampleCount(bool hip, const QString &value);
     void setCudaCalibrationEnabled(bool value);
     void setHipCalibrationEnabled(bool value);
     void setImprovementSound(const QString &value);
@@ -186,6 +202,7 @@ public slots:
     void setEcoMode(bool value);
     void setTabGhosts(bool value);
     void setCheckpointNumbers(bool value);
+    void setTrajectoryTailMs(int value);
     void setStadiumSphere(bool value);
     void setTogetherCars(bool value);
     void setViewerVisible(bool value);
@@ -226,6 +243,7 @@ public slots:
     Q_INVOKABLE QString formatSpeed(double metersPerSecond) const;
 
 signals:
+    void uiSettingChanged(const QString &key);
     void packsDirectoryChanged();
     void autoDetectedPacksDirectoryChanged();
     void cpuWorkerCountChanged();
@@ -246,6 +264,8 @@ signals:
     void ecoModeChanged();
     void tabGhostsChanged();
     void checkpointNumbersChanged();
+    void trajectoryTailMsChanged();
+    void graphicsViewChanged();
     void panelsLockedChanged();
     void panelGapsChanged();
     void stadiumSphereChanged();
@@ -254,7 +274,9 @@ signals:
     void conditionReferenceShownChanged();
     void codesShownChanged();
     void targetMouseEditingLockedChanged();
+    // the results folder (every TAS and the tabs are saved in the new one)
     void resultsSavingChanged();
+    void resultFileNameChanged();
     // Anything a search's validity depends on changed.
     void searchPreferencesChanged();
 
@@ -272,12 +294,10 @@ private:
     QString cpuWorkerCount_;
     QString cudaParallelSampleCount_;
     QString hipParallelSampleCount_;
-    bool cudaCalibrationEnabled_ = false;
-    bool hipCalibrationEnabled_ = false;
+    bool cudaCalibrationEnabled_ = true;
+    bool hipCalibrationEnabled_ = true;
     bool cudaAvailable_ = false;
     bool hipAvailable_ = false;
-    bool cudaApproximate_ = false;
-    bool hipApproximate_ = false;
     QString cudaStatusText_;
     QString hipStatusText_;
     QString cudaCardName_;
@@ -293,6 +313,9 @@ private:
     bool voiceConfirmConsequences_ = false;
     bool tabGhosts_ = false;
     bool checkpointNumbers_ = true;
+    int trajectoryTailMs_ = 0;
+    std::array<GraphicsViewPreference, 2> graphicsView_{};
+    void setGraphicsView(GraphicsViewOption option, bool value, bool external);
     bool panelsLocked_ = false;
     bool panelGaps_ = true;
     bool stadiumSphere_ = false;

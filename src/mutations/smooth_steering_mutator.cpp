@@ -24,9 +24,9 @@ std::optional<Settings> ParseSettings(const OptionSettings &settings) {
     const auto count = ParseUnsignedDecimal32(settings.at("deformationCount"));
     const auto radius = ParseSignedDecimal(settings.at("radiusMs"));
     const auto amplitudeMinimum =
-            ParseNormalizedAnalogInput(settings.at("amplitudeMin"));
+            ParseSteeringChange(settings.at("amplitudeMin"));
     const auto amplitudeMaximum =
-            ParseNormalizedAnalogInput(settings.at("amplitudeMax"));
+            ParseSteeringChange(settings.at("amplitudeMax"));
     if (!window || !count || !radius || !amplitudeMinimum ||
         !amplitudeMaximum) return std::nullopt;
     return Settings{*window,
@@ -42,11 +42,11 @@ public:
 
     MutationResult Mutate(const MutationRequest &request) const override {
         std::vector<SandboxInputEvent> inputs = request.baselineInputs;
-        std::mt19937 random = ModifierRandom(
+        ModifierRandomEngine random = ModifierRandom(
                 settings_.window.seed, request.iterationIndex, request.passIndex);
         const std::int64_t tick = request.tickDurationMs;
         const bool indexed = settings_.window.minimumTimeMs >= request.mutableFromTimeMs &&
-                InputEventsAreCanonical(inputs, request.tickDurationMs);
+                InputEventsAreCanonical(inputs, request.AlignmentTickMs());
         struct SteeringValue {
             AnalogInputState value = 0;
             bool changed = false;
@@ -68,9 +68,10 @@ public:
             const std::int64_t start = std::max(
                     settings_.window.minimumTimeMs,
                     center - settings_.radiusMs);
-            const std::int64_t end = std::min(
-                    settings_.window.maximumTimeMs,
-                    center + settings_.radiusMs);
+            const std::int64_t end =
+                    settings_.radiusMs >= settings_.window.maximumTimeMs - center
+                    ? settings_.window.maximumTimeMs
+                    : center + settings_.radiusMs;
             auto next = steering.lower_bound(start);
             AnalogInputState held = next == steering.begin()
                     ? 0 : std::prev(next)->second.value;
@@ -106,7 +107,7 @@ public:
             }
             if (!indexed) NormalizeMutableInputEvents(inputs,
                                     request.baselineInputs,
-                                    request.tickDurationMs,
+                                    request.AlignmentTickMs(),
                                     request.mutableFromTimeMs);
         };
         if (request.segment != nullptr) {
@@ -146,10 +147,19 @@ public:
                     inputs.push_back(AnalogEvent(time, SandboxInputAction::Steer, state.value));
             }
             NormalizeMutableInputEvents(inputs, request.baselineInputs,
-                                        request.tickDurationMs, request.mutableFromTimeMs);
+                                        request.AlignmentTickMs(), request.mutableFromTimeMs);
         }
         return {inputs,
                 EffectiveInputChangeCount(request.baselineInputs, inputs)};
+    }
+
+    std::uint32_t RandomSeed() const override { return settings_.window.seed; }
+
+    std::unique_ptr<InputMutator> WithinTimes(
+            const MutationTimeRange &range) const override {
+        Settings part = settings_;
+        if (!ClipModifierWindow(part.window, range)) return nullptr;
+        return std::make_unique<SmoothSteeringMutator>(part);
     }
 
     std::int64_t EarliestMutationTimeMs() const override {
@@ -163,14 +173,14 @@ public:
     }
 
 private:
-    std::int64_t RandomCenter(std::mt19937 &random, std::int64_t tick) const {
+    std::int64_t RandomCenter(ModifierRandomEngine &random, std::int64_t tick) const {
         return RandomInteger<std::int64_t>(
                        random,
                        settings_.window.minimumTimeMs / tick,
                        settings_.window.maximumTimeMs / tick) * tick;
     }
 
-    AnalogInputState RandomAmplitude(std::mt19937 &random) const {
+    AnalogInputState RandomAmplitude(ModifierRandomEngine &random) const {
         return RandomInteger<AnalogInputState>(
                 random,
                 settings_.amplitudeMinimum,
@@ -211,6 +221,9 @@ std::optional<std::string> ValidateSmoothSteeringSettings(
                                                    tickDurationMs)) return error;
     if (parsed->deformationCount == 0u) {
         return "the deformation count must be 1 or more";
+    }
+    if (parsed->deformationCount > kMaximumChangesPerAttempt) {
+        return "the deformation count must be " + std::to_string(kMaximumChangesPerAttempt) + " or less";
     }
     if (parsed->radiusMs < 0 || parsed->radiusMs % tickDurationMs != 0) {
         return "the radius must be 0 ms or more, in steps of " + std::to_string(tickDurationMs) + " ms";

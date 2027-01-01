@@ -90,18 +90,23 @@ public:
     // none) kept on a point: where its lowest point is now, and from then
     // on the angles turn the car about it. The point can be typed.
     Q_INVOKABLE bool keepWheelOnPoint(int wheel);
+    Q_INVOKABLE bool placeLockedWheelOnVertex(const QString &targetId, int wheel, const QVector3D &point);
     Q_INVOKABLE bool setWheelPointComponent(int index, const QString &axis, const QString &value);
 
     QVariantList carShapes() const { return carShapes_; }
     void setCarShapes(const QVariantList &shapes);
     bool wheelsKnown() const;
     void setEditingEnabled(bool enabled);
+    // Which other tab's target a trigger is: that one is not removed.
+    void setUsedElsewhere(TriggerUser user) { usedElsewhere_ = std::move(user); }
 
 signals:
     void targetsChanged();
     void selectedTargetChanged();
     void editedTargetChanged();
     void editingEnabledChanged();
+    // Not removed: the target of that tab uses it.
+    void removalRefused(const QString &name, const QString &tab);
     void carShapesChanged();
 
 private:
@@ -130,6 +135,7 @@ private:
     QString nextDefaultName() const;
     void load(const QVariantMap &legacySettings);
     mutable TriggerListStore store_;
+    TriggerUser usedElsewhere_;
     QVariantMap legacySettings_;
     void persist() const;
     void notifyTargetChanged(int index);

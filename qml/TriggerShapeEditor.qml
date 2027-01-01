@@ -44,15 +44,21 @@ ColumnLayout {
 
             objectName: "shapeTargetNameField"
             Layout.fillWidth: true
+            // the one the typed name is for
+            property string typedFor: ""
             text: root.selected.name ?? ""
             enabled: !root.controller.running
                      && !root.controller.customVolumeDrawing
             selectByMouse: true
             maximumLength: 80
             placeholderText: qsTr("Name")
+            onTextEdited: typedFor = root.selected.id
             onEditingFinished: {
-                root.activeModel.setName(root.activeModel.editedIndex, text)
-                text = root.activeModel.editedTarget.name
+                if (typedFor.length > 0 && typedFor === root.selected.id)
+                    root.activeModel.setName(root.activeModel.editedIndex, text)
+                typedFor = ""
+                // (as stored: trimmed, or the old name when emptied)
+                text = Qt.binding(() => root.selected.name ?? "")
             }
         }
         IconButton {
@@ -108,10 +114,10 @@ ColumnLayout {
             updateSetting: (key, value) => {
                 if (root.customActive)
                     root.controller.customVolumeTargets.setOriginComponent(
-                        root.controller.customVolumeTargets.selectedIndex, key.slice(-1).toLowerCase(), value)
+                        root.controller.customVolumeTargets.editedIndex, key.slice(-1).toLowerCase(), value)
                 else
                     root.controller.cuboidTargets.setCenterComponent(
-                        root.controller.cuboidTargets.selectedIndex, key.slice(-1).toLowerCase(), value)
+                        root.controller.cuboidTargets.editedIndex, key.slice(-1).toLowerCase(), value)
             }
         }
         IconButton {
@@ -154,8 +160,30 @@ ColumnLayout {
         minimum: 0.001
         updateSetting: (key, value) => {
             root.controller.cuboidTargets.setSizeComponent(
-                root.controller.cuboidTargets.selectedIndex,
+                root.controller.cuboidTargets.editedIndex,
                 key.slice(-1).toLowerCase(),
+                value)
+        }
+    }
+
+    // and how it is turned, about x (pitch), y (yaw) and z (roll)
+    Vector3Settings {
+        objectName: "cuboidRotationSettings"
+        visible: !root.customActive
+        title: qsTr("Rotation")
+        decimals: 2
+        dragStep: 1
+        settings: root.selected
+        running: root.controller.running
+        xKey: "pitchDegrees"
+        yKey: "yawDegrees"
+        zKey: "rollDegrees"
+        minimum: -180
+        maximum: 180
+        updateSetting: (key, value) => {
+            root.controller.cuboidTargets.setAngle(
+                root.controller.cuboidTargets.editedIndex,
+                key.replace("Degrees", ""),
                 value)
         }
     }
@@ -179,7 +207,7 @@ ColumnLayout {
                      || root.controller.customVolumeDrawing
             onSelected: value =>
                 root.controller.customVolumeTargets.setPlane(
-                    root.controller.customVolumeTargets.selectedIndex,
+                    root.controller.customVolumeTargets.editedIndex,
                     value)
         }
 
@@ -201,7 +229,7 @@ ColumnLayout {
                 maximum: 10000000
                 onEdited: value =>
                     root.controller.customVolumeTargets.setDepth(
-                        root.controller.customVolumeTargets.selectedIndex,
+                        root.controller.customVolumeTargets.editedIndex,
                         value)
             }
         }
@@ -288,7 +316,7 @@ ColumnLayout {
                         maximum: 10000000
                         onEdited: value =>
                             root.controller.customVolumeTargets.setVertex(
-                                root.controller.customVolumeTargets.selectedIndex,
+                                root.controller.customVolumeTargets.editedIndex,
                                 modelData.index,
                                 "u",
                                 value)
@@ -308,7 +336,7 @@ ColumnLayout {
                         maximum: 10000000
                         onEdited: value =>
                             root.controller.customVolumeTargets.setVertex(
-                                root.controller.customVolumeTargets.selectedIndex,
+                                root.controller.customVolumeTargets.editedIndex,
                                 modelData.index,
                                 "v",
                                 value)
@@ -320,7 +348,7 @@ ColumnLayout {
                                  && root.selected.vertexCount > 3
                         onClicked:
                             root.controller.customVolumeTargets.removeVertex(
-                                root.controller.customVolumeTargets.selectedIndex,
+                                root.controller.customVolumeTargets.editedIndex,
                                 modelData.index)
                         ToolTip.visible: hovered
                         ToolTip.text: qsTr("Remove vertex")

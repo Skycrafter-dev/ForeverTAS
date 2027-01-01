@@ -292,6 +292,8 @@ signals:
     void yourNameChanged();
     void personJoined(const QString &person);
     void personLeft(const QString &person);
+    // Someone looks at another of their TASes, or has other TASes.
+    void shownTasChanged(const QString &person);
     // Someone started or stopped lending to this window, or the rooms it lends to changed.
     void lendingChanged();
     void groupSessionsListed(const QString &group, const QVariantList &sessions, const QString &error);
@@ -332,6 +334,8 @@ private:
     void fromPerson(const QString &from, const QJsonObject &message);
     bool send(const QJsonObject &message);
     void resetSession();
+    void endTies();
+    void failAsks(const QString &person, const QString &why);
 
     // A token bucket: `size` messages at once, then `perSecond`.
     struct Budget {
@@ -352,8 +356,8 @@ private:
     void changed(const QString &key);
     void scheduleUpdate();
     void sendUpdate();
-    // Adds what `key` has new to an update; false if nothing.
-    bool addToUpdate(const QString &key, QJsonObject &update);
+    // Adds what `key` has new to an update; what marks it as known to the others, for when it was sent (none: nothing new).
+    std::function<void()> addToUpdate(const QString &key, QJsonObject &update);
     QJsonObject tasState(const TogetherTas &tas, bool withInputs) const;
     bool sendState(const QString &to);
     bool searchWorthSending(const TogetherTas &tas, const Sent &sent) const;
@@ -422,6 +426,7 @@ private:
     // lending: the people this window lends to, their rooms, and the people lending to it
     QPointer<RemoteSearch> remote_;
     std::set<QString> lendingTo_, lentBy_;
+    std::set<QString> toldLend_;   // who was last told this window lends to them (told when it no longer does)
     std::map<QString, QString> lendRooms_;
     QString answeredRoom_;   // the room code the lenders were given
     QElapsedTimer sinceRoomOpened_;   // (a room that keeps failing is opened again at most every kReopenMs)
@@ -429,7 +434,8 @@ private:
     std::map<QString, qint64> askedAgain_;   // person -> clock_ ms: asked for their room again (theirs ended)
 
     InputsProvider inputsProvider_;
-    std::set<std::pair<QString, QString>> asked_;   // (person, row) asked and not answered yet
+    std::map<std::pair<QString, QString>, quint64> asked_;   // (person, row) asked and not answered yet: which ask
+    quint64 askSerial_ = 0;
 
     std::map<QString, int> sent_;
     qint64 sentBytes_ = 0;

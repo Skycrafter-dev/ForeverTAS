@@ -198,6 +198,12 @@ def bundle(folder: Path, out: Path, prefix: str) -> tuple[Path, str]:
     return target, hashlib.sha256(target.read_bytes()).hexdigest()
 
 
+def content_id(prefix: str, library: Path) -> str:
+    """A module's id names its content: the app reinstalls a module only when its id changes, so a changed
+    library must change the id (0.5.1's HIP fix kept the id "hip" and 0.5.0 users kept the old module)."""
+    return f"{prefix}-{hashlib.sha256(library.read_bytes()).hexdigest()[:12]}"
+
+
 def module_entry(module_id: str, backend: str, module_abi: str, archive: Path,
                  sha256: str, **extra) -> dict:
     return {"id": module_id, "backend": backend, **extra, "abi": module_abi,
@@ -230,9 +236,10 @@ def pack(args: argparse.Namespace) -> None:
 
     if args.backend == "hip":
         folder = work / "hip"
-        write_module(folder, library, runtime, "hip", "hip", module_abi)
-        archive, sha256 = bundle(folder, out, f"forevertas-compute-{args.os}-hip")
-        entries.append(module_entry("hip", "hip", module_abi, archive, sha256))
+        module_id = content_id("hip", library)
+        write_module(folder, library, runtime, "hip", module_id, module_abi)
+        archive, sha256 = bundle(folder, out, f"forevertas-compute-{args.os}-{module_id}")
+        entries.append(module_entry(module_id, "hip", module_abi, archive, sha256))
     else:
         cuobjdump = args.cuobjdump
         nvprune = args.nvprune
@@ -261,7 +268,7 @@ def pack(args: argparse.Namespace) -> None:
             if elf != {str(sm)} or ptx != expected_ptx:
                 raise SystemExit(f"sm{sm}: module carries sm {sorted(elf)}, ptx {sorted(ptx)}")
             folder = work / f"sm{sm}" / "module"
-            module_id = f"cuda-sm{sm}"
+            module_id = content_id(f"cuda-sm{sm}", linked)
             write_module(folder, linked, runtime, "cuda", module_id, module_abi, sm=sm, ptx=sm == args.ptx)
             archive, sha256 = bundle(folder, out, f"forevertas-compute-{args.os}-{module_id}")
             return module_entry(module_id, "cuda", module_abi, archive, sha256,

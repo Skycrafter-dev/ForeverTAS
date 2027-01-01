@@ -14,6 +14,7 @@
 #include <forevervalidator/experimental/physics_sandbox.h>
 #include <forevervalidator/native.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -86,10 +87,26 @@ void TestReplay(const std::string &packs, const std::string &replay, const std::
     if (!made.error.empty()) return;
     Check(made.run.validationSeed == content.Value().validationSeed, name + ": the replay's seed");
     Check(made.run.result.finished, name + ": the replay's inputs finish");
+    const std::atomic<bool> cancelled{true};
+    const MadeRunCode stopped = MakeRunCode({packs, replay, std::nullopt}, script, horizon, &cancelled);
+    Check(stopped.canceled && !made.canceled && stopped.text.empty() && !stopped.error.empty(),
+          name + ": a run code being made can be cancelled");
     if (raceTime) {
         Check(made.run.result.timeMs / 10u * 10u == *raceTime,
               name + ": finish " + std::to_string(made.run.result.timeMs) + " ms, replay " +
                       std::to_string(*raceTime) + " ms");
+    }
+
+    // The longest search end there is: the run is still made, and the
+    // sandbox gets no more than the longest run's ticks.
+    const MadeRunCode capped = MakeRunCode({packs, replay, std::nullopt}, script, kMaximumSimulationHorizonMs);
+    Check(capped.error.empty() && capped.text == made.text, name + ": with the longest search end: " + capped.error);
+    for (const std::uint32_t timeMs : {kMaximumRunCodeTimeMs + 20u, 2147000000u, 0xffffffffu}) {
+        RunCode endless = made.run;
+        endless.result = {false, timeMs, 0u, 0u};
+        const RunCheck check = CheckRun(endless, packs, {});
+        Check(check.status == RunApplyStatus::SimulationFailed && check.message.find("3 hours") != std::string::npos,
+              name + ": a run of " + std::to_string(timeMs) + " ms is not simulated: " + check.message);
     }
 
     const ParsedShareText parsed = ParseShareText(made.text);
@@ -152,6 +169,24 @@ void TestReplay(const std::string &packs, const std::string &replay, const std::
     changed.inputs.resize(changed.inputs.size() / 2u);
     const AppliedRun refused = ApplyRunCode(changed, packs, maps);
     Check(refused.status == RunApplyStatus::Differs, name + ": a changed run is refused");
+    // A code that is to share only its map (a TAS together session's): no run
+    // is simulated for it, whatever length it says, and leaving ends it.
+    Check(ApplyMapCode(run, packs, maps).status != RunApplyStatus::Ready, name + ": a run is not a map code");
+    RunCode endless = run;
+    endless.inputs.clear();
+    endless.result.finished = false;
+    endless.result.timeMs = 2000000000u;
+    Check(ApplyMapCode(endless, packs, maps).status != RunApplyStatus::Ready, name + ": an endless map code is refused");
+    const MadeRunCode mapOnly = MakeRunCode({packs, applied.scenarioPath, run.validationSeed}, std::string_view(), 1000u);
+    const std::string elsewhere = maps + "/session";
+    const std::atomic<bool> left{true};
+    Check(mapOnly.error.empty() && ApplyMapCode(mapOnly.run, packs, elsewhere, &left).status != RunApplyStatus::Ready &&
+                  !std::filesystem::exists(std::filesystem::u8path(elsewhere)),
+          name + ": a map nobody waits for any more is not written");
+    const AppliedRun shared = ApplyMapCode(mapOnly.run, packs, elsewhere);
+    Check(shared.status == RunApplyStatus::Ready && std::filesystem::exists(std::filesystem::u8path(shared.scenarioPath)) &&
+                  shared.validationSeed == run.validationSeed,
+          name + ": a map code gives its map: " + shared.message);
     // The seed is part of the run: the rebuilt map without it is another race.
     if (run.validationSeed != 0u) {
         const RunSimulation unseeded =

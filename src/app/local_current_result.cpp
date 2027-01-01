@@ -83,7 +83,6 @@ QVariantMap DescribeLocalCurrentResult(const LocalResultSnapshot &snapshot, cons
     QString prefix = context.stopping ? QStringLiteral("Stopping") :
             context.running ? QStringLiteral("Live") : QStringLiteral("Last retained");
     if (baseline) prefix += QStringLiteral(" base");
-    if (row.approximateComparison) prefix += QStringLiteral(" (approx.)");
     if (row.fromOlderBase) prefix += QStringLiteral(" · older base");
     const auto brief = QStringLiteral("%1 · %2 %3").arg(prefix, name, shown);
     QString details = brief;
@@ -101,8 +100,7 @@ QVariantMap DescribeLocalCurrentResult(const LocalResultSnapshot &snapshot, cons
                     {QStringLiteral("target"), row.targetId}, {QStringLiteral("metric"),name},
                     {QStringLiteral("value"),value}, {QStringLiteral("unit"),unit},
                     {QStringLiteral("direction"),row.primary.direction == LocalResultDirection::Lower
-                          ? QStringLiteral("lower") : QStringLiteral("higher")},
-                    {QStringLiteral("approximate"), row.approximateComparison}});
+                          ? QStringLiteral("lower") : QStringLiteral("higher")}});
 }
 
 QVariantMap InspectLocalCurrentResult(const TabManager &tabs, const LocalCurrentResultScope &bound) {

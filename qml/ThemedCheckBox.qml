@@ -65,6 +65,7 @@ CheckBox {
 
     contentItem: Label {
         leftPadding: control.indicator.width + control.spacing
+        textFormat: Text.PlainText
         text: control.text
         font: control.font
         color: control.effectiveTextColor

@@ -1,3 +1,4 @@
+#include "searches/release_search_features.h"
 #include "app/app_settings.h"
 #include "app/input_preview_binding.h"
 #include "app/app_preferences.h"
@@ -9,11 +10,13 @@
 #include "app/search_controller.h"
 #include "test_tabs.h"
 #include "app/search_diagnostic.h"
+#include "app/script_bank.h"
 #include "app/system_file_dialog.h"
 #include "searches/option_settings_utils.h"
 #include "viewer/race_timeline_item.h"
 #include "viewer/race_viewer_controller.h"
 
+#include <QSet>
 #include <QApplication>
 #include <QColor>
 #include <QClipboard>
@@ -35,6 +38,7 @@
 #include <QQmlApplicationEngine>
 #include <QQmlError>
 #include <QQmlExpression>
+#include <QQmlListReference>
 #include <QQmlComponent>
 #include <QQuickItem>
 #include <QQuickItemGrabResult>
@@ -57,14 +61,45 @@
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <initializer_list>
 #include <tuple>
+#include <utility>
 #include <vector>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#undef near  // (windows.h defines near and far as nothing; this file has a near())
+#undef far
+#else
+#include <time.h>
+#endif
 
 #ifndef FOREVERTAS_SOURCE_DIR
 #error "FOREVERTAS_SOURCE_DIR must be defined"
 #endif
 
 namespace {
+
+// The CPU time this thread has used (ms): unlike the wall clock, other programs on a loaded computer do not add to it.
+double ThreadCpuMs() {
+#if defined(_WIN32)
+    FILETIME created, exited, kernel, user;
+    if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user)) return 0.0;
+    const auto ticks = [](const FILETIME &time) {
+        return (static_cast<unsigned long long>(time.dwHighDateTime) << 32u) | time.dwLowDateTime;
+    };
+    return static_cast<double>(ticks(kernel) + ticks(user)) / 10000.0;  // 100 ns units
+#else
+    timespec now{};
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now);
+    return static_cast<double>(now.tv_sec) * 1000.0 + static_cast<double>(now.tv_nsec) / 1e6;
+#endif
+}
 
 template <typename Predicate>
 bool WaitUntil(Predicate predicate, int timeoutMs = 60000) {
@@ -349,6 +384,50 @@ QStringList OverflowsIn(QQuickItem *panel, qreal width, int *visited) {
     return found;
 }
 
+// What a panel shows cut at its bottom or squeezed, at the size it has: a row past the panel's bottom or shrunk
+// below half its height (outside what scrolls), or text squeezed into a word a line (under 24 px wide, or 4
+// lines and more in under 80 px).
+QStringList SqueezedIn(QQuickItem *panel) {
+    QStringList found;
+    std::function<void(QQuickItem *, bool, int)> visit = [&](QQuickItem *item, bool scrolled, int depth) {
+        if (item == nullptr || !item->isVisible() || item->opacity() <= 0.0 || depth > 60) return;
+        const QRectF rect = item->mapRectToItem(panel, QRectF(0.0, 0.0, item->width(), item->height()));
+        // (a part of the panel shown by scrolling: its rows may lie below the bottom)
+        const bool scrolls = item->inherits("QQuickFlickable") &&
+                             item->property("contentHeight").toReal() > item->height() + 1.0;
+        QString name = QString::fromLatin1(item->metaObject()->className()).section(QLatin1Char('_'), 0, 0);
+        if (!item->objectName().isEmpty()) name += QLatin1Char(' ') + item->objectName();
+        const QString text = item->property("text").toString();
+        if (!text.isEmpty()) name += QStringLiteral(" \"") + text.left(40) + QLatin1Char('"');
+        if (!scrolled && rect.height() > 1.0 && rect.bottom() > panel->height() + 1.5)
+            found.append(QStringLiteral("%1 bottom %2 > %3").arg(name).arg(rect.bottom(), 0, 'f', 0).arg(panel->height(), 0, 'f', 0));
+        // (a scroll view shorter than its content scrolls it)
+        const bool control = item->inherits("QQuickControl") && !item->inherits("QQuickScrollView");
+        if (control && item->implicitHeight() > 12.0 && item->height() < item->implicitHeight() * 0.5)
+            found.append(QStringLiteral("%1 squashed to %2 of %3 px high").arg(name).arg(item->height(), 0, 'f', 0)
+                                 .arg(item->implicitHeight(), 0, 'f', 0));
+        // (narrower than its text: cut or wrapped)
+        if (item->inherits("QQuickText") && text.size() > 4 && item->width() > 0.0 &&
+            item->width() + 1.0 < item->implicitWidth() &&
+            (item->width() < 24.0 || (item->property("lineCount").toInt() >= 4 && item->width() < 80.0)))
+            found.append(QStringLiteral("%1 squeezed to %2 px, %3 lines").arg(name).arg(item->width(), 0, 'f', 0)
+                                 .arg(item->property("lineCount").toInt()));
+        for (QQuickItem *child : item->childItems()) visit(child, scrolled || scrolls, depth + 1);
+    };
+    for (QQuickItem *child : panel->childItems()) visit(child, false, 0);
+    found.removeDuplicates();
+    return found;
+}
+
+// QML's binding loop warnings in a layout audit run, from loading Main.qml on (a layout that never settles)
+QStringList auditBindingLoops;
+QtMessageHandler auditPreviousHandler = nullptr;
+void AuditMessages(QtMsgType type, const QMessageLogContext &context, const QString &message) {
+    if (message.contains(QStringLiteral("Binding loop detected")) && auditBindingLoops.size() < 1000)
+        auditBindingLoops.append(message.left(200));
+    if (auditPreviousHandler != nullptr) auditPreviousHandler(type, context, message);
+}
+
 bool RunLayoutAudit(QObject *root, forevertas::app::SearchController &controller) {
     QObject *const dockSpace = root->findChild<QObject *>(QStringLiteral("dockSpace"));
     QObject *const dockLayout = dockSpace != nullptr ? dockSpace->property("layout").value<QObject *>() : nullptr;
@@ -379,7 +458,8 @@ bool RunLayoutAudit(QObject *root, forevertas::app::SearchController &controller
         show(id);
         // (a panel is never made narrower than its minimum)
         const qreal minimum = panel->property("minimumContentWidth").toReal();
-        for (const qreal wanted : {340.0, 280.0}) {
+        // (and at its minimum, when the layout may give it less than 280)
+        for (const qreal wanted : {340.0, 280.0, minimum > 0.0 && minimum < 280.0 ? minimum : 280.0}) {
             const qreal width = std::max(wanted, minimum);
             int visited = 0;
             const QStringList found = OverflowsIn(panel, width, &visited);
@@ -392,11 +472,191 @@ bool RunLayoutAudit(QObject *root, forevertas::app::SearchController &controller
             }
         }
     };
+    // Every group's tabs show their whole names (they wrap onto more rows when they don't fit).
+    const auto visualChildren = [](QQuickItem *top, const QString &name) {
+        QList<QQuickItem *> found;
+        std::function<void(QQuickItem *)> walk = [&](QQuickItem *item) {
+            if (item->objectName() == name) found.append(item);
+            for (QQuickItem *child : item->childItems()) walk(child);
+        };
+        walk(top);
+        return found;
+    };
+    const auto tabCount = [](QQuickItem *frame) {
+        QVariant tabs = frame->property("tabs");
+        if (tabs.metaType() == QMetaType::fromType<QJSValue>()) tabs = tabs.value<QJSValue>().toVariant();
+        return static_cast<int>(tabs.toList().size());
+    };
+    QSet<QQuickItem *> frames;
+    for (QQuickItem *panel : panels) {
+        if (auto *const frame = panel->property("frame").value<QQuickItem *>(); frame != nullptr) frames.insert(frame);
+    }
+    // a group's tabs: whole names, each inside the group
+    const auto checkTabs = [&](QQuickItem *frame, const char *what) {
+        if (!frame->isVisible() || frame->property("style").toString() != QStringLiteral("tabs") ||
+            !frame->property("headerShown").toBool())
+            return;
+        for (QQuickItem *tab : visualChildren(frame, QStringLiteral("dockTab"))) {
+            if (!tab->isVisible()) continue;
+            const QRectF place = tab->mapRectToItem(frame, QRectF(0.0, 0.0, tab->width(), tab->height()));
+            if (tab->width() < 8.0 || place.right() > frame->width() + 0.5 || place.bottom() > frame->height() + 0.5) {
+                std::cerr << "layout audit: " << what << ": the tab of " << tab->property("panelId").toString().toStdString()
+                          << " is " << tab->width() << " px wide at " << place.x() << "," << place.y() << " in a "
+                          << frame->width() << " x " << frame->height() << " group\n";
+                ++problems;
+            }
+            for (QQuickItem *label : tab->childItems()) {
+                if (label->property("truncated").toBool()) {
+                    std::cerr << "layout audit: " << what << ": the tab of "
+                              << tab->property("panelId").toString().toStdString() << " shows a cut name ("
+                              << label->width() << " of " << label->implicitWidth() << " px, " << tabCount(frame)
+                              << " tabs in " << frame->width() << " px)\n";
+                    ++problems;
+                }
+            }
+        }
+    };
+    // what each panel shows on top of its group at the window's size: nothing cut at the bottom or squeezed
+    const auto checkSqueezed = [&](QQuickItem *panel, const QString &id, const char *what) {
+        QStringList found = SqueezedIn(panel);
+        for (int retry = 0; retry < 10 && !found.isEmpty(); ++retry) {
+            QEventLoop settle;
+            QTimer::singleShot(100, &settle, &QEventLoop::quit);
+            settle.exec();
+            found = SqueezedIn(panel);
+        }
+        for (const QString &problem : found) {
+            std::cerr << "layout audit: " << what << ", " << id.toStdString() << " (" << panel->width() << " x "
+                      << panel->height() << "): " << problem.toStdString() << '\n';
+            ++problems;
+        }
+    };
+    for (QQuickItem *frame : frames) checkTabs(frame, "default layout");
+    for (auto it = panels.cbegin(); it != panels.cend(); ++it) {
+        if (!it.value()->property("available").toBool()) continue;
+        show(it.key());
+        checkSqueezed(it.value(), it.key(), "default layout");
+    }
     for (const QString &id : panels.keys()) audit(id, QStringLiteral("as it opens"));
     for (const QVariant &option : controller.evaluationTargetOptions()) {
         const QString target = option.toMap().value(QStringLiteral("id")).toString();
         controller.setEvaluationTargetId(target);
         audit(QStringLiteral("target"), target);
+    }
+    // the targets that come with the app: the tile sets the script, a kind changes it
+    const auto press = [&](const QString &name) {
+        QQuickItem *const button = root->findChild<QQuickItem *>(name) != nullptr
+                ? root->findChild<QQuickItem *>(name) : FindVisualItem(panels.value(QStringLiteral("target")), name);
+        const bool pressed = button != nullptr && button->isVisible() && QMetaObject::invokeMethod(button, "click");
+        QCoreApplication::processEvents();
+        return pressed;
+    };
+    const auto script = [&] {
+        return controller.evaluationTargetSettings().value(QStringLiteral("script")).toString();
+    };
+    show(QStringLiteral("target"));
+    const QVariantList builtIn = forevertas::app::ScriptBank::Instance().builtInTargets();
+    for (qsizetype index = 0; index < builtIn.size(); ++index) {
+        const QVariantMap target = builtIn.at(index).toMap();
+        const QString name = target.value(QStringLiteral("name")).toString();
+        bool right = press(QStringLiteral("builtInTargetTile_%1").arg(index)) &&
+                     controller.evaluationTargetId() == QStringLiteral("scripted-target") &&
+                     script() == target.value(QStringLiteral("script")).toString();
+        audit(QStringLiteral("target"), name);
+        const QVariantList kinds = target.value(QStringLiteral("kinds")).toList();
+        for (const QVariant &kind : kinds) {
+            const QString header = kind.toMap().value(QStringLiteral("value")).toString();
+            right = right && (kinds.size() < 2 || press(QStringLiteral("builtInTargetKind_") + header)) &&
+                    script().startsWith(QStringLiteral("#: ") + header + QLatin1Char('\n'));
+        }
+        if (!right) {
+            std::cerr << "layout audit: the tile of " << name.toStdString() << " or its kinds do not set the script they show\n";
+            ++problems;
+        }
+    }
+    // Entry time + speed: its tile takes the box or shape in use, its form changes the box or shape and the weight
+    controller.addTrigger(QStringLiteral("box"), QVector3D(4, 5, 6));
+    controller.addTrigger(QStringLiteral("shape"), QVector3D(7, 8, 9));
+    const auto entryTile = [&]() -> QString {
+        QQmlExpression tile(QQmlEngine::contextForObject(root), root, QStringLiteral(
+                "(() => { const r = voiceRoute('trigger_weight_v1', {}); return r && r[0] === 'target' ? r[1]() : null })()"));
+        const auto *const item = tile.evaluate().value<QObject *>();
+        return tile.hasError() || item == nullptr ? QString() : item->objectName();
+    };
+    const auto lastOf = [&](const char *kind) {
+        QString name;
+        for (const QVariant &row : controller.entryTriggers())
+            if (row.toMap().value(QStringLiteral("kind")).toString() == QLatin1String(kind))
+                name = row.toMap().value(QStringLiteral("condition")).toString();
+        return name;
+    };
+    show(QStringLiteral("target"));
+    controller.customVolumeTargets()->selectTarget(controller.customVolumeTargets()->count() - 1);
+    controller.setEvaluationTargetId(QStringLiteral("custom-volume-entry-time"));
+    QCoreApplication::processEvents();
+    const bool entered = entryTile().startsWith(QStringLiteral("builtInTargetTile_")) && press(entryTile()) &&
+                         controller.evaluationTargetId() == QStringLiteral("scripted-target") &&
+                         script().startsWith(QStringLiteral("#: Entry time + speed\n"));
+    const auto triggerLine = [&](const QString &name) { return QStringLiteral("\nlet trigger = ") + name + u'\n'; };
+    const bool shapeTaken = script().contains(triggerLine(lastOf("shape")));
+    // its window, an end of 0: to the search's end, not "0.00 s"; the race view's telemetry names it
+    QCoreApplication::processEvents();
+    QQuickItem *const entryEnd = FindVisualItem(panels.value(QStringLiteral("target")), QStringLiteral("maximumTimeFieldEditor"));
+    QQmlExpression telemetryName(QQmlEngine::contextForObject(root), root,
+                                 QStringLiteral("evaluationOverlay.telemetryContext['target.name']"));
+    const QString shownName = telemetryName.evaluate().toString();
+    if (controller.evaluationTargetSettings().value(QStringLiteral("maxTimeMs")).toString() != QStringLiteral("0") ||
+        entryEnd == nullptr || entryEnd->isVisible() || shownName != QStringLiteral("Entry time + speed")) {
+        std::cerr << "layout audit: Entry time + speed: end "
+                  << controller.evaluationTargetSettings().value(QStringLiteral("maxTimeMs")).toString().toStdString()
+                  << " shown as a time " << (entryEnd != nullptr && entryEnd->isVisible()) << ", telemetry target \""
+                  << shownName.toStdString() << "\"\n";
+        ++problems;
+    }
+    // ...the race view draws it to the search's end, and one click on "Until the search's end" fixes it at the
+    // run's end
+    QQmlExpression rangeEnd(QQmlEngine::contextForObject(root), root,
+                            QStringLiteral("evaluationOverlay.windowRange('evaluation', -1)[1]"));
+    const double drawnEnd = rangeEnd.evaluate().toDouble();
+    const double searchEnd = controller.simulationHorizonMs().toDouble();
+    QObject *const scriptedForm = FindVisualItem(panels.value(QStringLiteral("target")),
+                                                 QStringLiteral("scriptedTargetEvaluationSettings"));
+    QObject *const endMode = scriptedForm != nullptr
+            ? scriptedForm->findChild<QObject *>(QStringLiteral("timeWindowEndMode")) : nullptr;
+    const bool clicked = endMode != nullptr && endMode->property("enabled").toBool() &&
+                         QMetaObject::invokeMethod(endMode, "click");
+    QCoreApplication::processEvents();
+    const QVariantMap afterClick = controller.evaluationTargetSettings();
+    if (drawnEnd != searchEnd || !clicked || afterClick.value(QStringLiteral("maxTimeMode")).toString() != QStringLiteral("fixed") ||
+        afterClick.value(QStringLiteral("maxTimeMs")).toDouble() <= 0.0) {
+        std::cerr << "layout audit: Entry time + speed with no end: drawn to " << drawnEnd << " (search end "
+                  << searchEnd << "); one click on Until the search's end " << clicked << " gives "
+                  << afterClick.value(QStringLiteral("maxTimeMode")).toString().toStdString() << " "
+                  << afterClick.value(QStringLiteral("maxTimeMs")).toString().toStdString() << '\n';
+        ++problems;
+    }
+    controller.setEvaluationTargetSetting(QStringLiteral("maxTimeMs"), QStringLiteral("0"));
+    controller.setEvaluationTargetSetting(QStringLiteral("maxTimeMode"), QStringLiteral("fixed"));
+    QCoreApplication::processEvents();
+    audit(QStringLiteral("target"), QStringLiteral("Entry time + speed"));
+    show(QStringLiteral("target"));
+    QQuickItem *const triggerList = FindVisualItem(panels.value(QStringLiteral("target")), QStringLiteral("scriptInputTrigger_trigger"));
+    QQuickItem *const weight = FindVisualItem(panels.value(QStringLiteral("target")), QStringLiteral("scriptInputSlider_speed_weight"));
+    bool boxChosen = false;
+    if (triggerList != nullptr && weight != nullptr) {
+        int index = -1;
+        QMetaObject::invokeMethod(triggerList, "indexOfValue", Q_RETURN_ARG(int, index), Q_ARG(QVariant, lastOf("box")));
+        triggerList->setProperty("currentIndex", index);
+        QMetaObject::invokeMethod(triggerList, "activated", Q_ARG(int, index));
+        QCoreApplication::processEvents();
+        boxChosen = index >= 0 && triggerList->property("count").toInt() == controller.entryTriggers().size() &&
+                    script().contains(triggerLine(lastOf("box"))) && script().contains(QStringLiteral("\nlet speed_weight = 0.5\n"));
+    }
+    if (!entered || !shapeTaken || !boxChosen) {
+        std::cerr << "layout audit: Entry time + speed: tile " << entered << ", the shape in use " << shapeTaken
+                  << ", another box chosen " << boxChosen << " (list " << (triggerList != nullptr) << ", slider "
+                  << (weight != nullptr) << ")\n";
+        ++problems;
     }
     if (controller.modifierPasses().isEmpty()) controller.addModifierPass(QStringLiteral("random-steering"));
     for (const QString &pass : {QStringLiteral("random-steering"), QStringLiteral("existing-event-perturbation"),
@@ -415,6 +675,133 @@ bool RunLayoutAudit(QObject *root, forevertas::app::SearchController &controller
     for (const QString &kind : {QStringLiteral("box"), QStringLiteral("shape"), QStringLiteral("pose")}) {
         controller.editTrigger(kind, 0);
         audit(QStringLiteral("triggers"), kind);
+    }
+    // the Conditions with an anti-trigger, its window open
+    controller.renameTrigger(QStringLiteral("box"), 0, QStringLiteral("The long way round the outside wall"));
+    controller.addAntiTrigger(QStringLiteral("box"), 0);
+    if (QObject *const list = root->findChild<QObject *>(QStringLiteral("antiTriggersEditor"));
+        list == nullptr || controller.antiTriggers().isEmpty() || !list->setProperty("openRow", 0)) {
+        std::cerr << "layout audit: no anti-trigger in the Conditions panel\n";
+        ++problems;
+    }
+    audit(QStringLiteral("conditions"), QStringLiteral("an anti-trigger"));
+    if (const QString directory = qEnvironmentVariable("FOREVERTAS_LAYOUT_CAPTURE_DIR"); !directory.isEmpty()) {
+        // (all of it, not only the part that shows without scrolling)
+        auto *const scroll = root->findChild<QQuickItem *>(QStringLiteral("conditionsScroll"));
+        auto *const flickable = scroll != nullptr ? scroll->property("contentItem").value<QQuickItem *>() : nullptr;
+        auto *const whole = flickable != nullptr ? flickable->property("contentItem").value<QQuickItem *>() : nullptr;
+        const auto grab = whole != nullptr ? whole->grabToImage() : nullptr;
+        if (grab && WaitUntil([&] { return !grab->image().isNull(); }, 5000))
+            grab->image().save(directory + QStringLiteral("/conditions.png"));
+    }
+    // (where the cursor goes before a spoken request adds one)
+    QQmlExpression antiRoute(QQmlEngine::contextForObject(root), root, QStringLiteral(
+            "(() => { const r = voiceRoute('anti_trigger_v1', {}); return r && r[0] === 'conditions' ? r[1]() : null })()"));
+    const auto *const antiVisited = antiRoute.evaluate().value<QObject *>();
+    if (antiRoute.hasError() || antiVisited == nullptr ||
+        antiVisited->objectName() != QStringLiteral("addAntiTriggerButton")) {
+        std::cerr << "layout audit: a spoken anti-trigger request does not visit the Conditions panel's list\n";
+        ++problems;
+    }
+    // Each docked group as side tabs: its panels keep their minimum widths beside the column of tabs, nothing
+    // cut off (then tabs again).
+    QStringList groups;
+    for (QQuickItem *frame : frames) {
+        if (!frame->isVisible() || frame->property("floating").toBool()) continue;
+        const QString group = frame->property("groupId").toString();
+        if (!group.isEmpty() && !groups.contains(group)) groups.append(group);
+    }
+    groups.sort();
+    for (const QString &group : groups) {
+        QMetaObject::invokeMethod(dockLayout, "setGroupStyle", Q_ARG(QString, group), Q_ARG(QString, QStringLiteral("side")));
+        for (auto it = panels.cbegin(); it != panels.cend(); ++it) {
+            QString of;
+            QMetaObject::invokeMethod(dockLayout, "groupOf", Q_RETURN_ARG(QString, of), Q_ARG(QString, it.key()));
+            QQuickItem *const panel = it.value();
+            if (of != group || !panel->property("available").toBool()) continue;
+            show(it.key());
+            const qreal minimum = panel->property("minimumContentWidth").toReal();
+            if (panel->width() + 1.0 < minimum) {
+                std::cerr << "layout audit: " << it.key().toStdString() << " as a side tab is " << panel->width()
+                          << " px, under its minimum " << minimum << '\n';
+                ++problems;
+            }
+            // (the panel's content follows the new width a few frames later on a busy machine: what stays)
+            int visited = 0;
+            QStringList found = OverflowsIn(panel, panel->width(), &visited);
+            for (int retry = 0; retry < 10 && !found.isEmpty(); ++retry) {
+                QEventLoop settle;
+                QTimer::singleShot(100, &settle, &QEventLoop::quit);
+                settle.exec();
+                visited = 0;
+                found = OverflowsIn(panel, panel->width(), &visited);
+            }
+            for (const QString &problem : found) {
+                std::cerr << "cut off as a side tab (" << panel->width() << " px) in " << it.key().toStdString()
+                          << ": " << problem.toStdString() << '\n';
+                ++problems;
+            }
+            checkSqueezed(panel, it.key(), "as a side tab");
+        }
+        QMetaObject::invokeMethod(dockLayout, "setGroupStyle", Q_ARG(QString, group), Q_ARG(QString, QStringLiteral("tabs")));
+    }
+    // A floating group at its narrowest keeps its names whole, a lone tab's too; and a collapsed one (the
+    // right group's seven tabs, floated) keeps every row of its tabs.
+    const auto settleLayout = [] {
+        QEventLoop settle;
+        QTimer::singleShot(150, &settle, &QEventLoop::quit);
+        settle.exec();
+    };
+    for (QQuickItem *frame : frames) {
+        if (!frame->isVisible() || !frame->property("floating").toBool()) continue;
+        const QString group = frame->property("groupId").toString();
+        const QPointF at = frame->position();
+        QRectF used;
+        QMetaObject::invokeMethod(dockLayout, "resizeFloating", Q_RETURN_ARG(QRectF, used), Q_ARG(QString, group),
+                                  Q_ARG(QRectF, QRectF(at.x(), at.y(), 40.0, frame->height())),
+                                  Q_ARG(int, static_cast<int>(Qt::RightEdge)));
+        // (the frames were sized by hand above, which they keep: the layout's width, as the dock space gives it)
+        frame->setWidth(used.width());
+        settleLayout();
+        checkTabs(frame, "a floating group at its narrowest");
+    }
+    QString rightGroup;
+    QMetaObject::invokeMethod(dockLayout, "groupOf", Q_RETURN_ARG(QString, rightGroup), Q_ARG(QString, QStringLiteral("target")));
+    QMetaObject::invokeMethod(dockLayout, "toggleFloating", Q_ARG(QString, rightGroup));
+    QMetaObject::invokeMethod(dockLayout, "setCollapsed", Q_ARG(QString, rightGroup), Q_ARG(bool, true));
+    settleLayout();
+    bool collapsedSeen = false;
+    for (QQuickItem *panel : panels) {
+        auto *const frame = panel->property("frame").value<QQuickItem *>();
+        if (frame == nullptr || frame->property("groupId").toString() != rightGroup) continue;
+        collapsedSeen = frame->property("collapsed").toBool() && frame->property("floating").toBool();
+        for (const QVariant &value : dockLayout->property("groups").toList()) {
+            const QVariantMap rect = value.toMap();
+            if (rect.value(QStringLiteral("id")).toString() != rightGroup) continue;
+            frame->setWidth(rect.value(QStringLiteral("width")).toReal());
+            if (std::abs(frame->height() - rect.value(QStringLiteral("height")).toReal()) > 0.5) {
+                std::cerr << "layout audit: the collapsed group is " << frame->height() << " px high, its layout "
+                          << rect.value(QStringLiteral("height")).toReal() << " px\n";
+                ++problems;
+            }
+        }
+        settleLayout();
+        checkTabs(frame, "the right group floating and collapsed");
+        break;
+    }
+    if (!collapsedSeen) {
+        std::cerr << "layout audit: the right group could not be floated and collapsed\n";
+        ++problems;
+    }
+    QMetaObject::invokeMethod(dockLayout, "resetLayout");
+    settleLayout();
+    qInstallMessageHandler(auditPreviousHandler);
+    if (!auditBindingLoops.isEmpty()) {
+        QStringList kinds = auditBindingLoops;
+        kinds.removeDuplicates();
+        std::cerr << "layout audit: " << auditBindingLoops.size() << " binding loop warnings, e.g. "
+                  << kinds.mid(0, 4).join(QStringLiteral(" | ")).toStdString() << '\n';
+        problems += static_cast<int>(kinds.size());
     }
     std::cerr << "layout audit: " << problems << " cut off\n";
     return problems == 0;
@@ -512,6 +899,7 @@ int main(int argc, char **argv) {
 
     const QUrl mainQml = QUrl::fromLocalFile(
             QStringLiteral(FOREVERTAS_SOURCE_DIR "/qml/Main.qml"));
+    if (qEnvironmentVariableIsSet("FOREVERTAS_LAYOUT_AUDIT")) auditPreviousHandler = qInstallMessageHandler(AuditMessages);
     engine.load(mainQml);
     if (engine.rootObjects().isEmpty()) {
         std::cerr << "failed to create Main.qml\n";
@@ -738,7 +1126,7 @@ int main(int argc, char **argv) {
     // tabs): a page is shown by making it its group's current panel.
     const QStringList pageIds{QStringLiteral("base"), QStringLiteral("target"),
                               QStringLiteral("passes"), QStringLiteral("search"),
-                              QStringLiteral("triggers")};
+                              QStringLiteral("triggers"), QStringLiteral("conditions")};
     const auto pagePanel = [&](int page) {
         return qobject_cast<QQuickItem *>(root->findChild<QObject *>(pageIds.value(page) + "Panel"));
     };
@@ -773,9 +1161,9 @@ int main(int argc, char **argv) {
     // on actual presentation, not merely because the application started.
     auto *initialDebuggerContent = static_cast<QQuickItem *>(nullptr);
     const bool codeDormant = !root->findChild<QObject *>(QStringLiteral("simulationDebuggerPanel"));
-    bool stablePassTabs = pageCount() == 5 &&
-            pageCount() == 5;
-    if (pageCount() == 5) {
+    bool stablePassTabs = pageCount() == 6 &&
+            pageCount() == 6;
+    if (pageCount() == 6) {
         const int initialCount = pageCount();
         controller.addModifierPass(QStringLiteral("random-steering"));
         QCoreApplication::processEvents();
@@ -850,18 +1238,6 @@ int main(int argc, char **argv) {
         } else {
             passManagementValid = false;
         }
-        // the physics strip follows the tab's choice
-        QObject *physicsCombo = root->findChild<QObject *>(QStringLiteral("physicsModeCombo"));
-        if (physicsCombo) {
-            controller.setApproximatePhysics(true);
-            settle();
-            passManagementValid &= PassCheck(694, physicsCombo->property("value").toString() == QStringLiteral("approximate"));
-            controller.setApproximatePhysics(false);
-            settle();
-            passManagementValid &= PassCheck(698, physicsCombo->property("value").toString() == QStringLiteral("exact"));
-        } else {
-            passManagementValid = false;
-        }
         if (!passManagementValid)
             std::cerr << "autorestart selector/model synchronization regression\n";
         // the Setups window: the tab's own settings and Start wait while it is
@@ -886,7 +1262,7 @@ int main(int argc, char **argv) {
                 for (QQuickItem *child : item->childItems()) covers(child);
             };
             covers(qobject_cast<QQuickWindow *>(root)->contentItem());
-            covered &= coverCount == 3;
+            covered &= coverCount == 4;
             QObject *const start = root->findChild<QObject *>(QStringLiteral("startSearchButton"));
             const bool editing = root->property("setupsEditing").toBool() && setups->editable() &&
                     setups->editingId() == made;
@@ -940,11 +1316,7 @@ int main(int argc, char **argv) {
         QObject *rtCamera = root->findChild<QObject *>(QStringLiteral("throughBlocksCamera"));
         if (cameraViewport && rasterCamera && rtCamera) {
             for (const auto &[method, kind, axis] : {
-                 std::tuple{"beginCuboidInteraction", "move", "x"},
-                 {"beginCuboidInteraction", "resize", "y"},
-                 {"beginPoseInteraction", "pose-move", "z"},
-                 {"beginPoseInteraction", "pose-rotate", "yaw"},
-                 {"beginCustomInteraction", "custom-depth", "0"},
+                 std::tuple{"beginCustomInteraction", "custom-depth", "0"},
                  {"beginCustomInteraction", "custom-vertex", "0"}}) {
                 for (bool locked : {false, true}) {
                     forevertas::app::AppPreferences::Instance().setTargetMouseEditingLocked(locked);
@@ -1002,7 +1374,7 @@ int main(int argc, char **argv) {
                 QStringLiteral("conditionScriptTextArea"));
         QObject *emptyConditions = root->findChild<QObject *>(
                 QStringLiteral("emptyConditionsStatus"));
-        selectPage(1);   // the Conditions are in the Target panel
+        selectPage(5);   // the Conditions panel
         if (conditionEditor && emptyConditions) {
             {
                 conditionEditor->setProperty("enabled", false);
@@ -1035,7 +1407,9 @@ int main(int argc, char **argv) {
                 settle();
                 passManagementValid &= PassCheck(806, filter->property("visible").toBool());
                 check(QStringLiteral("rows.some(r => r.label === 'car' && r.branch && !r.entry) && "
-                                     "!rows.some(r => r.label.indexOf('.') >= 0) && rows.length <= 20"),
+                                     "!rows.some(r => r.label.indexOf('.') >= 0) && "
+                                     // (functions, which insert a call, have no branch to go in)
+                                     "rows.filter(r => r.branch || r.entry.insertion.indexOf('(') < 0).length <= 8"),
                       "top level is not a compact list of branches");
                 conditionEditor->setProperty("text", QStringLiteral("car.spe > 0"));
                 conditionEditor->setProperty("cursorPosition", 7);
@@ -1084,6 +1458,20 @@ int main(int argc, char **argv) {
                 filter->setProperty("text", QStringLiteral("localspeed"));
                 check(QStringLiteral("rows.length === 2 && rows.every(r => r.label.endsWith('.localspeed'))"),
                       "a search without a direct match did not offer deeper matches");
+                filter->setProperty("text", QStringLiteral("last"));
+                check(QStringLiteral("rows.filter(r => r.path.startsWith('last_improvement')).length === 1 && "
+                                     "rows.some(r => r.path === 'last_improvement' && r.branch && !r.entry)"),
+                      "the accepted car should have one expandable reference entry");
+                const QString lastCondition = QStringLiteral("car.localspeed > LAST_IMPROVEMENT.localspeed");
+                conditionEditor->setProperty("text", lastCondition);
+                conditionEditor->setProperty("cursorPosition", lastCondition.size());
+                filter->setProperty("text", QStringLiteral("LAST_IMPROVEMENT.localspeed"));
+                check(QStringLiteral("currentPath === 'last_improvement' && rows.length === 1 && "
+                                     "rows[0].entry.name === 'last_improvement.localspeed' && "
+                                     "(activate(rows[0]), true)"),
+                      "explicit last-improvement search did not complete the exact property");
+                passManagementValid &= PassCheck(1101, controller.conditionScript() ==
+                        QStringLiteral("car.localspeed > last_improvement.localspeed"));
                 filter->setProperty("text", QStringLiteral("car.nothing.x"));
                 check(QStringLiteral("rows.length === 0 && !found"),
                       "an unknown branch was not reported");
@@ -1258,11 +1646,11 @@ int main(int argc, char **argv) {
         passManagementValid &= PassCheck(1028, capture(QStringLiteral("03-empty-passes")));
         passManagementValid &= PassCheck(1029, add("random-steering") && selected() == 0 &&
                 currentPage() == 2 &&
-                pageCount() == 5);
+                pageCount() == 6);
         for (int index = 0; index < 12; ++index)
             passManagementValid &= PassCheck(1033, add("input-deletion"));
         passManagementValid &= PassCheck(1034, selected() == 12 &&
-                pageCount() == 5);
+                pageCount() == 6);
         passManagementValid &= PassCheck(1036, capture(QStringLiteral("04-many-passes")));
         const int passWindowWidth = root->property("width").toInt();
         const int passWindowHeight = root->property("height").toInt();
@@ -1600,7 +1988,7 @@ int main(int argc, char **argv) {
             extractInputsMenuItem != nullptr &&
             gamepadMenuItem != nullptr &&
             dockLayout != nullptr &&
-            pageCount() == 5 &&
+            pageCount() == 6 &&
             initialBruteforceContent != nullptr &&
             codeDormant && stablePassTabs &&
             sessionSorting;
@@ -2044,6 +2432,17 @@ int main(int argc, char **argv) {
                     QObject *const evaluationWindowPath =
                             root->findChild<QObject *>(
                                     QStringLiteral("evaluationWindowPath"));
+                    if (evaluationRaceOverlay == nullptr || evaluationOverlayShapes == nullptr ||
+                        evaluationWindowPath == nullptr) {
+                        std::cerr << "Missing evaluation overlay objects: evaluationRaceOverlay="
+                                  << (evaluationRaceOverlay != nullptr)
+                                  << ", evaluationOverlayShapes="
+                                  << (evaluationOverlayShapes != nullptr)
+                                  << ", evaluationWindowPath="
+                                  << (evaluationWindowPath != nullptr) << '\n';
+                        application.exit(1);
+                        return;
+                    }
                     auto *const graphicsWidthField =
                             qobject_cast<QQuickItem *>(
                                     root->findChild<QObject *>(
@@ -2253,6 +2652,42 @@ int main(int argc, char **argv) {
                             playbackDock != nullptr &&
                             playbackDock->width() >= 429.0 &&
                             viewer.takeOverOnInput();
+                    // The speed buttons' tips name their keys (bound once the race keys load).
+                    for (const auto &[button, action, words] :
+                         {std::tuple{"slowerButton", "slower", "Slower"}, std::tuple{"fasterButton", "faster", "Faster"}}) {
+                        QObject *const item = root->findChild<QObject *>(QString::fromLatin1(button));
+                        QQmlExpression key(QQmlEngine::contextForObject(root), root,
+                                           QStringLiteral("raceControls.keyText('%1')").arg(QLatin1String(action)));
+                        const QString keyName = key.evaluate().toString();
+                        QString tip;
+                        if (item != nullptr) {
+                            QQmlExpression text(QQmlEngine::contextForObject(item), item, QStringLiteral("ToolTip.text"));
+                            tip = text.evaluate().toString();
+                        }
+                        if (keyName.isEmpty() || tip != QStringLiteral("%1 (%2)").arg(QLatin1String(words), keyName)) {
+                            std::cerr << button << " tip \"" << tip.toStdString() << "\", its key \""
+                                      << keyName.toStdString() << "\"\n";
+                            takeoverControlValid = false;
+                        }
+                    }
+                    // ...and follow a key changed in Preferences
+                    if (QObject *const faster = root->findChild<QObject *>(QStringLiteral("fasterButton"))) {
+                        QQmlExpression rebind(QQmlEngine::contextForObject(root), root, QStringLiteral(
+                                "(() => { const kept = raceControls.bindings['faster'][0];"
+                                " raceControls.setBinding('faster', 0, {key: Qt.Key_W, modifiers: 0}); return kept })()"));
+                        const QVariant kept = rebind.evaluate();
+                        QCoreApplication::processEvents();
+                        QQmlExpression text(QQmlEngine::contextForObject(faster), faster, QStringLiteral("ToolTip.text"));
+                        const QString changed = text.evaluate().toString();
+                        QQmlExpression restore(QQmlEngine::contextForObject(root), root,
+                                               QStringLiteral("(kept => raceControls.setBinding('faster', 0, kept))"));
+                        QJSValue restoreFunction = restore.evaluate().value<QJSValue>();
+                        restoreFunction.call({qmlEngine(root)->toScriptValue(kept)});
+                        if (rebind.hasError() || changed != QStringLiteral("Faster (W)")) {
+                            std::cerr << "fasterButton tip after a new key: \"" << changed.toStdString() << "\"\n";
+                            takeoverControlValid = false;
+                        }
+                    }
                     if (takeoverControlValid) {
                         viewer.play();
                         QCoreApplication::processEvents();
@@ -3379,10 +3814,18 @@ int main(int argc, char **argv) {
                             autoPromoteBestSwitch
                                     ->property("checked")
                                     .toBool();
+                    // (the attempts to collect: only while building on the best)
+                    QObject *const collectAttemptsField =
+                            root->findChild<QObject *>(QStringLiteral("collectAttemptsField"));
+                    bool collectAttemptsValid = collectAttemptsField != nullptr &&
+                            collectAttemptsField->property("visible").toBool() &&
+                            collectAttemptsField->property("value").toString() == QStringLiteral("0");
                     controller.setSearchAlgorithmSetting(
                             QStringLiteral("autoPromoteBest"),
                             QStringLiteral("false"));
                     QCoreApplication::processEvents();
+                    collectAttemptsValid = collectAttemptsValid &&
+                            !collectAttemptsField->property("visible").toBool();
                     controller.setSearchAlgorithmId(
                             QStringLiteral("tree-search"));
                     QCoreApplication::processEvents();
@@ -3502,8 +3945,8 @@ int main(int argc, char **argv) {
                                     modifierSection->parentItem() &&
                             modifierSection->parentItem() !=
                                     searchSection->parentItem() &&
-                            // the Conditions with the target
-                            conditionsSection->parentItem() == evaluationSection->parentItem() &&
+                            // the Conditions in their own
+                            conditionsSection->parentItem() != evaluationSection->parentItem() &&
                             !conditionsSection->isVisible() &&
                             searchSection->isVisible() &&
                             !evaluationSection->isVisible() &&
@@ -3516,8 +3959,13 @@ int main(int argc, char **argv) {
                     QCoreApplication::processEvents();
                     configurationSectionsValid &=
                             evaluationSection->isVisible() &&
-                            conditionsSection->isVisible() &&
+                            !conditionsSection->isVisible() &&
                             !searchSection->isVisible();
+                    selectPage(5);
+                    QCoreApplication::processEvents();
+                    configurationSectionsValid &=
+                            conditionsSection->isVisible() &&
+                            !evaluationSection->isVisible();
                     selectPage(2);
                     QCoreApplication::processEvents();
                     configurationSectionsValid &=
@@ -4121,14 +4569,24 @@ int main(int argc, char **argv) {
                             QCoreApplication::processEvents();
                             QCoreApplication::processEvents();
 
+                            // Where a wheel goes on an item: near its top, in the part its panel shows (a panel
+                            // short of room may scroll its top out of view).
+                            const auto wheelPoint = [](QQuickItem *item) {
+                                double top = 0.0;
+                                for (QQuickItem *up = item->parentItem(); up != nullptr; up = up->parentItem()) {
+                                    const bool panel = up->property("isDockPanel").toBool();
+                                    if (panel || up->clip())
+                                        top = std::max(top, std::clamp(item->mapFromItem(up, QPointF()).y(), 0.0,
+                                                                       item->height()));
+                                    if (panel) break;
+                                }
+                                return QPointF(item->width() * 0.5,
+                                               top + std::min(10.0, (item->height() - top) * 0.5));
+                            };
                             const auto positionOuterForItem =
                                     [&](QQuickItem *item) {
                                 useScrollOf(item);
-                                const QPointF localPoint(
-                                        item->width() * 0.5,
-                                        std::min(
-                                                10.0,
-                                                item->height() * 0.5));
+                                const QPointF localPoint = wheelPoint(item);
                                 const double contentHeight =
                                         flickable
                                                 ->property("contentHeight")
@@ -4178,14 +4636,7 @@ int main(int argc, char **argv) {
                                 const double beforeOuter =
                                         flickable->property("contentY")
                                                 .toDouble();
-                                const bool accepted = sendWheel(
-                                        item,
-                                        QPointF(
-                                                item->width() * 0.5,
-                                                std::min(
-                                                        10.0,
-                                                        item->height() * 0.5)),
-                                        -120);
+                                const bool accepted = sendWheel(item, wheelPoint(item), -120);
                                 // a wheel scroll is animated: on a busy machine it lands after
                                 // the fixed settle, so read once both lists stop moving
                                 QElapsedTimer landing;
@@ -4235,6 +4686,34 @@ int main(int argc, char **argv) {
                                                                        0.5))
                                                        .y()
                                             << '\n';
+                                    // what the wheel landed on: the items under its point, topmost first
+                                    const QPointF at = item->mapToScene(wheelPoint(item));
+                                    std::cerr << "  wheel at " << at.x() << "," << at.y() << " over:";
+                                    std::function<void(QQuickItem *)> under = [&](QQuickItem *node) {
+                                        if (!node->isVisible()) return;
+                                        const QPointF local = node->mapFromScene(at);
+                                        if (!node->contains(local) && node != quickWindow->contentItem()) return;
+                                        const auto children = node->childItems();
+                                        for (auto child = children.crbegin(); child != children.crend(); ++child) under(*child);
+                                        if (!node->objectName().isEmpty())
+                                            std::cerr << ' ' << node->objectName().toStdString() << '('
+                                                      << node->metaObject()->className() << ')';
+                                    };
+                                    under(quickWindow->contentItem());
+                                    std::cerr << '\n';
+                                    for (QQuickItem *up = item; up != nullptr; up = up->parentItem()) {
+                                        if (!up->property("isDockPanel").toBool()) continue;
+                                        const QRectF panelRect = up->mapRectToScene(QRectF(0, 0, up->width(), up->height()));
+                                        auto *const frame = up->property("frame").value<QQuickItem *>();
+                                        std::cerr << "  in panel " << up->property("panelId").toString().toStdString()
+                                                  << " " << panelRect.y() << ".." << panelRect.bottom();
+                                        if (frame != nullptr)
+                                            std::cerr << ", its frame from " << frame->mapToScene(QPointF()).y()
+                                                      << ", header " << frame->property("headerSpace").toReal();
+                                        std::cerr << ", the item " << item->mapToScene(QPointF()).y() << ".."
+                                                  << item->mapToScene(QPointF(0, item->height())).y() << '\n';
+                                        break;
+                                    }
                                 }
                                 // at the nested one's end, the panel goes on (a list's
                                 // height is an estimate until its end is shown)
@@ -4253,9 +4732,7 @@ int main(int argc, char **argv) {
                                         flickable->property("contentHeight").toDouble() -
                                                 flickable->property("height").toDouble());
                                 const double beforeChain = flickable->property("contentY").toDouble();
-                                sendWheel(item,
-                                          QPointF(item->width() * 0.5, std::min(10.0, item->height() * 0.5)),
-                                          -120);
+                                sendWheel(item, wheelPoint(item), -120);
                                 const double afterChain = flickable->property("contentY").toDouble();
                                 // (a list in a panel that does not scroll as a whole: nothing to go on with)
                                 auto *const outerItem = qobject_cast<QQuickItem *>(flickable);
@@ -4819,11 +5296,28 @@ int main(int argc, char **argv) {
                     controller.poseTargets()->selectTarget(placedPoseIndex);
                     controller.editTrigger(QStringLiteral("pose"), placedPoseIndex);
                     QCoreApplication::processEvents();
-                    const int poseModels =
-                            root->findChildren<QObject *>(
-                                        QStringLiteral(
-                                                "poseTargetCarModel"))
-                                    .size();
+                    const auto poseModels = root->findChildren<QObject *>(
+                            QStringLiteral("poseTargetCarModel"));
+                    // Both the depth-tested and X-ray copies of the shared
+                    // component must blend each convex hull only once.
+                    const bool poseSingleSurface = poseModels.size() >= 2 &&
+                            std::all_of(poseModels.cbegin(), poseModels.cend(), [](QObject *model) {
+                                const QQmlListReference materials(model, "materials");
+                                if (!materials.isValid() || materials.count() != 1) return false;
+                                const QObject *material = materials.at(0);
+                                if (material == nullptr) return false;
+                                const auto *meta = material->metaObject();
+                                const int index = meta->indexOfProperty("cullMode");
+                                if (index < 0) return false;
+                                const QMetaProperty cull = meta->property(index);
+                                bool found = false;
+                                const int frontOnly = cull.enumerator().keyToValue("BackFaceCulling", &found);
+                                return found && cull.read(material).toInt() == frontOnly &&
+                                       !model->property("castsShadows").toBool() &&
+                                       !model->property("receivesShadows").toBool();
+                            });
+                    if (!poseSingleSurface)
+                        std::cerr << "pose preview: translucent hull blends back faces\n";
                     const double initialPoseX =
                             controller.poseTargets()
                                     ->selectedTarget()
@@ -4834,8 +5328,7 @@ int main(int argc, char **argv) {
                                     ->selectedTarget()
                                     .value(QStringLiteral("yawDegrees"))
                                     .toDouble();
-                    QVariant beganPoseMove;
-                    QVariant beganPoseRotation;
+                    QObject *const poseGizmo = root->findChild<QObject *>(QStringLiteral("poseGizmo"));
                     bool poseSliderValid =
                             rotationWeightSlider != nullptr &&
                             rotationWeightField != nullptr &&
@@ -4862,60 +5355,14 @@ int main(int argc, char **argv) {
                             poseSelector->property("count").toInt() == 2 &&
                             poseSelector->property("currentIndex").toInt() ==
                                     1 &&
-                            poseModels >= 2 &&
-                            QMetaObject::invokeMethod(
-                                    viewport,
-                                    "beginPoseInteraction",
-                                    Q_RETURN_ARG(
-                                            QVariant, beganPoseMove),
-                                    Q_ARG(
-                                            QVariant,
-                                            QVariant(
-                                                    QStringLiteral(
-                                                            "pose-move"))),
-                                    Q_ARG(
-                                            QVariant,
-                                            QVariant(
-                                                    QStringLiteral("x"))),
-                                    Q_ARG(QVariant, QVariant(100.0)),
-                                    Q_ARG(QVariant, QVariant(100.0))) &&
-                            beganPoseMove.toBool() &&
-                            QMetaObject::invokeMethod(
-                                    viewport,
-                                    "updatePoseInteraction",
-                                    Q_ARG(QVariant, QVariant(140.0)),
-                                    Q_ARG(QVariant, QVariant(100.0))) &&
-                            QMetaObject::invokeMethod(
-                                    viewport, "endPoseInteraction") &&
-                            QMetaObject::invokeMethod(
-                                    viewport,
-                                    "beginPoseInteraction",
-                                    Q_RETURN_ARG(
-                                            QVariant,
-                                            beganPoseRotation),
-                                    Q_ARG(
-                                            QVariant,
-                                            QVariant(
-                                                    QStringLiteral(
-                                                            "pose-rotate"))),
-                                    Q_ARG(
-                                            QVariant,
-                                            QVariant(
-                                                    QStringLiteral("yaw"))),
-                                    Q_ARG(QVariant, QVariant(100.0)),
-                                    Q_ARG(QVariant, QVariant(100.0))) &&
-                            beganPoseRotation.toBool() &&
-                            QMetaObject::invokeMethod(
-                                    viewport,
-                                    "updatePoseInteraction",
-                                    Q_ARG(QVariant, QVariant(140.0)),
-                                    Q_ARG(QVariant, QVariant(100.0))) &&
-                            QMetaObject::invokeMethod(
-                                    viewport, "endPoseInteraction");
+                            poseSingleSurface &&
+                            // (its handles' drags: tests/box_gizmo_tests.cpp)
+                            poseGizmo != nullptr &&
+                            QMetaObject::invokeMethod(poseGizmo, "moved", Q_ARG(QVector3D, QVector3D(9.0F, 3.0F, -4.0F))) &&
+                            QMetaObject::invokeMethod(poseGizmo, "turned",
+                                    Q_ARG(QQuaternion, QQuaternion::fromEulerAngles(10.0F, 40.0F, 30.0F)));
                     controller.focusSelectedPoseTarget();
                     QCoreApplication::processEvents();
-                    // a drag moves the pose along x the way the camera shows
-                    // the axis: changed, either way
                     poseSliderValid &=
                             controller.poseTargets()
                                             ->selectedTarget()
@@ -4938,15 +5385,7 @@ int main(int argc, char **argv) {
                                             .value(
                                                     QStringLiteral(
                                                             "position"))
-                                            .value<QVector3D>() &&
-                            root->findChildren<QObject *>(
-                                        QStringLiteral(
-                                                "poseTargetMoveHandle"))
-                                            .size() >= 6 &&
-                            root->findChildren<QObject *>(
-                                        QStringLiteral(
-                                                "poseTargetRotationHandle"))
-                                            .size() >= 6;
+                                            .value<QVector3D>();
                     poseSliderValid &=
                             InvokeSliderValueCommit(
                                     rotationWeightField,
@@ -5190,10 +5629,6 @@ int main(int argc, char **argv) {
                                   << ", yaw " << initialPoseYaw << " -> "
                                   << controller.poseTargets()->selectedTarget().value(QStringLiteral("yawDegrees")).toDouble()
                                   << ", focused " << viewport->property("cuboidFocused").toBool()
-                                  << ", handles "
-                                  << root->findChildren<QObject *>(QStringLiteral("poseTargetMoveHandle")).size()
-                                  << "/"
-                                  << root->findChildren<QObject *>(QStringLiteral("poseTargetRotationHandle")).size()
                                   << '\n';
                         std::cerr
                                 << "pose slider editor: field="
@@ -5266,7 +5701,6 @@ int main(int argc, char **argv) {
                                     ->selectedTarget()
                                     .value(QStringLiteral("sizeX"))
                                     .toDouble();
-                    QVariant beganResize;
                     bool cuboidEditorValid =
                             cuboidEditor != nullptr &&
                             cuboidSelector != nullptr &&
@@ -5289,8 +5723,17 @@ int main(int argc, char **argv) {
                             removeCuboidButton->property("enabled").toBool();
                     controller.focusSelectedCuboid();
                     QCoreApplication::processEvents();
+                    // A model rebuilt by an edit destroys the cuboid's models: counted exactly, whatever the load.
+                    int cuboidModelsDestroyed = 0;
+                    std::vector<QMetaObject::Connection> cuboidModelWatch;
+                    for (QObject *model : initialCuboidModelObjects) {
+                        cuboidModelWatch.push_back(QObject::connect(model, &QObject::destroyed, &application,
+                                                                    [&cuboidModelsDestroyed] { ++cuboidModelsDestroyed; }));
+                    }
+                    QObject *const boxGizmo = root->findChild<QObject *>(QStringLiteral("boxGizmo"));
                     QElapsedTimer cuboidStressTimer;
                     cuboidStressTimer.start();
+                    const double cuboidStressCpuStart = ThreadCpuMs();
                     for (int edit = 0; edit < 1000; ++edit) {
                         controller.cuboidTargets()->resizeSelected(
                                 QStringLiteral("x"), 0.001);
@@ -5301,30 +5744,19 @@ int main(int argc, char **argv) {
                                     QStringLiteral("cuboidTargetModel"));
                     const qint64 cuboidStressElapsedMs =
                             cuboidStressTimer.elapsed();
+                    // (its CPU time: a busy computer slows the wall clock, not the work this thread does)
+                    const double cuboidStressCpuMs = ThreadCpuMs() - cuboidStressCpuStart;
+                    for (const QMetaObject::Connection &watch : cuboidModelWatch) QObject::disconnect(watch);
                     cuboidEditorValid &=
                             viewport != nullptr &&
                             viewport->property("cuboidFocused").toBool() &&
                             viewport->property("cameraTarget")
                                             .value<QVector3D>() ==
                                     QVector3D(14.0F, 3.0F, -2.0F) &&
-                            QMetaObject::invokeMethod(
-                                    viewport,
-                                    "beginCuboidInteraction",
-                                    Q_RETURN_ARG(QVariant, beganResize),
-                                    Q_ARG(QVariant,
-                                          QVariant(QStringLiteral("resize"))),
-                                    Q_ARG(QVariant,
-                                          QVariant(QStringLiteral("x"))),
-                                    Q_ARG(QVariant, QVariant(100.0)),
-                                    Q_ARG(QVariant, QVariant(100.0))) &&
-                            beganResize.toBool() &&
-                            QMetaObject::invokeMethod(
-                                    viewport,
-                                    "updateCuboidInteraction",
-                                    Q_ARG(QVariant, QVariant(140.0)),
-                                    Q_ARG(QVariant, QVariant(100.0))) &&
-                            QMetaObject::invokeMethod(
-                                    viewport, "endCuboidInteraction");
+                            boxGizmo != nullptr &&
+                            QMetaObject::invokeMethod(boxGizmo, "resized", Q_ARG(QVector3D,
+                                    controller.cuboidTargets()->selectedTarget().value(QStringLiteral("size"))
+                                                    .value<QVector3D>() + QVector3D(2.0F, 0.0F, 0.0F)));
                     QCoreApplication::processEvents();
                     cuboidEditorValid &=
                             controller.cuboidTargets()
@@ -5332,8 +5764,11 @@ int main(int argc, char **argv) {
                                             .value(QStringLiteral("sizeX"))
                                             .toDouble() >
                                     initialCuboidSize &&
-                            // (a busy machine takes longer: this catches seconds, not noise)
-                            cuboidStressElapsedMs < 1500 &&
+                            // no model rebuilt by the 1000 edits (counted, not timed); the CPU time only guards
+                            // against an edit grown pathologically slow (a heavily loaded computer made it
+                            // 1.56 s, unloaded far less)
+                            cuboidModelsDestroyed == 0 &&
+                            cuboidStressCpuMs < 5000.0 &&
                             cuboidModelsAfterStress ==
                                     initialCuboidModelObjects &&
                             controller.evaluationTargetSettings()
@@ -5384,13 +5819,13 @@ int main(int argc, char **argv) {
                                                       ->property("currentIndex")
                                                       .toInt())
                                 << ", models=" << initialCuboidModels
-                                << ", stressMs=" << cuboidStressElapsedMs
+                                << ", stressMs=" << cuboidStressElapsedMs << " (cpu " << cuboidStressCpuMs << ")"
+                                << ", modelsDestroyed=" << cuboidModelsDestroyed
                                 << ", modelStable="
                                 << (cuboidModelsAfterStress == initialCuboidModelObjects)
                                 << ", focus="
                                 << (viewport != nullptr &&
                                     viewport->property("cuboidFocused").toBool())
-                                << ", begin=" << beganResize.toBool()
                                 << ", size="
                                 << controller.cuboidTargets()
                                            ->selectedTarget()
@@ -5776,6 +6211,7 @@ int main(int argc, char **argv) {
                             automaticPacksUi && backendSelectorValid &&
                             algorithmSelectorsValid &&
                             autoPromoteBestValid &&
+                            collectAttemptsValid &&
                             treeSearchSettingsValid &&
                             escalationSettingsValid &&
                             everyOwnedPanelLoaded && checkpointSettingsValid && stuntPointsFieldValid &&
@@ -6242,8 +6678,15 @@ int main(int argc, char **argv) {
 
                     QObject *const projectionOverlay = root->findChild<QObject *>(
                             QStringLiteral("evaluationRaceOverlay"));
+                    auto *const projectionContext = projectionOverlay == nullptr
+                            ? nullptr : QQmlEngine::contextForObject(projectionOverlay);
+                    if (projectionContext == nullptr) {
+                        std::cerr << "Missing evaluationRaceOverlay or its QML context for the projection check\n";
+                        application.exit(1);
+                        return;
+                    }
                     QQmlExpression projectionCheck(
-                            QQmlEngine::contextForObject(projectionOverlay),
+                            projectionContext,
                             projectionOverlay, QStringLiteral(R"JS((function() {
                         // the C++ hit test (the overlay's hover) against View3D's own projection
                         const camera = projector.camera
@@ -6297,6 +6740,11 @@ int main(int argc, char **argv) {
                     }
                     QObject *const orbitOverlay = root->findChild<QObject *>(
                             QStringLiteral("evaluationRaceOverlay"));
+                    if (orbitOverlay == nullptr) {
+                        std::cerr << "Missing evaluationRaceOverlay for the orbit check\n";
+                        application.exit(1);
+                        return;
+                    }
                     SettleQuickLayout();
                     const QJSValue oldProjection = orbitOverlay->property(
                             "projectionFrame").value<QJSValue>();
@@ -7231,7 +7679,7 @@ int main(int argc, char **argv) {
                                         QQmlEngine::contextForObject(root),
                                         root,
                                         QStringLiteral(
-                                                "AppTheme.zoom = 1.3; "
+                                                "AppTheme.userZoom = 1.3; "
                                                 "AppTheme.darkening = 0.8"));
                                 changeLook.evaluate();
                                 QCoreApplication::processEvents();
@@ -7280,7 +7728,7 @@ int main(int argc, char **argv) {
                                         QQmlEngine::contextForObject(root),
                                         root,
                                         QStringLiteral(
-                                                "AppTheme.zoom = 1; "
+                                                "AppTheme.userZoom = 1; "
                                                 "AppTheme.darkening = AppTheme.defaultDarkening"));
                                 restoreLook.evaluate();
                                 QCoreApplication::processEvents();
@@ -8971,6 +9419,20 @@ int main(int argc, char **argv) {
                                                     1;
                                     viewer.stopManualDrive();
                                     QCoreApplication::processEvents();
+                                    for (const auto &[name, ok] : std::initializer_list<std::pair<const char *, bool>>{
+                                                 {"cameraShortcutKeysValid", cameraShortcutKeysValid},
+                                                 {"freeCameraManualRoutingValid", freeCameraManualRoutingValid},
+                                                 {"selectedCarRenderingValid", selectedCarRenderingValid},
+                                                 {"driveFocusedRealCar", driveFocusedRealCar},
+                                                 {"enterRespawn", enterRespawn},
+                                                 {"enterRespawnExecuted", enterRespawnExecuted},
+                                                 {"releaseDidNotRepeat", releaseDidNotRepeat},
+                                                 {"autoRepeatIgnored", autoRepeatIgnored},
+                                                 {"deleteGaveUp", deleteGaveUp},
+                                                 {"backspaceRespawn", backspaceRespawn},
+                                                 {"backspaceRespawnExecuted", backspaceRespawnExecuted},
+                                                 {"stillManualDriving", !viewer.manualDriving()}})
+                                        if (!ok) std::cerr << "manual action keys: failed " << name << '\n';
                                     manualActionKeysValid =
                                             cameraShortcutKeysValid &&
                                             freeCameraManualRoutingValid &&
@@ -9023,6 +9485,44 @@ int main(int argc, char **argv) {
                                                 ? 0
                                                 : 1;
                                 if (exitCode != 0) {
+                                    // which of the checks above failed, by name (the line below prints only some values)
+                                    std::cerr << "viewer run switching: failed checks:";
+                                    for (const auto &[name, ok] : std::initializer_list<std::pair<const char *, bool>>{
+                                            {"geometryAttached", geometryAttached},
+                                            {"rootsVisible", rootsVisible},
+                                            {"carDelegatesStable", carDelegatesStable},
+                                            {"worldDragValid", worldDragValid},
+                                            {"undoRedoValid", undoRedoValid},
+                                            {"whiteboardUndoValid", whiteboardUndoValid},
+                                            {"initialModelState", initialModelState},
+                                            {"carColorStyleValid", carColorStyleValid},
+                                            {"bestSelectedInitially", bestSelectedInitially},
+                                            {"captureUsesWholeTick", captureUsesWholeTick},
+                                            {"onlyBestSelected", onlyBestSelected},
+                                            {"neutralModeState", neutralModeState},
+                                            {"collisionModeState", collisionModeState},
+                                            {"materialDebugState", materialDebugState},
+                                            {"wireframeState", wireframeState},
+                                            {"restoredState", restoredState},
+                                            {"mapViewValid", mapViewValid},
+                                            {"optimizedRenderState", optimizedRenderState},
+                                            {"daylightEnvironment", daylightEnvironment},
+                                            {"loadedSceneThemeInvariant", loadedSceneThemeInvariant},
+                                            {"trajectoryPreviewUiValid", trajectoryPreviewUiValid},
+                                            {"improvementTrajectoryUiValid", improvementTrajectoryUiValid},
+                                            {"clearPreviewTrajectoriesUiValid", clearPreviewTrajectoriesUiValid},
+                                            {"checkpointSplitOverlayUiValid", checkpointSplitOverlayUiValid},
+                                            {"allTrajectoryModelsRendered", allTrajectoryModelsRendered},
+                                            {"copyCurrentRaceInputsValid", copyCurrentRaceInputsValid},
+                                            {"editorStructure", editorStructure},
+                                            {"cameraShortcutKeysValid", cameraShortcutKeysValid},
+                                            {"manualActionKeysValid", manualActionKeysValid},
+                                            {"whiteboardIntegrated", whiteboardIntegrated},
+                                            {"fullBackgroundExportValid", fullBackgroundExportValid},
+                                            {"whiteboardVisibilityRestored", whiteboardVisibilityRestored},
+                                            {"pickupPreservesFreeCamera", pickupPreservesFreeCamera}})
+                                        if (!ok) std::cerr << ' ' << name;
+                                    std::cerr << '\n';
                                     std::cerr
                                             << "viewer run switching failed: "
                                                "geometry="

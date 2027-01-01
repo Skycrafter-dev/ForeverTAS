@@ -2,6 +2,7 @@
 #define FOREVERTAS_VIEWER_RACE_DRAWING_CHECK_H
 
 #include <QString>
+#include <QStringList>
 
 namespace forevertas::viewer {
 
@@ -29,13 +30,20 @@ RaceDrawing KnownRaceDrawing();
 // would not load there either).
 RaceDrawing CheckRaceDrawing(const QString &packsDirectory, const QString &mapPath);
 
+// The app closes: a running check is ended (Unknown, nothing kept) and none
+// starts any more.
+void CancelRaceDrawingChecks();
+bool RaceDrawingCheckRunning();
+
 // Why the module draws no race here (RaceDrawing::Fails).
 QString RaceDrawingProblem();
 
 // The check's own process: draws a frame of the map with the module, as the
 // In-game view's first one. 0 when drawn, 77 when the module could not try
-// (the map did not load), anything else (a crash) when it failed.
-int RunRaceDrawingCheck(int argc, char **argv);
+// (the map did not load), anything else (a crash) when it failed. arguments:
+// QCoreApplication::arguments() (Unicode on Windows too, unlike argv, where a
+// path's accented letters are not the UTF-8 the module takes).
+int RunRaceDrawingCheck(const QStringList &arguments);
 
 }  // namespace forevertas::viewer
 

@@ -10,6 +10,22 @@
 
 namespace forevertas {
 
+struct PoseSecondaryOptions {
+    forevervalidator::experimental::pose_secondary::Mode mode =
+            forevervalidator::experimental::pose_secondary::Mode::Off;
+    double tolerance = 0.1;
+};
+
+std::optional<PoseSecondaryOptions> ReadPoseSecondaryOptions(const OptionSettings &settings);
+std::optional<double> PoseErrorAt(
+        const OptionSettings &settings,
+        const forevervalidator::experimental::PhysicsSandboxStateView &state);
+double PoseSecondaryMetricFromRank(
+        forevervalidator::experimental::pose_secondary::Mode mode, double rank, double timeMs);
+std::string DescribePoseEvaluation(
+        double rank, double poseError, double positionError, double rotationError, double timeMs,
+        forevervalidator::experimental::pose_secondary::Mode mode);
+
 OptionSettings DefaultPoseTargetOptionSettings();
 std::optional<std::string> ValidatePoseTargetOptionSettings(
         const OptionSettings &settings,

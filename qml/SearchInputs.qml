@@ -21,14 +21,33 @@ ColumnLayout {
     readonly property string script: controller.bestInputsText
     spacing: 6
 
-    RowLayout {
+    // the title above the buttons when both don't fit on one row
+    Label {
+        objectName: "currentBestTitleAbove"
+        visible: bestButtons.narrow
         Layout.fillWidth: true
+        text: currentBestTitle.text
+        font: currentBestTitle.font
+        color: AppTheme.text
+    }
+    RowLayout {
+        id: bestButtons
+        Layout.fillWidth: true
+        readonly property bool narrow: width < currentBestTitle.implicitWidth + keepButton.implicitWidth
+                                       + (runCodeButton.visible ? runCodeButton.implicitWidth + spacing : 0)
+                                       + copyButton.implicitWidth + 2 * spacing + 8
         Label {
+            id: currentBestTitle
             objectName: "currentBestTitle"
+            visible: !bestButtons.narrow
             Layout.fillWidth: true
             text: qsTr("Current best")
             font.weight: Font.Medium
             color: AppTheme.text
+        }
+        Item {
+            visible: bestButtons.narrow
+            Layout.fillWidth: true
         }
         ThemedButton {
             id: keepButton
@@ -65,23 +84,17 @@ ColumnLayout {
         Layout.fillWidth: true
         visible: root.liveRow.columns !== undefined
         spacing: 4
-        ScrollView {
+        ResultTable {
+            id: currentBest
             Layout.fillWidth: true
-            Layout.preferredHeight: currentBest.implicitHeight + 14
-            clip: true
-            ScrollBar.horizontal.policy: ScrollBar.AsNeeded
-            ScrollBar.vertical.policy: ScrollBar.AlwaysOff
-            contentWidth: currentBest.implicitWidth
-            ResultTable {
-                id: currentBest
-                sortable: false
-                fitWidth: root.width
-                liveRow: root.liveRow.columns !== undefined ? root.liveRow : null
-                onCopyRequested: {
-                    bestInputsArea.selectAll()
-                    bestInputsArea.copy()
-                    bestInputsArea.select(0, 0)
-                }
+            Layout.minimumWidth: 0
+            tableId: "current-best"
+            sortable: false
+            liveRow: root.liveRow.columns !== undefined ? root.liveRow : null
+            onCopyRequested: {
+                bestInputsArea.selectAll()
+                bestInputsArea.copy()
+                bestInputsArea.select(0, 0)
             }
         }
         Label {

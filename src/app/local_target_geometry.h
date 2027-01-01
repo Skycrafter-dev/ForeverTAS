@@ -8,6 +8,7 @@
 #include "searches/algorithm_registry.h"
 #include "viewer/race_viewer_controller.h"
 #include <QJsonObject>
+#include <QQuaternion>
 #include <QVector3D>
 #include <cmath>
 
@@ -36,6 +37,7 @@ public:
                 boxId_ = row.value("id").toString();
                 pos_ = row.value("center").value<QVector3D>();
                 size_ = row.value("size").value<QVector3D>();
+                turn_ = row.value("rotation").value<QQuaternion>();
             }
         }
         const bool point = s.kind == QLatin1String("point_place_v1");
@@ -94,7 +96,8 @@ public:
             // Box creation places its long axis along the dominant horizontal
             // travel axis. Label the axes the same way at the selected tick.
             if ((f.contains("length_m") || f.contains("width_m")) && !basis()) return directionError();
-            const int lengthAxis = std::abs(ahead_.x()) >= std::abs(ahead_.z()) ? 0 : 2;
+            const auto along = turn_.conjugated().rotatedVector(ahead_);
+            const int lengthAxis = std::abs(along.x()) >= std::abs(along.z()) ? 0 : 2;
             const bool add = f.value("mode").toString() == QLatin1String("add");
             for (const auto &a : {std::pair{"length_m",lengthAxis},std::pair{"width_m",2-lengthAxis},std::pair{"height_m",1}}) {
                 if (!f.contains(a.first)) continue;
@@ -175,7 +178,7 @@ private:
     }
     SearchController &search_;viewer::RaceViewerController &race_;
     QString id_,boxId_;int index_=-1;
-    QVector3D pos_,size_,ahead_,left_;
+    QVector3D pos_,size_,ahead_,left_;QQuaternion turn_;
     bool pending_=false,usePoint_=false,moving_=false,sizing_=false,byHeading_=false;
 };
 }

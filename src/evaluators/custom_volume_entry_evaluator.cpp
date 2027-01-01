@@ -292,6 +292,40 @@ std::optional<Prism> ParsePrism(const OptionSettings &settings) {
     return Prism{plane, *origin, *depth, *polygon};
 }
 
+// A box around the shape, wide enough for the tolerances and the rounding
+// of the entry tests: nothing beyond one of its sides can enter the shape.
+struct Bounds {
+    EvaluationVector3 minimum;
+    EvaluationVector3 maximum;
+};
+
+Bounds BoundsOf(const Prism &prism) {
+    constexpr double margin = 0.01;
+    Point2 low = prism.polygon.front();
+    Point2 high = low;
+    for (const Point2 &point : prism.polygon) {
+        low = {std::min(low.x, point.x), std::min(low.y, point.y)};
+        high = {std::max(high.x, point.x), std::max(high.y, point.y)};
+    }
+    low = {low.x - margin, low.y - margin};
+    high = {high.x + margin, high.y + margin};
+    const double bottom = -margin;
+    const double top = prism.depth + margin;
+    const EvaluationVector3 &origin = prism.origin;
+    switch (prism.plane) {
+    case Plane::XY:
+        return {{origin.x + low.x, origin.y + low.y, origin.z + bottom},
+                {origin.x + high.x, origin.y + high.y, origin.z + top}};
+    case Plane::XZ:
+        return {{origin.x + low.x, origin.y + bottom, origin.z + low.y},
+                {origin.x + high.x, origin.y + top, origin.z + high.y}};
+    case Plane::YZ:
+        return {{origin.x + bottom, origin.y + low.x, origin.z + low.y},
+                {origin.x + top, origin.y + high.x, origin.z + high.y}};
+    }
+    return {};
+}
+
 class CustomVolumeEntrySession final
     : public IterationEvaluationSession {
 public:
@@ -300,7 +334,8 @@ public:
     }
 
     CustomVolumeEntrySession(Prism prism, bool entrySpeed)
-        : prism_(std::move(prism)), entrySpeed_(entrySpeed) {}
+        : prism_(std::move(prism)), bounds_(BoundsOf(prism_)),
+          entrySpeed_(entrySpeed) {}
     bool IsComplete() const override { return reported_; }
 
     std::optional<EvaluationSample> Observe(
@@ -348,8 +383,16 @@ public:
                 TimeMetricDescription("Custom volume entry time", time)};
     }
 
+    // The car on the same outer side of the shape before and after a tick.
+    std::size_t WorseTicks(const forevervalidator::experimental::PhysicsSandboxTicks &ticks,
+                           std::size_t first, std::size_t last,
+                           const EvaluationSample &) const override {
+        return CountTicksBeyondBox(ticks, first, last, bounds_.minimum, bounds_.maximum);
+    }
+
 private:
     Prism prism_;
+    Bounds bounds_;
     bool entrySpeed_ = false;
     bool reported_ = false;
 };
@@ -365,6 +408,8 @@ public:
         static_cast<void>(tickDurationMs);
         return {earliestMutationTimeMs, simulationHorizonMs};
     }
+
+    bool ReadsDriveOnly() const override { return true; }
 
     std::unique_ptr<IterationEvaluationSession> CreateSession()
             const override {

@@ -8,6 +8,10 @@ namespace {
 
 // A doubling that gains less than this ends the growth.
 constexpr double kMinimumDoublingGain = 1.03;
+// One undisturbed batch is enough to go on where it says that the doubling
+// gained at least this; more than the second says that it met something.
+constexpr double kClearDoublingGain = 1.25;
+constexpr double kMostDoublingGain = 2.1;
 // A predicted doubling past the measurements is taken while it gains this.
 constexpr double kMinimumPredictedGain = 1.08;
 // Short batches are noisy: the median of three below this, the better of
@@ -83,7 +87,10 @@ void CudaBatchCalibrator::Observe(
     }
     samples_.push_back(static_cast<double>(candidateCount) / seconds);
     sampleSeconds_.push_back(seconds);
-    const std::size_t wanted = seconds < kThreeSampleSeconds ? 3u
+    const double gain = measurements_.empty() ? 0.0 : samples_.back() / measurements_.back().throughput;
+    const bool clear = phase_ == Phase::Growth && disturbance == Disturbance::None && samples_.size() == 1u &&
+            gain >= kClearDoublingGain && gain <= kMostDoublingGain;
+    const std::size_t wanted = clear ? 1u : seconds < kThreeSampleSeconds ? 3u
             : seconds < kTwoSampleSeconds                    ? 2u
                                                              : 1u;
     if (samples_.size() < wanted &&

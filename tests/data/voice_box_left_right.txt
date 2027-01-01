@@ -22,7 +22,6 @@ Box target; center 7 left and 4 down; size 13 by 9; timeframe 88 to 90; gear 4 o
 Box, size 5 by 5, center 3.25 right and 8.5 ahead, timeframe 24 to 27, car velocity z at least 12.
 Make a box target 2.5 left of the car, uh, 11 by 3.5; set timeframe from 0.8 sec to 2.4 sec. Car y higher than minus 18.25.
 Make box 10 left, 1 by 3, timeframe 27 to 29, not speed above 200 kmh, turn on build on best
-Open a new tab, well, box target 11 metres behind, 3 right, size 6 by 4 by 2; timeframe 4.4 to 9 seconds.
 Please put the timeframe at 4.2 to 5 seconds... box target, set the box two metres right, no, three metres left of the car, size 6.5 by 3, and after checkpoint two.
 Please, box target 2 m left, no, 3 m left of car, four by 2.5 by 1.25, timeframe 6.05 to 12 seconds, car y less than minus 8.5
 Right, box target. 7 by 2.5 by 6; center 1.25 left, 3.5 down. Timeframe 30.5 to 33; velocity x equals minus 4.

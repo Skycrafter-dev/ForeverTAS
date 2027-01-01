@@ -223,7 +223,7 @@ ColumnLayout {
                     model: root.options
                     textRole: "label"
                     valueRole: "id"
-                    currentIndex: root.optionIndex(passId)
+                    selectedIndex: root.optionIndex(passId)
                     enabled: !(root.controller?.running ?? false)
                     onActivated: selectedIndex =>
                         root.controller.setModifierPassId(

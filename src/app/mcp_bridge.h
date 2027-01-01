@@ -53,6 +53,9 @@ public:
     McpBridge(TabManager &tabs, QQmlApplicationEngine *engine, bool sessionEnabled,
               QObject *parent = nullptr);
     ~McpBridge() override;
+    // What must be over before the process ends (the destructor's work, once): for an app that ends without
+    // destroying this (main.cpp).
+    void shutDown();
 
     bool enabled() const { return enabled_; }
     // Saved; takes effect at once.
@@ -146,6 +149,7 @@ private:
     // Cancel flags of running simulations, by request id.
     QHash<QString, std::shared_ptr<std::atomic<bool>>> jobs_;
     quint64 internalJobs_ = 0u;
+    quint64 clients_ = 0u;   // connected so far: each one's number
     // The request a tool runs for, while its handler runs.
     QString currentRequest_;
 };

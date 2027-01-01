@@ -1,8 +1,12 @@
 #include "app/app_settings.h"
 
+#include "app/settings_merge.h"
 #include "diagnostics/diagnostics_log.h"
 
 #include <QCoreApplication>
+#include <QDir>
+#include <QLockFile>
+#include <QStandardPaths>
 
 #include <algorithm>
 #include <chrono>
@@ -80,6 +84,25 @@ void AppSettings::setValue(const QString &key, const QVariant &value) {
     changed(lock);
 }
 
+void AppSettings::setShared(const QString &key, const QVariant &value) {
+    std::unique_lock lock(mutex_);
+    load();
+    const QString name = Key(key);
+    if (!shared_.contains(name)) shared_.insert(name, values_.value(name));
+    if (value.isValid()) {
+        values_.insert(name, value);
+        pending_.insert(name, value);
+    } else {
+        values_.remove(name);
+        pending_.insert(name, std::nullopt);
+    }
+    changed(lock);
+}
+
+QVariant AppSettings::Saved(const QString &key) {
+    return QSettings().value(key);
+}
+
 void AppSettings::remove(const QString &key) {
     std::unique_lock lock(mutex_);
     load();
@@ -99,6 +122,7 @@ void AppSettings::clear() {
     loaded_ = true;
     values_.clear();
     pending_.clear();
+    shared_.clear();
     clearPending_ = true;
     changed(lock);
 }
@@ -142,7 +166,14 @@ void AppSettings::save() {
     std::unique_lock lock(mutex_);
     const std::uint64_t upTo = changes_;
     const bool clear = std::exchange(clearPending_, false);
-    const QMap<QString, std::optional<QVariant>> changes = std::exchange(pending_, {});
+    QMap<QString, std::optional<QVariant>> changes = std::exchange(pending_, {});
+    QMap<QString, QVariant> known;   // the shared ones among them
+    for (auto it = changes.cbegin(); it != changes.cend(); ++it) {
+        const auto shared = shared_.find(it.key());
+        if (shared == shared_.end()) continue;
+        known.insert(it.key(), *shared);
+        *shared = it.value().value_or(QVariant());
+    }
     hurry_ = false;
     lock.unlock();
 
@@ -157,6 +188,21 @@ void AppSettings::save() {
         file = local.get();
     }
     if (clear) file->clear();
+    std::unique_ptr<QLockFile> others;
+    if (!known.isEmpty()) {
+        // no other window saves between this read and this write (one that
+        // hangs meanwhile is not waited for)
+        const QString folder = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+        QDir().mkpath(folder);
+        others = std::make_unique<QLockFile>(folder + QStringLiteral("/settings.lock"));
+        if (!others->tryLock(2000)) diagnostics::Log("settings: saved without the lock");
+        file->sync();   // (reads the file again when it changed)
+        for (auto it = known.cbegin(); it != known.cend(); ++it) {
+            std::optional<QVariant> &mine = changes[it.key()];
+            const QVariant merged = MergeSetting(it.value(), mine.value_or(QVariant()), file->value(it.key()));
+            mine = merged.isValid() ? std::optional<QVariant>(merged) : std::nullopt;
+        }
+    }
     for (auto it = changes.cbegin(); it != changes.cend(); ++it) {
         if (it.value()) {
             file->setValue(it.key(), *it.value());

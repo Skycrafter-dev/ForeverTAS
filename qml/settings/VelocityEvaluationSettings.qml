@@ -16,6 +16,7 @@ ColumnLayout {
     readonly property bool alongDirection: (settings["mode"] ?? "total") === "projected"
     readonly property bool aligned: (settings["alignmentEnabled"] ?? "false") === "true"
     readonly property bool usesDirection: alongDirection || aligned
+    readonly property bool holdingSpeed: Number(settings["holdTicks"] ?? "1") > 1
     readonly property bool towardsPoint:
         (settings["directionMode"] ?? "fixed") === "point"
 
@@ -160,9 +161,12 @@ ColumnLayout {
     MoreFold {
         foldObjectName: "velocityMore"
         summary: root.controller.changedSettings(
-                     "velocity", root.settings ?? ({}), ["alignmentEnabled", "minAlignmentPercent"],
+                     "velocity", root.settings ?? ({}),
+                     ["alignmentEnabled", "minAlignmentPercent", "holdTicks", "holdDropPercent"],
                      { alignmentEnabled: qsTr("only when heading that way"),
-                       minAlignmentPercent: qsTr("how closely") })
+                       minAlignmentPercent: qsTr("how closely"),
+                       holdTicks: qsTr("reject 1-tick ubers"),
+                       holdDropPercent: qsTr("allowed speed drop") })
 
         SettingSwitch {
             helpId: "velocity.alignmentEnabled"
@@ -188,6 +192,34 @@ ColumnLayout {
             onEdited: value =>
                 controller.setEvaluationTargetSetting(
                     "minAlignmentPercent", value)
+        }
+
+        SettingSlider {
+            helpId: "velocity.holdTicks"
+            sliderObjectName: "velocityHoldTicksSlider"
+            label: qsTr("Speed must hold for (ticks)")
+            value: root.settings["holdTicks"] ?? "1"
+            running: controller.running
+            from: 1
+            to: 16
+            stepSize: 1
+            onEdited: value =>
+                controller.setEvaluationTargetSetting("holdTicks", value)
+        }
+
+        SettingSlider {
+            helpId: "velocity.holdDropPercent"
+            sliderObjectName: "velocityHoldDropSlider"
+            visible: root.holdingSpeed
+            label: qsTr("Allowed drop (%)")
+            value: root.settings["holdDropPercent"] ?? "0"
+            running: controller.running
+            from: 0
+            to: 100
+            stepSize: 1
+            suffix: "%"
+            onEdited: value =>
+                controller.setEvaluationTargetSetting("holdDropPercent", value)
         }
     }
 

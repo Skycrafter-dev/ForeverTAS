@@ -127,16 +127,20 @@ window. Expressions share the Conditions parser's supported car-state variables
 and functions. Each objective keeps its best value over the window; a run wins
 only when at least one objective improves and none worsen. Custom targets
 use attempt-ordered Pareto selection on serial CPU, multi-threaded CPU, CUDA,
-and HIP. GPU scripts support up to 16 objectives and 256 total
-expression instructions; a larger script reports an explicit configuration
+and HIP. GPU scripts have as many lines as they like and up to 2048 total
+expression instructions (each line beyond the 16th counts as one more); a larger script reports an explicit configuration
 error. GPU nominees are accepted only after an optimized-CPU metric check.
 Volume-entry targets are managed as a persistent named cuboid collection. The
 selected cuboid is the active brute-force target; the evaluation panel can add,
 duplicate, remove, rename, and directly edit every cuboid or focus the viewer
 camera on it. Camera and car placement buttons move the selected target to the
 current rendered camera or simulated car position. Every cuboid is visible in
-both viewer renderers, and the selected one exposes color-coded 3D axis bars
-for movement plus endpoint handles for resizing. Targets are occluded by map
+both viewer renderers, and the edited one has handles at its center, the same
+size on screen at any distance and never hidden by the map: arrows move it
+along an axis, the flat squares between them move it in a plane, the cubes on
+the arrows resize it along an axis and the white cube resizes it whole, its
+center staying in place. The circles around them turn it, freely or, with Ctrl
+held, in steps of 15 degrees; the handles follow the box's own axes. The handle under the pointer lights up. Targets are occluded by map
 geometry by default; the global draw-through toggle makes them visible through
 blocks when desired.
 Custom polygon volumes share the same shape-target menu. A target stores a
@@ -192,6 +196,22 @@ world record, say) and shows its run as the comparison car: a car of its own
 (pink) with its trajectory, in time with the other runs. It can be selected and
 watched like a run, but not driven; it stays while its map is reloaded and
 goes with another map. **File > Remove the comparison car** takes it away.
+No replay export is needed for an input script. Choose **File > Compare with
+inputs…** and paste the script, or choose **Use current Base**. To use a saved
+result, right-click its restart in **History** or its TAS in **TASes**, then
+choose **Use as comparison car**. ForeverTAS plays a snapshot of those inputs
+on the current map. Editing your Base later doesn't change the comparison.
+The simulation stops at the finish. For unfinished runs it covers the current
+timeline or search horizon and at least five seconds beyond the last input, up
+to one hour. Invalid inputs leave the previous comparison in place.
+
+In **Graphics > Runs**, set **Comparison offset (s)** to line up the cars on
+the track. For instance, **−2** shows the comparison at its 3-second pose
+when your playhead is at 1 second; positive values delay it. Decimals work
+too, with a point or a comma: **−0.35** or **−0,35**. This shifts only
+the comparison ghost and its timed trail while you watch another run. Its
+recorded splits, finish and own playback clock are unchanged. Reset beside
+the field restores 0. Loading a new comparison resets the offset.
 
 **View > Glass look > Solid panels** fills panels, menus and popups, so the
 race view no longer shows through them.
@@ -235,8 +255,8 @@ restart is drawn brightly and earlier restarts are dimmed. All restarts share
 two batched trajectory meshes and one instanced car mesh, so many restarts
 stay light on the GPU.
 
-The race view starts with the In-game render module where the build ships it
-(ForeverTAS's own downloads), else in Simplified (the module's flat map: each
+The race view starts with the In-game render module where the build has it
+(downloads, and source builds unless it is turned off), else in Simplified (the module's flat map: each
 part of the map in its texture's colour), else in Neutral.
 
 The viewer's **Whiteboard** mode draws directly over the race view without
@@ -275,7 +295,7 @@ settings, the passes (with their windows' chains and whether each is on), the
 target with its settings (a volume, gate or pose included) and the name of
 its shape, the condition script and the simulation horizon. It leaves out
 what belongs to the computer: the physics backend, CPU threads, GPU batches
-and cards, approximate physics, and autorestart.
+and cards, and autorestart.
 
 Both start with `FT` and end with a check value. Pasting one, or dropping the
 text file that holds it, only reads it and shows what it holds; nothing

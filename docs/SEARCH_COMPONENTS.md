@@ -303,6 +303,17 @@ full tree described above.
   own improvements, so workers keep separate lineages. `0` adopts every
   shared best at once. Single-worker backends ignore it.
 
+- `collectAttempts` (default `0`; every strategy has it) keeps one baseline for
+  that many attempts and then promotes the best run found
+  (`src/searches/attempt_collections.h`). Attempts `kN` to `kN + N - 1` form
+  one collection, by attempt number. The threads of one CPU search wait for
+  each other at its end, so basic bruteforce gives the same result on any
+  number of threads. Devices, rooms and groups do not wait: each takes the
+  shared best at its next collection. With last-improvement conditions the
+  ordered queue leases no attempt of the next collection until the current one
+  is decided. GPU batches end at a collection's end. `migrationSeconds` is
+  ignored while collecting, and `0`, or promotion off, changes nothing.
+
 The UI shows the segment count, `branchedSegmentCount`,
 `unbranchedSegments`, `migrationSeconds`, and promotion directly, and the
 leaf count, varied counts, and basic workers under advanced options. The
@@ -752,11 +763,13 @@ No search-loop or controller branch should be added for the target.
 
 - `basic-brute-force`: baseline plus independent deterministic iterations,
   continuing until Stop is requested.
-- `tree-search`: CPU-only trees of candidates that share simulated prefixes;
-  every leaf is one attempt. It defaults to the winning local search: one of
+- `tree-search`: on the processor, trees of candidates that share simulated
+  prefixes; every leaf is one attempt. On a graphics card, batches of attempts
+  that change some of the window's segments, more of them while nothing
+  improves (`gpu_segment_escalation.h`). It defaults to the winning local search: one of
   four segments changes per attempt, the others keep the current best, and
   multi-threaded workers run five-second islands.
-- `adaptive-escalation`: CPU-only local search that widens from one changed
+- `adaptive-escalation`: local search on every device that widens from one changed
   segment to all of them while it stalls and resets on improvement.
 
 ### Modifiers
@@ -775,11 +788,18 @@ No search-loop or controller branch should be added for the target.
   the simulated finish transition. The legacy `finish-time` ID migrates to
   this target. Results use the compact `h:mm:ss.nnnnnnnnn` form, omitting
   zero-valued hour and minute components while retaining all nine fractional
-  digits. CUDA searches use the ordinary CUDA timeline for this target because
-  the resident evaluator only exposes tick-rounded finish time.
+  digits. Graphics cards find it to the same nanosecond.
 - `volume-entry-time`: minimizes interpolated entry time into a cuboid.
 - `point-target`: minimizes distance to a target point over a window.
-- `pose-target`: minimizes weighted position and orientation error.
+- `pose-target`: minimizes weighted position and orientation error. Optional tolerance qualification ranks misses by the old score and qualifying ticks by speed or time. The default is off; enabled pose qualifications use one CPU/device rank contract.
+- `checkpoint-time`: minimizes the time of one checkpoint (or the finish).
+- `distance-target`: minimizes the distance to a checkpoint
+  or the finish, straight or around the map's walls.
+- `custom-volume-entry-time`: entry into a drawn shape, by time or speed.
+- `gate-entry`: passes a row of gates in order, fastest.
+- `stunt-points`: maximizes the points of a Stunts map at a time.
+- `scripted-target`: written lines, compared one after the other
+  (on graphics cards at most 2048 instructions together).
 - `time`: finds the first tick in its window on which every condition holds
   and makes it happen as early (`earliest`) or as late (`latest`) as possible.
   Its value comes only from the Conditions, so the app requires at least one.

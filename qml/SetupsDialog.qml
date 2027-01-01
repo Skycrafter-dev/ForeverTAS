@@ -47,6 +47,7 @@ GlassDialog {
     }
     // a new setup shown, its name ready to be typed over
     function chooseNew(id) {
+        if (id.length === 0) return   // refused: the setup shown stays
         choose(id)
         if (id.length > 0)
             Qt.callLater(() => {
@@ -614,8 +615,7 @@ GlassDialog {
                                    : dialog.pageData.id === "conditions" ? conditionsEditor
                                    : dialog.pageData.id === "search" ? searchEditor
                                    : dialog.pageData.id === "end" ? endEditor
-                                   : dialog.pageData.id === "autorestart" ? autorestartEditor
-                                   : physicsEditor
+                                   : autorestartEditor
                 }
             }
             Item {
@@ -701,8 +701,23 @@ GlassDialog {
     }
     Component {
         id: conditionsEditor
-        ConditionsEditor {
-            controller: dialog.editor
+        ColumnLayout {
+            spacing: 14
+            Label {
+                text: qsTr("Rules")
+                font.weight: Font.DemiBold
+            }
+            ConditionsEditor {
+                controller: dialog.editor
+            }
+            Label {
+                text: qsTr("Anti-triggers")
+                font.weight: Font.DemiBold
+            }
+            AntiTriggersEditor {
+                controller: dialog.editor
+                viewer: dialog.viewer
+            }
         }
     }
     Component {
@@ -736,13 +751,6 @@ GlassDialog {
         id: autorestartEditor
         AutoRestartSettings {
             controller: dialog.editor
-        }
-    }
-    Component {
-        id: physicsEditor
-        PhysicsModeSettings {
-            controller: dialog.editor
-            viewer: dialog.viewer
         }
     }
 }

@@ -84,7 +84,9 @@ void ConditionBrowser::buildTree() {
         // in this editor's context
         if ((customTarget_ || telemetry_) && entry.value(QStringLiteral("conditionsOnly")).toBool()) continue;
         if (customTarget_ && entry.value(QStringLiteral("notInCustomTargets")).toBool()) continue;
+        if (!customTarget_ && entry.value(QStringLiteral("customTargetsOnly")).toBool()) continue;
         if (!telemetry_ && entry.value(QStringLiteral("telemetryOnly")).toBool()) continue;
+        if (telemetry_ && entry.value(QStringLiteral("notInTelemetry")).toBool()) continue;
         if (entry.value(QStringLiteral("needsPointTarget")).toBool() && !pointTarget_) continue;
         entries_.push_back(entry);
         int node = 0;
@@ -194,9 +196,14 @@ void ConditionBrowser::resolve() {
             }
             // Nothing in this branch: deeper matches by full name.
             if (rows_.isEmpty()) {
+                // Keep the last accepted car as one branch. Its names mirror
+                // car.*, and otherwise drown out unqualified property searches.
+                const bool namesLastImprovement =
+                        query.startsWith(QLatin1String("last"), Qt::CaseInsensitive);
                 const std::function<void(int)> deeper = [&](int parent) {
                     for (const int child : nodes_[static_cast<std::size_t>(parent)].children) {
                         const Node &at = nodes_[static_cast<std::size_t>(child)];
+                        if (!namesLastImprovement && at.path == QLatin1String("last_improvement")) continue;
                         if (at.hasEntry) {
                             bool matches = at.segment.toLower().contains(partial);
                             for (const QVariant &alias : at.entry.value(QStringLiteral("aliases")).toList()) {

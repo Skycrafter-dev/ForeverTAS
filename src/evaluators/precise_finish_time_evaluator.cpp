@@ -40,6 +40,12 @@ public:
                                 upperBoundNs)};
     }
 
+    std::size_t WorseTicks(const forevervalidator::experimental::PhysicsSandboxTicks &ticks,
+                           std::size_t first, std::size_t last,
+                           const EvaluationSample &) const override {
+        return ticks.QuietTicks(first, last);
+    }
+
 private:
     bool reported_ = false;
 };
@@ -86,6 +92,11 @@ bool PreciseFinishTimeEvaluator::IsBetter(
         const EvaluationSample &iteration,
         const EvaluationSample &incumbent) const {
     return iteration.score < incumbent.score;
+}
+
+// (the score is the upper bound)
+std::uint64_t PreciseFinishTimeEvaluator::LatestFinishTimeNs(const EvaluationSample &incumbent) const {
+    return static_cast<std::uint64_t>(incumbent.score);
 }
 
 // A finish reported at a later tick has a later upper bound.

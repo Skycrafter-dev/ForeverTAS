@@ -63,6 +63,8 @@ public:
     int attempts() const { return attempts_; }
     int scoredAttempts() const { return scoredAttempts_; }
     QString problem() const { return problem_; }
+    // The app closes: the preview being worked out ends, no other starts.
+    void requestShutdown();
 
 signals:
     void controllerChanged();
@@ -78,6 +80,7 @@ private:
     QPointer<viewer::RaceViewerController> viewer_;
     bool enabled_ = true;
     bool working_ = false;
+    bool shuttingDown_ = false;
     QString baseText_;
     QString bestText_;
     int attempts_ = 0;

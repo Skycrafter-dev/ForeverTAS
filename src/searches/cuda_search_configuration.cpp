@@ -1,15 +1,21 @@
 #include "searches/cuda_search_configuration.h"
 
 #include "input_timeline_time.h"
+#include "evaluators/box_axes.h"
 #include "evaluators/custom_volume_entry_evaluator.h"
+#include "evaluators/gate_entry_evaluator.h"
+#include "evaluators/pose_target_evaluator.h"
+#include "evaluators/volume_entry_evaluator.h"
 #include "searches/algorithm_registry.h"
 #include "evaluators/scripted_target_evaluator.h"
 #include "evaluators/time_evaluator.h"
 #include "searches/option_settings_utils.h"
 
+#include <array>
 #include <cmath>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace forevertas {
 namespace {
@@ -69,6 +75,24 @@ PhysicsSandboxCudaVector3 Vector(const OptionSettings &settings,
             Number(settings, z)};
 }
 
+// A turned box as the volume the kernel knows, turned: its outline in its own
+// x and y from its center, as deep as its z.
+PhysicsSandboxCudaCustomVolumeEntryEvaluator TurnedBoxVolume(const OptionSettings &settings, const BoxAngles &angles) {
+    const BoxAxes axes = BoxAxesFromDegrees(angles.yaw, angles.pitch, angles.roll);
+    const double halfX = Number(settings, "sizeX") * 0.5;
+    const double halfY = Number(settings, "sizeY") * 0.5;
+    const double halfZ = Number(settings, "sizeZ") * 0.5;
+    PhysicsSandboxCudaCustomVolumeEntryEvaluator volume;
+    volume.plane = PhysicsSandboxCudaCustomVolumeEntryEvaluator::Plane::XY;
+    volume.origin = {Number(settings, "centerX") - halfZ * axes[2][0], Number(settings, "centerY") - halfZ * axes[2][1],
+                     Number(settings, "centerZ") - halfZ * axes[2][2]};
+    volume.depth = 2.0 * halfZ;
+    volume.polygon = {{-halfX, -halfY, 0.0}, {halfX, -halfY, 0.0}, {halfX, halfY, 0.0}, {-halfX, halfY, 0.0}};
+    volume.turned = true;
+    for (std::size_t i = 0u; i < 3u; ++i) volume.axes[i] = {axes[i][0], axes[i][1], axes[i][2]};
+    return volume;
+}
+
 }  // namespace
 
 std::vector<PhysicsSandboxCudaModifier> BuildCudaModifiers(
@@ -96,9 +120,9 @@ std::vector<PhysicsSandboxCudaModifier> BuildCudaModifiers(
                             *ParseSignedDecimal(
                                     settings.at("maxTimeShiftMs")),
                             settings.at("steerMode") == "absolute",
-                            *ParseNormalizedAnalogInput(
+                            *ParseSteeringChange(
                                     settings.at("steerDeltaMin")),
-                            *ParseNormalizedAnalogInput(
+                            *ParseSteeringChange(
                                     settings.at("steerDeltaMax")),
                             *ParseNormalizedAnalogInput(
                                     settings.at("steerAbsoluteMin")),
@@ -114,11 +138,12 @@ std::vector<PhysicsSandboxCudaModifier> BuildCudaModifiers(
                             *ParseUnsignedDecimal32(
                                     settings.at("deformationCount")),
                             *ParseSignedDecimal(settings.at("radiusMs")),
-                            *ParseNormalizedAnalogInput(
+                            *ParseSteeringChange(
                                     settings.at("amplitudeMin")),
-                            *ParseNormalizedAnalogInput(
+                            *ParseSteeringChange(
                                     settings.at("amplitudeMax"))});
         } else if (configuration.id == kInputInsertionModifierId) {
+            const auto minimumHold = settings.find("steerMinHoldMs");
             result.emplace_back(
                     PhysicsSandboxCudaInputInsertionModifier{
                             Window(settings),
@@ -145,10 +170,13 @@ std::vector<PhysicsSandboxCudaModifier> BuildCudaModifiers(
                                     settings.at("steerAbsoluteMin")),
                             *ParseNormalizedAnalogInput(
                                     settings.at("steerAbsoluteMax")),
-                            *ParseNormalizedAnalogInput(
+                            *ParseSteeringChange(
                                     settings.at("steerOffsetMin")),
-                            *ParseNormalizedAnalogInput(
-                                    settings.at("steerOffsetMax"))});
+                            *ParseSteeringChange(
+                                    settings.at("steerOffsetMax")),
+                            minimumHold == settings.end()
+                                    ? 0
+                                    : *ParseSignedDecimal(minimumHold->second)});
         } else if (configuration.id == kInputDeletionModifierId) {
             result.emplace_back(
                     PhysicsSandboxCudaInputDeletionModifier{
@@ -194,16 +222,24 @@ std::optional<PhysicsSandboxCudaEvaluator> BuildCudaEvaluator(
         const double z = Number(settings, "directionZ");
         const double length = std::sqrt((x * x + y * y) + z * z);
         const bool towardsPoint = setting("directionMode", "fixed") == "point";
+        const bool alignmentEnabled = *ParseBoolean(settings.at("alignmentEnabled"));
+        // Existing compute modules take the dot product for projected
+        // scoring even with alignment off. Supply a cutoff below every
+        // cosine in that case, without changing their descriptor ABI.
+        const double minimumAlignment = alignmentEnabled
+                ? Number(settings, "minAlignmentPercent") / 100.0 : -2.0;
         return PhysicsSandboxCudaVelocityEvaluator{
                 settings.at("mode") == "projected",
-                *ParseBoolean(settings.at("alignmentEnabled")),
+                alignmentEnabled,
                 {length <= 1e-12 ? 0.0 : x / length,
                  length <= 1e-12 ? 0.0 : y / length,
                  length <= 1e-12 ? 0.0 : z / length},
-                Number(settings, "minAlignmentPercent") / 100.0,
+                minimumAlignment,
                 towardsPoint,
                 towardsPoint ? Vector(settings, "x", "y", "z")
-                             : PhysicsSandboxCudaVector3{}};
+                             : PhysicsSandboxCudaVector3{},
+                static_cast<std::uint32_t>(std::stoul(setting("holdTicks", "1"))),
+                settings.find("holdDropPercent") != settings.end() ? Number(settings, "holdDropPercent") / 100.0 : 0.0};
     }
     if (configuration.id == kPointTargetEvaluationId) {
         return PhysicsSandboxCudaPointEvaluator{
@@ -227,6 +263,8 @@ std::optional<PhysicsSandboxCudaEvaluator> BuildCudaEvaluator(
         const double sy = std::sin(yaw);
         const double cr = std::cos(roll);
         const double sr = std::sin(roll);
+        const auto secondary = ReadPoseSecondaryOptions(settings);
+        if (!secondary) throw std::invalid_argument("invalid pose secondary objective");
         return PhysicsSandboxCudaPoseEvaluator{
                 Vector(settings, "x", "y", "z"),
                 sp * cy * cr + cp * sy * sr,
@@ -239,9 +277,17 @@ std::optional<PhysicsSandboxCudaEvaluator> BuildCudaEvaluator(
                   Number(settings, "weightZ") / 100.0,
                   Number(settings, "weightYaw") / 100.0,
                   Number(settings, "weightPitch") / 100.0,
-                  Number(settings, "weightRoll") / 100.0}}};
+                  Number(settings, "weightRoll") / 100.0}},
+                secondary->mode, secondary->tolerance};
     }
     if (configuration.id == kVolumeEntryEvaluationId) {
+        const auto angles = ReadBoxAngles(settings);
+        if (!angles) throw std::invalid_argument("the box's angles must be numbers");
+        if (angles->turned()) {
+            auto volume = TurnedBoxVolume(settings, *angles);
+            volume.entrySpeed = setting("measure", "time") == "speed";
+            return volume;
+        }
         const double centerX = Number(settings, "centerX");
         const double centerY = Number(settings, "centerY");
         const double centerZ = Number(settings, "centerZ");
@@ -292,6 +338,7 @@ std::optional<PhysicsSandboxCudaEvaluator> BuildCudaEvaluator(
     if (configuration.id == kScriptedTargetEvaluationId) {
         return BuildCudaScriptedTargetEvaluator(settings, tickDurationMs);
     }
+    if (configuration.id == kGateEntryEvaluationId) return BuildCudaGateEntryEvaluator(settings);
     if (configuration.id == kTimeEvaluationId) {
         return PhysicsSandboxCudaConditionTimeEvaluator{
                 TimeEvaluatorMaximizes(settings)};

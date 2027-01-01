@@ -85,6 +85,13 @@ int RunVideoExport(const QString &folder) {
     if (!request.value(QStringLiteral("float64")).toBool(true) && module.allowFloat64 != nullptr)
         module.allowFloat64(0);
 
+    const int mapWorld = request.value(QStringLiteral("mapWorld")).toInt(FTRM_WORLD_GAME);
+    const RecordedFrames frames = RecordedFrames::FromJson(request.value(QStringLiteral("recordedFrames")).toObject());
+    if ((mapWorld != FTRM_WORLD_GAME && module.exportVideoInWorld == nullptr) ||
+        (!frames.empty() && module.exportVideoWithFrames == nullptr)) {
+        return fail(TMUnlimiterMapUnsupported());
+    }
+
     std::vector<FtrmControl> controls;
     for (const QJsonValue &value : request.value(QStringLiteral("controls")).toArray()) {
         const QJsonArray control = value.toArray();
@@ -121,20 +128,26 @@ int RunVideoExport(const QString &folder) {
     progress.stopPath = stopMarker;
     if (QFileInfo::exists(stopMarker)) return fail(QStringLiteral("Stopped."));
     std::array<char, 1024> error{};
-    const int succeeded = module.exportVideo(
-            &settings,
-            [](void *user, int done, int count) {
-                auto *const state = static_cast<Progress *>(user);
-                if (QFile::exists(state->stopPath)) state->cancel = 1;
-                state->status->set("done", done);
-                state->status->set("count", count);
-                state->status->write(done == count);
-                if (count > 0 && done * 10 / count != state->lastLogged) {
-                    state->lastLogged = done * 10 / count;
-                    diagnostics::Log("video export: frame %d of %d", done, count);
-                }
-            },
-            &progress, &progress.cancel, error.data(), static_cast<int>(error.size()));
+    const FtrmVideoProgress report = [](void *user, int done, int count) {
+        auto *const state = static_cast<Progress *>(user);
+        if (QFile::exists(state->stopPath)) state->cancel = 1;
+        state->status->set("done", done);
+        state->status->set("count", count);
+        state->status->write(done == count);
+        if (count > 0 && done * 10 / count != state->lastLogged) {
+            state->lastLogged = done * 10 / count;
+            diagnostics::Log("video export: frame %d of %d", done, count);
+        }
+    };
+    const FtrmRecordedFrames recorded = frames.forModule();
+    const int succeeded = !frames.empty()
+            ? module.exportVideoWithFrames(&settings, mapWorld, &recorded, report, &progress, &progress.cancel,
+                                           error.data(), static_cast<int>(error.size()))
+            : mapWorld != FTRM_WORLD_GAME
+            ? module.exportVideoInWorld(&settings, mapWorld, report, &progress, &progress.cancel,
+                                        error.data(), static_cast<int>(error.size()))
+            : module.exportVideo(&settings, report, &progress, &progress.cancel, error.data(),
+                                 static_cast<int>(error.size()));
     diagnostics::Log("video export: the module returned %d%s%s", succeeded,
                      error[0] != '\0' ? ": " : "", error.data());
     status.set("returned", succeeded);

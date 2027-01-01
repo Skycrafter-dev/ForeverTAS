@@ -76,9 +76,12 @@ QString CutInputScript(const QString &script, qint64 atMs) {
         }
         // a range that goes on past the moment: its start only
         QString trimmed = line.trimmed();
-        const qsizetype space = trimmed.indexOf(QLatin1Char(' '));
+        // (its time ends at a space or a tab, as the parser reads it)
+        const qsizetype space = std::distance(
+                trimmed.cbegin(), std::find_if(trimmed.cbegin(), trimmed.cend(),
+                                               [](QChar character) { return character.isSpace(); }));
         const qsizetype dash = trimmed.indexOf(QLatin1Char('-'));
-        if (space > 0 && dash > 0 && dash < space) trimmed.remove(dash, space - dash);
+        if (dash > 0 && dash < space) trimmed.remove(dash, space - dash);
         kept.append(trimmed);
     }
     while (!kept.isEmpty() && kept.last().trimmed().isEmpty()) kept.removeLast();
@@ -87,7 +90,7 @@ QString CutInputScript(const QString &script, qint64 atMs) {
     return result;
 }
 
-TasLibrary::TasLibrary(QObject *parent) : QObject(parent) {
+TasLibrary::TasLibrary(QObject *parent) : QObject(parent), root_(SearchSessionStore::Root()) {
     saveTimer_.setSingleShot(true);
     saveTimer_.setInterval(300);
     // Submit debounced writes; only an explicit flush/shutdown joins the writer.
@@ -100,6 +103,17 @@ TasLibrary::TasLibrary(QObject *parent) : QObject(parent) {
 
 TasLibrary::~TasLibrary() {
     flush();
+}
+
+QList<Tas *> TasLibrary::knownTasesForComparison(const QString &mapKey) const {
+    QList<Tas *> out;
+    for (auto *tas : tases_) {
+        if (!tas || tas->mapKey() != mapKey || tas->comparisonBaseStamp().isEmpty()) continue;
+        out.append(tas);
+        if (out.size() > 32) return {}; // Don't silently truncate ambiguous names.
+    }
+    std::sort(out.begin(),out.end(),[](const Tas *a,const Tas *b){return a->id() < b->id();});
+    return out;
 }
 
 Tas *TasLibrary::find(const QString &id) const {
@@ -288,7 +302,7 @@ void TasLibrary::adopt(Tas *tas) {
     emit tasAdded(tas);
 }
 
-bool TasLibrary::remove(const QString &id) {
+bool TasLibrary::remove(const QString &id, const std::vector<QObject *> &users) {
     Tas *const tas = find(id);
     if (tas == nullptr) return false;
     const QString mapKey = tas->mapKey();
@@ -304,8 +318,19 @@ bool TasLibrary::remove(const QString &id) {
         FileWriter::Instance().run([folder] { QDir(folder).removeRecursively(); });
     }
     diagnostics::Log("TAS %s: deleted", qUtf8Printable(tas->name()));
+    // (what a closing tab still changes in it is not saved: that would bring it back)
+    disconnect(tas, nullptr, this, nullptr);
     emit tasRemoved(id, mapKey);
-    tas->deleteLater();
+    if (users.empty()) {
+        tas->deleteLater();
+        return true;
+    }
+    const auto left = std::make_shared<std::size_t>(users.size());
+    for (QObject *const user : users) {
+        connect(user, &QObject::destroyed, tas, [tas, left] {
+            if (--*left == 0u) tas->deleteLater();
+        });
+    }
     return true;
 }
 
@@ -417,7 +442,14 @@ void TasLibrary::save(Tas *tas) {
                     old.close();
                     if (!stagedOnDisk && !WriteFile(path, wanted)) return false;
                 } else if (!QFileInfo(path).isFile()) {
-                    if (revision != current || !base || !WriteFile(path, base->toUtf8())) return false;
+                    if (revision == current) {
+                        if (!base || !WriteFile(path, base->toUtf8())) return false;
+                    } else {
+                        // an older one that is gone (deleted by hand, left on a drive that
+                        // went away) can't come back: that must not refuse the new ones
+                        diagnostics::Log("TAS %s: %s is missing in %s", qUtf8Printable(name),
+                                         qUtf8Printable(file), qUtf8Printable(folder));
+                    }
                 }
             }
             if (!WriteFile(folder + '/' + QLatin1String(kTasFile), record)) return false;
@@ -448,26 +480,51 @@ void TasLibrary::save(Tas *tas) {
 }
 
 void TasLibrary::resetToNewRoot() {
+    const QString root = SearchSessionStore::Root();
+    if (root == root_) return;
+    root_ = root;
     const QHash<QString, QString> previous = folders_;
-    flush();
-    FileWriter::Instance().flush();   // (moved below: their files must be complete)
+    FileWriter::Instance().flush();   // (copied below: their files must be complete)
+    QStringList left;   // the TASes with revisions that stay behind
+    QSet<const Tas *> gone;   // not in use and out of reach: nothing of them to save there
     for (Tas *tas : std::as_const(tases_)) {
         if (!tas->stored()) continue;
         // its revisions come along: every one its lineage names
         const QString from = previous.value(tas->id());
         const QString to = directory(tas);
-        if (!from.isEmpty() && !to.isEmpty() && QFileInfo(from) != QFileInfo(to) && QDir().mkpath(to)) {
+        // (as texts: to QFileInfo, two folders that are not there are the same)
+        if (from.isEmpty() || to.isEmpty() || QDir::cleanPath(from) == QDir::cleanPath(to)) continue;
+        if (!QFileInfo(from).isDir() && !tas->residentBase()) {
+            gone.insert(tas);
+            continue;
+        }
+        if (QDir().mkpath(to)) {
             QSet<int> revisions;
             for (const QVariant &entry : tas->lineage())
                 revisions.insert(entry.toMap().value(QStringLiteral("revision")).toInt());
+            const QMap<int, QString> staged = writing_.value(tas->id());
+            const bool folderGone = !QFileInfo(from).isDir();
+            bool behind = false;
             for (const int revision : std::as_const(revisions)) {
                 const QString target = to + '/' + BaseFileName(revision);
                 const QString source = from + '/' + BaseFileName(revision);
-                if (QFileInfo::exists(source) && !QFileInfo::exists(target)) QFile::copy(source, target);
+                if (QFileInfo::exists(target) || staged.contains(revision)) continue;
+                if (QFileInfo::exists(source) ? QFile::copy(source, target) : !folderGone) continue;
+                if (revision == tas->baseRevision() && tas->residentBase()) continue;   // (saved below)
+                diagnostics::Log("TAS %s: %s could not be copied from %s to %s", qUtf8Printable(tas->name()),
+                                 qUtf8Printable(BaseFileName(revision)), qUtf8Printable(from), qUtf8Printable(to));
+                behind = true;
             }
+            if (behind) left.append(tas->name());
         }
-        save(tas);
     }
+    flush();
+    for (Tas *tas : std::as_const(tases_)) {
+        if (tas->stored() && !gone.contains(tas)) save(tas);
+    }
+    if (!left.isEmpty())
+        emit saveFailed(tr("Older versions of the base inputs could not be copied to the new results folder, "
+                           "and are only in the previous one: %1.").arg(left.join(QStringLiteral(", "))));
     loadedMaps_.clear();
 }
 

@@ -16,6 +16,17 @@ ThemeControls.GlassDialog {
     property string script: ""
     property string name: ""
     property bool editingCondition: false
+    // The saved entry it was opened for: saving under its own name updates it.
+    property string ownName: ""
+    // The other saved entry the typed name already names ("": none).
+    readonly property string takenName: {
+        const saved = dialog.kind === "target" ? ScriptBank.targets : ScriptBank.conditions
+        const typed = nameField.text.trim().toLowerCase()
+        const taken = saved.find(row => row.name.toLowerCase() === typed)
+        return taken && typed !== dialog.ownName.toLowerCase() ? taken.name : ""
+    }
+    // The typed name is one of the targets that come with the app.
+    readonly property bool builtInName: kind === "target" && ScriptBank.item("target", nameField.text.trim()).builtIn !== undefined
     property var referenceController: null
     property string originalScript: ""
     property var originalInputs: []
@@ -39,8 +50,9 @@ ThemeControls.GlassDialog {
         dialog.script = script
         dialog.name = name
         const existing = ScriptBank.item(kind, name)
+        dialog.ownName = existing.builtIn === undefined ? existing.name ?? "" : ""
         dialog.draft = ScriptBank.draftInputs(script, existing.inputs ?? [])
-        nameField.text = name
+        nameField.text = existing.builtIn === undefined ? name : ""
         open()
     }
 
@@ -99,6 +111,24 @@ ThemeControls.GlassDialog {
                     }
                 }
                 Label {
+                    objectName: "saveScriptNameTaken"
+                    visible: dialog.takenName.length > 0
+                    Layout.fillWidth: true
+                    wrapMode: Text.WordWrap
+                    color: ThemeControls.AppTheme.warning
+                    text: dialog.kind === "target"
+                          ? qsTr("A target named %1 is already saved. Replace overwrites it.").arg(dialog.takenName)
+                          : qsTr("A condition named %1 is already saved. Replace overwrites it.").arg(dialog.takenName)
+                }
+                Label {
+                    objectName: "saveScriptNameBuiltIn"
+                    visible: dialog.builtInName
+                    Layout.fillWidth: true
+                    wrapMode: Text.WordWrap
+                    color: ThemeControls.AppTheme.warning
+                    text: qsTr("%1 comes with ForeverTAS. Choose another name.").arg(nameField.text.trim())
+                }
+                Label {
                     visible: dialog.editingCondition
                     Layout.fillWidth: true
                     wrapMode: Text.WordWrap
@@ -146,9 +176,11 @@ ThemeControls.GlassDialog {
                         ChoiceStrip {
                             label: row.modelData.name + " = " + row.modelData.value
                             stripObjectName: "saveScriptAs_" + row.modelData.name
-                            options: [{ label: qsTr("Fixed"), value: "script" },
-                                      { label: qsTr("Number box"), value: "field" },
-                                      { label: qsTr("Slider"), value: "slider" }]
+                            options: row.modelData.named ? [{ label: qsTr("Fixed"), value: "script" },
+                                                            { label: qsTr("Box or shape"), value: "trigger" }]
+                                                         : [{ label: qsTr("Fixed"), value: "script" },
+                                                            { label: qsTr("Number box"), value: "field" },
+                                                            { label: qsTr("Slider"), value: "slider" }]
                             value: row.modelData.as
                             onSelected: value => dialog.draft = ScriptBank.withDraft(dialog.draft, row.index, "as", value)
                         }
@@ -159,7 +191,7 @@ ThemeControls.GlassDialog {
                             ThemeControls.ThemedTextField {
                                 Layout.preferredWidth: 80
                                 inputMethodHints: Qt.ImhFormattedNumbersOnly
-                                validator: RegularExpressionValidator { regularExpression: /^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/ }
+                                validator: RegularExpressionValidator { regularExpression: /^[+-]?(?:[0-9]+(?:[.,][0-9]*)?|[.,][0-9]+)(?:[eE][+-]?[0-9]+)?$/ }
                                 text: row.modelData.min
                                 selectByMouse: true
                                 onEditingFinished: dialog.draft = ScriptBank.withDraft(dialog.draft, row.index, "min", text)
@@ -168,7 +200,7 @@ ThemeControls.GlassDialog {
                             ThemeControls.ThemedTextField {
                                 Layout.preferredWidth: 80
                                 inputMethodHints: Qt.ImhFormattedNumbersOnly
-                                validator: RegularExpressionValidator { regularExpression: /^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/ }
+                                validator: RegularExpressionValidator { regularExpression: /^[+-]?(?:[0-9]+(?:[.,][0-9]*)?|[.,][0-9]+)(?:[eE][+-]?[0-9]+)?$/ }
                                 text: row.modelData.max
                                 selectByMouse: true
                                 onEditingFinished: dialog.draft = ScriptBank.withDraft(dialog.draft, row.index, "max", text)
@@ -176,7 +208,7 @@ ThemeControls.GlassDialog {
                             Item { Layout.fillWidth: true }
                         }
                         RowLayout {
-                            visible: row.modelData.as !== "script"
+                            visible: row.modelData.as !== "script" && row.modelData.as !== "trigger"
                             Layout.fillWidth: true
                             Label { text: qsTr("Unit") }
                             ThemeControls.ThemedTextField {
@@ -202,9 +234,9 @@ ThemeControls.GlassDialog {
             }
             ThemeControls.ThemedButton {
                 objectName: "saveScriptButton"
-                text: qsTr("Save")
+                text: dialog.takenName.length > 0 ? qsTr("Replace") : qsTr("Save")
                 highlighted: true
-                enabled: nameField.text.trim().length > 0 && (!dialog.editingCondition
+                enabled: nameField.text.trim().length > 0 && !dialog.builtInName && (!dialog.editingCondition
                          || (dialog.unchangedDefinition && ScriptBank.conditionBody(dialog.script).trim().length > 0))
                 onClicked: {
                     const name = nameField.text.trim()

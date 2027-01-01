@@ -20,6 +20,11 @@
 #include <QProcess>
 #include <QUrlQuery>
 
+#if defined(Q_OS_LINUX)
+#include <csignal>
+#include <sys/prctl.h>
+#endif
+
 #if defined(Q_OS_WIN)
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -124,6 +129,32 @@ LendCommand LenderCommand(const QString &app, const QString &packs, const QStrin
     Q_UNUSED(readOnly);   // (no sandbox here)
 #endif
     return command;
+}
+
+void EndWithThisProcess(QProcess *process) {
+#if defined(Q_OS_WIN)
+    // a job that ends what is in it when its last handle goes: this process's, however it ends
+    static const HANDLE job = [] {
+        const HANDLE made = CreateJobObjectW(nullptr, nullptr);
+        if (made == nullptr) return made;
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(made, JobObjectExtendedLimitInformation, &limits, sizeof limits);
+        return made;
+    }();
+    if (job == nullptr) return;
+    QObject::connect(process, &QProcess::started, process, [process] {
+        const HANDLE started = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, FALSE,
+                                           static_cast<DWORD>(process->processId()));
+        const bool joined = started != nullptr && AssignProcessToJobObject(job, started);
+        if (!joined) diagnostics::Log("lending: the worker is not tied to this window (%lu)", GetLastError());
+        if (started != nullptr) CloseHandle(started);
+    });
+#elif defined(Q_OS_LINUX)
+    process->setChildProcessModifier([] { ::prctl(PR_SET_PDEATHSIG, SIGKILL); });
+#else
+    Q_UNUSED(process);
+#endif
 }
 
 #if defined(Q_OS_WIN)

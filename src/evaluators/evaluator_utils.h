@@ -65,6 +65,43 @@ inline EvaluationVector3 VelocityOf(
             state.car.linearSpeed.z};
 }
 
+// For WorseTicks: isWorse(position, velocity) of each tick.
+template<class IsWorse>
+std::size_t CountWorseTicks(const forevervalidator::experimental::PhysicsSandboxTicks &ticks,
+                            std::size_t first, std::size_t last, IsWorse isWorse) {
+    forevervalidator::Vector3 position, speed;
+    std::size_t index = first;
+    while (index < last && ticks.ReadCar(index, position, speed) &&
+           isWorse(EvaluationVector3{position.x, position.y, position.z},
+                   EvaluationVector3{speed.x, speed.y, speed.z})) {
+        ++index;
+    }
+    return index - first;
+}
+
+// For WorseTicks: ticks that keep the car on the same outer side of a box.
+inline std::size_t CountTicksBeyondBox(
+        const forevervalidator::experimental::PhysicsSandboxTicks &ticks,
+        std::size_t first, std::size_t last,
+        const EvaluationVector3 &minimum, const EvaluationVector3 &maximum) {
+    const auto isBeyond = [](double from, double to, double low, double high) {
+        return (from < low && to < low) || (from > high && to > high);
+    };
+    forevervalidator::Vector3 from, speed;
+    if (first == 0u || !ticks.ReadCar(first - 1u, from, speed)) return 0u;
+    EvaluationVector3 before{from.x, from.y, from.z};
+    return CountWorseTicks(
+            ticks, first, last,
+            [&](const EvaluationVector3 &position, const EvaluationVector3 &) {
+                const bool isOutside =
+                        isBeyond(before.x, position.x, minimum.x, maximum.x) ||
+                        isBeyond(before.y, position.y, minimum.y, maximum.y) ||
+                        isBeyond(before.z, position.z, minimum.z, maximum.z);
+                before = position;
+                return isOutside;
+            });
+}
+
 inline double Dot(const EvaluationVector3 &left,
                   const EvaluationVector3 &right) {
     return left.x * right.x + left.y * right.y + left.z * right.z;

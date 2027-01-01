@@ -39,6 +39,9 @@ class VideoExportController : public QObject {
     Q_PROPERTY(QString format READ format WRITE setFormat NOTIFY settingsChanged)
     Q_PROPERTY(bool running READ running NOTIFY stateChanged)
     Q_PROPERTY(bool stopping READ stopping NOTIFY stateChanged)
+    // start() did nothing: the file exists. replaceAndStart() replaces it;
+    // another file, or start() once it is gone, ends the question.
+    Q_PROPERTY(bool asksToReplace READ asksToReplace NOTIFY stateChanged)
     Q_PROPERTY(bool canForceStop READ canForceStop NOTIFY stateChanged)
     // 0 to 1 while running.
     Q_PROPERTY(double progress READ progress NOTIFY progressChanged)
@@ -68,6 +71,7 @@ public:
     bool running() const;
     bool stopping() const { return stopping_; }
     bool canForceStop() const { return canForceStop_; }
+    bool asksToReplace() const { return asksToReplace_; }
     double progress() const;
     QString status() const;
     QString finishedPath() const;
@@ -75,12 +79,20 @@ public:
     // Asks where to save, with the system's dialog.
     Q_INVOKABLE bool chooseOutput();
     Q_INVOKABLE bool start();
+    Q_INVOKABLE bool replaceAndStart();
     Q_INVOKABLE void abort();
     Q_INVOKABLE void forceStop();
     Q_INVOKABLE void showFinished() const;
     // Starts the exporter on a request as start() writes it (tests call it
     // with a request of their own).
     bool launch(const QJsonObject &request);
+
+    // For the app's close (viewer_shutdown.h). GUI thread.
+    static bool AnyRunning();
+    // Stops every export; one that does not stop by itself is killed.
+    static void StopAllForClose();
+    // Ends them at once, their unfinished files removed.
+    static void KillAll();
 
 signals:
     void viewerChanged();
@@ -89,15 +101,24 @@ signals:
     void progressChanged();
 
 private:
+    void stopForClose();
+    void killNow();
     void finish(bool succeeded, const QString &error);
     void pollProgress();
     QJsonObject exporterStatus() const;
     void exporterFinished(int exitCode, QProcess::ExitStatus exitStatus);
     void saveSettings() const;
     QString defaultOutputPath() const;
+    QString replayPath() const;
+    void replayMayHaveChanged();
 
     QPointer<RaceViewerController> viewer_;
     QString outputPath_;
+    QString outputFolder_;
+    QString outputReplay_;   // the replay it was chosen for
+    // The file the user said may be replaced, until an export is saved there.
+    QString mayReplace_;
+    bool asksToReplace_ = false;
     int camera_ = 1;
     int videoWidth_ = 1920;
     int videoHeight_ = 1080;
@@ -122,7 +143,7 @@ private:
     // before it doesn't count).
     QElapsedTimer drawingClock_;
     int firstFrameDrawn_ = -1;
-    bool stopping_ = false, canForceStop_ = false;
+    bool stopping_ = false, canForceStop_ = false, closing_ = false;
 };
 
 }  // namespace forevertas::viewer

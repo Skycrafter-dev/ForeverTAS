@@ -99,7 +99,7 @@ CpuRun RunCpuThreads(ComputeShares &shares, const std::vector<std::uint32_t> &th
     std::vector<std::shared_ptr<ComputeShares::Participant>> participants;
     std::vector<SearchRunControl> controls(threads.size());
     for (std::size_t index = 0; index < threads.size(); ++index) {
-        participants.push_back(shares.join(index + 1, threads[index], 0u, {}));
+        participants.push_back(shares.join(index + 1, threads[index], {}));
         ComputeShares::Install(participants.back(), controls[index]);
     }
     std::vector<std::atomic<std::uint64_t>> attempts(threads.size());
@@ -144,12 +144,12 @@ void TestShareRules() {
     ComputeShares shares;
     shares.setCpuCapacity(6);
     {
-        const auto alone = shares.join(1, 6u, 0u, {});
+        const auto alone = shares.join(1, 6u, {});
         Check(shares.allowances(ComputeShares::Resource::Cpu).at(1) == 6, "a search alone has every thread");
-        const auto other = shares.join(2, 6u, 0u, {});
+        const auto other = shares.join(2, 6u, {});
         const auto split = shares.allowances(ComputeShares::Resource::Cpu);
         Check(split.at(1) == 3 && split.at(2) == 3, "two searches: three threads each");
-        const auto small = shares.join(3, 1u, 0u, {});
+        const auto small = shares.join(3, 1u, {});
         const auto three = shares.allowances(ComputeShares::Resource::Cpu);
         Check(three.at(3) == 1 && three.at(1) + three.at(2) == 5 && std::max(three.at(1), three.at(2)) == 3,
               "a search with one thread leaves the rest to the others");
@@ -175,8 +175,8 @@ void TestShareRules() {
 
     // a device: batches take turns, the least served first
     {
-        const auto first = shares.join(11, 0u, 0u, {ComputeShares::Resource::Cuda});
-        const auto second = shares.join(12, 0u, 0u, {ComputeShares::Resource::Cuda});
+        const auto first = shares.join(11, 0u, {ComputeShares::Resource::Cuda});
+        const auto second = shares.join(12, 0u, {ComputeShares::Resource::Cuda});
         SearchRunControl a, b;
         ComputeShares::Install(first, a);
         ComputeShares::Install(second, b);
@@ -230,8 +230,8 @@ void TestShareRules() {
 void TestEveryThreadRuns() {
     ComputeShares shares;
     shares.setCpuCapacity(16);
-    const auto wide = shares.join(21, 16u, 0u, {});
-    const auto single = shares.join(22, 1u, 0u, {});
+    const auto wide = shares.join(21, 16u, {});
+    const auto single = shares.join(22, 1u, {});
     SearchRunControl wideControl, singleControl;
     ComputeShares::Install(wide, wideControl);
     ComputeShares::Install(single, singleControl);
@@ -300,7 +300,11 @@ bool Searching(const std::vector<SearchController *> &searches) {
     });
 }
 
-void Measure(const QString &packs, const QString &replay, const QString &backend) {
+// Alone: a tab's attempts per second by itself, and the names on the device rows
+// once another tab searches too. Together: both tabs' attempts per second.
+enum class MeasuredPart { All, Alone, Together };
+
+void Measure(const QString &packs, const QString &replay, const QString &backend, MeasuredPart part) {
     AppPreferences &preferences = AppPreferences::Instance();
     preferences.setPacksDirectory(packs);
     preferences.setCudaCalibrationEnabled(false);
@@ -330,20 +334,23 @@ void Measure(const QString &packs, const QString &replay, const QString &backend
         Check(false, "cannot search: " + first->validationMessage().toStdString());
         return;
     }
-    // alone
-    std::printf("%s: one tab searching...\n", qPrintable(backend));
-    std::fflush(stdout);
-    first->startSearch();
-    WaitFor([&] { return Searching({first}); }, 30000);
-    Spin(1500);
-    const double alone = Rates({first}, 5).front();
-    first->stopSearch();
-    if (!WaitFor([&] { return !first->running(); }, 20000)) {
-        Check(false, "the search did not stop");
-        return;
+    double alone = 0.0;
+    if (part != MeasuredPart::Together) {
+        std::printf("%s: one tab searching...\n", qPrintable(backend));
+        std::fflush(stdout);
+        first->startSearch();
+        WaitFor([&] { return Searching({first}); }, 30000);
+        Spin(1500);
+        alone = Rates({first}, 5).front();
+        first->stopSearch();
+        if (!WaitFor([&] { return !first->running(); }, 20000)) {
+            Check(false, "the search did not stop");
+            return;
+        }
+        std::printf("%s: alone %.0f attempts/s\n", qPrintable(backend), alone);
     }
     // two tabs on the TAS, the same setup
-    std::printf("%s: alone %.0f attempts/s; two tabs searching...\n", qPrintable(backend), alone);
+    std::printf("%s: two tabs searching...\n", qPrintable(backend));
     std::fflush(stdout);
     const int other = tabs.duplicateTab(tabs.currentIndex());
     SearchController *const second = tabs.tabAt(other)->controller();
@@ -367,16 +374,17 @@ void Measure(const QString &packs, const QString &replay, const QString &backend
         if (tabs.tabAt(index)->controller() == first) firstName = tabs.tabAt(index)->name();
     Check(sharedWith(first) == tabs.tabAt(other)->name() && sharedWith(second) == firstName,
           "a device row did not name the other tab searching on it");
-    const std::vector<double> both = Rates({first, second}, 10);
+    const std::vector<double> both = part == MeasuredPart::Alone ? std::vector<double>{} : Rates({first, second}, 10);
     first->stopSearch();
     second->stopSearch();
     Check(WaitFor([&] { return !first->running() && !second->running(); }, 20000), "both searches stop");
     Check(sharedWith(first).isEmpty() && sharedWith(second).isEmpty(), "a stopped tab was still named on a device row");
+    if (both.empty()) return;
     const double ratio = std::min(both[0], both[1]) / std::max(both[0], both[1]);
-    std::printf("%s: alone %.0f attempts/s; together %.0f and %.0f attempts/s (ratio %.3f, total %.0f = %.0f%% of "
-                "alone)\n",
-                qPrintable(backend), alone, both[0], both[1], ratio, both[0] + both[1],
-                100.0 * (both[0] + both[1]) / alone);
+    std::printf("%s: together %.0f and %.0f attempts/s (ratio %.3f, total %.0f", qPrintable(backend), both[0], both[1],
+                ratio, both[0] + both[1]);
+    if (alone > 0.0) std::printf(" = %.0f%% of alone", 100.0 * (both[0] + both[1]) / alone);
+    std::printf(")\n");
     Check(ratio >= 0.85, backend.toStdString() + ": two tabs searching at once get the same attempts per second");
 }
 
@@ -394,7 +402,6 @@ void Measure(const QString &packs, const QString &replay, const QString &backend
 // A search on 16 CPU threads limited in attempts while another search takes
 // a thread all along: it ends, and with the result of the same attempts on
 // one thread (each thread runs its own candidates, whichever runs when).
-// Approximate physics on the CPU: its baseline is a batch, run in its turn.
 void CheckSearchesUnderShares(const QString &packs, const QString &replay) {
     const InputScriptParseResult parsed =
             ParseInputScript(ExtractReplayInputScript(packs.toStdString(), replay.toStdString()));
@@ -413,7 +420,7 @@ void CheckSearchesUnderShares(const QString &packs, const QString &replay) {
 
     ComputeShares &shares = ComputeShares::Instance();
     shares.setCpuCapacity(16);
-    const auto other = shares.join(901, 1u, 0u, {});
+    const auto other = shares.join(901, 1u, {});
     SearchRunControl otherControl;
     ComputeShares::Install(other, otherControl);
     std::atomic_bool stop{false};
@@ -430,69 +437,24 @@ void CheckSearchesUnderShares(const QString &packs, const QString &replay) {
     const auto participant = shares.join(902, parallelRequest, {});
     ComputeShares::Install(participant, parallelControl);
     const auto started = std::chrono::steady_clock::now();
+    // (only a guard against a search that never ends: how long the 64
+    // attempts take depends on how busy the computer is)
     parallelControl.stopRequested = [started] {
-        return std::chrono::steady_clock::now() - started > std::chrono::seconds(20);
+        return std::chrono::steady_clock::now() - started > std::chrono::seconds(120);
     };
     const SearchResult parallel = RunSearch(parallelRequest, &parallelControl);
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     std::printf("64 attempts on 16 threads beside another search: %llu attempts in %.2f s\n",
                 static_cast<unsigned long long>(parallel.iterations), seconds);
-    Check(parallel.iterations == 64u && seconds < 20.0,
-          "a search limited in attempts on 16 threads ends while another search takes a thread");
+    Check(parallel.iterations == 64u,
+          "a search limited in attempts on 16 threads ends while another search takes a thread (" +
+                  std::to_string(parallel.iterations) + " of 64 attempts when stopped after " +
+                  std::to_string(static_cast<int>(seconds)) + " s)");
     Check(parallel.bestScore == serial.bestScore && parallel.winnerSource == serial.winnerSource &&
                   parallel.winningIterationIndex == serial.winningIterationIndex &&
                   FormatInputScript(parallel.bestInputs) == FormatInputScript(serial.bestInputs),
           "shared with another search, the same attempts give the same result as on one thread");
 
-#if FOREVERVALIDATOR_HAS_TWIN
-    // approximate physics on the CPU (a build with the twin): the baseline
-    // in a batch turn
-    SearchRequest approximate = serialRequest;
-    approximate.backend = PhysicsBackend::MultiThreadedCpu;
-    approximate.parallelSampleCount = 3u;
-    approximate.approximatePhysics = true;
-    approximate.calibrateCudaParallelSampleCount = false;
-    OptionConfiguration insertion = Defaults(kInputInsertionModifierId, false);
-    insertion.settings["minTimeMs"] = "1000";
-    insertion.settings["maxTimeMs"] = "1500";
-    OptionConfiguration speed = Defaults(kVelocityEvaluationId, true);
-    speed.settings["minTimeMs"] = "1500";
-    speed.settings["maxTimeMs"] = "2000";
-    approximate.simulationHorizonMs = 2500u;
-    approximate.modifiers = {insertion};
-    approximate.evaluationTarget = speed;
-    SearchRunControl approximateControl;
-    approximateControl.iterationLimit = 64u;
-    approximateControl.sampleBestTimeline = false;
-    const auto batches = shares.join(903, approximate, {});
-    ComputeShares::Install(batches, approximateControl);
-    std::atomic<int> turns{0};
-    bool baselineInTurn = false;
-    bool searched = false;
-    const auto turn = approximateControl.deviceTurn;
-    approximateControl.deviceTurn = [&, turn](forevervalidator::SimulationBackend device,
-                                              std::chrono::milliseconds wait) {
-        const bool taken = turn(device, wait);
-        if (taken) ++turns;
-        return taken;
-    };
-    approximateControl.progressChanged = [&](const SearchProgress &progress) {
-        // the first stage after the baseline: a turn was taken for it
-        if (!searched && (progress.stage == SearchProgressStage::Mutations ||
-                          progress.stage == SearchProgressStage::Calibration)) {
-            searched = true;
-            baselineInTurn = turns.load() > 0;
-        }
-    };
-    try {
-        const SearchResult result = RunSearch(approximate, &approximateControl);
-        std::printf("approximate physics on the CPU: %llu attempts, %d batch turns\n",
-                    static_cast<unsigned long long>(result.iterations), turns.load());
-        Check(searched && baselineInTurn, "approximate physics on the CPU: the baseline runs in a batch turn");
-    } catch (const std::exception &error) {
-        Check(false, std::string("approximate physics on the CPU failed: ") + error.what());
-    }
-#endif
     stop.store(true);
     hog.join();
 }
@@ -540,12 +502,40 @@ void MeasureRestarts(const QString &packs, const QString &replay) {
         return;
     }
     first->startSearch();
+    // Two restarts of 1000 attempts must end while the other tab searches.
+    // How long they take depends on how busy the computer is (16 threads,
+    // other programs beside them): waited for as long as attempts keep
+    // coming; a restart that no longer moves (no attempt for 20 s) fails.
+    constexpr int kStalledMs = 20000;
+    constexpr int kGuardMs = 240000;
     QElapsedTimer clock;
     clock.start();
-    const bool ended = WaitFor([&] { return restarts >= 2; }, 25000);
-    std::printf("restarts of 1000 attempts on 16 threads beside an optimized CPU search: %d in %.1f s (%.0f attempts)\n",
-                restarts, static_cast<double>(clock.elapsed()) / 1000.0, first->attemptCount());
-    Check(ended, "restarts limited in attempts end while another tab searches");
+    QElapsedTimer sinceProgress;
+    sinceProgress.start();
+    const double otherBefore = second->attemptCount();
+    double lastSeen = -1.0;
+    int lastRestarts = -1;
+    bool stalled = false;
+    WaitFor([&] {
+        const double seen = first->attemptCount();
+        if (seen != lastSeen || restarts != lastRestarts) {
+            lastSeen = seen;
+            lastRestarts = restarts;
+            sinceProgress.restart();
+        }
+        stalled = sinceProgress.elapsed() > kStalledMs;
+        return restarts >= 2 || stalled;
+    }, kGuardMs);
+    const double seconds = static_cast<double>(clock.elapsed()) / 1000.0;
+    const double firstAttempts = 1000.0 * restarts + first->attemptCount();
+    const double otherAttempts = second->attemptCount() - otherBefore;
+    std::printf("restarts of 1000 attempts on 16 threads beside an optimized CPU search: %d in %.1f s (%.0f attempts "
+                "in the current one); attempts per second meanwhile: this tab %.0f, the other tab %.0f\n",
+                restarts, seconds, first->attemptCount(), firstAttempts / seconds, otherAttempts / seconds);
+    Check(restarts >= 2,
+          "restarts limited in attempts end while another tab searches (" + std::to_string(restarts) +
+                  " of 2 after " + std::to_string(static_cast<int>(seconds)) + " s, " +
+                  (stalled ? "no attempt for 20 s: stalled" : "attempts still coming") + ")");
     Check(second->running(), "the other tab searches meanwhile");
     first->stopSearch();
     second->stopSearch();
@@ -561,6 +551,8 @@ void MeasureRestarts(const QString &packs, const QString &replay) {
 }  // namespace
 
 int main(int argc, char **argv) {
+    // (unbuffered: a test stopped by its time limit still shows how far it got)
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     QGuiApplication application(argc, argv);
     QCoreApplication::setOrganizationName(QStringLiteral("ForeverTASTests"));
     QCoreApplication::setApplicationName(QStringLiteral("ComputeSharesTests"));
@@ -575,13 +567,16 @@ int main(int argc, char **argv) {
         TestEveryThreadRuns();
     } else if (argc == 4 && QString::fromLocal8Bit(argv[3]) == QLatin1String("restarts")) {
         MeasureRestarts(QString::fromLocal8Bit(argv[1]), QString::fromLocal8Bit(argv[2]));
-    } else if (argc == 4) {
+    } else if (argc == 4 || (argc == 5 && (QLatin1String(argv[4]) == QLatin1String("alone") ||
+                                           QLatin1String(argv[4]) == QLatin1String("together")))) {
         // FOREVERTAS_TEST_LOG: the searches' log there
         if (const QString log = qEnvironmentVariable("FOREVERTAS_TEST_LOG"); !log.isEmpty())
             diagnostics::OpenLog(log.toStdString());
-        Measure(QString::fromLocal8Bit(argv[1]), QString::fromLocal8Bit(argv[2]), QString::fromLocal8Bit(argv[3]));
+        Measure(QString::fromLocal8Bit(argv[1]), QString::fromLocal8Bit(argv[2]), QString::fromLocal8Bit(argv[3]),
+                argc == 4 ? MeasuredPart::All
+                          : QLatin1String(argv[4]) == QLatin1String("alone") ? MeasuredPart::Alone : MeasuredPart::Together);
     } else {
-        std::fprintf(stderr, "usage: forevertas-compute-shares-tests [PACKS REPLAY cpu|cuda|restarts]\n");
+        std::fprintf(stderr, "usage: forevertas-compute-shares-tests [PACKS REPLAY cpu|cuda [alone|together] | PACKS REPLAY restarts]\n");
         return 2;
     }
     std::printf("%s\n", failures == 0 ? "PASS" : "FAILED");

@@ -3,11 +3,11 @@
 
 #include <QHash>
 #include <QJsonObject>
-#include <QElapsedTimer>
 #include <QObject>
 #include <QRectF>
 #include <QSizeF>
 #include <QStringList>
+#include <QTimer>
 #include <QVariantList>
 #include <QVariantMap>
 
@@ -52,11 +52,13 @@ struct DockFloatingGroup {
     QStringList expanded;
     QRectF rect;
     bool collapsed = false;
-    // Where it was put and the area it was put in: area changes place it
-    // from there, so a window shrunk and grown back finds it where it was.
+    // Where it was put and the area it was put in. Its place in an area of
+    // another size follows from these alone, so a window shrunk and grown
+    // back, or started again, finds it where it was.
     QRectF placed;
     QRectF placedArea;
-    QRectF placedCenter;   // (the race view's part of placedArea)
+    // Old saved layouts have no flag; only an untouched default can be migrated.
+    std::optional<bool> firstPlacement;
 };
 
 // A group that is being moved: the panels and which one is on top.
@@ -67,6 +69,10 @@ struct DockGroup {
     QString style = {};
     QStringList expanded = {};
 };
+
+// The column of a group's side tabs (style "side"), beside its panels
+// (DockFrame.sideWidth): a group needs it on top of its panels' widths.
+inline constexpr double kDockSideTabsWidth = 132;
 
 struct DockPanelState {
     bool shown = true;
@@ -154,14 +160,18 @@ public:
     bool setExpanded(const QString &group, const QString &panel, bool expanded);
     // Every section of a stacked group closed.
     bool collapseSections(const QString &group);
+    // The race view's part of an area.
+    using CenterOf = std::function<QRectF(const QRectF &)>;
     // The area grew or shrank: floating panels keep their place from the
-    // nearest edges of the race view's part of the area they were put in
-    // (fromCenter; a panel in its middle third stays centred), as the docked
-    // panels beside it keep their width. Those put since the last change are
-    // taken as put in from.
-    void followArea(const QRectF &from, const QRectF &to, const QRectF &fromCenter,
-                    const QRectF &toCenter);
+    // nearest edges of the race view's part of the area they were put in (a
+    // panel in its middle third stays centred), as the docked panels beside
+    // it keep their width.
+    void followArea(const QRectF &area, const CenterOf &centerOf);
+    // The layout was changed in `area`: floating panels put since, and those
+    // a change beside them would now place elsewhere, are taken as put here.
+    void anchorFloating(const QRectF &area, const CenterOf &centerOf);
     bool setFloatingRect(const QString &floatingGroup, const QRectF &rect);
+    void markFirstPlacement(const QString &floatingGroup, bool value);
     // Where a docked group would go back to if it were taken out now.
     std::optional<DockPlace> placeOf(const QString &group) const;
 
@@ -177,12 +187,17 @@ public:
     void reconcile(const QStringList &known, const DockTree &fallback);
 
 private:
+    // One floating rectangle, put in `from`, as it lies in `to` (each an area
+    // or the race view's part of one), kept inside `bounds`.
+    static QRectF followed(const QRectF &placed, const QRectF &from, const QRectF &to, const QRectF &bounds);
+    static QRectF placeIn(const DockFloatingGroup &floating, const QRectF &area, const CenterOf &centerOf);
     QString newId();
     DockNode *findNode(const QString &id) const;
     DockNode *findParent(const DockNode *child) const;
     DockNode *findTabs(const QString &panel) const;
     void replaceNode(DockNode *oldNode, std::unique_ptr<DockNode> newNode);
     void pruneEmpty(DockNode *tabs);
+    bool insertAfter(const QString &panel, const QString &other);
 
     int nextId_ = 1;
     std::unique_ptr<DockNode> root_;
@@ -266,7 +281,12 @@ public:
                               qreal minimumWidth, qreal minimumHeight);
     Q_INVOKABLE bool isOpen(const QString &panel) const;
     Q_INVOKABLE void setOpen(const QString &panel, bool open);
+    Q_INVOKABLE bool revealPanel(const QString &panel);
     Q_INVOKABLE bool isShown(const QString &panel) const;
+    // Stage a pure layout copy, then commit a compare-and-swap against the
+    // current window. Undo/redo must not clobber intervening dock edits.
+    std::optional<QString> stageVoiceSearchControls(bool show) const;
+    bool applyVoiceSearchControls(const QString &expected, const QString &wanted);
     Q_INVOKABLE QString groupOf(const QString &panel) const;
     Q_INVOKABLE bool isFloating(const QString &group) const;
     Q_INVOKABLE bool isCollapsed(const QString &group) const;
@@ -285,6 +305,9 @@ public:
     // How a group shows its panels: "tabs" across, "side" tabs down its side,
     // or "stacked" sections that open and close.
     Q_INVOKABLE void setGroupStyle(const QString &group, const QString &style);
+    // A group's header taller than headerHeight by its rows of tabs that wrap
+    // (DockFrame): a collapsed group keeps them.
+    Q_INVOKABLE void setHeaderExtra(const QString &group, qreal extra);
     Q_INVOKABLE void setSectionExpanded(const QString &group, const QString &panel, bool expanded);
     Q_INVOKABLE void collapseSections(const QString &group);
     // A panel into another group (its tabs, or its sections), or into a group
@@ -349,10 +372,14 @@ signals:
 private:
     DockPanelState panelState(const QString &panel) const;
     void recompute();
-    // The race view's part of `area` with `tree`'s docked panels.
+    // The race view's part of `area` with `tree`'s open docked panels.
     QRectF centerOf(const DockTree &tree, const QRectF &area) const;
+    void followArea();
+    void anchorFloats();
     void changed();
     std::vector<QRectF> otherRects(const QString &group) const;
+    QRectF roomForNewFloat(const QRectF &preferred, const QString &ignore) const;
+    void placeFirstOpenedFloat(const QString &group);
     QRectF targetRect() const;
     double shareFor(const QString &side) const;
     double sizeFor(const QString &side) const;
@@ -367,11 +394,21 @@ private:
     QRectF area_;
     qreal gap_ = 8;
     qreal headerHeight_ = 32;
+    QHash<QString, qreal> headerExtras_;
+    // a collapsed group's height: its header, every row of it
+    qreal collapsedHeight(const QString &group) const;
     bool hideAll_ = false;
     QStringList hiddenHeaders_;
+    // Up to 0.5.1 a click on a panel's top edge hid its header, and with it the tabs of its whole group. The headers
+    // such a version hid in front of other open tabs come back once; what is chosen since stays.
+    void bringBackTabs();
+    void saveHiddenHeaders() const;
+    bool oldHiddenHeaders_ = false;
     QString headersKey_;
     bool followsDefault_ = false;
-    QElapsedTimer settling_;   // since the window first showed with the default
+    // A first start's window may still change size (maximized just after it shows): until this ends the default is
+    // made again for each size. Then it is the user's layout, saved, and the same after a restart in another size.
+    QTimer settling_;
     bool shown_ = false;
     QString defaultState_;
     QStringList order_;
@@ -387,7 +424,7 @@ private:
     QString hoverTarget_ = QStringLiteral("-");
     QString hitKey_;
     QRectF previewRect_;
-    QString pendingState_;
+    QString settledStateBeforeDrag_;
     int revision_ = 0;
 };
 

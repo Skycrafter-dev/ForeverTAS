@@ -19,7 +19,7 @@ ColumnLayout {
         visible: !Density.compact
         text: qsTr("Finds the first moment when all your Conditions are true, "
                    + "then makes that moment happen as early or as late as "
-                   + "possible. Set the conditions in the Target panel, under Conditions.")
+                   + "possible. Set them in the Conditions panel.")
         color: ThemeControls.AppTheme.textMuted
         wrapMode: Text.WordWrap
         font.pixelSize: 12
@@ -50,8 +50,9 @@ ColumnLayout {
     Label {
         objectName: "timeNeedsConditionsHint"
         Layout.fillWidth: true
-        visible: root.controller.conditionScript.trim().length === 0
-        text: qsTr("No conditions yet. Add at least one in the Target panel, under Conditions, "
+        visible: root.controller.conditionRules.trim().length === 0
+                 && !root.controller.antiTriggers.some(row => row.enabled)
+        text: qsTr("No conditions yet. Add at least one in the Conditions panel, "
                    + "for example car.cps >= 2.")
         color: ThemeControls.AppTheme.warning
         wrapMode: Text.WordWrap

@@ -24,13 +24,17 @@
 #include <QQmlApplicationEngine>
 #include <QQuickWindow>
 #include <QKeyEvent>
+#include <QProcess>
 #include <QStandardPaths>
+#include <QSysInfo>
+#include <QTemporaryDir>
 #include <QThread>
 #include <QTimer>
 
 #include <functional>
 #include <iostream>
 #include <stdexcept>
+#include <vector>
 #include <string>
 
 namespace {
@@ -250,6 +254,28 @@ void CheckFocusedEditorRead() {
     std::cout << "focused native editor: current input, matching parse result and named-tab isolation hold\n";
 }
 
+// The relay and the window name the same socket and lock, also when the MCP
+// client gave the relay an environment without some variables.
+void CheckNamesWithoutEnvironment() {
+    std::vector<const char *> names{"FOREVERTAS_MCP_SOCKET", "USERNAME", "USERDOMAIN", "USER", "LOGNAME"};
+#if defined(Q_OS_WIN)
+    names.push_back("TMP");
+    names.push_back("TEMP");
+#endif
+    std::vector<QByteArray> values;
+    for (const char *name : names) values.push_back(qgetenv(name));
+    qunsetenv("FOREVERTAS_MCP_SOCKET");
+    const QString socket = forevertas::app::McpSocketName();
+    const QString lock = forevertas::app::McpPresenceLockPath();
+    for (const char *name : names) qunsetenv(name);
+    const bool same = forevertas::app::McpSocketName() == socket && forevertas::app::McpPresenceLockPath() == lock;
+    for (std::size_t at = 0; at < names.size(); ++at) {
+        if (!values[at].isNull()) qputenv(names[at], values[at]);
+    }
+    Check(same, "a relay with a short environment looks for another window");
+    std::cout << "the same names with a short environment\n";
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -269,6 +295,7 @@ int main(int argc, char **argv) {
     forevertas::app::AppSettings::Instance().clear();
     const bool withMap = argc == 3;
     try {
+        CheckNamesWithoutEnvironment();
         // the window's tabs: the tools work on the shown one
         if (argc == 5 && QString::fromLatin1(argv[1]) == QStringLiteral("--same-path-reload")) {
             CheckSamePathReload(QString::fromLocal8Bit(argv[2]),QString::fromLocal8Bit(argv[3]),QString::fromLocal8Bit(argv[4]));
@@ -307,6 +334,33 @@ int main(int argc, char **argv) {
         Check(bridge.listening(), "MCP did not listen once on (a stale socket in the way?)");
         Client client;
         Check(client.connect(), "a client could not connect");
+
+        // Whether a window is open: by its lock, and by what runs under the number in it.
+#if defined(Q_OS_LINUX)
+        {
+            QTemporaryDir locks;
+            const QByteArray before = qgetenv("TMPDIR");
+            qputenv("TMPDIR", locks.path().toUtf8());
+            QProcess other;
+            other.start(QStringLiteral("sleep"), {QStringLiteral("30")});
+            Check(other.waitForStarted(5000), "the fixture's process did not start");
+            // (the program is running once /proc says so)
+            const QString exe = QFile::symLinkTarget(QStringLiteral("/proc/%1/exe").arg(other.processId()));
+            const auto lock = [&](const QString &program) {
+                QFile file(forevertas::app::McpPresenceLockPath());
+                Check(file.open(QIODevice::WriteOnly | QIODevice::Truncate), "could not write a lock");
+                file.write(QStringLiteral("%1\n%2\n%3\n").arg(other.processId()).arg(program, QSysInfo::machineHostName()).toUtf8());
+            };
+            lock(QFileInfo(exe).fileName());
+            Check(forevertas::app::McpAppRunning(), "an open window was not seen");
+            lock(QStringLiteral("forevertas-that-crashed"));
+            Check(!forevertas::app::McpAppRunning(), "another program with a closed window's number passed for it");
+            other.kill();
+            other.waitForFinished(5000);
+            if (before.isNull()) qunsetenv("TMPDIR");
+            else qputenv("TMPDIR", before);
+        }
+#endif
 
         // The protocol.
         const QJsonObject initialize = client.call(Request(QStringLiteral("initialize"),
@@ -365,6 +419,14 @@ int main(int argc, char **argv) {
             Check(docsFailed ? docs.value(QStringLiteral("error")).toString().contains(QStringLiteral("bundled"))
                              : docs.value(QStringLiteral("markdown")).toString().contains(QStringLiteral("MCP")),
                   "get_documentation gave neither the page nor a clear refusal");
+        }
+        // A client written for 0.5.1 may still ask for approximate physics: no error, and it is told.
+        for (const bool approximate : {true, false}) {
+            const auto [configured, configureFailed] = Payload(client.call(
+                    Tool(QStringLiteral("configure_search"), {{QStringLiteral("approximate_physics"), approximate}})));
+            Check(!configureFailed && QString::fromUtf8(QJsonDocument(configured).toJson())
+                                                      .contains(QStringLiteral("Approximate search is gone")) == approximate,
+                  "configure_search with approximate_physics did not say that approximate search is gone");
         }
         // tabs: listed; a tool works on the one named, an unknown one is refused
         {
@@ -445,8 +507,9 @@ int main(int argc, char **argv) {
                 controller.setSimulationBackendId(QStringLiteral("optimized-cpu"));
                 const auto [started, startFailed] = Payload(client.call(Tool(QStringLiteral("start_search"))));
                 Check(!startFailed && started.value(QStringLiteral("started")).toBool() &&
-                              WaitFor([&] { return controller.attemptCount() > 0; }, 20000),
-                      "fresh replay search made no attempts");
+                              WaitFor([&] { return controller.attemptCount() > 0 && !controller.bestInputsText().isEmpty(); }, 20000),
+                      // (History keeps a search from its first result on: one stopped before it leaves nothing on disk)
+                      "fresh replay search found no result");
                 const auto [stopped, stopFailed] = Payload(client.call(Tool(QStringLiteral("stop_search")), 30000));
                 Check(!stopFailed && stopped.value(QStringLiteral("stopped")).toBool(), "search did not stop");
                 const auto [sessions, historyFailed] = Payload(client.call(Tool(QStringLiteral("get_search_history"))));
@@ -508,6 +571,40 @@ int main(int argc, char **argv) {
             std::cout << "simulate, batches and cancelling work on the map (cancelled in "
                       << cancelling.elapsed() << " ms)\n";
 
+            // Two clients number their requests alike: each gets its own answer, and gives up only on its own.
+            {
+                Client other;
+                Check(other.connect(), "a second client could not connect");
+                const auto numbered = [&](int runs) {
+                    QJsonArray scripts;
+                    for (int index = 0; index < runs; ++index) scripts.append(script);
+                    QJsonObject request = Tool(QStringLiteral("simulate"), {{QStringLiteral("scripts"), scripts},
+                                                                            {QStringLiteral("horizon_ms"), 5000},
+                                                                            {QStringLiteral("threads"), 1}});
+                    request.insert(QStringLiteral("id"), 7);
+                    return request;
+                };
+                client.send(numbered(40));
+                WaitFor([] { return false; }, 50);
+                other.send(numbered(2));
+                WaitFor([] { return false; }, 20);
+                other.send({{QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
+                            {QStringLiteral("method"), QStringLiteral("notifications/cancelled")},
+                            {QStringLiteral("params"), QJsonObject{{QStringLiteral("requestId"), 7}}}});
+                const QJsonObject mine = client.readAny(20000), theirs = other.readAny(20000);
+                Check(!mine.isEmpty() && !theirs.isEmpty(), "a request numbered as another client's was never answered");
+                const auto cancelledRuns = [](const QJsonObject &answer) {
+                    int count = Payload(answer).second ? 1 : 0;
+                    for (const QJsonValue &entry : Payload(answer).first.value(QStringLiteral("results")).toArray())
+                        count += entry.toObject().value(QStringLiteral("error")).toString() == QStringLiteral("Cancelled");
+                    return count;
+                };
+                Check(Payload(mine).first.value(QStringLiteral("results")).toArray().size() == 40 && cancelledRuns(mine) == 0,
+                      "one client's request ended with another's");
+                Check(cancelledRuns(theirs) > 0, "a client's own request was not cancelled");
+                std::cout << "two clients with the same request number each get their answer\n";
+            }
+
             // load_scenario on a tab named, while the tab shown searches: the
             // named tab takes the file, the shown tab stays shown and as it was
             forevertas::app::TabManager &tabs = testTabs.tabs();
@@ -536,7 +633,7 @@ int main(int argc, char **argv) {
             std::cout << "load_scenario opens a file in the tab named, not in the one shown\n";
         }
 
-        // The Gates target is refused with a GPU backend or approximate physics.
+        // The Gates target is taken with a GPU backend.
         {
             const auto [configured, configureFailed] = Payload(client.call(Tool(
                     QStringLiteral("configure_search"),
@@ -548,13 +645,10 @@ int main(int argc, char **argv) {
                                                                                                  {QStringLiteral("y"), 0},
                                                                                                  {QStringLiteral("z"), 0},
                                                                                                  {QStringLiteral("dir"), 0}}}}}}}}})));
-            const bool onGpu = configured.value(QStringLiteral("configuration")).toObject()
-                                       .value(QStringLiteral("backend")).toString() == QStringLiteral("cuda");
-            Check(!configureFailed && (!onGpu || configured.value(QStringLiteral("validation_message")).toString()
-                                                          .contains(QStringLiteral("Gates target runs on the CPU"))),
-                  "the Gates target was not refused on a GPU backend");
-            std::cout << (onGpu ? "the Gates target is refused on a GPU backend\n"
-                                : "(no CUDA here: the Gates refusal on a GPU backend is not checked)\n");
+            Check(!configureFailed && !configured.value(QStringLiteral("validation_message")).toString()
+                                               .contains(QStringLiteral("Gates")),
+                  "the Gates target was refused on a GPU backend");
+            std::cout << "the Gates target is not refused on a GPU backend\n";
             client.call(Tool(QStringLiteral("configure_search"), {{QStringLiteral("backend"), QStringLiteral("optimized-cpu")}}));
         }
 
@@ -607,6 +701,11 @@ int main(int argc, char **argv) {
         Check(Payload(relayCall(options, Tool(QStringLiteral("get_status")), 3000)).first.value(QStringLiteral("error"))
                       .toString().contains(QStringLiteral("Could not start")),
               "the relay did not distinguish a missing executable from a window timeout");
+        options.updating = [] { return true; };
+        Check(Payload(relayCall(options, Tool(QStringLiteral("get_status")), 3000)).first.value(QStringLiteral("error"))
+                      .toString().contains(QStringLiteral("being updated")),
+              "the relay started a window while ForeverTAS was being updated");
+        options.updating = [] { return false; };
         options.appProgram = QCoreApplication::applicationFilePath();
         options.appArguments = QStringList{QStringLiteral("--exit-without-window")};
         options.launchTimeoutMs = 1500;

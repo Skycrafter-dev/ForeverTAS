@@ -1,6 +1,8 @@
 #include "app/update_controller.h"
 #include "app/verified_download.h"
 
+#include "app/app_settings.h"
+#include "app/appimage_replace.h"
 #include "app/compute_archive.h"
 #include "app/module_staging.h"
 #include "app/compute_modules.h"
@@ -29,12 +31,7 @@
 #include <cstdio>
 
 #if defined(Q_OS_LINUX)
-#include <cerrno>
 #include <csignal>
-#include <fcntl.h>
-#include <linux/fs.h>
-#include <sys/syscall.h>
-#include <unistd.h>
 #endif
 
 namespace forevertas::app {
@@ -80,10 +77,20 @@ QString StageVerifiedModuleFiles(const ComputeModuleRelease &module, const QStri
     return error;
 }
 
+#if !defined(Q_OS_LINUX)
+// Where the installers of updates are downloaded.
+QString InstallersFolder() {
+    return QStandardPaths::writableLocation(QStandardPaths::TempLocation) + QStringLiteral("/ForeverTAS-updates");
+}
+#endif
+
 } // namespace
 
 UpdateController::UpdateController(QObject *parent)
     : QObject(parent) {
+#if !defined(Q_OS_LINUX)
+    RemoveOldInstallers(InstallersFolder());
+#endif
 #if defined(Q_OS_WIN)
     m_supported = QFileInfo::exists(QCoreApplication::applicationDirPath() +
                                    QStringLiteral("/.forevertas-installed"));
@@ -230,6 +237,29 @@ void UpdateController::installComputeModule() {
     }));
 }
 
+namespace {
+
+// where a module that could not be loaded is remembered, per backend
+QString FailedModuleKey(const QString &backend) {
+    return QStringLiteral("compute/failedModule/") + backend;
+}
+
+PhysicsBackend BackendOf(const ComputeModuleRelease &module) {
+    return module.backend == QStringLiteral("cuda") ? PhysicsBackend::Cuda : PhysicsBackend::Hip;
+}
+
+QString NameOf(const ComputeModuleRelease &module) {
+    return module.backend == QStringLiteral("cuda") ? QStringLiteral("CUDA") : QStringLiteral("HIP");
+}
+
+QString LoadFailure(const ComputeModuleRelease &module) {
+    const QString error = ComputeModules::Instance().LoadError(BackendOf(module));
+    return UpdateController::tr("%1 is installed but could not be loaded: %2")
+            .arg(NameOf(module), error.isEmpty() ? UpdateController::tr("its files are missing") : error);
+}
+
+}  // namespace
+
 void UpdateController::findComputeModules() {
     // this version's catalog: its modules are made for this exact app
     const QUrl url(QStringLiteral("https://github.com/Skycrafter-dev/ForeverTAS/releases/download/v%1/updates.json")
@@ -250,9 +280,19 @@ void UpdateController::findComputeModules() {
         // stays, another one (a new graphics card) is replaced
         m_pendingModules.clear();
         for (const ComputeModuleRelease &module : modules) {
-            const PhysicsBackend backend = module.backend == QStringLiteral("cuda") ? PhysicsBackend::Cuda
-                                                                                  : PhysicsBackend::Hip;
-            if (ComputeModules::Instance().InstalledId(backend) != module.id) m_pendingModules.push_back(module);
+            const PhysicsBackend backend = BackendOf(module);
+            if (ComputeModules::Instance().InstalledId(backend) == module.id) continue;
+            // installed, but it cannot be loaded here (it was tried again at
+            // this start): the same files again would not change that
+            const QString failed = AppSettings::Instance().value(FailedModuleKey(module.backend)).toString();
+            if (!ComputeModules::Instance().LoadError(backend).isEmpty() &&
+                !TryModuleAgain(failed, module, QDateTime::currentDateTimeUtc())) {
+                diagnostics::Log("GPU module: %s is installed and cannot be loaded: not downloaded again",
+                                 qUtf8Printable(module.id));
+                setComputeStatus(LoadFailure(module));
+                continue;
+            }
+            m_pendingModules.push_back(module);
         }
         installNextModule();
     });
@@ -265,7 +305,7 @@ void UpdateController::installNextModule() {
 }
 
 void UpdateController::installModule(const ComputeModuleRelease &module) {
-    const QString name = module.backend == QStringLiteral("cuda") ? QStringLiteral("CUDA") : QStringLiteral("HIP");
+    const QString name = NameOf(module);
     const QString root = ComputeModules::InstallDirectory();
     const QString archive = QDir(root).filePath(module.id + QStringLiteral(".tar.zst"));
     diagnostics::Log("GPU module: installing %s from %s", qUtf8Printable(module.id),
@@ -295,14 +335,21 @@ void UpdateController::installModule(const ComputeModuleRelease &module) {
                         return;
                     }
                     ComputeModules &modules = ComputeModules::Instance();
-                    const PhysicsBackend backend = module.backend == QStringLiteral("cuda") ? PhysicsBackend::Cuda
-                                                                                          : PhysicsBackend::Hip;
+                    const PhysicsBackend backend = BackendOf(module);
                     const bool another = !modules.InstalledId(backend).isEmpty();
                     modules.Reload();
-                    // a loaded module cannot be swapped: the new one is used next time
-                    setComputeStatus(another ? tr("%1 for this graphics card is installed. Restart ForeverTAS to use it.")
-                                                       .arg(name)
-                                             : QString());
+                    const QString failedKey = FailedModuleKey(module.backend);
+                    if (!another && modules.InstalledId(backend).isEmpty()) {
+                        AppSettings::Instance().setValue(
+                                failedKey, FailedModuleRecord(module, QDateTime::currentDateTimeUtc()));
+                        setComputeStatus(LoadFailure(module));
+                    } else {
+                        AppSettings::Instance().remove(failedKey);
+                        // a loaded module cannot be swapped: the new one is used next time
+                        setComputeStatus(another ? tr("%1 for this graphics card is installed. Restart ForeverTAS to use it.")
+                                                           .arg(name)
+                                                 : QString());
+                    }
                     emit computeModulesChanged();
                 });
             });
@@ -321,8 +368,8 @@ void UpdateController::downloadAndInstall() {
 #if defined(Q_OS_LINUX)
     const QString destination = qEnvironmentVariable("APPIMAGE") + QStringLiteral(".download");
 #else
-    const QString destination = QDir(QStandardPaths::writableLocation(QStandardPaths::TempLocation) +
-                                     QStringLiteral("/ForeverTAS-updates")).filePath(release.assetName);
+    const QString destination = QDir(InstallersFolder()).filePath(release.assetName);
+    RemoveOldInstallers(InstallersFolder(), release.assetName);
 #endif
     m_downloadProgress = 0;
     emit downloadProgressChanged();
@@ -389,37 +436,39 @@ int ApplyAppImageUpdate(const QString &downloadedAppImage,
         downloadedAppImage == installedAppImage) {
         return 2;
     }
-    for (int attempt = 0; attempt < 300; ++attempt) {
-        if (kill(static_cast<pid_t>(previousPid), 0) != 0 && errno == ESRCH)
-            break;
-        if (attempt == 299) {
+    // Closing can take a while: a search that stops, files on a slow disk,
+    // the question the window asks. (Nothing is lost by waiting: an app that
+    // stays open is left alone.)
+    constexpr int kCloseWaitMs = 10 * 60 * 1000;
+    QElapsedTimer waited;
+    waited.start();
+    while (kill(static_cast<pid_t>(previousPid), 0) == 0) {
+        if (waited.elapsed() > kCloseWaitMs) {
             std::fprintf(stderr, "ForeverTAS did not exit for the update.\n");
             return 3;
         }
         QThread::msleep(100);
     }
-    const QByteArray installedPath = QFile::encodeName(installedAppImage);
-    const QByteArray downloadedPath = QFile::encodeName(downloadedAppImage);
-    const auto exchange = [&]() {
-        return syscall(SYS_renameat2, AT_FDCWD, installedPath.constData(),
-                       AT_FDCWD, downloadedPath.constData(),
-                       RENAME_EXCHANGE) == 0;
+    // The app closed for this: whatever happens, it comes back
+    const auto startAgain = [&installedAppImage](const char *reason) {
+        QProcess::startDetached(installedAppImage, {QLatin1String(kUpdateFailedArgument), QLatin1String(reason)});
     };
-    if (!exchange()) {
-        std::fprintf(stderr, "Could not atomically replace the AppImage.\n");
+    switch (ReplaceAppImage(downloadedAppImage, installedAppImage)) {
+    case AppImageReplacement::Done:
+        break;
+    case AppImageReplacement::NotReplaced:
+        std::fprintf(stderr, "Could not replace the AppImage.\n");
+        startAgain("replace");
         return 4;
-    }
-    const QString backup = installedAppImage + QStringLiteral(".previous");
-    if ((QFileInfo::exists(backup) && !QFile::remove(backup)) ||
-        !QFile::rename(downloadedAppImage, backup)) {
-        exchange();
+    case AppImageReplacement::BackupBlocked:
         std::fprintf(stderr, "Could not back up the previous AppImage.\n");
+        startAgain("backup");
         return 5;
     }
     if (!QProcess::startDetached(installedAppImage, {})) {
-        if (QFile::rename(backup, downloadedAppImage))
-            exchange();
+        PutBackAppImage(downloadedAppImage, installedAppImage);
         std::fprintf(stderr, "Could not restart ForeverTAS.\n");
+        startAgain("start");
         return 6;
     }
     return 0;

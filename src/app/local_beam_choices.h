@@ -15,5 +15,6 @@ QStringList BeamChoiceNumbers(const QString &surface);
 bool BeamChoiceOffered(const QString &text, const LocalIntent &parsed);
 enum class ChoiceAnswer {Select, Cancel, Unrelated};
 struct ChoiceSelection{ChoiceAnswer action=ChoiceAnswer::Unrelated;int index=-1;bool genericDefault=false;};
-ChoiceSelection ResolveChoiceAnswer(const QString& words,const QList<BeamChoice> &choices);
+ChoiceSelection ResolveChoiceAnswer(const QString& words,const QList<BeamChoice> &choices,
+                                   bool explicitOptionNumber = false);
 }

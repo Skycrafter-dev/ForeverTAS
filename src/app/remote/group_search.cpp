@@ -1,12 +1,13 @@
 #include "app/remote/group_search.h"
 
 #include "app/remote/remote_codec.h"
+#include "app/remote/search_capabilities.h"
 #include "app/search_worker.h"
 #include "diagnostics/diagnostics_log.h"
+#include "searches/search_thread.h"
 
 #include <QDir>
 #include <QFile>
-#include <QFileInfo>
 #include <QJsonArray>
 
 #include <cstdio>
@@ -35,7 +36,7 @@ struct GroupSearch::Part {
     std::string name;
     std::optional<SearchRequest> request;
     SearchRunControl control;
-    std::thread thread;
+    SearchThread thread;
     std::atomic<std::uint64_t> iterations{0u};
     std::optional<SearchLiveUpdate> best;   // (under the search's lock)
     std::optional<std::vector<SandboxInputEvent>> adopted;   // the search's best it took last
@@ -47,11 +48,19 @@ GroupSearch::GroupSearch(const QJsonObject &message, const QString &packDirector
                          SearchRunner run, Send send, std::function<void()> finished)
     : search_(message.value("search").toString()), send_(std::move(send)), finishedCallback_(std::move(finished)) {
     const QJsonObject job = message.value("job").toObject();
+    // (a job refused below leaves nothing behind: the destructor runs only for a search that began)
+    struct Refused {
+        const QString &folder;
+        bool began = false;
+        ~Refused() {
+            if (!began && !folder.isEmpty()) QDir(folder).removeRecursively();
+        }
+    } refused{folder_};
     // a folder of its own under the temporary one (not a QTemporaryDir: on Windows its folder is the user's alone,
     // which a lender in an AppContainer may not write in)
     folder_ = QDir(QDir::tempPath()).filePath(QStringLiteral("ForeverTAS-group-%1")
                                                       .arg(QString::number(std::random_device{}(), 16)));
-    const QString replayPath = QDir(folder_).filePath(QFileInfo(job.value("replayName").toString()).fileName());
+    const QString replayPath = QDir(folder_).filePath(ReplayFileName(job.value("replayName").toString()));
     QFile replay(replayPath);
     if (!QDir().mkpath(folder_) || !replay.open(QIODevice::WriteOnly) ||
         replay.write(QByteArray::fromBase64(job.value("replay").toString().toLatin1())) < 0) {
@@ -60,6 +69,11 @@ GroupSearch::GroupSearch(const QJsonObject &message, const QString &packDirector
     }
     replay.close();
     request_.emplace(DecodeRequest(job.value("request").toObject(), packDirectory.toStdString(), replayPath.toStdString()));
+    const auto expected = SearchRequirements(*request_);
+    if (!expected.isEmpty() && expected != job.value("requiresSearch").toObject())
+        throw std::runtime_error("group job did not negotiate the build and features its search actually needs");
+    if (request_->condition && request_->condition->UsesLastImprovementState())
+        throw std::runtime_error("lastImprovementCar needs the shared ordered coordinator, not independent group execution");
     improves_ = LiveImproves(*request_);
     const auto promoting = request_->searchAlgorithm.settings.find("autoPromoteBest");
     promote_ = promoting == request_->searchAlgorithm.settings.end() || promoting->second == "true";
@@ -132,7 +146,7 @@ GroupSearch::GroupSearch(const QJsonObject &message, const QString &packDirector
     Say(started_, "a group's search began on " + std::to_string(parts_.size()) + " part(s) of this machine");
     for (auto &part : parts_) {
         Part *const p = part.get();
-        p->thread = std::thread([this, p, run] {
+        p->thread = SearchThread([this, p, run] {
             try {
                 (void)run(*p->request, &p->control);
             } catch (const SearchCancelled &) {
@@ -145,6 +159,7 @@ GroupSearch::GroupSearch(const QJsonObject &message, const QString &packDirector
     }
     sharer_ = std::thread([this] { share(); });
     supervisor_ = std::thread([this] { supervise(); });
+    refused.began = true;
 }
 
 GroupSearch::~GroupSearch() {

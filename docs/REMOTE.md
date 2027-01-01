@@ -4,8 +4,22 @@ A search can run on other computers as well as this one: your own machines
 (a Google Colab or Kaggle notebook, a rented GPU, another computer of yours),
 and machines other people lend through groups and the public pool
 (ForeverTAS@home). The window stays where it is; only the attempts run
-elsewhere. Every search feature works remotely: exact and approximate
-physics, every target, condition, pass and search algorithm, and promotion.
+elsewhere. Remote searches support every target, condition, pass and
+search algorithm, and promotion.
+
+Car-to-trigger distance, Stunts expressions
+and conditions that read the last improvement's car require a worker with
+the same build compatibility ID and the named feature. Groups (including the public pool) must
+advertise the corresponding broker protocol before a client submits such a
+job. Older workers still lend to ordinary jobs.
+
+Last-improvement car fields use one ordered coordinator for all selected
+devices, including compatible broker reservations, with every search
+strategy. The coordinator hands out one attempt at a time, so several devices
+are not faster than one here. If a broker or its workers cannot meet the requirements,
+the search tells you which capability is missing instead of sending a
+different search. Use a compatible room or local devices until the broker
+or workers have updated.
 
 Everything is in **Edit > Preferences > Remote**.
 
@@ -102,13 +116,11 @@ pool. The window says so where the public pool is joined.
 
 ### What is checked
 
-In exact physics, a best from another machine counts (and goes to the other
-machines) only once it re-simulates here with its score. In approximate
-physics a best's score is the twin's: it counts as the machine reports it
-(the twin gives the same score on every machine, CPU or GPU, Linux or
-Windows), and the search's end checks the result on exact physics, as every
-remote result. A dishonest machine can make an approximate search chase a
-wrong best for a while; it can never make a wrong best the search's result.
+A best from another machine counts (and goes to the other machines) only
+once it re-simulates here with its score: a dishonest machine can never make a
+wrong best the search's result.
+A build that still had approximate search may ask for it: the machine runs
+that search on exact physics and says so in its log.
 Attempt counts and credit are the machines' own word.
 
 ### Worth knowing
@@ -140,7 +152,9 @@ beside Base, Target, Passes, Search and Code, clear of the race view).
   only"): **Copy invite** puts it on the clipboard (a notice says so).
 - **Joining:** paste an invite and **Join**, or **Join** one of your groups'
   sessions (listed in the panel; **Refresh** lists them again). The session's
-  map is rebuilt from its run code and checked (as a pasted run code is).
+  map is rebuilt from its run code and checked (as a pasted run code is; one
+  of more than 16,384 blocks only after **Build the map**, as that takes up to
+  a minute and gigabytes of memory).
   When a tab already shows one of your TASes of that map, that tab is shown
   and nothing new is made; otherwise ForeverTAS asks where it opens: one of
   your TASes of that map as it is (the newest one is chosen first), or a new
@@ -290,7 +304,8 @@ A search, step by step:
 1. **Start.** The window sends the job once. The coordinator gives the search
    machines (a free machine goes to the search with the fewest; a new search
    takes machines from the one with the most until the shares are even: a
-   machine moved hands in its count and takes the other job).
+   machine moved hands in its count and takes the other job; the machines an
+   ordered search holds stay with it until it ends).
 2. **Candidates.** Each part a machine lends (each GPU, its CPU threads) gets
    its own range of candidate numbers (`GroupSearch`,
    `src/app/remote/group_search.*`) and searches on its own, as a ForeverTAS
@@ -319,10 +334,11 @@ A machine that dies is noticed when its connection closes. A search whose
 window is gone stops after 60 s, unless the window comes back and carries
 on; machines that never answer a stop are freed after 30 s. Idle connections
 are kept by `ping` / `pong`, which Cloudflare answers without waking the
-relay.
+relay. The other way round, windows and machines (groups and rooms) ask every
+30 s and give a connection up when two pings in a row brought nothing back.
 
 Limits: in the public pool, two searches per member and 2000 machines per
-search; per address, 20 new groups or memberships and 600 connections a
+search; per address, 20 new rooms, groups or memberships and 600 connections a
 minute; messages up to 256 KB, jobs up to 1.9 MB.
 
 Unlike rooms, a group's results are not reproducible run to run (machines
@@ -343,8 +359,8 @@ improvements.
 
 A window sends `{type: "search", id, job}` (`{type: "search", id, resume:
 true}` when it connects again), `{type: "best", sample}` (a best it checked,
-sent down to the machines) and `{type: "stop"}`. It gets `searching`,
-`machines {count, perSecond}` (at most once a second), `batch {bests, finals,
+sent down to the machines) and `{type: "stop", search?}` (one that names another search is ignored). It gets `searching`,
+`machines {count, perSecond, search}` (at most once a second), `batch {bests, finals,
 failed, left}` (one message a batch), `resumed`, `gone` (the search ended
 while it was away), `ended` and `error`.
 
@@ -490,16 +506,23 @@ instead of a published release, and `--app` runs a given ForeverTAS.
 
 - `forevertas-remote-tests PACKS REPLAY [APP]`: a search on a remote worker
   gives exactly the result of the same search here (score, inputs, winning
-  iteration and count), GPU or CPU, exact and approximate; searches on
+  iteration and count), GPU or CPU; searches on
   several devices run to their end; a worker with other packs refuses. Modes
   (environment): `FTAS_REMOTE_RELAY` (through a room on the relay),
   `FTAS_REMOTE_CPU`, `FTAS_REMOTE_AS_APP` (the device as the window makes
   it), `FTAS_REMOTE_EXTERNAL` (a worker started on another computer),
-  `FTAS_REMOTE_GROUP` (lent machines on a new group: `FTAS_REMOTE_LEND`,
-  `FTAS_REMOTE_APPROXIMATE`), `FTAS_REMOTE_GROUP_EXTERNAL`,
+  `FTAS_REMOTE_GROUP` (lent machines on a new group:
+  `FTAS_REMOTE_LEND`), `FTAS_REMOTE_GROUP_EXTERNAL`,
   `FTAS_REMOTE_LENDING` (the window's side, through a dropped connection),
   `FTAS_REMOTE_MULTI` (one machine in a group and the public pool) and, on
   Windows, `FTAS_REMOTE_SANDBOX_PROBE`.
+- `forevertas-remote-fault-tests MODE [PACKS REPLAY]`: the window, a lender and
+  a TAS together session against a relay played by the test, which goes
+  silent, claims scores that are not true, repeats jobs, sends malformed
+  messages or drops connections. Modes: `silent`, `room`, `lender`,
+  `session`, `machine`, `group`, `ordered`, `link`, `lives`, `pool`.
+  `FOREVERTAS_RELAY_PING_MS`: how often a connection is asked whether it still
+  lives (30000).
 - `forevertas-together-tests RELAY_DIR MODE [PACKS APP]`: windows in TAS
   together sessions on a relay started for the test (`wrangler dev` in
   `relay/`, with short waits) or on `FOREVERTAS_RELAY`. Modes: `fanout`
@@ -534,6 +557,10 @@ instead of a published release, and `--app` runs a given ForeverTAS.
   membership and invites, a search's events, moved machines, a window back
   within its grace, the public pool's caps, credit), on the live relay or on
   `npx wrangler dev` (`http://127.0.0.1:8787`).
+- `relay/lifecycle_check.mjs`: the coordinator, shards and sessions on a
+  pretended Cloudflare, no relay needed (`npm run check:lifecycle`): events
+  that arrive while a shard is being asked, a window's old connection ending
+  late, counts out of bounds, what is left in storage.
 - `relay/load_test.mjs BASE MACHINES SECONDS`: simulated machines improving
   about 100 times a second at first, sharing as the app's do. With 200, 1000
   and 3000 machines on `wrangler dev` (and 500 on the live relay), the relay

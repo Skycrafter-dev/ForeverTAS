@@ -1,6 +1,7 @@
 #include "app/remote/together_session.h"
 
 #include "app/network_ready.h"
+#include "app/remote/peer_text.h"
 #include "app/remote/remote_hub.h"
 #include "app/remote/remote_search.h"
 #include "diagnostics/diagnostics_log.h"
@@ -24,6 +25,7 @@ namespace forevertas::app::remote {
 namespace {
 
 constexpr int kStateBytes = 900 * 1024;   // (the relay takes a state of 1 MB, an update of 512 KB)
+constexpr int kUpdateBytes = 500 * 1024;
 constexpr int kBestBytes = 250 * 1024;    // a best's inputs, packed, at most
 constexpr int kCameraBytes = 1500;        // (a position of 2 KB)
 constexpr int kStateHistoryRows = 100;    // rows a newcomer is sent of this window's history
@@ -33,6 +35,7 @@ constexpr std::size_t kMaxTases = 64;     // TASes shared by one window
 constexpr int kPingMs = 30000;            // (the relay answers "ping" without waking up)
 constexpr int kSilentMs = 45000;          // nothing heard for this long: the connection is dead
 constexpr int kMaxReconnectMs = 15000;
+constexpr int kAskMs = 15000;             // a row asked for and not come by then does not come
 // the relay's close codes
 constexpr int kEnded = 4001, kReplaced = 4000, kRefused = 4004, kTooFast = 4008;
 
@@ -55,11 +58,9 @@ QJsonObject PositionJson(const TogetherPosition &position) {
     return QJsonObject{{"tas", position.tas}, {"time", position.timeMs}, {"camera", position.camera}};
 }
 
-// What the others send, bounded: a text cut to `length` characters; an id ("" if longer than ids are).
+// What the others send, bounded: a text (PeerText) cut to `length` characters; an id ("" if longer than ids are).
 QString Text(const QJsonValue &value, int length) {
-    QString text = value.toString();
-    if (text.size() > length) text.truncate(length);
-    return text;
+    return PeerText(value.toString(), length);
 }
 
 QString Id(const QJsonValue &value) {
@@ -302,10 +303,42 @@ void TogetherSession::setYourName(const QString &name) {
 }
 
 void TogetherSession::setStatus(Status status, const QString &message) {
+    if (status == Status::Ended) endTies();
     if (status == status_ && message == message_) return;
     status_ = status;
     message_ = message;
     emit statusChanged();
+}
+
+// The session is over: nothing is lent in it any more, either way, and nothing asked is answered.
+void TogetherSession::endTies() {
+    answers_.clear();
+    answerTimer_.stop();
+    reopenTimer_.stop();
+    toldLend_.clear();
+    lendRooms_.clear();
+    if (!lendingTo_.empty() || !lentBy_.empty()) {
+        lendingTo_.clear();
+        lentBy_.clear();
+        for (auto &[id, person] : persons_) person.theirs = person.mine = Lent{};
+        updateLending();
+        answerLenders();
+    }
+    failAsks(QString(), tr("The session has ended."));
+}
+
+// The rows asked of someone ("": of anyone) do not come: whoever asked hears why, and can ask again.
+void TogetherSession::failAsks(const QString &person, const QString &why) {
+    std::vector<std::pair<QString, QString>> failed;
+    for (auto ask = asked_.begin(); ask != asked_.end();) {
+        if (!person.isEmpty() && ask->first.first != person) {
+            ++ask;
+            continue;
+        }
+        failed.push_back(ask->first);
+        ask = asked_.erase(ask);
+    }
+    for (const auto &[from, row] : failed) emit inputsReceived(from, row, {}, -1, why);
 }
 
 void TogetherSession::resetSession() {
@@ -339,6 +372,7 @@ void TogetherSession::resetSession() {
     lendingTo_.clear();
     lentBy_.clear();
     lendRooms_.clear();
+    toldLend_.clear();
     answeredRoom_.clear();
     askedAgain_.clear();
     asked_.clear();
@@ -431,6 +465,7 @@ void TogetherSession::connectSocket() {
         socket_ = nullptr;
         welcomed_ = false;
         pingTimer_.stop();
+        failAsks(QString(), tr("Not connected to the session."));
         if (!wanted_) return;
         const int code = socket->closeCode();
         if (code == kEnded || code == kRefused || code == kReplaced) {
@@ -461,6 +496,7 @@ void TogetherSession::closeSocket() {
     socket_ = nullptr;
     welcomed_ = false;
     socket->abort();
+    failAsks(QString(), tr("Not connected to the session."));
 }
 
 void TogetherSession::reconnectLater() {
@@ -500,7 +536,23 @@ void TogetherSession::listGroupSessions(const QString &group) {
     if (network_ == nullptr) network_ = new QNetworkAccessManager(this);
     GroupRequest(network_, group, QStringLiteral("sessions"), memberSet_ ? member_ : CurrentMember(), {},
                  [this, group](const QJsonObject &answer, const QString &error) {
-                     emit groupSessionsListed(group, answer.value("sessions").toArray().toVariantList(), error);
+                     QJsonArray sessions = answer.value("sessions").toArray();
+                     for (qsizetype index = 0; index < sessions.size(); ++index) {
+                         QJsonObject session = sessions.at(index).toObject();
+                         QJsonObject map = session.value("map").toObject();
+                         QJsonArray people = session.value("people").toArray();
+                         map.insert(QStringLiteral("name"), Text(map.value("name"), kSourceChars));
+                         for (qsizetype person = 0; person < people.size(); ++person) {
+                             QJsonObject who = people.at(person).toObject();
+                             who.insert(QStringLiteral("name"), Text(who.value("name"), kNameChars));
+                             people[person] = who;
+                         }
+                         session.insert(QStringLiteral("name"), Text(session.value("name"), kNameChars));
+                         session.insert(QStringLiteral("map"), map);
+                         session.insert(QStringLiteral("people"), people);
+                         sessions[index] = session;
+                     }
+                     emit groupSessionsListed(group, sessions.toVariantList(), error);
                  });
 }
 
@@ -550,7 +602,8 @@ void TogetherSession::received(const QString &text) {
         emit personJoined(id);
         // a newcomer (or someone back) learns this window's state; and whom it lends to, and its room if they lend
         queueAnswer(QStringLiteral("state"), id);
-        if (lendingTo_.count(id) != 0) queueAnswer(QStringLiteral("lend"), id);
+        // (also that it lends no more, if they were last told it does)
+        if (lendingTo_.count(id) + toldLend_.count(id) != 0) queueAnswer(QStringLiteral("lend"), id);
         if (lentBy_.count(id) != 0) queueAnswer(QStringLiteral("room"), id);
     } else if (event == QLatin1String("away")) {
         if (persons_.count(id) != 0) {
@@ -559,6 +612,7 @@ void TogetherSession::received(const QString &text) {
             // what they share stays as last heard: their searches no longer count on
             for (const QString &tas : person.tasOrder) updateTasRow(person, person.tases[tas]);
             updatePersonRow(person);
+            failAsks(id, tr("%1 is away.").arg(person.name));
         }
     } else if (event == QLatin1String("renamed")) {
         const auto found = persons_.find(id);
@@ -601,12 +655,12 @@ void TogetherSession::welcome(const QJsonObject &message) {
     you_ = message.value("you").toString();
     host_ = message.value("host").toBool();
     const QJsonObject session = message.value("session").toObject();
-    name_ = session.value("name").toString();
+    name_ = Text(session.value("name"), kNameChars);
     group_ = session.value("group").toString();
     invite_ = session.value("invite").toString(invite_);
     const QJsonObject map = session.value("map").toObject();
     mapUid_ = map.value("uid").toString();
-    mapName_ = map.value("name").toString();
+    mapName_ = Text(map.value("name"), kSourceChars);
     if (session.contains("runCode")) mapRunCode_ = session.value("runCode").toString();
     // who is in (people who went while this window was away are gone)
     std::set<QString> listed;
@@ -638,8 +692,8 @@ void TogetherSession::welcome(const QJsonObject &message) {
                                   [](const Answer &answer) { return answer.kind == QLatin1String("state"); }),
                    answers_.end());
     sendState(QString());
-    for (const QString &id : lendingTo_)
-        if (persons_.count(id) != 0) queueAnswer(QStringLiteral("lend"), id);
+    for (const auto &[id, person] : persons_)
+        if (lendingTo_.count(id) + toldLend_.count(id) != 0) queueAnswer(QStringLiteral("lend"), id);
     sendAnswers();
 }
 
@@ -788,7 +842,9 @@ void TogetherSession::setTasList(Person &person, const QJsonArray &list, bool fu
             ++tas;
         }
     }
+    const bool others = order != person.tasOrder;
     person.tasOrder = order;
+    if (others) emit shownTasChanged(person.id);
     for (const QString &id : order) {
         updateTasRow(person, person.tases[id]);
         if (full) {
@@ -825,8 +881,10 @@ void TogetherSession::addHistoryRows(Person &person, const QJsonArray &rows) {
 }
 
 void TogetherSession::setPositionOf(Person &person, const QJsonObject &position) {
+    const QString before = person.position ? person.position->tas : QString();
     person.position = TogetherPosition{Id(position.value("tas")), position.value("time").toInteger(),
                                        Camera(position.value("camera"))};
+    if (person.position->tas != before) emit shownTasChanged(person.id);
 }
 
 // Why this computer lends nothing now, though someone is lent to ("" when it lends).
@@ -886,6 +944,7 @@ void TogetherSession::updateTasRow(const Person &person, const TogetherTas &tas)
 
 void TogetherSession::removePerson(const QString &id) {
     if (persons_.erase(id) == 0) return;
+    failAsks(id, tr("That person is no longer in the session."));
     tases_.removeGroup(id + QLatin1Char('/'));
     history_.removeGroup(id + QLatin1Char('/'));
     peopleModel_.remove(id);
@@ -997,20 +1056,36 @@ void TogetherSession::sendUpdate() {
         return;
     }
     QJsonObject update{{"type", "update"}};
-    std::vector<QString> included;
+    std::vector<std::pair<QString, std::function<void()>>> included;   // (what it holds: known to the others once sent)
     for (auto key = pending_.begin(); key != pending_.end();) {
         const auto last = lastSent_.find(*key);
         if (last != lastSent_.end() && last->second + IntervalOf(*key) > now) {
             ++key;   // (not due yet: the next update)
             continue;
         }
-        if (addToUpdate(*key, update)) included.push_back(*key);
+        QJsonObject larger = update;
+        if (const std::function<void()> known = addToUpdate(*key, larger)) {
+            if (QJsonDocument(larger).toJson(QJsonDocument::Compact).size() > kUpdateBytes) {
+                if (!included.empty()) break;   // (it and the rest next time)
+                diagnostics::Log("together: %s is too large to share", qUtf8Printable(*key));
+                known();
+                key = pending_.erase(key);
+                continue;
+            }
+            update = larger;
+            included.emplace_back(*key, known);
+        }
         key = pending_.erase(key);
-        if (QJsonDocument(update).toJson(QJsonDocument::Compact).size() > kStateBytes / 2) break;   // (the rest next time)
     }
-    if (!included.empty() && send(update)) {
+    if (!included.empty()) {
+        if (!send(update)) {   // (nothing of it went: all of it again)
+            for (const auto &[key, known] : included) pending_.insert(key);
+            updateTimer_.start(kUpdateMs);
+            return;
+        }
         lastUpdate_ = now;
-        for (const QString &key : included) {
+        for (const auto &[key, known] : included) {
+            known();
             lastSent_[key] = now;
             ++sent_[QStringLiteral("update/") + key.section(QLatin1Char(':'), 0, 0)];
         }
@@ -1027,7 +1102,7 @@ bool TogetherSession::searchWorthSending(const TogetherTas &tas, const Sent &sen
     return clock_.elapsed() - sent.searchAt >= kAttemptsRefreshMs && tas.attempts != sent.attempts;
 }
 
-bool TogetherSession::addToUpdate(const QString &key, QJsonObject &update) {
+std::function<void()> TogetherSession::addToUpdate(const QString &key, QJsonObject &update) {
     const auto local = [&](const QString &id) -> const TogetherTas * {
         const auto found = std::find_if(local_.begin(), local_.end(), [&](const TogetherTas &tas) { return tas.id == id; });
         return found == local_.end() ? nullptr : &*found;
@@ -1040,64 +1115,65 @@ bool TogetherSession::addToUpdate(const QString &key, QJsonObject &update) {
     if (key == QLatin1String("list")) {
         QJsonArray list;
         for (const TogetherTas &tas : local_) list.append(QJsonObject{{"id", tas.id}, {"name", tas.name}});
-        if (list == sentList_) return false;
+        if (list == sentList_) return {};
         update.insert(QStringLiteral("tases"), list);
-        sentList_ = list;
-        return true;
+        return [this, list] { sentList_ = list; };
     }
     if (key.startsWith(QLatin1String("best:"))) {
         const TogetherTas *const tas = local(key.mid(5));
-        Sent &known = sentTas_[key.mid(5)];
-        if (tas == nullptr || (tas->result == known.result && tas->inputs == known.inputs && tas->seed == known.seed))
-            return false;
+        if (tas == nullptr) return {};
+        const Sent &known = sentTas_[tas->id];
+        if (tas->result == known.result && tas->inputs == known.inputs && tas->seed == known.seed) return {};
         // only the inputs: the map is the session's
         const QString packed = PackInputs(tas->inputs);
         QJsonObject best{{"tas", tas->id}, {"result", tas->result}};
         if (packed.size() <= kBestBytes) best.insert(QStringLiteral("inputs"), packed);
         if (tas->seed >= 0) best.insert(QStringLiteral("seed"), tas->seed);
         append("bests", best);
-        known.result = tas->result;
-        known.inputs = tas->inputs;
-        known.seed = tas->seed;
-        return true;
+        return [this, id = tas->id, result = tas->result, inputs = tas->inputs, seed = tas->seed] {
+            Sent &told = sentTas_[id];
+            told.result = result;
+            told.inputs = inputs;
+            told.seed = seed;
+        };
     }
     if (key.startsWith(QLatin1String("settings:"))) {
         const TogetherTas *const tas = local(key.mid(9));
-        Sent &known = sentTas_[key.mid(9)];
-        if (tas == nullptr || tas->settingsCode == known.settingsCode) return false;
+        if (tas == nullptr || tas->settingsCode == sentTas_[tas->id].settingsCode) return {};
         append("settings", QJsonObject{{"tas", tas->id}, {"code", tas->settingsCode}});
-        known.settingsCode = tas->settingsCode;
-        return true;
+        return [this, id = tas->id, code = tas->settingsCode] { sentTas_[id].settingsCode = code; };
     }
     if (key.startsWith(QLatin1String("search:"))) {
         const TogetherTas *const tas = local(key.mid(7));
-        Sent &known = sentTas_[key.mid(7)];
-        if (tas == nullptr || !searchWorthSending(*tas, known)) return false;
+        if (tas == nullptr || !searchWorthSending(*tas, sentTas_[tas->id])) return {};
         append("searches", QJsonObject{{"tas", tas->id}, {"searching", tas->searching}, {"attempts", tas->attempts},
                                        {"perSecond", tas->attemptsPerSecond}});
-        known.known = true;
-        known.searching = tas->searching;
-        known.attempts = tas->attempts;
-        known.perSecond = tas->attemptsPerSecond;
-        known.searchAt = clock_.elapsed();
-        return true;
+        return [this, id = tas->id, searching = tas->searching, attempts = tas->attempts,
+                perSecond = tas->attemptsPerSecond] {
+            Sent &told = sentTas_[id];
+            told.known = true;
+            told.searching = searching;
+            told.attempts = attempts;
+            told.perSecond = perSecond;
+            told.searchAt = clock_.elapsed();
+        };
     }
     if (key == QLatin1String("history")) {
-        if (unsentHistory_.empty()) return false;
+        if (unsentHistory_.empty()) return {};
         QJsonArray rows;
         const std::size_t count = std::min(unsentHistory_.size(), static_cast<std::size_t>(kHistoryPerMessage));
         for (std::size_t index = 0; index < count; ++index) rows.append(RowJson(unsentHistory_[index]));
         update.insert(QStringLiteral("history"), rows);
-        unsentHistory_.erase(unsentHistory_.begin(), unsentHistory_.begin() + static_cast<std::ptrdiff_t>(count));
-        return true;
+        return [this, count] {
+            unsentHistory_.erase(unsentHistory_.begin(), unsentHistory_.begin() + static_cast<std::ptrdiff_t>(count));
+        };
     }
     if (key == QLatin1String("position")) {
-        if (!localPosition_ || localPosition_ == sentPosition_) return false;
+        if (!localPosition_ || localPosition_ == sentPosition_) return {};
         update.insert(QStringLiteral("position"), PositionJson(*localPosition_));
-        sentPosition_ = localPosition_;
-        return true;
+        return [this, position = localPosition_] { sentPosition_ = position; };
     }
-    return false;
+    return {};
 }
 
 QJsonObject TogetherSession::tasState(const TogetherTas &tas, bool withInputs) const {
@@ -1186,7 +1262,10 @@ void TogetherSession::sendAnswers() {
         if (answer.kind == QLatin1String("state")) {
             sent = sendState(answer.to);
         } else if (answer.kind == QLatin1String("lend")) {
-            sent = send(QJsonObject{{"type", "lend"}, {"to", answer.to}, {"on", lendingTo_.count(answer.to) != 0}});
+            const bool on = lendingTo_.count(answer.to) != 0;
+            sent = send(QJsonObject{{"type", "lend"}, {"to", answer.to}, {"on", on}});
+            if (sent && on) toldLend_.insert(answer.to);
+            else if (sent) toldLend_.erase(answer.to);
         } else if (answer.kind == QLatin1String("room")) {
             // (the room as it is now; its secret proves to the relay it is this window's, and goes no further)
             const QString code = remote_ != nullptr ? remote_->sessionRoomCode() : QString();
@@ -1246,7 +1325,14 @@ void TogetherSession::askInputs(const QString &person, const QString &rowId) {
         emit inputsReceived(person, rowId, {}, -1, tr("That person is no longer in the session."));
         return;
     }
-    if (!asked_.insert({person, rowId}).second) return;   // (asked already: one answer)
+    const quint64 ask = ++askSerial_;
+    if (!asked_.emplace(std::pair(person, rowId), ask).second) return;   // (asked already: one answer)
+    QTimer::singleShot(kAskMs, this, [this, person, rowId, ask] {
+        const auto waiting = asked_.find({person, rowId});
+        if (waiting == asked_.end() || waiting->second != ask) return;
+        asked_.erase(waiting);
+        emit inputsReceived(person, rowId, {}, -1, tr("No answer came: try again."));
+    });
     if (!send(QJsonObject{{"type", "ask"}, {"to", person}, {"row", rowId}})) {
         asked_.erase({person, rowId});
         emit inputsReceived(person, rowId, {}, -1,

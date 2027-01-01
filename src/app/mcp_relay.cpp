@@ -146,6 +146,12 @@ void McpRelay::tryConnect() {
                                        "Preferences > MCP."));
             return;
         }
+        // (started now, it would hold the files the setup replaces)
+        if (options_.updating && options_.updating()) {
+            connectingNow_ = false;
+            failPending(QStringLiteral("ForeverTAS is being updated: its setup is open. Call again once it has finished."));
+            return;
+        }
         launched_ = true;
         if (!QProcess::startDetached(options_.appProgram, options_.appArguments,
                                      QFileInfo(options_.appProgram).absolutePath())) {
@@ -220,6 +226,7 @@ int RunMcpRelay(int argc, char **argv, const QString &version) {
     McpRelay::Options options;
     options.socketName = McpSocketName();
     options.appRunning = &McpAppRunning;
+    options.updating = &McpSetupRunning;
     // FOREVERTAS_MCP_NO_LAUNCH=1: only ever talk to a window already open
     if (qEnvironmentVariableIntValue("FOREVERTAS_MCP_NO_LAUNCH") == 0) {
         options.appProgram = McpAppProgram();

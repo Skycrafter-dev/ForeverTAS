@@ -2,6 +2,7 @@
 #define FOREVERTAS_APP_TAB_MANAGER_H
 
 #include "app/history_model.h"
+#include "app/saved_tabs.h"
 #include "app/tab_session.h"
 #include "app/tas_library.h"
 
@@ -14,6 +15,7 @@
 #include <QVariantMap>
 
 #include <functional>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -48,16 +50,24 @@ class TabManager final : public QAbstractListModel {
     // The maps the open tabs show (their keys, each once): the views keep
     // them loaded, so switching tabs loads nothing.
     Q_PROPERTY(QStringList mapKeys READ mapKeys NOTIFY mapKeysChanged)
+    // and what they look like (RaceViewerController::loadedLookKey)
+    Q_PROPERTY(QStringList mapLookKeys READ mapLookKeys NOTIFY mapKeysChanged)
 
 public:
     enum Role { SessionRole = Qt::UserRole + 1, TabIdRole, NameRole, TasNameRole, MapNameRole };
 
     explicit TabManager(TasLibrary &library, QObject *parent = nullptr);
     QStringList mapKeys() const { return mapKeys_; }
+    QStringList mapLookKeys() const { return mapLookKeys_; }
     ~TabManager() override;
 
     // The tabs saved last time, else one new tab.
     void restore();
+    // What the user should know of this start (the tabs' folder is not there,
+    // their file cannot be read, an update failed), said once the window
+    // can show it.
+    void addStartNotice(const QString &notice);
+    void tellStartNotice();
     TasLibrary &library() { return library_; }
     HistoryModel *history() const { return history_; }
     QObject *shareCodes() const { return shareCodes_; }
@@ -204,6 +214,9 @@ public:
 
 signals:
     void countChanged();
+    // Before the shown tab changes, takes another TAS or lends its settings to a new tab: what is typed in the
+    // window but not stored yet is still this tab's (the window stores it now).
+    void leavingCurrent();
     void currentChanged();
     void searchingChanged();
     void mapKeysChanged();
@@ -214,6 +227,8 @@ signals:
     // A tab's search started a History session, saved a restart.
     void historySessionCreated(const QString &mapKey, const QString &directory);
     void historyRowSaved(const QString &mapKey, const QString &directory, qint64 restart);
+    // The app closes: what starts background threads starts no more (the close waits for those that run).
+    void shutdownRequested();
 
 private:
     TabSession *addTab(int position, const QString &id, const QVariantMap &setup, Tas *tas,
@@ -234,6 +249,8 @@ private:
     void retireClosedTabs();
     void scheduleSave();
     void save();
+    // The outcome of a save, back on this thread.
+    void saved(bool ok, const QString &path);
     void updateRemote();
     void updateSharedDevices();
     void updateCpuCapacity();
@@ -250,8 +267,15 @@ private:
     QObject *attemptPreview_ = nullptr;
     std::vector<TabSession *> tabs_;
     QStringList mapKeys_;
+    QStringList mapLookKeys_;
     int current_ = -1;
     QTimer saveTimer_;
+    // (shared with the saves asked: they end after this object)
+    std::shared_ptr<SavedTabs> savedTabs_ = std::make_shared<SavedTabs>();
+    QString startNotice_;
+    // The last save of the tabs failed: it is asked again on this timer.
+    QTimer saveRetryTimer_;
+    bool saveFailing_ = false;
     QTimer ghostTimer_;
     QPointer<TabSession> ghostsShownIn_;
     QString extraGhostsMap_;

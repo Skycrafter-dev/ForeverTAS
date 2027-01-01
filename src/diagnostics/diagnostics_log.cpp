@@ -8,8 +8,10 @@
 #include <cstring>
 #include <ctime>
 #include <mutex>
+#include <new>
 #include <sstream>
 #include <thread>
+#include <vector>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -92,11 +94,26 @@ const std::string &LogPath() noexcept {
 void Log(const char *format, ...) noexcept {
     std::FILE *target = file.load(std::memory_order_acquire);
     if (target == nullptr) return;
-    char line[8192];
+    char shortLine[8192];
+    const char *line = shortLine;
+    std::vector<char> longLine;
     va_list arguments;
     va_start(arguments, format);
-    std::vsnprintf(line, sizeof line, format, arguments);
+    va_list again;
+    va_copy(again, arguments);
+    const int length = std::vsnprintf(shortLine, sizeof shortLine, format, arguments);
     va_end(arguments);
+    // (every thread's stack during a freeze is far longer: what it waits for must not be cut off)
+    if (length >= static_cast<int>(sizeof shortLine)) {
+        try {
+            longLine.resize(static_cast<std::size_t>(length) + 1u);
+            std::vsnprintf(longLine.data(), longLine.size(), format, again);
+            line = longLine.data();
+        } catch (const std::bad_alloc &) {
+            // no memory for it: its start
+        }
+    }
+    va_end(again);
     std::ostringstream threadId;
     threadId << std::this_thread::get_id();
     const std::string thread = threadId.str();

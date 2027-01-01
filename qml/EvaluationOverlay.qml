@@ -15,7 +15,9 @@ Item {
     property bool suppressed: false
     readonly property string targetId: controller.evaluationTargetId
     readonly property var settings: controller.evaluationTargetSettings
+    // (the scripted target's end of 0 is the search's end)
     readonly property real evaluationMaximum: settings.maxTimeMode === "horizon"
+        || (targetId === "scripted-target" && Number(settings.maxTimeMs) === 0)
         ? Number(controller.simulationHorizonMs) : Number(settings.maxTimeMs)
     onEvaluationMaximumChanged: Qt.callLater(refreshSummary)
     // The selected run's time span, [first, last] ms ([] without a run).
@@ -70,12 +72,14 @@ Item {
         return script.trim().length ? viewer.conditionPreview(script) : ({})
     }
     readonly property var telemetryContext: {
-        const target = controller.evaluationTargetOptions.find(
-            option => option.id === targetId)?.label ?? ""
+        // a scripted target by its name (`#: Name`): Entry time + speed, a saved one
+        const scriptName = targetId === "scripted-target" ? ScriptBank.headerName(settings.script ?? "") : ""
+        const target = scriptName || (controller.evaluationTargetOptions.find(
+            option => option.id === targetId)?.label ?? "")
         const name = qsTr("Target: ") + target + qsTr(" · selected run")
         const detail = [name, summary.label, current]
             .filter(line => line.length > 0).join("\n")
-        const hasCondition = controller.conditionScript.trim().length > 0
+        const hasCondition = condition.available !== undefined
         const conditionColor = condition.available
             ? condition.passed ? AppTheme.success : AppTheme.error
             : AppTheme.viewerOverlayMuted
@@ -209,7 +213,10 @@ Item {
 
     // The Velocity target can aim at a point instead of a fixed direction;
     // the point shows like the Point target's.
-    readonly property bool velocityTowardsPoint: targetId === "velocity"
+    readonly property bool velocityAlignment: targetId === "velocity" && settings.alignmentEnabled === "true"
+    readonly property bool showsVelocityDirection: targetId === "velocity"
+        && (settings.mode === "projected" || velocityAlignment)
+    readonly property bool velocityTowardsPoint: showsVelocityDirection
         && (settings.directionMode ?? "fixed") === "point"
     readonly property bool showsPoint: targetId === "point-target"
                                        || velocityTowardsPoint
@@ -307,8 +314,7 @@ Item {
     function calculateVelocityVisual() {
         const result = { axis: [], arrow: [], cone: [] }
         // the direction only when the target uses it
-        if (targetId !== "velocity"
-                || (settings.mode !== "projected" && settings.alignmentEnabled !== "true"))
+        if (!showsVelocityDirection)
             return result
         const start = viewer.carPosition
         const axis = directionFrom(start)
@@ -321,6 +327,10 @@ Item {
         if (!a || !b)
             return result
         result.axis = [[Qt.point(a.x, a.y), Qt.point(b.x, b.y)]]
+        // The signed projection uses the axis even when its alignment
+        // threshold is off. Do not draw the disabled alignment guide.
+        if (!velocityAlignment)
+            return result
         const angle = Math.atan2(b.y - a.y, b.x - a.x)
         result.arrow = [[Qt.point(b.x - 12 * Math.cos(angle - 0.45),
                                   b.y - 12 * Math.sin(angle - 0.45)),
@@ -328,7 +338,7 @@ Item {
                          Qt.point(b.x - 12 * Math.cos(angle + 0.45),
                                   b.y - 12 * Math.sin(angle + 0.45))]]
         const threshold = Number(settings.minAlignmentPercent)
-        if (threshold <= -100 || threshold >= 100)
+        if (!Number.isFinite(threshold) || threshold <= -100 || threshold >= 100)
             return result
         const halfAngle = Math.acos(threshold / 100)
         const perpendicularLength = Math.hypot(axis.z, axis.x)
@@ -402,9 +412,12 @@ Item {
             return [dragPreview.minimum, dragPreview.maximum]
         const settingsForRange = kind === "evaluation" ? settings
             : controller.modifierPasses[index]?.settings
+        // (the scripted target's end of 0 is the search's end)
+        const toSearchEnd = settingsForRange && (settingsForRange.maxTimeMode === "horizon"
+            || (kind === "evaluation" && targetId === "scripted-target" && Number(settingsForRange.maxTimeMs) === 0))
         return settingsForRange
             ? [Number(settingsForRange.minTimeMs),
-               settingsForRange.maxTimeMode === "horizon"
+               toSearchEnd
                    ? Math.max(0, Number(controller.simulationHorizonMs)
                               - (kind === "modifier" ? viewer.tickDurationMs : 0))
                    : Number(settingsForRange.maxTimeMs)] : [-1, -1]
@@ -591,7 +604,12 @@ Item {
                     controller.setModifierPassSetting(hit.index, key,
                                                       String(value))
             }
-            if (preview.minimum > previous[0]) {
+            if (hit.endpoint === "minTimeMs") {
+                // (its end stays as it is, also "until the search end")
+                set("minTimeMs", preview.minimum)
+            } else if (hit.endpoint === "maxTimeMs") {
+                set("maxTimeMs", preview.maximum)
+            } else if (preview.minimum > previous[0]) {
                 set("maxTimeMs", preview.maximum)
                 set("minTimeMs", preview.minimum)
             } else {

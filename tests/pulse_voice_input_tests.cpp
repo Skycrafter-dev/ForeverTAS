@@ -28,6 +28,12 @@ int main(int argc,char **argv){
     const double rate=1000.*(frames-warm)/std::max<qint64>(1,clock.elapsed()-warmMs);
     std::cout<<"idle null sink first PCM "<<firstMs<<" ms, observed steady input "<<rate<<" Hz"<<std::endl;
     if(firstMs<0||firstMs>3500||warm<=0||rate<14500.||rate>17500.)return 5;
+    // Not read for longer than it buffers (the app was busy): it says so once and goes on delivering.
+    bool missed=false;(void)mic.take(error,&missed);if(missed)return 10;
+    QThread::msleep(1700);(void)mic.take(error,&missed);if(!error.isEmpty()||!missed)return 11;
+    clock.restart();bool again=false;
+    while(again==false&&clock.elapsed()<2000){QThread::msleep(20);const bool data=!mic.take(error,&missed).isEmpty();if(!error.isEmpty()||missed)return 12;again=data;}
+    if(!again)return 13;
     mic.revoke();QThread::msleep(120);if(!mic.take(error).isEmpty())return 6;
     forevertas::app::PulseVoiceInput missing(QStringLiteral("No such QA microphone"));
     if(!missing.start())return 7;

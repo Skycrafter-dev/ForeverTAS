@@ -8,11 +8,19 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <shellapi.h>
+#endif
 
 namespace {
 
@@ -145,6 +153,30 @@ void PrintError(const std::string &message) {
 #define FOREVERTAS_NOINLINE __attribute__((noinline))
 #endif
 
+// The arguments in UTF-8, as ForeverValidator reads paths: main's are in the
+// ANSI code page on Windows.
+std::vector<std::string> Arguments(int argc, char **argv) {
+#ifdef _WIN32
+    static_cast<void>(argc);
+    static_cast<void>(argv);
+    std::vector<std::string> arguments;
+    int count = 0;
+    wchar_t **const wide = CommandLineToArgvW(GetCommandLineW(), &count);
+    if (wide == nullptr) return arguments;
+    for (int index = 0; index < count; ++index) {
+        const int size = WideCharToMultiByte(CP_UTF8, 0, wide[index], -1, nullptr, 0, nullptr, nullptr);
+        std::string argument(size > 0 ? static_cast<std::size_t>(size) : std::size_t{1}, '\0');
+        if (size > 0) WideCharToMultiByte(CP_UTF8, 0, wide[index], -1, argument.data(), size, nullptr, nullptr);
+        argument.pop_back();   // (the terminator)
+        arguments.push_back(std::move(argument));
+    }
+    LocalFree(wide);
+    return arguments;
+#else
+    return std::vector<std::string>(argv, argv + argc);
+#endif
+}
+
 } // namespace
 
 extern "C" FOREVERTAS_NOINLINE void forevertas_debugger_tick_boundary() {
@@ -158,23 +190,24 @@ int main(int argc, char **argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 #endif
 
-    if (argc != 5 && argc != 6) {
+    const std::vector<std::string> arguments = Arguments(argc, argv);
+    if (arguments.size() != 5u && arguments.size() != 6u) {
         PrintError("worker requires a Packs directory, replay path, Simulation horizon, and input script, "
                    "then optionally the race's validation seed");
         return 2;
     }
 
     try {
-        const std::string packsDirectory(argv[1]);
-        const std::string replayPath(argv[2]);
-        const unsigned long parsedHorizon = std::stoul(argv[3]);
+        const std::string packsDirectory(arguments[1]);
+        const std::string replayPath(arguments[2]);
+        const unsigned long parsedHorizon = std::stoul(arguments[3]);
         if (parsedHorizon < 10ul || parsedHorizon > 2147481040ul ||
             parsedHorizon % 10ul != 0ul) {
             throw std::invalid_argument("invalid Simulation horizon");
         }
         const std::uint32_t simulationHorizonMs =
                 static_cast<std::uint32_t>(parsedHorizon);
-        std::ifstream scriptFile(argv[4], std::ios::binary);
+        std::ifstream scriptFile(std::filesystem::u8path(arguments[4]), std::ios::binary);
         if (!scriptFile) {
             throw std::runtime_error("opening debugger input script failed");
         }
@@ -199,7 +232,8 @@ int main(int argc, char **argv) {
         options.timelineMode = PhysicsSandboxTimelineMode::Canonical;
         options.simulationHorizonMs = simulationHorizonMs;
         // a map rebuilt from a run code: the run's seed (where the car starts)
-        if (argc == 6) options.validationSeed = static_cast<std::uint32_t>(std::stoul(argv[5]));
+        if (arguments.size() == 6u)
+            options.validationSeed = static_cast<std::uint32_t>(std::stoul(arguments[5]));
         PhysicsSandbox sandbox =
                 Require(CreatePhysicsSandbox(std::move(source), options),
                         "creating reference sandbox failed");
@@ -222,7 +256,7 @@ int main(int argc, char **argv) {
         PrintState(state, simulationHorizonMs);
         forevertas_debugger_tick_boundary();
 
-        while (state.timeMs < simulationHorizonMs && !state.raceCompleted) {
+        while (state.timeMs < simulationHorizonMs && !state.raceCompleted && !state.raceGivenUp) {
             state =
                     Require(sandbox.AdvanceTicks(1u),
                             "advancing reference simulation failed");

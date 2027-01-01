@@ -3,6 +3,7 @@
 #include "app/app_settings.h"
 #include "diagnostics/diagnostics_log.h"
 #include "viewer/render_module_library.h"
+#include "viewer/viewer_shutdown.h"
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -11,6 +12,7 @@
 #include <QProcess>
 
 #include <array>
+#include <atomic>
 #include <cstdlib>
 #include <mutex>
 
@@ -29,6 +31,14 @@ constexpr int kCouldNotTry = 77;
 // nothing; a crash is what fails)
 constexpr int kNotStarted = -2;
 constexpr int kFailed = -1;
+
+std::atomic<bool> gCancelled{false};
+std::atomic<int> gRunning{0};
+
+struct Running {
+    Running() { ++gRunning; }
+    ~Running() { --gRunning; }
+};
 
 struct State {
     std::mutex lock;
@@ -92,15 +102,19 @@ int RunCheck(const QString &packs, const QString &map, bool float64) {
     process.setProcessChannelMode(QProcess::MergedChannels);
     QElapsedTimer clock;
     clock.start();
-    process.start(QCoreApplication::applicationFilePath(), arguments);
+    if (gCancelled) return kNotStarted;
+    const Running running;
+    StartBoundProcess(process, QCoreApplication::applicationFilePath(), arguments);
     if (!process.waitForStarted(30000)) return kNotStarted;
     // (a slow computer's first map: its shaders, and its light bake, which the
     // window then reads from the module's cache)
-    const bool finished = process.waitForFinished(20 * 60 * 1000);
-    if (!finished) {
+    while (process.state() != QProcess::NotRunning && !process.waitForFinished(100)) {
+        const bool cancelled = gCancelled;
+        if (!cancelled && clock.elapsed() < 20 * 60 * 1000) continue;
         process.kill();
         process.waitForFinished(10000);
-        diagnostics::Log("race drawing check: still busy after 20 minutes, stopped");
+        diagnostics::Log("race drawing check: %s", cancelled ? "stopped, the app closes"
+                                                             : "still busy after 20 minutes, stopped");
         return kNotStarted;
     }
     for (const QByteArray &line : process.readAll().split('\n'))
@@ -148,10 +162,14 @@ QString RaceDrawingProblem() {
               "graphics driver; until then, Simplified shows the race.");
 }
 
-int RunRaceDrawingCheck(int argc, char **argv) {
-    if (argc < 4) return 2;
-    const QByteArray packs = argv[2], map = argv[3];
-    const bool float64 = !(argc >= 5 && QByteArray(argv[4]) == "--no-float64");
+void CancelRaceDrawingChecks() { gCancelled = true; }
+
+bool RaceDrawingCheckRunning() { return gRunning > 0; }
+
+int RunRaceDrawingCheck(const QStringList &arguments) {
+    if (arguments.size() < 4) return 2;
+    const QByteArray packs = arguments.at(2).toUtf8(), map = arguments.at(3).toUtf8();
+    const bool float64 = !(arguments.size() >= 5 && arguments.at(4) == QLatin1String("--no-float64"));
     const RenderModuleLibrary &library = LoadedRenderModule();
     std::array<char, 1024> error{};
     if (!library.loaded || (!float64 && library.allowFloat64 == nullptr)) return kCouldNotTry;

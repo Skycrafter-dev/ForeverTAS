@@ -10,6 +10,7 @@
 #include "app/tab_manager.h"
 #include "app/tab_session.h"
 #include "app/tas.h"
+#include "conditions/anti_trigger_rules.h"
 #include "diagnostics/diagnostics_log.h"
 #include "searches/algorithm_registry.h"
 
@@ -28,6 +29,7 @@ namespace {
 
 constexpr char kOwnSetupsKey[] = "setups/own";
 constexpr char kHiddenBuiltInsKey[] = "setups/hiddenBuiltIns";
+constexpr char kUnreadableSetupsKey[] = "setups/unreadable";
 // how long after an edit the setup is saved
 constexpr int kSaveDelayMs = 300;
 
@@ -86,19 +88,11 @@ void ApplyAutoRestart(SearchController &controller, const QVariantMap &values) {
     controller.setAutoRestartGoalEnabled(values.value(QStringLiteral("goalEnabled")).toBool());
 }
 
-QVariantMap PhysicsOf(const SearchController &controller) {
-    return {{QStringLiteral("approximate"), controller.approximatePhysics()},
-            {QStringLiteral("tolerance"), controller.approximateTolerance()}};
-}
-
-void ApplyPhysics(SearchController &controller, const QVariantMap &values) {
-    controller.setApproximatePhysics(values.value(QStringLiteral("approximate")).toBool());
-    controller.setApproximateTolerance(values.value(QStringLiteral("tolerance"), 1).toInt());
-}
+// Setups saved by 0.5.1 and before had a physics part: {approximate, tolerance}.
+bool WasApproximate(const QVariantMap &physics) { return physics.value(QStringLiteral("approximate")).toBool(); }
 
 // One line per part, as the window lists them.
-QVariantMap Summaries(const share::ShareSettings &settings, const QVariantMap &autorestart,
-                      const QVariantMap &physics) {
+QVariantMap Summaries(const share::ShareSettings &settings, const QVariantMap &autorestart) {
     QVariantMap summaries;
     if (settings.passes) {
         QStringList names;
@@ -133,12 +127,8 @@ QVariantMap Summaries(const share::ShareSettings &settings, const QVariantMap &a
         summaries.insert(QStringLiteral("place"), place.isEmpty() ? QStringLiteral("None") : Capitalized(place.join(QStringLiteral(", "))));
     }
     if (settings.conditionScript) {
-        int lines = 0;
-        for (const QString &line : Plain(*settings.conditionScript).split(QLatin1Char('\n')))
-            if (!line.trimmed().isEmpty() && !line.trimmed().startsWith(QLatin1Char('#'))) ++lines;
-        summaries.insert(QStringLiteral("conditions"), lines == 0 ? QStringLiteral("None")
-                                                       : lines == 1 ? QStringLiteral("1 line")
-                                                                    : QStringLiteral("%1 lines").arg(lines));
+        summaries.insert(QStringLiteral("conditions"),
+                         Capitalized(QString::fromStdString(DescribeConditionScript(*settings.conditionScript))));
     }
     if (settings.search) {
         const SearchAlgorithmRegistration *const found = FindSearchAlgorithm(settings.search->id);
@@ -158,13 +148,6 @@ QVariantMap Summaries(const share::ShareSettings &settings, const QVariantMap &a
             limits << QStringLiteral("when the best reaches %1").arg(autorestart.value(QStringLiteral("goal")).toString());
         summaries.insert(QStringLiteral("autorestart"), limits.isEmpty() ? QStringLiteral("Off") : Capitalized(limits.join(QStringLiteral(", "))));
     }
-    if (!physics.isEmpty()) {
-        const int tolerance = physics.value(QStringLiteral("tolerance")).toInt();
-        summaries.insert(QStringLiteral("physics"),
-                         !physics.value(QStringLiteral("approximate")).toBool() ? QStringLiteral("Exact")
-                         : tolerance == 0 ? QStringLiteral("Approximate, tolerance off")
-                                          : QStringLiteral("Approximate, tolerance %1%").arg(tolerance));
-    }
     return summaries;
 }
 
@@ -173,7 +156,7 @@ QVariantMap Summaries(const share::ShareSettings &settings, const QVariantMap &a
 const QStringList &SetupLibrary::Parts() {
     static const QStringList parts{QStringLiteral("passes"),     QStringLiteral("target"), QStringLiteral("place"),
                                    QStringLiteral("conditions"), QStringLiteral("search"), QStringLiteral("end"),
-                                   QStringLiteral("autorestart"), QStringLiteral("physics")};
+                                   QStringLiteral("autorestart")};
     return parts;
 }
 
@@ -210,13 +193,20 @@ SetupLibrary::~SetupLibrary() {
 }
 
 void SetupLibrary::load() {
-    const QJsonArray list = QJsonDocument::fromJson(
-            AppSettings::Instance().value(QLatin1String(kOwnSetupsKey)).toString().toUtf8()).array();
+    const QString saved = AppSettings::Instance().value(QLatin1String(kOwnSetupsKey)).toString();
+    const QJsonDocument document = QJsonDocument::fromJson(saved.toUtf8());
+    if (!saved.isEmpty() && !document.isArray()) {
+        diagnostics::Log("setups: the saved list can't be read: kept as %s", kUnreadableSetupsKey);
+        AppSettings::Instance().setValue(QLatin1String(kUnreadableSetupsKey), saved);
+    }
+    const QJsonArray list = document.array();
     for (const QJsonValue &value : list) {
         const QJsonObject object = value.toObject();
         const share::DecodedShareCode decoded = share::DecodeShareCode(object.value(QStringLiteral("code")).toString().toStdString());
         if (!decoded.settings) {
-            diagnostics::Log("setups: %s can't be read: left out", qUtf8Printable(object.value(QStringLiteral("name")).toString()));
+            diagnostics::Log("setups: %s can't be read by this version: not shown, kept",
+                             qUtf8Printable(object.value(QStringLiteral("name")).toString()));
+            if (!object.isEmpty()) unread_.push_back({own_.size(), object});
             continue;
         }
         Entry entry;
@@ -224,30 +214,41 @@ void SetupLibrary::load() {
         entry.name = object.value(QStringLiteral("name")).toString();
         entry.description = object.value(QStringLiteral("description")).toString();
         entry.settings = *decoded.settings;
+        entry.code = object.value(QStringLiteral("code")).toString();
         entry.parts = object.contains(QStringLiteral("parts"))
                 ? object.value(QStringLiteral("parts")).toVariant().toStringList() : PartsOf(entry.settings);
         entry.autorestart = object.value(QStringLiteral("autorestart")).toObject().toVariantMap();
-        entry.physics = object.value(QStringLiteral("physics")).toObject().toVariantMap();
+        // (the physics part of an older version: kept to say, when it is used, that approximate search is gone)
+        entry.parts.removeAll(QStringLiteral("physics"));
+        entry.wasApproximate = WasApproximate(object.value(QStringLiteral("physics")).toObject().toVariantMap());
         own_.push_back(std::move(entry));
     }
     hiddenBuiltIns_ = AppSettings::Instance().value(QLatin1String(kHiddenBuiltInsKey)).toStringList();
 }
 
-void SetupLibrary::save() const {
+void SetupLibrary::save() {
     QJsonArray list;
-    for (const Entry &entry : own_) {
+    std::size_t shown = 0;
+    auto unread = unread_.cbegin();
+    for (Entry &entry : own_) {
+        for (; unread != unread_.cend() && unread->after <= shown; ++unread) list.append(unread->saved);
+        ++shown;
         const share::ShareEncodeResult encoded = share::EncodeSettingsCode(entry.settings);
-        list.append(QJsonObject{{QStringLiteral("id"), entry.id},
+        if (!encoded.problem) entry.code = Plain(encoded.text);
+        QJsonObject saved{{QStringLiteral("id"), entry.id},
                                 {QStringLiteral("name"), entry.name},
                                 {QStringLiteral("description"), entry.description},
-                                {QStringLiteral("code"), encoded.problem ? QString() : Plain(encoded.text)},
+                                {QStringLiteral("code"), entry.code},
                                 {QStringLiteral("parts"), QJsonArray::fromStringList(entry.parts)},
-                                {QStringLiteral("autorestart"), QJsonObject::fromVariantMap(entry.autorestart)},
-                                {QStringLiteral("physics"), QJsonObject::fromVariantMap(entry.physics)}});
+                                {QStringLiteral("autorestart"), QJsonObject::fromVariantMap(entry.autorestart)}};
+        if (entry.wasApproximate)
+            saved.insert(QStringLiteral("physics"), QJsonObject{{QStringLiteral("approximate"), true}});
+        list.append(saved);
     }
-    AppSettings::Instance().setValue(QLatin1String(kOwnSetupsKey),
+    for (; unread != unread_.cend(); ++unread) list.append(unread->saved);
+    AppSettings::Instance().setShared(QLatin1String(kOwnSetupsKey),
                                      QString::fromUtf8(QJsonDocument(list).toJson(QJsonDocument::Compact)));
-    AppSettings::Instance().setValue(QLatin1String(kHiddenBuiltInsKey), hiddenBuiltIns_);
+    AppSettings::Instance().setShared(QLatin1String(kHiddenBuiltInsKey), hiddenBuiltIns_);
 }
 
 SetupLibrary::Entry *SetupLibrary::find(const QString &id) {
@@ -284,7 +285,7 @@ QVariantMap SetupLibrary::row(const Entry &entry) const {
                        {QStringLiteral("ticked"), ticked},
                        {QStringLiteral("included"), included},
                        {QStringLiteral("partsText"), names.isEmpty() ? tr("Sets nothing yet") : names.join(QStringLiteral(" · "))},
-                       {QStringLiteral("summaries"), Summaries(entry.settings, entry.autorestart, entry.physics)},
+                       {QStringLiteral("summaries"), Summaries(entry.settings, entry.autorestart)},
                        {QStringLiteral("mapName"), place ? Plain(entry.settings.mapName) : QString()}};
 }
 
@@ -339,10 +340,7 @@ QVariantList SetupLibrary::partPages() const {
                  tr("Not in this setup: a tab using it keeps its own search end.")),
             page(QStringLiteral("autorestart"), tr("Autorestart"), tr("Sets autorestart"),
                  tr("Using this setup replaces the tab's autorestart with this."),
-                 tr("Not in this setup: a tab using it keeps its own autorestart.")),
-            page(QStringLiteral("physics"), tr("Physics"), tr("Sets the physics"),
-                 tr("Using this setup sets the tab's physics to this."),
-                 tr("Not in this setup: a tab using it keeps its own physics."))};
+                 tr("Not in this setup: a tab using it keeps its own autorestart."))};
 }
 
 QVariantMap SetupLibrary::shown() const {
@@ -376,7 +374,17 @@ QString SetupLibrary::freeName(const QString &name) const {
     return candidate;
 }
 
+QString SetupLibrary::UnsavableReason(const share::ShareSettings &settings) {
+    const share::ShareEncodeResult encoded = share::EncodeSettingsCode(settings);
+    return encoded.problem ? Plain(share::ShareCodeErrorMessage(encoded.problem)) : QString();
+}
+
 QString SetupLibrary::add(Entry entry) {
+    if (const QString reason = UnsavableReason(entry.settings); !reason.isEmpty()) {
+        diagnostics::Log("setups: %s can't be saved: %s", qUtf8Printable(entry.name), qUtf8Printable(reason));
+        emit refused(tr("This setup can't be saved. %1").arg(reason));
+        return {};
+    }
     entry.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
     entry.name = freeName(entry.name);
     entry.builtIn = false;
@@ -396,7 +404,6 @@ QString SetupLibrary::createFromTab(int tabIndex, const QString &name) {
     entry.settings = tab->controller()->shareSettings();
     entry.parts = Parts();
     entry.autorestart = AutoRestartOf(*tab->controller());
-    entry.physics = PhysicsOf(*tab->controller());
     return add(std::move(entry));
 }
 
@@ -404,8 +411,7 @@ QVariantMap SetupLibrary::SearchSetup(const SearchController &controller) {
     const share::ShareEncodeResult encoded = share::EncodeSettingsCode(controller.shareSettings());
     if (encoded.problem) return {};
     return {{QStringLiteral("code"), Plain(encoded.text)},
-            {QStringLiteral("autorestart"), AutoRestartOf(controller)},
-            {QStringLiteral("physics"), PhysicsOf(controller)}};
+            {QStringLiteral("autorestart"), AutoRestartOf(controller)}};
 }
 
 std::optional<SetupLibrary::Entry> SetupLibrary::FromSearch(const QVariantMap &setup) {
@@ -417,7 +423,7 @@ std::optional<SetupLibrary::Entry> SetupLibrary::FromSearch(const QVariantMap &s
     entry.settings = *decoded.settings;
     entry.parts = Parts();
     entry.autorestart = setup.value(QStringLiteral("autorestart")).toMap();
-    entry.physics = setup.value(QStringLiteral("physics")).toMap();
+    entry.wasApproximate = WasApproximate(setup.value(QStringLiteral("physics")).toMap());
     return entry;
 }
 
@@ -437,6 +443,7 @@ QString SetupLibrary::saveSearchSetup(const QVariantMap &setup) {
         return {};
     }
     const QString id = add(std::move(*entry));
+    if (id.isEmpty()) return {};
     emit used(tr("Saved as your setup “%1” (Edit > Setups).").arg(find(id)->name));
     return id;
 }
@@ -503,7 +510,7 @@ bool SetupLibrary::copyEntryCode(const Entry &entry) {
         return false;
     }
     clipboard->setText(Plain(encoded.text));
-    emit used(tr("Settings code of “%1” copied. Codes leave out autorestart and physics.").arg(entry.name));
+    emit used(tr("Settings code of “%1” copied. Codes leave out autorestart.").arg(entry.name));
     return true;
 }
 
@@ -624,7 +631,14 @@ bool SetupLibrary::useEntry(const Entry &entry, int tabIndex) {
         return false;
     }
     if (ticked("autorestart") && !entry.autorestart.isEmpty()) ApplyAutoRestart(*controller, entry.autorestart);
-    if (ticked("physics") && !entry.physics.isEmpty()) ApplyPhysics(*controller, entry.physics);
+    if (entry.wasApproximate) {
+        note += QLatin1Char(' ') + SearchController::ApproximateGoneText();
+        // said: not again for this setup
+        if (Entry *const own = find(entry.id); own != nullptr && !own->builtIn) {
+            own->wasApproximate = false;
+            save();
+        }
+    }
     diagnostics::Log("setups: %s used in tab %s", qUtf8Printable(entry.name), qUtf8Printable(tab->name()));
     emit used(tr("Setup “%1” used in this tab.%2").arg(entry.name, note));
     return true;
@@ -669,7 +683,6 @@ void SetupLibrary::openEditor(const Entry &entry, int tabIndex) {
                               &SearchController::evaluationTargetSettingsChanged, &SearchController::conditionScriptChanged,
                               &SearchController::searchAlgorithmIdChanged, &SearchController::searchAlgorithmSettingsChanged,
                               &SearchController::simulationHorizonMsChanged, &SearchController::autoRestartChanged,
-                              &SearchController::approximatePhysicsChanged, &SearchController::approximateToleranceChanged,
                               &SearchController::windowChainsChanged})
         connect(shown, signal, this, changed);
     connect(shown->cuboidTargets(), &CuboidTargetModel::targetsChanged, this, changed);
@@ -687,8 +700,27 @@ void SetupLibrary::loadEditor(const Entry &entry) {
     loading_ = true;
     editor_->applyShareSettings(entry.settings);
     if (!entry.autorestart.isEmpty()) ApplyAutoRestart(*editor_, entry.autorestart);
-    if (!entry.physics.isEmpty()) ApplyPhysics(*editor_, entry.physics);
     loading_ = false;
+    unsavableSaid_ = false;
+    loadedPlace_.reset();
+    if (PartsOf(entry.settings).contains(QStringLiteral("place")))
+        loadedPlace_ = Place{entry.settings.mapKey, entry.settings.mapName, editor_->shareSettings()};
+}
+
+// The target where it is, its time window aside (a time says nothing of the map).
+bool SetupLibrary::SamePlace(const share::ShareSettings &first, const share::ShareSettings &second) {
+    if (!first.target || !second.target) return !first.target && !second.target;
+    if (first.target->id != second.target->id || first.targetShapeName != second.targetShapeName) return false;
+    const auto placeOf = [](const share::ShareSettings &settings) {
+        OptionSettings place;
+        for (const auto &[key, value] : settings.target->settings) {
+            if (PlaceSetting(key) && key != "minTimeMs" && key != "maxTimeMs" && key != "maxTimeMode" &&
+                key != "targetTimeMs")
+                place[key] = value;
+        }
+        return place;
+    };
+    return placeOf(first) == placeOf(second);
 }
 
 void SetupLibrary::capture() {
@@ -696,8 +728,16 @@ void SetupLibrary::capture() {
     Entry *const entry = find(editingId_);
     if (entry == nullptr || entry->builtIn || !editor_) return;
     entry->settings = editor_->shareSettings();
+    // the place it came with is still on the map it was made on, whatever the tab's
+    if (loadedPlace_ && SamePlace(loadedPlace_->settings, entry->settings)) {
+        entry->settings.mapKey = loadedPlace_->mapKey;
+        entry->settings.mapName = loadedPlace_->mapName;
+    }
     entry->autorestart = AutoRestartOf(*editor_);
-    entry->physics = PhysicsOf(*editor_);
+    const QString reason = UnsavableReason(entry->settings);
+    if (!reason.isEmpty() && !unsavableSaid_)
+        emit refused(tr("“%1” can't be saved as it is now, so what was saved before is kept. %2").arg(entry->name, reason));
+    unsavableSaid_ = !reason.isEmpty();
     save();
     emit setupsChanged();
 }

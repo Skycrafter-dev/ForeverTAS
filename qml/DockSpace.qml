@@ -55,6 +55,23 @@ Item {
     }
 
     property var frames: ({})
+    // An explicit Bring to front can lift a docked group above overlapping
+    // floats without moving either group or writing a different saved layout.
+    property string raisedDockGroup: ""
+    readonly property real raisedDockZ: 800
+    onHideAllChanged: if (hideAll) raiseDockGroupTemporarily("")
+    onMaximizedPanelChanged: raiseDockGroupTemporarily("")
+    function raiseDockGroupTemporarily(id) {
+        if (raisedDockGroup === id)
+            return
+        const prior = frames[raisedDockGroup]
+        if (prior && !prior.floating && !prior.dragging)
+            prior.z = 10
+        raisedDockGroup = id
+        const next = frames[id]
+        if (next && !next.floating && !next.dragging)
+            next.z = raisedDockZ
+    }
     property Item dragFrame: null
     property point grabOffset: Qt.point(0, 0)
     property rect dragRect: Qt.rect(0, 0, 0, 0)
@@ -62,6 +79,17 @@ Item {
     readonly property var dropTargets: dockLayout.dropTargets
     readonly property string hitKey: dockLayout.hitKey
     readonly property real edgeReach: 14
+    // A panel's header: its title (as a tab, DockFrame) beside the header's
+    // buttons (a floating group's six, 26 px each) and margins. No group is
+    // made narrower, so a lone tab's name is whole and a group's first row
+    // has room for any of its tabs.
+    readonly property real headerChromeWidth: 8 + 12 + 6 + 6 * 26
+    FontMetrics {
+        id: headerTitleMetrics
+        font.pixelSize: 12
+        font.weight: Font.DemiBold
+    }
+    function headerWidth(p) { return headerTitleMetrics.advanceWidth(p.title) + 20 + headerChromeWidth }
 
     function panels() {
         const out = []
@@ -100,6 +128,7 @@ Item {
             dockLayout.setOpen(id, false)
     }
     function resetLayout() {
+        raiseDockGroupTemporarily("")
         if (maximizedPanel !== "")
             maximizeEnded()
         dockLayout.defaultState = defaultLayout(area.width, area.height)
@@ -188,15 +217,32 @@ Item {
         if (!group)
             return false
         if (dockLayout.isCollapsed(group))
-            setCollapsed(group, false)
-        dockLayout.setCurrent(group, panelId)
+            animateLayoutChange()
+        return dockLayout.revealPanel(panelId)
+    }
+
+    function canBringPanelToFront(panelId) {
+        return ready && !hideAll && !dragFrame && !splitting && maximizedPanel === ""
+                && Boolean(panel(panelId)?.available)
+    }
+
+    function bringPanelToFront(panelId) {
+        if (!canBringPanelToFront(panelId) || !dockLayout.revealPanel(panelId))
+            return false
+        const group = dockLayout.groupOf(panelId)
+        raiseDockGroupTemporarily(dockLayout.isFloating(group) ? "" : group)
         return true
     }
 
     function showingPanel(panelId) {
         const group = dockLayout.groupOf(panelId)
         const frame = frames[group]
-        return !!frame && !frame.retiring && !frame.collapsed && frame.currentPanel === panelId
+        // A stacked group can show more than its selected panel.
+        // Match the actual dock body, not the across-tabs selection:
+        // otherwise guidance waits on a hidden tab for a visible control.
+        const body = panel(panelId)
+        return !!frame && !frame.retiring && !!body && body.frame === frame
+            && body.onTop && body.visible
     }
 
     function createFrame(id, rect) {
@@ -219,6 +265,8 @@ Item {
     function syncFrames() {
         panelFramesPending = false
         const groups = dockLayout.groups
+        if (raisedDockGroup !== "" && !groups.some(g => g.id === raisedDockGroup && !g.floating))
+            raiseDockGroupTemporarily("")
         const seen = {}
         for (const g of groups) {
             let frame = frames[g.id]
@@ -235,7 +283,7 @@ Item {
             frame.collapsed = g.collapsed
             frame.style = g.style
             frame.expanded = g.expanded
-            frame.z = g.floating ? 100 + g.order : 10
+            frame.z = g.floating ? 100 + g.order : g.id === raisedDockGroup ? raisedDockZ : 10
             if (fresh || !frame.dragging)
                 frame.place(g.x, g.y, g.width, g.height)
             frame.settled = true
@@ -286,12 +334,63 @@ Item {
     }
 
     function raise(frame) {
-        if (frame.floating && !frame.dragging)
+        if (frame.floating && !frame.dragging) {
+            raiseDockGroupTemporarily("")
             dockLayout.raise(frame.groupId)
+        }
+    }
+
+    // One passive observer above the floating group bodies, rather than a
+    // stacked input item on every DockPanel. No control loses its click and
+    // there is no per-panel wheel/topmost hit area for Qt to traverse.
+    Item {
+        anchors.fill: parent
+        z: 850 // Above panel content, below transient dock guides.
+        // The native wheel redirector must see the real content beneath us.
+        readonly property bool pointerTransparent: true
+        PointHandler {
+            enabled: space.ready && !space.hideAll && !space.dragFrame
+                     && space.maximizedPanel === ""
+                     && dockLayout.groups.some(group => group.floating)
+            acceptedButtons: Qt.LeftButton | Qt.RightButton
+            onActiveChanged: {
+                if (active) space.raiseFloatingContentAt(point.position)
+            }
+        }
+    }
+
+    function raiseFloatingContentAt(position) {
+        const raised = frames[raisedDockGroup]
+        if (raised && raised.visible && !raised.retiring
+                && raised.contains(raised.mapFromItem(space, position)))
+            return
+        let front = null
+        for (const id in frames) {
+            const frame = frames[id]
+            if (!frame.floating || frame.retiring || !frame.visible
+                    || !frame.contains(frame.mapFromItem(space, position))
+                    || (front && front.z >= frame.z))
+                continue
+            front = frame
+        }
+        // The buttons of its header, too: only the header around them raises
+        // the panel itself.
+        if (front) {
+            // Let Qt finish delivering the original press before reordering
+            // the scene it is traversing.
+            Qt.callLater(space.raisePressedFrame, front)
+        }
+    }
+
+    function raisePressedFrame(frame) {
+        if (frame && !hideAll && !dragFrame && !maximizedPanel
+                && frame === frames[frame.groupId] && !frame.retiring)
+            raise(frame)
     }
 
     // ---- dragging ---------------------------------------------------------
     function beginDrag(frame, tabPanel, pressPoint) {
+        raiseDockGroupTemporarily("")
         if (maximizedPanel !== "")
             maximizeEnded()
         const r = Qt.rect(frame.x, frame.y, frame.width, frame.height)
@@ -358,7 +457,7 @@ Item {
                 space.updatingPanelMetadata = true
                 try {
                     dockLayout.setPanel(p.panelId, p.available,
-                                        p.minimumContentWidth + 2 * p.padding,
+                                        Math.max(p.minimumContentWidth + 2 * p.padding, space.headerWidth(p)),
                                         p.minimumContentHeight + 2 * p.padding + AppTheme.headerHeight)
                 } finally {
                     space.updatingPanelMetadata = previous
@@ -368,6 +467,7 @@ Item {
             p.availableChanged.connect(update)
             p.minimumContentWidthChanged.connect(update)
             p.minimumContentHeightChanged.connect(update)
+            p.titleChanged.connect(update)
         }
         dockLayout.state = savedState
         ready = true

@@ -27,6 +27,7 @@ def load(name: str):
 
 
 compute_modules = load("compute_modules")
+verify_hip_targets = load("verify_hip_targets")
 release = load("release")
 
 # Run through the same shell as the real link command. Python often lives
@@ -223,6 +224,28 @@ class ExactRenderFreeze(unittest.TestCase):
             self.assertEqual(release.check_required_render_pin(out, ["linux", "windows"], pin), [])
 
 
+class HipScratchSizes(unittest.TestCase):
+    """verify_hip_targets.py: AMD scratch sizes that reset or slowed a card (ForeverValidator's ScratchSizeSafe)."""
+
+    def verdict(self, size, wave=32, **more):
+        return verify_hip_targets.scratch_verdict({".private_segment_fixed_size": size, ".wavefront_size": wave, **more})
+
+    def test_safe(self):
+        for size in (0, 16, 21376 + 16, 13088, 68512):
+            self.assertEqual(self.verdict(size), "", size)
+
+    def test_unsafe(self):
+        # exact physics' kernels as 0.5.1 shipped them: gfx10.3, gfx1100, gfx12, Windows gfx1100; and one that was 768
+        for size in (13056, 68864, 13040, 12928, 68480, 12272, 12288, 68848, 768):
+            self.assertIn(f"{size} bytes a thread", self.verdict(size), size)
+        self.assertNotEqual(self.verdict(64, wave=64), "")
+
+    def test_unknown_is_unsafe(self):
+        self.assertIn("dynamic stack", self.verdict(528, **{".uses_dynamic_stack": True}))
+        self.assertNotEqual(self.verdict(None), "")
+        self.assertNotEqual(self.verdict(528, wave=None), "")
+
+
 class ShippedVoiceFiles(unittest.TestCase):
     def setUp(self):
         self.tool=load("voice_payload");self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
@@ -403,6 +426,93 @@ class Catalog(unittest.TestCase):
             self.assertTrue(entry["url"].endswith(f"/releases/download/compute-modules/{module.name}"))
             self.assertNotIn("file", entry)
             self.assertEqual(catalog["compute"]["windows"], [])
+
+
+class ContentIds(unittest.TestCase):
+    """A module's id names its content, so a changed library always reinstalls (the app compares ids)."""
+
+    def test_changed_library_gives_a_new_id(self):
+        with tempfile.TemporaryDirectory() as root:
+            library = Path(root) / "forevertas-compute-hip.so"
+            library.write_bytes(b"built from one ForeverValidator")
+            first = compute_modules.content_id("hip", library)
+            self.assertEqual(first, compute_modules.content_id("hip", library))
+            library.write_bytes(b"built from the next ForeverValidator")
+            self.assertNotEqual(first, compute_modules.content_id("hip", library))
+            self.assertRegex(first, r"^hip-[0-9a-f]{12}$")
+            self.assertRegex(compute_modules.content_id("cuda-sm86", library), r"^cuda-sm86-[0-9a-f]{12}$")
+
+    def test_missing_modules_found_by_backend_and_generation(self):
+        generations = release.CONFIG["cuda"]["sm"]
+        entries = [{"id": f"cuda-sm{sm}-{'a' * 12}", "backend": "cuda", "sm": sm} for sm in generations]
+        entries.append({"id": "hip-" + "b" * 12, "backend": "hip"})
+        self.assertEqual(release.missing_modules("linux", entries, ["app", "cuda", "hip"]), [])
+        self.assertEqual(release.missing_modules("linux", entries[1:], ["cuda"]),
+                         [f"linux: no module for cuda-sm{generations[0]}"])
+        self.assertEqual(release.missing_modules("linux", entries[:-1], ["hip"]), ["linux: no module for hip"])
+
+
+class RenderModulePin(unittest.TestCase):
+    """The build from source and releases build the In-game module against one
+    ForeverViewer commit: cmake/RenderModule.cmake's."""
+    ROOT = RELEASE.parents[1]
+
+    def test_one_full_pin_read_from_cmake(self):
+        text = (self.ROOT / "cmake" / "RenderModule.cmake").read_text()
+        repository, commit = release.viewer_pin()
+        self.assertRegex(commit, r"^[0-9a-f]{40}$")
+        self.assertEqual(repository, "https://github.com/Skycrafter-dev/ForeverViewer.git")
+        # the pin's only appearance in the file is its GIT_TAG
+        self.assertEqual(text.count(commit), 1)
+        self.assertRegex(text, rf"GIT_TAG\s+{commit}\b")
+        self.assertIn("include(cmake/RenderModule.cmake)", (self.ROOT / "CMakeLists.txt").read_text())
+
+    def test_no_second_pin(self):
+        # ForeverViewer is declared nowhere else, and release.py names no commit of its own
+        for path in [self.ROOT / "CMakeLists.txt", *(self.ROOT / "cmake").glob("*.cmake"),
+                     *(self.ROOT / "src" / "render_module").glob("*.txt"), *RELEASE.glob("*")]:
+            if path.name == "RenderModule.cmake" or not path.is_file():
+                continue
+            with self.subTest(path=path.name):
+                self.assertNotRegex(path.read_text(errors="replace"), r"FetchContent_Declare\(\s*ForeverViewer\b")
+        self.assertNotRegex((RELEASE / "release.py").read_text(), r"\b[0-9a-f]{40}\b")
+
+    def test_pin_text_rules(self):
+        good = ('set(FOREVERTAS_VIEWER_REPOSITORY "https://example/v.git" CACHE STRING "")\n'
+                "FetchContent_Declare(\n    ForeverViewer\n    GIT_REPOSITORY x\n    GIT_TAG " + "a" * 40 + ")\n")
+        self.assertEqual(release.viewer_pin(good), ("https://example/v.git", "a" * 40))
+        for bad in (good.replace("a" * 40, "main"), good.replace("a" * 40, "a" * 12),
+                    good + good.split("\n", 1)[1]):
+            with self.subTest(bad=bad[-60:]):
+                with self.assertRaises(ValueError):
+                    release.viewer_pin(bad)
+
+    def test_local_settings_follow_the_pin(self):
+        repository, commit = release.viewer_pin()
+        self.assertEqual(release.render_module_pin({}), (repository, commit))
+        local = release.render_module_pin({"viewer": {"repository": "/offline/ForeverViewer", "commit": commit}})
+        self.assertEqual(local, ("/offline/ForeverViewer", commit))
+        with self.assertRaises(SystemExit):
+            release.render_module_pin({"viewer": {"commit": "0" * 40}})
+        with self.assertRaises(SystemExit):
+            release.render_module_pin({"render_module": {"repository": "/x", "commit": commit}})
+
+    def test_check_refuses_another_module(self):
+        _, commit = release.viewer_pin()
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder)
+            (out / "linux").mkdir()
+            self.assertEqual(release.render_module_unpinned(out, "linux", commit), [])
+            for shipped, problems in (("none", 0), (commit, 0), ("0" * 40, 1)):
+                (out / "linux" / "render-module").write_text(shipped + "\n")
+                self.assertEqual(len(release.render_module_unpinned(out, "linux", commit)), problems)
+
+    def test_release_images_build_this_tree(self):
+        for system in ("linux", "windows"):
+            text = (RELEASE / f"render-module-{system}.Dockerfile").read_text()
+            self.assertNotIn("forevertas/build-module.sh", text)
+        self.assertIn('f"{RENDER_MODULE_SOURCE}/build-module.sh"', (RELEASE / "release.py").read_text())
+        self.assertEqual(release.RENDER_MODULE_SOURCE, "/host/src/render_module")
 
 
 if __name__ == "__main__":

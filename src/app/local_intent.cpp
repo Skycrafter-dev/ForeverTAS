@@ -1670,6 +1670,7 @@ static std::optional<LocalIntent> ParseLegacyIntent(const QString &raw, QString 
         static const QHash<QString, QString> panels{
             {QStringLiteral("passes"), QStringLiteral("passes")}, {QStringLiteral("target"), QStringLiteral("target")},
             {QStringLiteral("search"), QStringLiteral("search")}, {QStringLiteral("results"), QStringLiteral("results")},
+            {QStringLiteral("search controls"), QStringLiteral("searchControls")},
             {QStringLiteral("history"), QStringLiteral("history")}, {QStringLiteral("inputs"), QStringLiteral("inputs")},
             {QStringLiteral("base"), QStringLiteral("base")}, {QStringLiteral("base inputs"), QStringLiteral("base")},
             {QStringLiteral("playback"), QStringLiteral("playback")}, {QStringLiteral("telemetry"), QStringLiteral("telemetry")},
@@ -1677,6 +1678,7 @@ static std::optional<LocalIntent> ParseLegacyIntent(const QString &raw, QString 
             {QStringLiteral("camera"), QStringLiteral("camera")}, {QStringLiteral("drawings"), QStringLiteral("drawings")},
             {QStringLiteral("whiteboard"), QStringLiteral("whiteboard")}, {QStringLiteral("attempts"), QStringLiteral("attempts")},
             {QStringLiteral("triggers"), QStringLiteral("triggers")}, {QStringLiteral("code"), QStringLiteral("code")},
+            {QStringLiteral("conditions"), QStringLiteral("conditions")},
             {QStringLiteral("graphics"), QStringLiteral("graphics")}, {QStringLiteral("tas"), QStringLiteral("tases")},
             {QStringLiteral("tas list"), QStringLiteral("tases")}, {QStringLiteral("race"), QStringLiteral("race")},
             {QStringLiteral("race view"), QStringLiteral("race")}, {QStringLiteral("manual drive"), QStringLiteral("manualDrive")},
@@ -2047,6 +2049,19 @@ bool IsKnownSearchName(bool strategy, const QString &label) {
     return false;
 }
 
+// "passes 2 and 5" names two passes; "between 2 and 5" and "2 to 5" name a range. The range frame reads all three,
+// so a list with passes left out between its two numbers must not reach it.
+static bool SkipsListedPasses(const QString &raw) {
+    static const QRegularExpression two(R"(\b(\d+)(?:st|nd|rd|th)?((?:\s+[a-z]+)*)\s+(\d+)(?:st|nd|rd|th)?\b)");
+    static const QRegularExpression joined(R"(\band\b)"), range(R"(\b(?:to|through|thru|until|till|up to)\b)"),
+        between(R"(\bbetween\b)");
+    const auto text=language::PrepareSpoken(raw).toLower();
+    const auto m=two.match(text);
+    if(!m.hasMatch() || !joined.match(m.captured(2)).hasMatch() || range.match(m.captured(2)).hasMatch() ||
+       between.match(text.left(m.capturedStart())).hasMatch()) return false;
+    return m.captured(3).toInt()!=m.captured(1).toInt()+1;
+}
+
 static std::optional<LocalIntent> ParseLocalIntentOnce(const QString &raw, QString &problem) {
     if(raw.size()>256||raw.contains(u'\n')||raw.contains(u'\r')||raw.contains(QChar::Null)||
        raw.contains(QChar::LineSeparator)||raw.contains(QChar::ParagraphSeparator))
@@ -2097,6 +2112,10 @@ static std::optional<LocalIntent> ParseLocalIntentOnce(const QString &raw, QStri
     // A frame that explains every word as one command goes first: the guards
     // below judge sentences the grammar read only in part.
     const auto frames=language::MatchFrames(raw);
+    if(!existing && frames.id==QLatin1String("passes.set_range") && SkipsListedPasses(raw)) {
+        problem=QStringLiteral("Say one pass at a time, or a range such as “passes 2 to 5”. Nothing changed.");
+        return {};
+    }
     if(!existing && !frames.canonical.isEmpty()){
         QString detail;
         if(auto match=ParseLegacyIntent(frames.canonical,detail)){problem.clear();return match;}

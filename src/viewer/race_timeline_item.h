@@ -60,6 +60,7 @@ protected:
     void wheelEvent(QWheelEvent *event) override;
     void hoverMoveEvent(QHoverEvent *event) override;
     void geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry) override;
+    bool eventFilter(QObject *watched, QEvent *event) override;
 
 private:
     enum class DragMode {
@@ -100,6 +101,7 @@ private:
     enum class GrabMode { None, Locked, Pinned, Free };
     GrabMode grabMode_ = GrabMode::None;
     PointerLock pointerLock_;
+    QPointer<QQuickWindow> grabWindow_;   // watched during the grab: closing it lets the pointer go
     QPointF grabPoint_;
     QPointF grabGlobal_;
     qreal grabTravel_ = 0.0;

@@ -146,6 +146,67 @@ void testGoodModule()
     check(g.ok() && g.response.value("kind") == "none", "memory growth stops at the declared maximum", g.error);
     VoiceAnswer big = m->understand(request(QString(300 * 1024, QLatin1Char('a'))));
     check(!big.ok() && big.error.contains(QLatin1String("limit")), "request over 256 KiB refused", big.error);
+    // The app's own limit, not the module's fault: it keeps its state and is never skipped for it.
+    const int faults = m->faults();
+    for (int i = 0; i < 4; ++i) m->understand(request(QString(300 * 1024, QLatin1Char('a'))));
+    check(m->faults() == faults, "a request over the limit is not a fault of the module", QString::number(m->faults()));
+    VoiceModuleChain chain;
+    VoiceModule::LoadResult fresh;
+    chain.setEntries({{QStringLiteral("bundled"), std::shared_ptr<VoiceModule>(load(moduleBytes("good"), &fresh).release())}});
+    for (int i = 0; i < 4; ++i) chain.understand(request(QString(300 * 1024, QLatin1Char('a'))));
+    VoiceAnswer after = chain.understand(request(QStringLiteral("seek to the finish")));
+    check(after.ok() && after.fuel == a.fuel, "requests over the limit do not turn the modules off", after.error);
+}
+
+// A request that is too complex is not the module's fault, however often; everything else still is.
+void testFuelStops()
+{
+    VoiceModule::LoadResult r;
+    std::shared_ptr<VoiceModule> m(load(moduleBytes("good"), &r).release());
+    std::shared_ptr<VoiceModule> second(load(moduleBytes("good"), &r).release());
+    check(m && second, "fuel stop modules load", r.reason);
+    if (!m || !second) return;
+    VoiceModuleChain chain;
+    chain.setEntries({{QStringLiteral("selected"), m}, {QStringLiteral("bundled"), second}});
+    for (int i = 0; i < 4; ++i) {
+        const VoiceAnswer x = chain.understand(request(QStringLiteral("@loop")));
+        check(!x.ok() && x.status == VoiceWasmCall::Status::Fuel, "chain: a request out of fuel says so", x.error);
+    }
+    check(m->faults() == 0 && second->faults() == 0, "fuel stops are no faults", QString::number(m->faults()));
+    const VoiceAnswer after = chain.understand(request(QStringLiteral("seek to the finish")));
+    check(after.ok() && after.module == QLatin1String("selected") && after.fuel == kPinnedFuel,
+          "the selected module still answers after four fuel stops", after.error);
+    int expected = 0;
+    for (const char *broken : {"@trap", "@bad", "@outside"}) {
+        chain.understand(request(QLatin1String(broken)));
+        check(m->faults() == ++expected, "a trap or a bad answer still counts", QString::number(m->faults()));
+    }
+    const VoiceAnswer skipped = chain.understand(request(QStringLiteral("seek to the finish")));
+    check(!skipped.ok(), "modules with 3 real faults are still skipped", skipped.module);
+}
+
+// Neither is a program of more steps than one request may have; one that is broken as well still is.
+void testTooManySteps()
+{
+    VoiceModule::LoadResult r;
+    std::shared_ptr<VoiceModule> m(load(moduleBytes("many_steps"), &r).release());
+    check(m != nullptr, "module with long programs loads", r.reason);
+    if (!m) return;
+    VoiceModuleChain chain;
+    chain.setEntries({{QStringLiteral("bundled"), m}});
+    for (int i = 0; i < 4; ++i) {
+        const VoiceAnswer x = chain.understand(request(QStringLiteral("@many")));
+        check(!x.ok() && x.status == VoiceWasmCall::Status::TooManySteps && x.response.isEmpty() &&
+                  x.error.contains(QLatin1String("17 steps")),
+              "a program of 17 steps is refused and says so", x.error);
+    }
+    check(m->faults() == 0, "a program over the step limit is no fault", QString::number(m->faults()));
+    const VoiceAnswer after = chain.understand(request(QStringLiteral("seek to the finish")));
+    check(after.ok(), "the module still answers after four of them", after.error);
+    const VoiceAnswer broken = chain.understand(request(QStringLiteral("@mangled")));
+    check(broken.status == VoiceWasmCall::Status::BadResult && m->faults() == 1, "a long program that is malformed still counts", broken.error);
+    chain.understand(request(QStringLiteral("@nosteps")));
+    check(m->faults() == 2, "a program without steps still counts", QString::number(m->faults()));
 }
 
 void testRejections()
@@ -236,6 +297,8 @@ int main(int argc, char **argv)
     std::printf("host %s\n", qPrintable(voice_wasm::hostVersion()));
     testHash();
     testGoodModule();
+    testFuelStops();
+    testTooManySteps();
     testRejections();
     testChain();
     std::printf("%s (%d failures)\n", failures ? "FAILED" : "PASSED", failures);

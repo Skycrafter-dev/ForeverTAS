@@ -255,7 +255,10 @@ ColumnLayout {
                     Label {
                         width: parent.width
                         visible: text.length > 0
-                        text: !row.modelData.entry ? ""
+                        text: !row.modelData.entry
+                              ? row.modelData.path === "last_improvement"
+                                ? qsTr("last_improvement.<car field> reads the car at the last accepted score.")
+                                : ""
                               : row.modelData.aliasOf.length > 0
                                 ? qsTr("Short for %1. %2").arg(row.modelData.aliasOf).arg(row.modelData.entry.description)
                                 : row.modelData.entry.description

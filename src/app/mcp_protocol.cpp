@@ -3,6 +3,8 @@
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDir>
+#include <QFile>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonParseError>
 #include <QLockFile>
@@ -11,9 +13,14 @@
 #include <QSysInfo>
 
 #include <stdexcept>
+#include <vector>
 
 #if defined(Q_OS_WIN)
 #include <windows.h>
+#ifndef SECURITY_WIN32
+#define SECURITY_WIN32
+#endif
+#include <security.h>
 #else
 #include <cerrno>
 #include <csignal>
@@ -23,10 +30,32 @@
 namespace forevertas::app {
 namespace {
 
+#if defined(Q_OS_WIN)
+// The text as this system's environment has it, else (letters the system code
+// page lacks) in UTF-8.
+QByteArray SystemText(const QString &text) {
+    const QByteArray local = text.toLocal8Bit();
+    return QString::fromLocal8Bit(local) == text ? local : text.toUtf8();
+}
+#endif
+
 // The current user, as a name safe in a socket or file name.
 QString UserKey() {
 #if defined(Q_OS_WIN)
-    const QByteArray user = qgetenv("USERNAME").toLower() + '@' + qgetenv("USERDOMAIN").toLower();
+    // Windows' own answer, not USERNAME and USERDOMAIN: MCP clients start the
+    // relay with a short environment of their own, and the relay and the
+    // window must come to the same name. It is what those two hold in a whole
+    // environment, so a relay of an earlier version still finds the window.
+    QByteArray user;
+    wchar_t account[512];
+    ULONG length = 512;
+    if (GetUserNameExW(NameSamCompatible, account, &length)) {   // the domain, a backslash, the user
+        const QString name = QString::fromWCharArray(account);
+        const qsizetype slash = name.indexOf(QLatin1Char('\\'));
+        user = SystemText(name.mid(slash + 1)).toLower() + '@' + SystemText(name.left(qMax(slash, qsizetype{0}))).toLower();
+    } else {
+        user = qgetenv("USERNAME").toLower() + '@' + qgetenv("USERDOMAIN").toLower();
+    }
     return QString::fromLatin1(QCryptographicHash::hash(user, QCryptographicHash::Sha1).toHex().left(12));
 #else
     return QString::number(static_cast<qulonglong>(::getuid()));
@@ -47,11 +76,33 @@ bool ProcessAlive(qint64 pid) {
 #endif
 }
 
+// The program a process runs, as QLockFile writes it ("" when it cannot be told).
+QString ProcessName(qint64 pid) {
+#if defined(Q_OS_WIN)
+    const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+    if (process == nullptr) return {};
+    std::vector<wchar_t> path(32768);
+    DWORD length = static_cast<DWORD>(path.size());
+    const bool known = QueryFullProcessImageNameW(process, 0, path.data(), &length) != 0;
+    CloseHandle(process);
+    return known ? QFileInfo(QString::fromWCharArray(path.data(), static_cast<qsizetype>(length))).completeBaseName()
+                 : QString();
+#elif defined(Q_OS_LINUX)
+    QString path = QFile::symLinkTarget(QStringLiteral("/proc/%1/exe").arg(pid));
+    // (a program replaced by its update while it runs)
+    if (path.endsWith(QLatin1String(" (deleted)"))) path.chop(10);
+    return QFileInfo(path).fileName();
+#else
+    Q_UNUSED(pid);
+    return {};
+#endif
+}
+
 // One JSON object per tool keeps every literal far below compiler limits.
 const char *const kToolDefinitions[] = {
 R"json({
  "name": "get_status",
- "description": "Snapshot of the ForeverTAS session: Packs directory, loaded replay/challenge, the current search configuration (backend, horizon, algorithm, modifier passes, evaluation target, conditions), whether a search is running, live metrics (attempts, attempts/s, elapsed), the current best summary, the last base evaluation and GPU availability. Call this first, and whenever you are unsure what state the application is in.",
+ "description": "Snapshot of the ForeverTAS session: Packs directory, loaded replay/challenge, whether that replay is valid (replay_verdict: status valid/invalid; caveats list what a valid one needs that the game's own validation does not have, empty when the game accepts it; null while it is checked and for a map), the current search configuration (backend, horizon, algorithm, modifier passes, evaluation target, conditions), whether a search is running, live metrics (attempts, attempts/s, elapsed), the current best summary, the last base evaluation and GPU availability. Call this first, and whenever you are unsure what state the application is in.",
  "inputSchema": {"type": "object", "properties": {
    "include_inputs": {"type": "boolean", "description": "Also return the full base input script and the best input script (can be long). Default false."}
  }}
@@ -89,7 +140,7 @@ R"json({
 })json",
 R"json({
  "name": "get_input_script",
- "description": "Returns the current base input script (the baseline the search mutates) and any parse error. Script format (TMInterface style), exactly one '<time> <command> <value>' per line: '<time> press|rel up|down|left|right', '<time> press enter' (respawn), '<time> steer <-65536..65536>' (negative = left), '<time> gas <-65536..65536>'. Times are seconds ('12.34'), mm:ss.mmm or hh:mm:ss.mmm, non-negative and aligned to 10 ms; 0 is the first input tick of the race. A state holds until changed. '#' and '//' start comments.",
+ "description": "Returns the current base input script (the baseline the search mutates) and any parse error. Script format (TMInterface style), exactly one '<time> <command> <value>' per line: '<time> press|rel up|down|left|right', '<time> press enter' (respawn), '<time> press|rel horn|key1|key2' (only read by the scripts of TMUnlimiter maps), '<time> steer <-65536..65536>' (negative = left), '<time> gas <-65536..65536>'. Times are seconds ('12.34'), mm:ss.mmm or hh:mm:ss.mmm, non-negative and aligned to 10 ms; 0 is the first input tick of the race. A state holds until changed. '#' and '//' start comments.",
  "inputSchema": {"type": "object", "properties": {}}
 })json",
 R"json({
@@ -137,8 +188,6 @@ R"json({
    "devices": {"type": "array", "items": {"type": "string", "enum": ["cpu", "cuda", "hip", "remote"]}, "description": "What the search runs on, together: cpu (this computer's CPU on its worker threads), cuda (the NVIDIA card), hip (the AMD card), remote (the other computers in its room and groups). See get_status's devices for what this computer has."},
    "cpu_reference": {"type": "boolean", "description": "The CPU runs Reference physics (the original engine, one thread, slower, the same results) instead of Optimized."},
    "backend": {"type": "string", "description": "Shortcut for devices: reference | optimized-cpu | multi-threaded-cpu (the CPU) | cuda | hip | gpus (both cards)."},
-   "approximate_physics": {"type": "boolean", "description": "Search on the faster approximate physics (each new best rebuilt and confirmed on exact physics). Not with the gate-entry target."},
-   "approximate_tolerance_percent": {"type": "integer", "minimum": 0, "maximum": 50, "description": "Approximate physics: how far (percent) its score of the base run may be from the exact score before the search stops (default 1). 0: it never stops."},
    "simulation_horizon_ms": {"type": "integer", "description": "Search end: simulation time bound for every attempt (multiple of 10)."},
    "preview_extent_ms": {"type": "integer", "description": "How far the base inputs' run is shown in the race view: to this time (multiple of 10)."},
    "preview_after_last_input_ms": {"type": "integer", "description": "How far the base inputs' run is shown in the race view: this long after the base's last input (the default, 3000)."},
@@ -148,8 +197,8 @@ R"json({
    "modifiers": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}, "enabled": {"type": "boolean"}, "settings": {"type": "object"}}, "required": ["id"]}},
    "target": {"type": "object", "description": "Evaluation target. 'gate-entry' scores the honest, interpolated crossing of the last of an ordered list of gates (earlier gates are waypoints with their own limits) and, with soft=true, ranks candidates that miss by how close they came, so a search progresses even when nothing reaches the gate yet; its 'gates' setting accepts an array of gate objects (see get_documentation gates).", "properties": {"id": {"type": "string"}, "settings": {"type": "object"}}},
    "cpu_workers": {"type": "integer"},
-   "gpu_batch_size": {"type": "integer", "description": "Attempts at once on a graphics card (CUDA and HIP): its batch size."},
-   "gpu_calibration": {"type": "boolean", "description": "Let the GPU backend calibrate its batch size."},
+   "gpu_batch_size": {"type": "integer", "description": "Attempts at once on a graphics card (CUDA and HIP): its batch size. Turns gpu_calibration off unless that is given too."},
+   "gpu_calibration": {"type": "boolean", "description": "Let the GPU backend choose its batch size (the default)."},
    "randomize_seeds": {"type": "boolean", "description": "Randomise modifier seeds on every start."},
    "autorestart": {"type": "object", "description": "Each ticked limit ends a restart and the first one reached starts the next; none ticked: no restarts.", "properties": {"after_time": {"type": "boolean", "description": "Restart after duration."}, "duration": {"type": "string", "description": "HH:MM:SS"}, "after_attempts": {"type": "boolean", "description": "Restart after attempts."}, "attempts": {"type": "integer"}, "without_improvement": {"type": "boolean", "description": "Restart after without_improvement_duration with no better run."}, "without_improvement_duration": {"type": "string", "description": "HH:MM:SS"}, "mode": {"type": "string", "enum": ["off", "duration", "attempts"], "description": "Ticks only that limit (off: none)."}}}
  }}
@@ -244,6 +293,15 @@ QString McpSocketName() {
 }
 
 QString McpPresenceLockPath() {
+#if defined(Q_OS_WIN)
+    // (the temporary folder is wherever TMP or TEMP say, which the relay may
+    // not have been given: the user's own folder is the same for both)
+    const QString data = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation);
+    if (!data.isEmpty()) {
+        const QDir folder(data + QStringLiteral("/ForeverTAS"));
+        if (folder.mkpath(QStringLiteral("."))) return folder.filePath(QStringLiteral("forevertas-%1.lock").arg(UserKey()));
+    }
+#endif
     return QDir(QDir::tempPath()).filePath(QStringLiteral("forevertas-%1.lock").arg(UserKey()));
 }
 
@@ -254,7 +312,21 @@ bool McpAppRunning() {
     QString application;
     if (!lock.getLockInfo(&pid, &host, &application)) return false;
     if (!host.isEmpty() && host != QSysInfo::machineHostName()) return false;
-    return ProcessAlive(pid);
+    if (!ProcessAlive(pid)) return false;
+    // a lock left behind (a crash), its number taken by another program since
+    const QString running = ProcessName(pid);
+    return running.isEmpty() || application.isEmpty() || running.compare(application, Qt::CaseInsensitive) == 0;
+}
+
+bool McpSetupRunning() {
+#if defined(Q_OS_WIN)
+    const HANDLE setup = OpenMutexW(SYNCHRONIZE, FALSE, L"ForeverTAS-setup");
+    if (setup == nullptr) return false;
+    CloseHandle(setup);
+    return true;
+#else
+    return false;
+#endif
 }
 
 QString McpOutputDirectory() {

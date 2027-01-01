@@ -322,17 +322,21 @@ VoiceWasmCall VoiceWasmInstance::understand(const QByteArray &request)
 
 namespace {
 
-QString checkSteps(const QJsonValue &value, int minSteps)
+QString checkSteps(const QJsonValue &value, int minSteps, bool *tooMany = nullptr)
 {
     if (!value.isArray()) return QStringLiteral("steps is not a list");
     const QJsonArray steps = value.toArray();
-    if (steps.size() < minSteps || steps.size() > voice_wasm::kMaxSteps)
-        return QStringLiteral("%1 steps (allowed %2..%3)").arg(steps.size()).arg(minSteps).arg(voice_wasm::kMaxSteps);
+    const QString count = QStringLiteral("%1 steps (allowed %2..%3)").arg(steps.size()).arg(minSteps).arg(voice_wasm::kMaxSteps);
+    if (steps.size() < minSteps) return count;
     for (const QJsonValue &step : steps) {
         const QJsonObject s = step.toObject();
         if (!step.isObject() || !s.value(QLatin1String("capability")).isString()
             || s.value(QLatin1String("capability")).toString().isEmpty() || !s.value(QLatin1String("args")).isObject())
             return QStringLiteral("a step is not {capability, args}");
+    }
+    if (steps.size() > voice_wasm::kMaxSteps) {
+        if (tooMany) *tooMany = true;
+        return count;
     }
     return {};
 }
@@ -382,7 +386,7 @@ QString compareExpect(const QJsonObject &response, const QJsonObject &expect)
 
 }  // namespace
 
-QString checkVoiceResponseShape(const QJsonObject &response, const QJsonObject &request)
+QString checkVoiceResponseShape(const QJsonObject &response, const QJsonObject &request, bool *tooManySteps)
 {
     if (response.value(QLatin1String("interface")).toInt(-1) != kInterface) return QStringLiteral("interface is not 1");
     if (response.value(QLatin1String("id")) != request.value(QLatin1String("id"))) return QStringLiteral("id does not echo the request");
@@ -390,7 +394,7 @@ QString checkVoiceResponseShape(const QJsonObject &response, const QJsonObject &
         && response.value(QLatin1String("context_revision")) != request.value(QLatin1String("context_revision")))
         return QStringLiteral("context_revision does not echo the request");
     const QString kind = response.value(QLatin1String("kind")).toString();
-    if (kind == QLatin1String("program")) return checkSteps(response.value(QLatin1String("steps")), 1);
+    if (kind == QLatin1String("program")) return checkSteps(response.value(QLatin1String("steps")), 1, tooManySteps);
     if (kind == QLatin1String("clarify")) {
         if (!response.value(QLatin1String("question_id")).isString() || !response.value(QLatin1String("question")).isString())
             return QStringLiteral("clarify without question_id/question");
@@ -585,6 +589,12 @@ VoiceAnswer VoiceModule::understand(const QByteArray &request)
         answer.error = QStringLiteral("request: %1").arg(error);
         return answer;
     }
+    if (request.size() > voice_wasm::kMaxRequest) {
+        // The host's limit: the module never saw it, so it is no fault of the module.
+        answer.status = VoiceWasmCall::Status::BadResult;
+        answer.error = QStringLiteral("input of %1 bytes (limit %2)").arg(request.size()).arg(voice_wasm::kMaxRequest);
+        return answer;
+    }
     if (!instance_ && !rebuild(&error)) {
         answer.status = VoiceWasmCall::Status::Trap;
         answer.error = QStringLiteral("rebuild: %1").arg(error);
@@ -597,16 +607,18 @@ VoiceAnswer VoiceModule::understand(const QByteArray &request)
     answer.fuel = call.fuel;
     if (call.ok()) {
         answer.response = parseObject(call.out, &error);
-        if (error.isEmpty()) error = checkVoiceResponseShape(answer.response, requestObject);
+        bool tooManySteps = false;
+        if (error.isEmpty()) error = checkVoiceResponseShape(answer.response, requestObject, &tooManySteps);
         if (!error.isEmpty()) {
-            answer.status = VoiceWasmCall::Status::BadResult;
+            answer.status = tooManySteps ? VoiceWasmCall::Status::TooManySteps : VoiceWasmCall::Status::BadResult;
             answer.error = error;
             answer.response = {};
         }
     }
     if (!answer.ok()) {
-        ++faults_;
-        instance_.reset();  // no half-updated module state survives a fault
+        // Too much for one request says something about the request, not the module.
+        if (!answer.tooMuch()) ++faults_;
+        instance_.reset();  // no half-updated module state survives a stopped request
     }
     answer.elapsedUs = clock.nsecsElapsed() / 1000;
     return answer;
@@ -658,7 +670,7 @@ VoiceAnswer VoiceModuleChain::understand(const QByteArray &request, const VoiceR
             return answer;
         }
         faults << QStringLiteral("%1: %2").arg(entry.label, answer.error);
-        last = answer;
+        if (!last.tooMuch()) last = answer;  // that is what the user can act on
     }
     last.error = faults.isEmpty() ? last.error : faults.join(QLatin1String("; "));
     return last;

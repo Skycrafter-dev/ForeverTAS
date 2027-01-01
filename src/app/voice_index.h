@@ -30,6 +30,12 @@ struct VoiceModuleEntry {
     int selftestCases = 0;
 };
 
+// A module file to load, with the SHA-256 (hex) its bytes must have.
+struct VoiceModuleFile {
+    QString path;
+    QString sha256;
+};
+
 struct VoiceIndex {
     qint64 serial = 0;
     QList<VoiceModuleEntry> modules;  // newest version first

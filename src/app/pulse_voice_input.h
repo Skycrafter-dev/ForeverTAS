@@ -11,7 +11,8 @@ public:
     explicit PulseVoiceInput(const QString &name);
     ~PulseVoiceInput();
     bool start();
-    QByteArray take(QString &error);
+    // `missed`: more than a second was not taken in time and is gone; what is returned starts after that gap.
+    QByteArray take(QString &error, bool *missed = nullptr);
     void revoke();
 private:
     struct State;

@@ -34,6 +34,27 @@ Default keys (Edit > Preferences changes them, and sets up a gamepad):
 
 Every race you drive from a takeover is kept in the **Driven runs** panel; **Keep** makes one the base inputs. Driving a part yourself, slowed down if needed, and keeping it is the quickest way to a good base.
 
+## Add and align a comparison car {#comparison}
+
+**File > Compare with a replay** loads another replay on the same map.
+For a script instead, choose **File > Compare with inputs…** and paste it, or
+use **Use current Base**. Right-click a saved restart in **History** or a TAS
+in **TASes** and choose **Use as comparison car** to use its inputs directly.
+The script plays on this tab’s map without changing your Base.
+
+In **Graphics > Runs**, change **Comparison offset (s)** while watching your
+own run. The offset is in seconds and can have decimals, typed with a point
+or a comma. Enter −2 to see the comparison at its 3-second pose while your
+playhead is at 1 second, or −0.35 to move it ahead by about a third of a
+second. A positive offset delays the ghost. The reset button restores 0. The comparison's own playback, splits and finish time
+always use the recorded clock.
+
+## Splits {#splits}
+
+**Splits** adds checkpoints, the finish and crossings into saved trigger boxes or shapes as the playhead passes them. Trigger rows have an icon and the trigger's name. They are derived from the run's positions between physics ticks; starting inside a trigger doesn't create an entry, and the replay's clock is unchanged.
+
+With a comparison run, **Δ** is this run's time minus the comparison's time. A trigger's first entry is compared with the same trigger's first entry, its second with the second, and so on. No matching entry means no delta.
+
 ## Telemetry {#telemetry}
 
 Lines of text with live values of the selected run at the time shown. A value in braces is written in the same language as the Conditions: `{kmh(car.speed):1}` is the speed in km/h with one decimal. The camera (`camera.x`...), the run's name (`{run.name}`) and the target's readout (`{target.readout}`) can be shown too; the Properties and functions list beside the editor shows every name.

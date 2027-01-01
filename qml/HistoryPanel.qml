@@ -50,12 +50,13 @@ FocusScope {
     // searched from (the right button's menu and the buttons under the table).
     component SetupMenu: GlassMenu {
         id: setupMenu
-        property int rowIndex: -1
+        // the row, by its key: a refresh can move it while the menu is open
+        property string rowKey: ""
         // HistoryModel.setupOf: {} when the search did not save it
         property var setup: ({})
         readonly property bool saved: setup.code !== undefined
         title: qsTr("Setup it searched with")
-        onAboutToShow: setup = root.history.setupOf(rowIndex)
+        onAboutToShow: setup = root.history.setupOf(root.history.indexOfKey(rowKey))
         ThemedMenuItem {
             text: qsTr("Not saved: searches before this version didn't keep it")
             enabled: false
@@ -83,14 +84,15 @@ FocusScope {
     }
     component BaseMenu: GlassMenu {
         id: baseMenu
-        property int rowIndex: -1
+        property string rowKey: ""
         // HistoryModel.baseOf: "" when neither the search nor its TAS has it
         property string base: ""
         property var row: ({})
         title: qsTr("Base it searched from")
         onAboutToShow: {
-            row = root.history.get(rowIndex)
-            base = root.history.baseOf(rowIndex)
+            const index = root.history.indexOfKey(rowKey)
+            row = root.history.get(index)
+            base = root.history.baseOf(index)
         }
         ThemedMenuItem {
             text: qsTr("Not saved for this search")
@@ -200,7 +202,10 @@ FocusScope {
         scope = id === tasId ? "this" : id
         history.search = ""
     }
-    onOpenedChanged: revokeVoiceResult()
+    onOpenedChanged: {
+        revokeVoiceResult()
+        clearRestartDrop()
+    }
     function openSearch(index) {
         const search = searches.get(index)
         if (!search.key)
@@ -368,6 +373,9 @@ FocusScope {
         const width = (text, metrics) => Math.ceil(metrics.advanceWidth(text)) + 14
         const all = [
             { id: "mark", label: "", width: 18, keep: true },
+            { id: "when", label: qsTr("When"), sort: "when",
+              width: Math.max(width("88 Mmm 88:88", textMetrics), width(qsTr("When") + " ↓", headerMetrics)),
+              tip: qsTr("When the restart was recorded, in local time. At is the result's race time.") },
             { id: "result", label: resultColumn ? ResultFormat.header(resultColumn.label, resultColumn.kind) : qsTr("Result"),
               sort: "result", numeric: true, keep: true,
               width: Math.max(width(resultColumn ? sample(kind) : "888.888888 km/h", numberMetrics),
@@ -384,27 +392,60 @@ FocusScope {
             { id: "base", label: qsTr("Base"), sort: "base", numeric: true, width: width("Base ↑", headerMetrics),
               tip: qsTr("The revision of the TAS's base it searched from") },
             { id: "attempts", label: qsTr("Attempts"), sort: "attempts", numeric: true, width: width("Attempts ↑", headerMetrics) },
-            { id: "elapsed", label: qsTr("Elapsed"), sort: "elapsed", numeric: true, width: width("88:88.8", numberMetrics) },
-            { id: "when", label: qsTr("When"), sort: "when", width: width("88 Mmm 88:88", textMetrics), stretch: true }
+            { id: "elapsed", label: qsTr("Elapsed"), sort: "elapsed", numeric: true, width: width("88:88.8", numberMetrics) }
         ]
         return all
     }
-    // the columns that fit, the least needed going first; what is left over
-    // widens the name columns
+    TableColumnLayout {
+        id: restartColumns
+        tableId: "history-restarts"
+        availableColumns: root.columns.slice(1).map(c => Object.assign({ key: c.id }, c))
+    }
+    TableColumnsMenu {
+        id: restartColumnMenu
+        objectName: "historyRestartColumnMenu"
+        columnLayout: restartColumns
+    }
+    // Keep every selected column at its real width; a narrow panel scrolls.
     readonly property var layoutColumns: {
-        const available = Math.max(0, table.width - 4)
-        const dropOrder = ["elapsed", "attempts", "base", "raceAt", "when", "restart"]
-        let shown = columns.slice()
-        const total = list => list.reduce((sum, c) => sum + c.width, 0)
-        for (const id of dropOrder) {
-            if (total(shown) <= available) break
-            shown = shown.filter(c => c.id !== id)
-        }
+        const shown = [columns[0], ...restartColumns.displayColumns]
         const stretchers = shown.filter(c => c.stretch)
-        const extra = available - total(shown)
+        const extra = table.width - 4 - shown.reduce((sum, c) => sum + c.width, 0)
         return shown.map(c => Object.assign({}, c, {
             width: c.stretch && extra > 0 ? c.width + Math.min(120, extra / stretchers.length) : c.width
         }))
+    }
+    property string draggedRestartColumn: ""
+    property real restartDragX: 0
+    property int restartDropSlot: -1
+    function updateRestartDrop(x) {
+        restartDragX = x
+        const local = x + table.contentX
+        let offset = layoutColumns[0]?.width ?? 0
+        for (let i = 1; i < layoutColumns.length; ++i) {
+            const width = layoutColumns[i].width
+            if (local < offset + width / 2) { restartDropSlot = i - 1; return }
+            offset += width
+        }
+        restartDropSlot = layoutColumns.length - 1
+    }
+    function clearRestartDrop() {
+        draggedRestartColumn = ""
+        restartDropSlot = -1
+    }
+    Timer {
+        interval: 25
+        repeat: true
+        running: root.draggedRestartColumn.length > 0 && table.overflowing
+        onTriggered: {
+            const edge = Math.min(20, table.width / 4)
+            const x = root.restartDragX
+            const delta = x < edge ? -12 : (x > table.width - edge ? 12 : 0)
+            if (delta) {
+                table.contentX = Math.max(0, Math.min(table.contentWidth - table.width, table.contentX + delta))
+                root.updateRestartDrop(x)
+            }
+        }
     }
     readonly property real rowWidth: layoutColumns.reduce((sum, c) => sum + c.width, 0)
 
@@ -512,16 +553,43 @@ FocusScope {
     readonly property var headerColumns: opened ? layoutColumns : searchLayoutColumns
     readonly property string sortKey: opened ? history.sortKey : searches.sortKey
     readonly property bool sortAscending: opened ? history.sortAscending : searches.sortAscending
+    readonly property string searchSortSetting: "historySort/v1/searches"
+    readonly property string restartSortSetting: "historySort/v1/restarts"
+    function restoreSort(restarts) {
+        const model = restarts ? history : searches
+        const setting = restarts ? restartSortSetting : searchSortSetting
+        // Search columns such as Owner and TAS can be hidden for the current
+        // view; a valid saved sort remains a valid choice when they return.
+        const keys = restarts ? ["when", "result", "gain", "raceAt", "restart", "base", "attempts", "elapsed"]
+                              : ["when", "search", "best", "restarts", "gains", "target", "tas", "owner"]
+        let saved = null
+        try {
+            saved = JSON.parse(String(Preferences.uiSetting(setting, "{}")))
+        } catch (error) {
+            // Recover from invalid stored preferences without changing them.
+        }
+        if (saved && keys.includes(saved.key) && typeof saved.ascending === "boolean")
+            model.setSortOrder(saved.key, saved.ascending)
+        else
+            model.setSortOrder("when", false)
+    }
+    Component.onCompleted: {
+        restoreSort(false)
+        restoreSort(true)
+    }
+    Connections {
+        target: Preferences
+        function onUiSettingChanged(key) {
+            if (key === root.searchSortSetting) root.restoreSort(false)
+            if (key === root.restartSortSetting) root.restoreSort(true)
+        }
+    }
     function sortBy(column) {
         if (column.sort === undefined) return
-        const model = opened ? history : searches
-        if (model.sortKey === column.sort) {
-            model.sortAscending = !model.sortAscending
-        } else {
-            model.sortKey = column.sort
-            // best first, newest first, highest first; names A to Z
-            model.sortAscending = column.sort === "tas" || column.sort === "owner" || column.sort === "target"
-        }
+        const ascending = sortKey === column.sort ? !sortAscending
+                        : column.sort === "tas" || column.sort === "owner" || column.sort === "target"
+        Preferences.setUiSetting(opened ? restartSortSetting : searchSortSetting,
+                                 JSON.stringify({ key: column.sort, ascending: ascending }))
     }
 
     // ---- keys ----
@@ -647,6 +715,7 @@ FocusScope {
             }
             Label {
                 objectName: "historySearchTitle"
+                textFormat: Text.PlainText
                 Layout.fillWidth: true
                 elide: Text.ElideRight
                 font.pixelSize: 12
@@ -673,6 +742,8 @@ FocusScope {
         }
         // ---- the table ----
         Item {
+            id: tablePane
+            clip: true
             Layout.fillWidth: true
             Layout.fillHeight: true
             Layout.minimumHeight: 80
@@ -687,20 +758,23 @@ FocusScope {
                 Repeater {
                     model: root.headerColumns
                     Item {
+                        id: title
                         required property var modelData
+                        objectName: "historyHeader_" + modelData.id
                         width: modelData.width
                         height: 24
                         Label {
                             anchors.fill: parent
-                            leftPadding: 6
-                            rightPadding: 6
+                            leftPadding: title.modelData.id === "mark" ? 0 : 6
+                            rightPadding: leftPadding
                             verticalAlignment: Text.AlignVCenter
-                            horizontalAlignment: parent.modelData.numeric ? Text.AlignRight : Text.AlignLeft
+                            horizontalAlignment: title.modelData.id === "mark" ? Text.AlignHCenter
+                                                 : title.modelData.numeric ? Text.AlignRight : Text.AlignLeft
                             elide: Text.ElideRight
                             font.pixelSize: 11
                             font.weight: Font.Medium
                             color: headerArea.containsMouse ? AppTheme.text : AppTheme.textMuted
-                            text: parent.modelData.label
+                            text: (root.opened && parent.modelData.id === "mark" ? "⋯" : parent.modelData.label)
                                   + (root.sortKey === parent.modelData.sort && parent.modelData.sort !== undefined
                                      ? (root.sortAscending ? " ↑" : " ↓") : "")
                         }
@@ -708,14 +782,54 @@ FocusScope {
                             id: headerArea
                             anchors.fill: parent
                             hoverEnabled: true
-                            cursorShape: parent.modelData.sort !== undefined ? Qt.PointingHandCursor : Qt.ArrowCursor
-                            onClicked: root.sortBy(parent.modelData)
+                            acceptedButtons: root.opened ? Qt.LeftButton | Qt.RightButton : Qt.LeftButton
+                            preventStealing: root.opened
+                            cursorShape: root.draggedRestartColumn ? Qt.ClosedHandCursor
+                                         : title.modelData.sort !== undefined ? Qt.PointingHandCursor : Qt.ArrowCursor
+                            property real pressX: 0
+                            onPressed: mouse => {
+                                pressX = mapToItem(table, mouse.x, mouse.y).x
+                                root.clearRestartDrop()
+                            }
+                            onPositionChanged: mouse => {
+                                if (!root.opened || title.modelData.id === "mark" ||
+                                    !(pressedButtons & Qt.LeftButton)) return
+                                const x = mapToItem(table, mouse.x, mouse.y).x
+                                if (root.draggedRestartColumn || Math.abs(x - pressX) >= Qt.styleHints.startDragDistance) {
+                                    root.draggedRestartColumn = title.modelData.id
+                                    root.updateRestartDrop(x)
+                                }
+                            }
+                            onCanceled: root.clearRestartDrop()
+                            onClicked: if (!root.opened) root.sortBy(title.modelData)
+                            onReleased: mouse => {
+                                if (!root.opened) return
+                                if (mouse.button === Qt.RightButton) {
+                                    restartColumnMenu.popup()
+                                } else if (root.draggedRestartColumn) {
+                                    const key = root.draggedRestartColumn
+                                    const drop = root.restartDropSlot
+                                    root.clearRestartDrop()
+                                    restartColumns.moveColumn(key, drop)
+                                } else if (containsMouse && mouse.button === Qt.LeftButton) {
+                                    if (title.modelData.id === "mark") restartColumnMenu.popup()
+                                    else root.sortBy(title.modelData)
+                                }
+                            }
                         }
-                        ToolTip.visible: headerArea.containsMouse && (modelData.tip ?? "").length > 0
+                        ToolTip.visible: headerArea.containsMouse && ToolTip.text.length > 0
                         ToolTip.delay: 600
-                        ToolTip.text: modelData.tip ?? ""
+                        ToolTip.text: root.opened && modelData.id === "mark" ? qsTr("Show or hide result columns")
+                                      : modelData.tip ?? ""
                     }
                 }
+            }
+            Rectangle {
+                visible: root.opened && root.restartDropSlot >= 0
+                x: header.x + root.layoutColumns.slice(0, root.restartDropSlot + 1).reduce((sum, c) => sum + c.width, 0) - 1
+                width: 2
+                height: header.height
+                color: AppTheme.accent
             }
             Rectangle {
                 anchors.top: header.bottom
@@ -794,6 +908,7 @@ FocusScope {
                                     font.pixelSize: 11
                                     font.bold: searchCell.modelData.id === "best" && searchLine.search.tasBest === true
                                     color: root.searchCellColor(searchLine.search, searchCell.modelData.id)
+                                    textFormat: Text.PlainText
                                     text: root.searchCellText(searchLine.search, searchCell.modelData.id) ?? ""
                                 }
                             }
@@ -859,6 +974,8 @@ FocusScope {
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.bottom: parent.bottom
+                anchors.bottomMargin: overflowing ? restartBar.height + 2 : 0
+                readonly property bool overflowing: contentWidth > width + 0.5
                 visible: root.opened
                 clip: true
                 focus: root.opened
@@ -870,7 +987,16 @@ FocusScope {
                 flickableDirection: Flickable.AutoFlickIfNeeded
                 reuseItems: true
                 ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
-                ScrollBar.horizontal: ScrollBar { policy: ScrollBar.AsNeeded }
+                ScrollBar.horizontal: ScrollBar {
+                    id: restartBar
+                    objectName: "historyRestartHorizontalScrollBar"
+                    parent: tablePane
+                    x: table.x
+                    y: parent.height - height
+                    width: table.width
+                    policy: root.opened && table.overflowing ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
+                    active: root.opened && table.overflowing
+                }
 
                 delegate: Rectangle {
                     id: line
@@ -1223,7 +1349,7 @@ FocusScope {
                     onClicked: detailsSetupMenu.popup(setupButton, 0, setupButton.height + 4)
                     SetupMenu {
                         id: detailsSetupMenu
-                        rowIndex: root.selectedIndex
+                        rowKey: root.selectedKey
                     }
                 }
                 ThemedButton {
@@ -1235,7 +1361,7 @@ FocusScope {
                     onClicked: detailsBaseMenu.popup(baseButton, 0, baseButton.height + 4)
                     BaseMenu {
                         id: detailsBaseMenu
-                        rowIndex: root.selectedIndex
+                        rowKey: root.selectedKey
                     }
                 }
                 ThemedButton {
@@ -1335,6 +1461,14 @@ FocusScope {
             objectName: "historyRowMenu"
             property int index: -1
             property var row: ({})
+            property var comparisonOwner: null
+            property string comparisonContext: ""
+            property string comparisonMap: ""
+            onAboutToShow: {
+                comparisonOwner = root.viewer
+                comparisonContext = comparisonOwner.comparisonSourceContext()
+                comparisonMap = root.history.mapKey
+            }
             property bool voiceOwned: false
             onClosed: voiceOwned = false
             function popupFor(at) {
@@ -1343,13 +1477,40 @@ FocusScope {
                 row = root.history.get(at)
                 popup()
             }
+            // where the row is now: a refresh can move it while the menu is
+            // open (-1: gone)
+            function rowIndex() {
+                return row.key ? root.history.indexOfKey(row.key) : -1
+            }
             readonly property bool saved: row.local === true && row.running !== true
             // a running restart: its search's current best
-            readonly property int runningTab: row.running === true ? root.history.runningTab(index) : -1
+            readonly property int runningTab: row.running === true && root.rowsRevision >= 0
+                                              ? root.history.runningTab(rowIndex()) : -1
             ThemedMenuItem {
                 text: qsTr("Show in the race view")
                 enabled: rowMenu.saved
-                onTriggered: root.choose(rowMenu.index)
+                onTriggered: root.choose(rowMenu.rowIndex())
+            }
+            ThemedMenuItem {
+                objectName: "historyMenuCompare"
+                text: qsTr("Use as comparison car")
+                enabled: rowMenu.saved && rowMenu.comparisonOwner === root.viewer && root.viewer.loaded &&
+                         !root.viewer.loading && !root.viewer.comparisonLoading &&
+                         rowMenu.comparisonMap === root.viewer.loadedMapKey
+                onTriggered: {
+                    if (rowMenu.comparisonOwner !== root.viewer || rowMenu.comparisonMap !== root.history.mapKey)
+                        return
+                    // The History rows can refresh/sort while this menu is open.
+                    const index = root.history.indexOf(rowMenu.row.session, rowMenu.row.restart)
+                    const row = root.history.get(index)
+                    if (!row.local || row.running || row.key !== rowMenu.row.key) {
+                        root.viewer.loadComparisonInputs("", "", rowMenu.comparisonContext, rowMenu.comparisonMap)
+                        return
+                    }
+                    const label = qsTr("%1 · restart %2").arg(row.tasName).arg(row.restart)
+                    root.viewer.loadComparisonInputs(root.history.inputsOf(index), label,
+                                                     rowMenu.comparisonContext, rowMenu.comparisonMap)
+                }
             }
             ThemedMenuItem {
                 objectName: "historyMenuKeep"
@@ -1374,7 +1535,7 @@ FocusScope {
                 text: qsTr("Copy inputs")
                 shortcutText: "Ctrl+C"
                 enabled: rowMenu.saved || rowMenu.runningTab >= 0
-                onTriggered: root.copyInputs(rowMenu.index)
+                onTriggered: root.copyInputs(rowMenu.rowIndex())
             }
             ThemedMenuItem {
                 objectName: "historyMenuCopyRunCode"
@@ -1394,10 +1555,10 @@ FocusScope {
             }
             MenuSeparator {}
             SetupMenu {
-                rowIndex: rowMenu.index
+                rowKey: rowMenu.row.key ?? ""
             }
             BaseMenu {
-                rowIndex: rowMenu.index
+                rowKey: rowMenu.row.key ?? ""
             }
             MenuSeparator {}
             ThemedMenuItem {
@@ -1435,7 +1596,7 @@ FocusScope {
             }
             ThemedMenuItem {
                 text: qsTr("Open")
-                onTriggered: root.openSearch(searchMenu.index)
+                onTriggered: root.openSearch(root.searches.indexOfKey(searchMenu.search.key ?? ""))
             }
             ThemedMenuItem {
                 text: qsTr("Show only %1").arg(searchMenu.search.tasName ?? "")

@@ -15,6 +15,9 @@ ColumnLayout {
     // the saved custom target in use (its script's `#: Name`), "" for none
     readonly property string savedTargetName: iconMode && controller && selectedId === "scripted-target"
         ? ScriptBank.headerName(controller.evaluationTargetSettings["script"] ?? "") : ""
+    // the one that comes with the app it is a kind of, "" for none
+    readonly property string builtInTargetName: savedTargetName.length > 0
+        ? ScriptBank.item("target", savedTargetName).builtIn ?? "" : ""
 
     property string title
     property string comboObjectName
@@ -32,6 +35,12 @@ ColumnLayout {
         if (index < 0)
             return null
         return iconMode ? targetRepeater.itemAt(index) : optionCombo
+    }
+    function builtInTargetTile(index) {
+        return index < scriptTiles.builtInCount ? scriptTiles.itemAt(index) : null
+    }
+    function builtInTargetTileOf(name) {
+        return builtInTargetTile(ScriptBank.builtInTargets.findIndex(target => target.name === name))
     }
     // The form shown is the one of the target (or search) in use, from its id:
     // never the drop-down's index, which a pick in it could leave behind (a
@@ -231,19 +240,24 @@ ColumnLayout {
             }
         }
 
-        // the saved custom targets (ScriptBank), each a tile of its own
+        // the custom targets that come with the app, then the saved ones
+        // (ScriptBank), each a tile of its own
         Repeater {
-            model: root.iconMode && root.savedTargets ? ScriptBank.targets : []
+            id: scriptTiles
+            readonly property int builtInCount: ScriptBank.builtInTargets.length
+            model: root.iconMode && root.savedTargets ? ScriptBank.builtInTargets.concat(ScriptBank.targets) : []
 
             delegate: ThemeControls.ThemedButton {
                 id: savedTile
 
                 required property var modelData
                 required property int index
+                readonly property bool builtIn: index < scriptTiles.builtInCount
                 readonly property bool selected: root.shownChoice === "scripted-target"
-                                                 && root.savedTargetName.toLowerCase() === modelData.name.toLowerCase()
-                objectName: "savedTargetTile_" + index
-                property string helpId: "savedTargetTile"
+                    && (builtIn ? root.builtInTargetName === modelData.name
+                                : root.savedTargetName.toLowerCase() === modelData.name.toLowerCase())
+                objectName: builtIn ? "builtInTargetTile_" + index : "savedTargetTile_" + (index - scriptTiles.builtInCount)
+                property string helpId: builtIn ? "builtInTargetTile" : "savedTargetTile"
                 Layout.preferredWidth: targetGrid.tileWidth
                 Layout.preferredHeight: 54
                 enabled: !root.controller.running
@@ -255,13 +269,17 @@ ColumnLayout {
                 topPadding: 4
                 bottomPadding: 3
                 ToolTip.visible: hovered
-                ToolTip.text: qsTr("%1 (saved)").arg(modelData.name)
+                ToolTip.text: builtIn ? modelData.description : qsTr("%1 (saved)").arg(modelData.name)
                 Accessible.name: modelData.name
                 Accessible.checkable: true
                 Accessible.checked: selected
                 onClicked: {
+                    // (a click on the one in use keeps its kind and inputs)
+                    const script = !builtIn ? modelData.script
+                                 : selected ? "" : root.controller.builtInTargetScript(modelData.name)
                     root.selectionRequested("scripted-target")
-                    root.controller.setEvaluationTargetSetting("script", modelData.script)
+                    if (script.length > 0)
+                        root.controller.setEvaluationTargetSetting("script", script)
                 }
                 contentItem: Item {
                     Column {
@@ -272,10 +290,10 @@ ColumnLayout {
                             anchors.horizontalCenter: parent.horizontalCenter
                             width: 18
                             height: 18
-                            source: "qrc:/icons/pencil.svg"
+                            source: "qrc:/icons/" + (savedTile.builtIn ? savedTile.modelData.icon : "pencil") + ".svg"
                             sourceSize: Qt.size(18, 18)
                             color: savedTile.selected ? ThemeControls.AppTheme.textOnAccent
-                                                      : ThemeControls.AppTheme.warning
+                                 : savedTile.builtIn ? ThemeControls.AppTheme.text : ThemeControls.AppTheme.warning
                         }
                         Label {
                             width: parent.width
@@ -293,14 +311,14 @@ ColumnLayout {
                 }
                 // delete it (asks first), on hover
                 ThemeControls.ThemedIconButton {
-                    objectName: "deleteSavedTarget_" + savedTile.index
+                    objectName: "deleteSavedTarget_" + (savedTile.index - scriptTiles.builtInCount)
                     property string helpId: "deleteSavedTarget"
                     anchors.top: parent.top
                     anchors.right: parent.right
                     anchors.margins: 2
                     width: 20
                     height: 20
-                    visible: savedTile.hovered || hovered
+                    visible: !savedTile.builtIn && (savedTile.hovered || hovered)
                     icon.source: "qrc:/icons/trash-2.svg"
                     icon.width: 12
                     icon.height: 12

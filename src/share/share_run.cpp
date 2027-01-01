@@ -86,6 +86,7 @@ std::uint32_t RunStateHash(const fvx::PhysicsSandboxStateView &state) {
     hash.Add(state.completedLaps);
     hash.Add(state.totalLaps);
     hash.Add(state.raceCompleted);
+    if (state.raceGivenUp) hash.Add(state.raceGivenUp);
     hash.Add(state.finishTimeMs.value_or(0xffffffffu));
     hash.Add(state.respawnCount);
     hash.Add(state.stuntsScore.value_or(0xffffffffu));
@@ -113,12 +114,21 @@ std::vector<ParsedInputCommand> ToCommands(const std::vector<ShareInput> &inputs
     return parsed.commands;
 }
 
+// The error of a simulation its caller cancelled.
+constexpr const char *kCanceled = "canceled";
+
 RunSimulation Simulate(const RunScenario &scenario, const fv::AssetBytes &bytes,
                        const std::vector<ShareInput> &inputs, std::uint32_t untilMs,
                        const RunCheckControl *control = nullptr) {
     RunSimulation simulation;
+    const auto cancelled = [control] {
+        return control != nullptr && control->cancelled != nullptr && control->cancelled->load();
+    };
+    if (cancelled()) return {{}, kCanceled};   // (before the map is loaded, which can't be cut short)
     try {
         const std::uint32_t tick = kSearchTickDurationMs;
+        // (checked here too: the sandbox makes room for every tick at once)
+        if (untilMs > kMaximumRunCodeTimeMs + tick) throw std::runtime_error("the run is over 3 hours long");
         fvx::PhysicsSandboxOptions options;
         options.backend = fv::SimulationBackend::OptimizedCpu;
         options.tickDurationMs = tick;
@@ -139,9 +149,9 @@ RunSimulation Simulate(const RunScenario &scenario, const fv::AssetBytes &bytes,
         if (!baseline) throw std::runtime_error(*baseline.error);
         Require(sandbox.ReplaceInputs(baseline.events), "replacing the inputs");
         fvx::PhysicsSandboxStateView state = Require(sandbox.ReadState(), "reading the state");
-        while (!state.raceCompleted && state.timeMs < untilMs) {
-            if (control != nullptr && control->cancelled != nullptr && control->cancelled->load()) {
-                simulation.error = "canceled";
+        while (!state.raceCompleted && !state.raceGivenUp && state.timeMs < untilMs) {
+            if (cancelled()) {
+                simulation.error = kCanceled;
                 return simulation;
             }
             state = Require(sandbox.AdvanceTicks(1u), "simulating");
@@ -235,7 +245,7 @@ RunSimulation SimulateRun(const RunScenario &scenario, const std::vector<ShareIn
 }
 
 MadeRunCode MakeRunCode(const RunScenario &scenario, std::string_view inputScript,
-                        std::uint32_t simulationHorizonMs) {
+                        std::uint32_t simulationHorizonMs, const std::atomic<bool> *cancelled) {
     MadeRunCode made;
     try {
         const fv::AssetBytes bytes = ReadScenario(scenario.path);
@@ -252,7 +262,10 @@ MadeRunCode MakeRunCode(const RunScenario &scenario, std::string_view inputScrip
         }
         RunScenario simulated = scenario;
         if (content.Value().replay) simulated.validationSeed.reset();
-        const RunSimulation simulation = Simulate(simulated, bytes, *inputs, simulationHorizonMs);
+        const RunCheckControl control{cancelled, nullptr, {}};
+        const RunSimulation simulation = Simulate(
+                simulated, bytes, *inputs, std::min(simulationHorizonMs, kMaximumRunCodeTimeMs), &control);
+        made.canceled = simulation.error == kCanceled;
         if (!simulation.error.empty()) {
             made.error = "The run can't be simulated: " + simulation.error + ".";
             return made;
@@ -326,7 +339,7 @@ RunCheck CheckRun(const RunCode &run, const std::string &packDirectory, const Ru
             Simulate({packDirectory, name, run.validationSeed}, bytes, run.inputs,
                      run.result.finished ? run.result.timeMs + kSearchTickDurationMs : run.result.timeMs,
                      &control);
-    if (simulation.error == "canceled") {
+    if (simulation.error == kCanceled) {
         check.canceled = true;
         check.status = RunApplyStatus::SimulationFailed;
         check.message = "Canceled.";
@@ -384,6 +397,29 @@ AppliedRun ApplyRunCode(const RunCode &run, const std::string &packDirectory,
         return applied;
     }
     applied.status = RunApplyStatus::Ready;
+    return applied;
+}
+
+AppliedRun ApplyMapCode(const RunCode &run, const std::string &packDirectory, const std::string &mapsDirectory,
+                        const std::atomic<bool> *cancelled) {
+    AppliedRun applied;
+    applied.validationSeed = run.validationSeed;
+    if (!run.inputs.empty() || run.result.timeMs > kMapCodeLongestMs) {
+        applied.status = RunApplyStatus::SimulationFailed;
+        applied.message = "This code shares a run, not only its map.";
+        return applied;
+    }
+    const RunCheck check = CheckRun(run, packDirectory, {cancelled, nullptr, {}});
+    applied.status = check.status;
+    applied.message = check.message;
+    applied.reached = check.reached;
+    if (check.status != RunApplyStatus::Ready) return applied;
+    const RebuiltMap rebuilt = RebuildRunMap(run, mapsDirectory);
+    if (!rebuilt.error.empty()) {
+        applied.status = RunApplyStatus::MapFailed;
+        applied.message = rebuilt.error;
+    }
+    applied.scenarioPath = rebuilt.path;
     return applied;
 }
 

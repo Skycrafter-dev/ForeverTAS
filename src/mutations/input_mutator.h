@@ -7,7 +7,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <optional>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -50,6 +52,13 @@ struct MutationRequest {
     std::vector<MutationAnchor> *anchors = nullptr;
     // When set, draws only the segment's items instead of a whole candidate.
     const MutationSegment *segment = nullptr;
+    // Leave input times between two ticks as they are, as the GPU engines
+    // do. Segment attempts put controls back at such times.
+    bool keepInputTimes = false;
+
+    std::uint32_t AlignmentTickMs() const {
+        return keepInputTimes ? 0u : tickDurationMs;
+    }
 };
 
 inline std::uint32_t SegmentSlotCount(const MutationRequest &request,
@@ -120,7 +129,7 @@ inline MutationResult UnchangedSegmentPass(const MutationRequest &request) {
     std::vector<SandboxInputEvent> inputs = request.baselineInputs;
     NormalizeMutableInputEvents(inputs,
                                 request.baselineInputs,
-                                request.tickDurationMs,
+                                request.AlignmentTickMs(),
                                 request.mutableFromTimeMs);
     const std::size_t mutationCount =
             EffectiveInputChangeCount(request.baselineInputs, inputs);
@@ -133,6 +142,17 @@ public:
     virtual MutationResult Mutate(const MutationRequest &request) const = 0;
     virtual std::int64_t EarliestMutationTimeMs() const = 0;
     virtual MutationTimeRange AffectedTimeRange() const = 0;
+
+    // The seed the pass draws with.
+    virtual std::uint32_t RandomSeed() const { return 0u; }
+    // The passes this one runs, in order.
+    virtual std::vector<const InputMutator *> Passes() const { return {this}; }
+    // The same pass on the part of its time window inside the range, or
+    // nullptr when they do not overlap.
+    virtual std::unique_ptr<InputMutator> WithinTimes(
+            const MutationTimeRange &) const {
+        throw std::logic_error("this pass cannot run on a part of its time window");
+    }
 };
 
 }  // namespace forevertas

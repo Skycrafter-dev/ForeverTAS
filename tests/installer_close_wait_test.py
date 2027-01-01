@@ -1,4 +1,4 @@
-"""Run the shipping PrepareToInstall Pascal logic with deterministic clocks (fpc or ppcx64)."""
+"""Run the shipping installer's Pascal logic (PrepareToInstall) with stand-ins for Windows (fpc or ppcx64)."""
 import argparse
 import pathlib
 import subprocess
@@ -11,7 +11,7 @@ ap.add_argument("--installer", type=pathlib.Path,
                 default=pathlib.Path(__file__).resolve().parents[1] / "packaging/windows/ForeverTAS.iss")
 args = ap.parse_args()
 script = args.installer.read_text()
-entry = script[script.index("function PrepareToInstall("):]
+entry = script[script.index("procedure WaitForApp;"):]
 harness = """program CheckTimedClose;
 {$mode delphi}{$H+}
 uses SysUtils;
@@ -34,6 +34,7 @@ begin
   if work < remaining then Inc(clock, work) else Inc(clock, remaining);
   Result := clock >= busyUntil;
 end;
+procedure FreeFilesOfMcpServers; begin end;
 """ + entry + """
 procedure RunCase(const title: String; s: Boolean; cost, busy, expected: Int64; expectLog: Boolean);
 var start: Int64; response: String;
@@ -56,7 +57,7 @@ begin
 end.
 """
 # Also run the production path filter + lock handling, substituting only the Win32 calls.
-probe = script[script.index("function ProcessRunning("):script.index("function PrepareToInstall(")]
+probe = script[script.index("function ProcessRunning("):script.index("// An AI assistant keeps")]
 record = (script[script.index("type\n  TProcessEntry"):script.index("function WaitClock:")]
           if "type\n  TProcessEntry" in script else "")
 path_harness = """program CheckTimedClosePath;
@@ -105,12 +106,67 @@ begin
   WriteLn('4 exact-image / lock cases passed');
 end.
 """
+# The files a running forevertas-mcp.exe holds, moved aside in a real folder.
+aside = script[script.index("var\n  MovedCount"):script.index("procedure WaitForApp;")]
+aside_harness = """program CheckFilesInUse;
+{$mode delphi}{$H+}
+uses SysUtils, Classes;
+const FILE_ATTRIBUTE_DIRECTORY=16;
+type TFindRec = record Name: String; Attributes: Cardinal; Search: TSearchRec; end;
+var
+  root: String;
+  relayRuns: Boolean;
+  deleted: Integer;
+function Native(const p: String): String; begin Result := StringReplace(p, '\\', '/', [rfReplaceAll]); end;
+procedure Take(var r: TFindRec); begin r.Name := r.Search.Name; r.Attributes := r.Search.Attr; end;
+function FindFirst(const p: String; var r: TFindRec): Boolean;
+begin Result := SysUtils.FindFirst(Native(p), faAnyFile, r.Search) = 0; if Result then Take(r); end;
+function FindNext(var r: TFindRec): Boolean;
+begin Result := SysUtils.FindNext(r.Search) = 0; if Result then Take(r); end;
+procedure FindClose(var r: TFindRec); begin SysUtils.FindClose(r.Search); end;
+function ExpandConstant(const key: String): String; begin Result := root; end;
+function WaitClock: Int64; begin Result := 123; end;
+procedure Log(const value: String); begin end;
+function DirExists(const p: String): Boolean; begin Result := DirectoryExists(Native(p)); end;
+function DelTree(const p: String; a, b, c: Boolean): Boolean; begin Inc(deleted); Result := False; end;
+function ForceDirectories(const p: String): Boolean; begin Result := SysUtils.ForceDirectories(Native(p)); end;
+function RenameFile(const a, b: String): Boolean; begin Result := SysUtils.RenameFile(Native(a), Native(b)); end;
+function FileInUse(const p: String): Boolean; begin Result := Pos('held', p) > 0; end;
+function ProcessRunning(const p: String; deadline: Int64): Boolean; begin Result := relayRuns; end;
+function Read(const p: String): String;
+var s: TStringList;
+begin s := TStringList.Create; s.LoadFromFile(Native(p)); Result := Trim(s.Text); s.Free; end;
+procedure Write(const p, text: String);
+var s: TStringList;
+begin s := TStringList.Create; s.Text := text; s.SaveToFile(Native(p)); s.Free; end;
+function FileCopy(const a, b: String; failIfExists: Boolean): Boolean;
+begin Result := not (failIfExists and FileExists(Native(b))); if Result then Write(b, Read(a)); end;
+""" + aside + """
+procedure Expect(okay: Boolean; const what: String);
+begin if not okay then begin WriteLn(stderr, what); Halt(1); end; end;
+begin
+  root := ParamStr(1);
+  SysUtils.ForceDirectories(root + '/plugins');
+  Write(root + '/held-core.dll', 'core'); Write(root + '/plugins/held-tls.DLL', 'tls');
+  Write(root + '/free.dll', 'free'); Write(root + '/held.txt', 'text');
+  relayRuns := False; FreeFilesOfMcpServers;
+  Expect((MovedCount = 0) and (deleted = 0), 'files moved without a running server');
+  relayRuns := True; FreeFilesOfMcpServers;
+  Expect(MovedCount = 2, 'not exactly the two programs in use moved');
+  Expect((Read(root + '/held-core.dll') = 'core') and (Read(root + '/plugins/held-tls.DLL') = 'tls'),
+         'no copy in the place of a moved file');
+  Expect(DirExists(root + '/replaced/123'), 'moved elsewhere');
+  FreeFilesOfMcpServers;
+  Expect((MovedCount = 4) and (deleted = 1), 'files moved aside before were moved again');
+  WriteLn('files in use: 3 cases passed');
+end.
+"""
 with tempfile.TemporaryDirectory() as temp:
     root = pathlib.Path(temp)
     compile_args = [args.compiler]
     if args.unit_dir:
         compile_args.append("-Fu" + args.unit_dir)
-    for name, body in (("waitprobe", harness), ("pathprobe", path_harness)):
+    for name, body in (("waitprobe", harness), ("pathprobe", path_harness), ("asideprobe", aside_harness)):
         (root / (name + ".pas")).write_text(body)
         subprocess.run([*compile_args, name + ".pas"], cwd=root, check=True)
-        subprocess.run([root / name], cwd=root, check=True)
+        subprocess.run([root / name, root / "app"], cwd=root, check=True)

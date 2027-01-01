@@ -19,6 +19,8 @@ class VoiceModelInstaller final : public QObject {
 public:
     explicit VoiceModelInstaller(QObject *parent = nullptr);
     ~VoiceModelInstaller() override;
+    // An unfinished download leaves nothing on disk (for an app that ends without destroying this).
+    void dropUnfinished();
     static QString InstalledModelPath(QString *error = nullptr);
     static qint64 DownloadBytes();
     static QString InstalledFallbackPath();

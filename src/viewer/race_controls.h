@@ -52,8 +52,15 @@ public:
     Q_INVOKABLE void setBinding(const QString &action, int index, const QVariant &binding);
     Q_INVOKABLE void setSavestates(int count);
     Q_INVOKABLE void resetAll();
-    // A key event's binding (its key and the modifiers that count).
+    // A key event's binding (its Latin key and the modifiers that count).
     Q_INVOKABLE QVariantMap bindingFromEvent(QObject *event) const;
+    // A key event's key; on a keyboard of another script (Russian, Greek...)
+    // the Latin one at its place, which the race's keys are named by.
+    Q_INVOKABLE int latinKey(QObject *event) const;
+    // The number of a key of the row of numbers, also where it types
+    // something else without Shift (& on AZERTY is 1), unless that is a race
+    // key; any other key as it is.
+    Q_INVOKABLE int numberRowKey(QObject *event) const;
     // A binding as shown: "Ctrl+G", "🎮 LB".
     Q_INVOKABLE QString bindingText(const QVariant &binding) const;
     // The first key of an action, as hints show it.
@@ -68,6 +75,8 @@ public:
     Q_INVOKABLE bool handle(QObject *event, bool pressed);
     Q_INVOKABLE bool handleKey(int key, int modifiers, bool pressed, bool autoRepeat);
     Q_INVOKABLE bool handlePad(int button, bool pressed);
+    // The race view lost the keys: the rewind key's release will not come here.
+    Q_INVOKABLE void releaseKeys();
     // Goes where the text says; "" when it went, else why not.
     Q_INVOKABLE QString goTo(const QString &text);
 
@@ -95,9 +104,14 @@ private:
     void save();
     void run(const QString &action, bool pressed, bool autoRepeat);
     QStringList actionIds() const;
+    bool binds(int key) const;
+    // The key a press counts as: itself when it is bound, else its Latin key.
+    int boundKey(int key, quint32 nativeScanCode) const;
     QVariantMap defaultBindings() const;
 
     QPointer<RaceViewerController> viewer_;
+    // The race rewound by a key being held (not a gamepad button).
+    QPointer<RaceViewerController> keyRewind_;
     int savestateCount_ = 4;
     QVariantMap bindings_;
     int revision_ = 0;

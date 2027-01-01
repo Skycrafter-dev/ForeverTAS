@@ -26,6 +26,8 @@ public:
         else if(bytes_.size()>64000){bytes_.clear();overflow_=true;}
     }
     void clear(){bytes_.clear();overflow_=false;heardSpeech_=false;onset_.reset();}
+    // Input was lost: a command that had begun is reported as overflow, and none starts before a pause.
+    void missedInput(){bytes_.clear();overflow_=overflow_||heardSpeech_;heardSpeech_=false;onset_.missedInput();}
     QByteArray take(bool &overflow){overflow=overflow_;auto out=std::move(bytes_);clear();return out;}
 };
 }

@@ -18,6 +18,9 @@ Window {
     color: AppTheme.window
     visible: Manual.shown
     onClosing: Manual.shown = false
+    // Whether the keys go to this window. (active is also true while they go
+    // to the main window, which this one belongs to.)
+    readonly property bool holdsKeys: activeFocusItem !== null
 
     // the section at the top of the page
     readonly property string readingSection:
@@ -31,6 +34,14 @@ Window {
             root.raise()
             root.requestActivate()
         }
+    }
+    Shortcut {
+        objectName: "closeManualShortcut"
+        // (a window that belongs to another also gets that one's keys: both
+        // at once would leave Ctrl+W doing nothing there)
+        enabled: root.holdsKeys
+        sequences: [StandardKey.Close]
+        onActivated: Manual.shown = false
     }
     Shortcut {
         // (every key the system finds with: Ctrl+F, and F3 on Windows)

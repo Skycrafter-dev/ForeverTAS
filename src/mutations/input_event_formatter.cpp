@@ -1,9 +1,11 @@
 #include "mutations/input_event_formatter.h"
 #include <forevervalidator/experimental/search_limits.h>
 
+#include "ascii_case.h"
 #include "input_timeline_time.h"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cctype>
 #include <cstdint>
@@ -37,15 +39,7 @@ std::string_view Trim(std::string_view value) {
     return value;
 }
 
-std::string Lower(std::string_view value) {
-    std::string result;
-    result.reserve(value.size());
-    for (const char character : value) {
-        result.push_back(static_cast<char>(
-                std::tolower(static_cast<unsigned char>(character))));
-    }
-    return result;
-}
+std::string Lower(std::string_view value) { return AsciiLower(value); }
 
 std::vector<std::string_view> Tokens(std::string_view line) {
     std::vector<std::string_view> result;
@@ -155,6 +149,10 @@ std::optional<SandboxInputAction> SwitchAction(std::string_view token) {
     if (action == "left") return SandboxInputAction::SteerLeft;
     if (action == "right") return SandboxInputAction::SteerRight;
     if (action == "enter") return SandboxInputAction::Respawn;
+    // Read by the scripts of TMUnlimiter maps only.
+    if (action == "horn") return SandboxInputAction::Horn;
+    if (action == "key1") return SandboxInputAction::TMUnlimiterKey1;
+    if (action == "key2") return SandboxInputAction::TMUnlimiterKey2;
     return std::nullopt;
 }
 
@@ -182,17 +180,14 @@ bool IsStructuralAction(SandboxInputAction action) {
             action == SandboxInputAction::Unmapped;
 }
 
-std::string FormatTime(std::int32_t timeMs,
-                       std::int32_t startTimeMs) {
+std::int64_t ScriptTimeMs(std::int32_t timeMs, std::int32_t startTimeMs) {
     const std::int64_t userTimeMs = UserTimelineTimeFromSimulationTime(
-            static_cast<std::int64_t>(timeMs),
-            static_cast<std::uint32_t>(kInputScriptTickMs),
-            static_cast<std::int64_t>(startTimeMs));
-    const std::int64_t scriptTimeMs = userTimeMs == 0
-            ? 0
-            : ((userTimeMs + kInputScriptTickMs - 1) /
-               kInputScriptTickMs) * kInputScriptTickMs;
-    const std::int64_t hundredths = scriptTimeMs / 10;
+            timeMs, static_cast<std::uint32_t>(kInputScriptTickMs), startTimeMs);
+    return ((userTimeMs + kInputScriptTickMs - 1) / kInputScriptTickMs) * kInputScriptTickMs;
+}
+
+std::string FormatTime(std::int32_t timeMs, std::int32_t startTimeMs) {
+    const std::int64_t hundredths = ScriptTimeMs(timeMs, startTimeMs) / 10;
     std::ostringstream output;
     output.imbue(std::locale::classic());
     output << hundredths / 100 << '.' << std::setfill('0')
@@ -213,6 +208,12 @@ std::string_view SwitchCommand(
         return "right";
     case SandboxInputAction::Respawn:
         return "enter";
+    case SandboxInputAction::Horn:
+        return "horn";
+    case SandboxInputAction::TMUnlimiterKey1:
+        return "key1";
+    case SandboxInputAction::TMUnlimiterKey2:
+        return "key2";
     case SandboxInputAction::Unmapped:
     case SandboxInputAction::Gas:
     case SandboxInputAction::Steer:
@@ -221,6 +222,126 @@ std::string_view SwitchCommand(
         return {};
     }
     return {};
+}
+
+bool Steers(SandboxInputAction action) {
+    return action == SandboxInputAction::Steer ||
+           action == SandboxInputAction::SteerLeft || action == SandboxInputAction::SteerRight;
+}
+
+bool Drives(SandboxInputAction action) {
+    return action == SandboxInputAction::Gas ||
+           action == SandboxInputAction::Accelerate || action == SandboxInputAction::Brake;
+}
+
+// Match the race engine's held controls and timestamp arbitration. Keep both
+// the raw timestamps and the timestamps a text import would commit; only a
+// difference in the effective controls justifies rewriting either channel.
+struct ScriptControls {
+    bool left = false, right = false, up = false, down = false;
+    AnalogInputState steer = 0, gas = 0;
+    std::int64_t leftTime = 0, rightTime = 0, upTime = 0, downTime = 0;
+    std::int64_t steerTime = 0, gasTime = 0;
+
+    void Apply(const SandboxInputEvent &event, std::int64_t time) {
+        const bool held = event.value.switchState != PhysicsSandboxSwitchState::Released;
+        switch (event.action) {
+        case SandboxInputAction::SteerLeft: left = held; leftTime = time; break;
+        case SandboxInputAction::SteerRight: right = held; rightTime = time; break;
+        case SandboxInputAction::Accelerate: up = held; upTime = time; break;
+        case SandboxInputAction::Brake: down = held; downTime = time; break;
+        case SandboxInputAction::Steer: steer = event.value.analog; steerTime = time; break;
+        case SandboxInputAction::Gas: gas = event.value.analog; gasTime = time; break;
+        default: break;
+        }
+    }
+
+    AnalogInputState Steering() const {
+        const auto digital = std::max(leftTime, rightTime);
+        if (steerTime > digital || (steerTime == digital && !left && !right &&
+                                    (steer > 655 || steer < -655))) return steer;
+        return left ? -kAnalogInputMaximum : right ? kAnalogInputMaximum : 0;
+    }
+
+    std::array<bool, 2> Pedals() const {
+        const auto digital = std::max(upTime, downTime);
+        if (gasTime > digital || (gasTime == digital && !up && !down))
+            return {gas <= -19661, gas >= 19661};
+        return {up, down};
+    }
+};
+
+struct RaceExportAdjustments {
+    bool steer = false, pedals = false;
+    std::vector<SandboxInputEvent> effective;
+};
+
+RaceExportAdjustments FindRaceExportAdjustments(
+        const std::vector<const SandboxInputEvent *> &ordered, std::size_t end,
+        std::int32_t origin) {
+    RaceExportAdjustments result;
+    bool offGrid = false;
+    for (std::size_t i = 0; i < end; ++i) {
+        const SandboxInputEvent &e = *ordered[i];
+        if (e.timeMs >= origin && (Steers(e.action) || Drives(e.action)) &&
+            (static_cast<std::int64_t>(e.timeMs) - origin) % kInputScriptTickMs != 0) {
+            offGrid = true;
+            break;
+        }
+    }
+    if (!offGrid) return result;
+
+    ScriptControls raw, reimported;
+    std::size_t index = 0;
+    // The text replaces driving inputs at/after the origin. On reimport the
+    // replay still supplies its original pre-start inputs.
+    while (index < end && ordered[index]->timeMs < origin) {
+        raw.Apply(*ordered[index], ordered[index]->timeMs);
+        ++index;
+    }
+    reimported = raw;
+    auto lastSteer = raw.Steering();
+    auto lastPedals = raw.Pedals();
+    bool emittedPedals = false;
+    while (index < end) {
+        const std::int32_t representative = ordered[index]->timeMs;
+        const auto scriptMs = ScriptTimeMs(representative, origin);
+        const auto importedMs = static_cast<std::int64_t>(origin) + kInputScriptTickMs + scriptMs;
+        do {
+            const SandboxInputEvent &e = *ordered[index++];
+            raw.Apply(e, e.timeMs);
+            reimported.Apply(e, importedMs);
+        } while (index < end && ScriptTimeMs(ordered[index]->timeMs, origin) == scriptMs);
+
+        const auto steer = raw.Steering();
+        const auto pedals = raw.Pedals();
+        result.steer |= steer != reimported.Steering();
+        result.pedals |= pedals != reimported.Pedals();
+
+        if (steer != lastSteer) {
+            SandboxInputEvent event{representative, SandboxInputAction::Steer, {}};
+            event.value.kind = PhysicsSandboxInputValueKind::Analog;
+            event.value.analog = steer;
+            result.effective.push_back(event);
+            lastSteer = steer;
+        }
+        if (pedals != lastPedals) {
+            for (std::size_t pedal = 0; pedal < pedals.size(); ++pedal) {
+                // Establish both digital states on the first write: an
+                // inherited analog pedal may have masked a held key.
+                if (emittedPedals && pedals[pedal] == lastPedals[pedal]) continue;
+                SandboxInputEvent event{representative,
+                    pedal == 0 ? SandboxInputAction::Accelerate : SandboxInputAction::Brake, {}};
+                event.value.kind = PhysicsSandboxInputValueKind::Switch;
+                event.value.switchState = pedals[pedal] ? PhysicsSandboxSwitchState::Pressed
+                                                        : PhysicsSandboxSwitchState::Released;
+                result.effective.push_back(event);
+            }
+            emittedPedals = true;
+            lastPedals = pedals;
+        }
+    }
+    return result;
 }
 
 }  // namespace
@@ -300,7 +421,7 @@ InputScriptParseResult ParseInputScript(std::string_view script) {
                 if (!action) {
                     result.error = LineError(
                             lineNumber,
-                            "switch must be up, down, left, right, or enter.");
+                            "switch must be up, down, left, right, enter, horn, key1, or key2.");
                     return result;
                 }
                 const bool pressed = verb == "press";
@@ -447,7 +568,8 @@ InputScriptBaselineResult BuildInputScriptBaseline(
 
 std::string FormatInputScript(
         const std::vector<SandboxInputEvent> &events,
-        std::optional<std::uint64_t> lastSimulationInputTimeMs) {
+        std::optional<std::uint64_t> lastSimulationInputTimeMs,
+        InputScriptFormat format) {
     std::vector<const SandboxInputEvent *> sortedEvents;
     sortedEvents.reserve(events.size());
     for (const SandboxInputEvent &event : events) {
@@ -466,6 +588,35 @@ std::string FormatInputScript(
         if (event->action == SandboxInputAction::RaceRunning) {
             startTimeMs = event->timeMs;
             break;
+        }
+    }
+
+    RaceExportAdjustments adjustments;
+    if (format == InputScriptFormat::RaceRoundTrip) {
+        const auto end = std::find_if(sortedEvents.begin(), sortedEvents.end(), [&](const auto *event) {
+            if (event->timeMs < startTimeMs) return false;
+            if (lastSimulationInputTimeMs)
+                return static_cast<std::uint64_t>(event->timeMs) > *lastSimulationInputTimeMs;
+            return event->action == SandboxInputAction::FinishLine &&
+                   event->value.kind == PhysicsSandboxInputValueKind::Switch &&
+                   event->value.switchState == PhysicsSandboxSwitchState::Pressed;
+        });
+        adjustments = FindRaceExportAdjustments(sortedEvents,
+                static_cast<std::size_t>(end - sortedEvents.begin()), startTimeMs);
+        if (adjustments.steer || adjustments.pedals) {
+            sortedEvents.erase(end, sortedEvents.end());
+            sortedEvents.erase(std::remove_if(sortedEvents.begin(), sortedEvents.end(),
+                    [&](const auto *event) {
+                        return event->timeMs >= startTimeMs &&
+                               ((adjustments.steer && Steers(event->action)) ||
+                                (adjustments.pedals && Drives(event->action)));
+                    }), sortedEvents.end());
+            for (const auto &event : adjustments.effective) {
+                if ((adjustments.steer && Steers(event.action)) ||
+                    (adjustments.pedals && Drives(event.action))) sortedEvents.push_back(&event);
+            }
+            std::stable_sort(sortedEvents.begin(), sortedEvents.end(),
+                    [](const auto *a, const auto *b) { return a->timeMs < b->timeMs; });
         }
     }
 
@@ -499,7 +650,12 @@ std::string FormatInputScript(
         if (lastSimulationInputTimeMs &&
             static_cast<std::uint64_t>(event.timeMs) > *lastSimulationInputTimeMs) break;
         if (event.action == SandboxInputAction::FinishLine) {
-            if (!lastSimulationInputTimeMs) break;
+            // The archive can store an inactive finish marker before the
+            // actual finish, including at the start. Only the canonical
+            // press ends the race in the recorded playback engine.
+            if (!lastSimulationInputTimeMs &&
+                event.value.kind == PhysicsSandboxInputValueKind::Switch &&
+                event.value.switchState == PhysicsSandboxSwitchState::Pressed) break;
             continue;
         }
         std::string command;

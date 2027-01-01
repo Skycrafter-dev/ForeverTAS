@@ -101,6 +101,8 @@ signals:
             forevertas::app::SearchImprovementPtr improvement);
     void cycleSaved(const QString &mapKey, const QString &directory,
                     std::uint64_t restartNumber);
+    // Results that cannot be saved, for the user to know: the search goes on.
+    void saveProblem(const QString &message);
     void sessionCreated(const QString &mapKey, const QString &directory);
     void succeeded(forevertas::app::SearchCompletionPtr completion);
     void cancelled();

@@ -55,13 +55,19 @@ int main(int argc, char **argv) {
     shutdown.forceExit();
     shutdown.forceExit();
     okay = okay && forced == 1 && persisted == 2;
+    int finished = 0;
+    shutdown.setFinish([&] { ++finished; });
+    okay = !shutdown.finish() && okay && finished == 0 && persisted == 2;   // (work still runs)
     release = true;
     okay = Wait([&] { return ready == 1; }) && okay;
+    // the app ends in place of the window closing: saved once more, ended once
+    okay = shutdown.finish() && shutdown.finish() && okay && finished == 1 && persisted == 3;
     okay = shutdown.requestClose() && okay;
     thread->wait();
     delete thread;
     ShutdownController idle([] {}, [] { return true; }, [&] { ++persisted; }, [&] { ++forced; });
     okay = idle.requestClose() && !idle.delayed() && okay;
+    okay = !idle.finish() && okay;   // (nothing set, as on X11 and Windows: the window closes)
     idle.forceExit();
     okay = forced == 1 && okay;
     QProcess child;

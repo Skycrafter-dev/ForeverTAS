@@ -1,7 +1,7 @@
 # The Linux In-game render module's toolchain: the app's system (the same
 # Ubuntu 22.04 as linux.Dockerfile, so the module asks no newer glibc than the
-# AppImage) with the libraries the module links and what its build script (its
-# repository's forevertas/build-module.sh linux) compiles its dependencies
+# AppImage) with the libraries the module links and what its build script
+# (src/render_module/build-module.sh linux) compiles its dependencies
 # with. A separate image, so the app's image, and its compiler cache, stay as
 # they are. release.py tags it by this file's hash.
 FROM ubuntu:22.04@sha256:0e0a0fc6d18feda9db1590da249ac93e8d5abfea8f4c3c0c849ce512b5ef8982

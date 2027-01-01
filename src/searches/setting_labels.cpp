@@ -18,7 +18,8 @@ const std::map<std::string, Labels> &AllLabels() {
     static const std::map<std::string, Labels> labels{
             {kBasicBruteForceSearchId,
             {
-             {"autoPromoteBest", "Build on each new best"}}},
+             {"autoPromoteBest", "Build on each new best"},
+             {"collectAttempts", "Attempts before building on the best (0 = at once)"}}},
             {kTreeSearchId,
             {
              {"segmentCount", "Segments"},
@@ -28,6 +29,7 @@ const std::map<std::string, Labels> &AllLabels() {
              {"unbranchedSegments", "Other segments"},
              {"flatWorkerCount", "Basic bruteforce workers (multi-threaded CPU)"},
              {"autoPromoteBest", "Build on each new best"},
+             {"collectAttempts", "Attempts before building on the best (0 = at once)"},
              {"branchedSegmentDistribution", "Segments changed: distribution"},
              {"itemKeepPercent", "Share of items kept (%)"},
              {"segmentChoice", "Segment choice"},
@@ -38,7 +40,8 @@ const std::map<std::string, Labels> &AllLabels() {
              {"segmentCount", "Segments"},
              {"escalateAfterTrees", "Trees without improvement before widening"},
              {"migrationSeconds", "Share the best every (s, 0 = at once)"},
-             {"autoPromoteBest", "Build on each new best"}}},
+             {"autoPromoteBest", "Build on each new best"},
+             {"collectAttempts", "Attempts before building on the best (0 = at once)"}}},
             {kRandomSteeringModifierId,
             {
              {"minTimeMs", "Window start"},
@@ -81,6 +84,7 @@ const std::map<std::string, Labels> &AllLabels() {
              {"steerOffsetMax", "Steering change by (highest)"},
              {"steerMinCount", "Steering added per attempt (lowest)"},
              {"steerMaxCount", "Steering added per attempt (highest)"},
+             {"steerMinHoldMs", "Steering held at least"},
              {"steerMaxHoldMs", "Steering held up to"},
              {"accelerateEnabled", "Accelerate"},
              {"accelerateMinCount", "Accelerate added per attempt (lowest)"},
@@ -111,6 +115,8 @@ const std::map<std::string, Labels> &AllLabels() {
              {"directionY", "Direction Y"},
              {"directionZ", "Direction Z"},
              {"minAlignmentPercent", "How closely (%)"},
+             {"holdTicks", "Speed must hold for (ticks)"},
+             {"holdDropPercent", "Allowed drop (%)"},
              {"directionMode", "Direction"},
              {"x", "X"},
              {"y", "Y"},
@@ -129,6 +135,9 @@ const std::map<std::string, Labels> &AllLabels() {
              {"sizeX", "Size X"},
              {"sizeY", "Size Y"},
              {"sizeZ", "Size Z"},
+             {"yawDegrees", "Yaw"},
+             {"pitchDegrees", "Pitch"},
+             {"rollDegrees", "Roll"},
              {"measure", "Measure"}}},
             {kCustomVolumeEntryEvaluationId,
             {
@@ -168,7 +177,10 @@ const std::map<std::string, Labels> &AllLabels() {
              {"weightZ", "Weight Z"},
              {"weightYaw", "Weight yaw"},
              {"weightPitch", "Weight pitch"},
-             {"weightRoll", "Weight roll"}}},
+             {"weightRoll", "Weight roll"},
+             {"secondaryEnabled", "New goal within tolerance"},
+             {"secondaryMode", "Secondary goal"},
+             {"poseTolerance", "Weighted pose tolerance"}}},
             {kScriptedTargetEvaluationId,
             {
              {"minTimeMs", "Window start"},

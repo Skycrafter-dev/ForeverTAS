@@ -1,0 +1,42 @@
+{
+    "aborted": false,
+    "approximate": {
+        "description": "52.6 m/s at 6.38 s",
+        "driftMm": 4,
+        "score": 52.6
+    },
+    "attempts": 60,
+    "attemptsExact": "60",
+    "baseRevision": 1,
+    "columns": [
+        {
+            "better": "higher",
+            "kind": "speed",
+            "label": "Speed"
+        },
+        {
+            "better": "",
+            "decimals": 2,
+            "kind": "time",
+            "label": "At"
+        }
+    ],
+    "elapsedMs": 11,
+    "evaluationTimeMs": 5040,
+    "format": 1,
+    "inputFile": "restart-000000.txt",
+    "metrics": [
+        58.13123335116216,
+        5040
+    ],
+    "modifierSeeds": [
+        "111"
+    ],
+    "objectiveScores": [
+    ],
+    "restart": 0,
+    "savedUtc": "2026-12-31T12:13:07.459Z",
+    "score": 58.13123335116216,
+    "summary": "Velocity: 209.27244 km/h (58.1312334 m/s) at 00:00:05.04",
+    "targetId": "velocity"
+}

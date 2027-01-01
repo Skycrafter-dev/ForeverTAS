@@ -2,11 +2,13 @@
 // by a remote search request.
 
 #include "app/remote/remote_codec.h"
+#include "app/remote/remote_hub.h"
 #include "app/share_variant.h"
 #include "conditions/condition_program.h"
 #include "searches/algorithm_registry.h"
 
 #include <cstdio>
+#include <stdexcept>
 #include <string>
 
 namespace {
@@ -66,6 +68,36 @@ int main() {
                   carried.condition->cuda.windows[0].instructions.size() ==
                           request.condition->cuda.windows[0].instructions.size(),
           "a remote request carries the conditions' once/always rules");
+
+    Check(!RequestUsesBodyAngularVelocity(request), "legacy conditions do not require new worker features");
+    request.condition = CompileConditionScript("always 2-4.5: car.prev.velocity.localroll < 1").program;
+    Check(request.condition.has_value() && RequestUsesBodyAngularVelocity(request),
+          "a window using a previous body angular rate requires new worker support");
+    Check(RequestUsesBodyAngularVelocity(remote::DecodeRequest(remote::EncodeRequest(request), "p", "r")),
+          "new instruction indices survive the wire and are recognized on the worker");
+    {
+        const auto rejects = [](auto action, std::string_view reason) {
+            try {
+                action();
+            } catch (const std::runtime_error &error) {
+                return std::string_view(error.what()).find(reason) != std::string_view::npos;
+            }
+            return false;
+        };
+        remote::RemoteHub hub;
+        Check(rejects([&] { hub.runOnGroup(request, nullptr); }, "the group broker needs protocol 2 for bodyAngularVelocityV1"),
+              "a group with unknown worker capabilities refuses before opening replay files");
+        request.condition->cuda.windows[0].instructions[0].value =
+                static_cast<forevervalidator::experimental::PhysicsSandboxCudaConditionValue>(1000u);
+        Check(rejects([&] { remote::DecodeRequest(remote::EncodeRequest(request), "p", "r"); }, "unsupported condition"),
+              "a worker refuses an unknown condition source instead of evaluating it as zero");
+    }
+    request.condition.reset();
+    request.evaluationTarget = {kScriptedTargetEvaluationId, FindEvaluationTarget(kScriptedTargetEvaluationId)->defaultSettings};
+    request.evaluationTarget.settings["script"] = "max car.pitch # car.velocity.localpitch is not used";
+    Check(!RequestUsesBodyAngularVelocity(request), "mentions in script comments do not require an updated worker");
+    request.evaluationTarget.settings["script"] = "let rate = car.velocity.localpitch\nmax rate";
+    Check(RequestUsesBodyAngularVelocity(request), "a scripted objective using a body angular rate via let needs a new worker");
 
     if (failures != 0) return 1;
     std::printf("share variant tests passed\n");

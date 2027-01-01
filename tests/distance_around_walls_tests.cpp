@@ -4,6 +4,7 @@
 #include "mutations/replay_input_script.h"
 #include "replay_file_io.h"
 
+#include <forevervalidator/experimental/around_walls_fill.h>
 #include <forevervalidator/experimental/around_walls_table.h>
 #include <forevervalidator/native.h>
 
@@ -12,6 +13,7 @@
 #include <chrono>
 #include <cmath>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -51,40 +53,23 @@ double DistanceAt(const IterationEvaluator &evaluator, const PhysicsSandboxState
     return std::fmod(sample->score - 1e12, 1e6);
 }
 
+// Each part is a test of its own: together they would take too long.
+enum class Part {
+    Race,        // the distance along the run
+    EvenCorners, // the GPU table's fill of every other corner
+    OddCorners,
+    Queries,     // the GPU table's answers
+};
+
 // The Distance target around walls, on a real replay, measured to the
 // second checkpoint the run takes: it reaches it exactly when the run does,
 // is never shorter than the straight line, and changes smoothly as the car
 // moves, also where a wall starts or stops hiding the trigger and where the
 // walls stop counting.
-void TestAroundWalls(const char *packs, const char *path) {
-    PhysicsSandboxOptions options;
-    options.backend = SimulationBackend::OptimizedCpu;
-    options.timelineMode = PhysicsSandboxTimelineMode::Canonical;
-    options.simulationHorizonMs = 600000;
-    auto sandbox = Require(CreatePhysicsSandbox(Require(OpenInstalledPackDirectory(packs)), options));
-    ReplayIdentity identity{path};
-    const auto bytes = Require(ReadReplayFileUtf8(path, identity));
-    Require(sandbox.LoadReplay({bytes.data(), bytes.size()}, identity));
-    const auto parsed = ParseInputScript(ExtractReplayInputScript(packs, path));
-    Check(!parsed.error, "replay script failed to parse");
-    const auto baseline = BuildInputScriptBaseline(Require(sandbox.ReadInputs()), parsed.commands, 10);
-    Check(!baseline.error, "replay input conversion failed");
-    Require(sandbox.ReplaceInputs(baseline.events));
-
-    std::vector<PhysicsSandboxStateView> history;
-    std::optional<PhysicsSandboxAcceptedCheckpointEvent> second;
-    std::size_t checkpoints = 0u;
-    for (int tick = 0; tick < 60000 && !second; ++tick) {
-        history.push_back(Require(sandbox.AdvanceTicks(1)));
-        for (const auto &event : history.back().acceptedCheckpointEvents) {
-            if (!event.finish && ++checkpoints == 2u) second = event;
-        }
-        if (history.back().raceCompleted) break;
-    }
-    Check(second.has_value(), "the replay took no second checkpoint");
-
-    auto straight = CreateDistanceTargetEvaluator(Settings("straight", second->checkpointSlot), 10);
-    auto around = CreateDistanceTargetEvaluator(Settings("around", second->checkpointSlot), 10);
+void TestRace(PhysicsSandbox &sandbox, const std::vector<PhysicsSandboxStateView> &history,
+              const PhysicsSandboxAcceptedCheckpointEvent &second) {
+    auto straight = CreateDistanceTargetEvaluator(Settings("straight", second.checkpointSlot), 10);
+    auto around = CreateDistanceTargetEvaluator(Settings("around", second.checkpointSlot), 10);
     straight->BindScene(sandbox);
     around->BindScene(sandbox);
 
@@ -103,7 +88,7 @@ void TestAroundWalls(const char *packs, const char *path) {
         }
     }
     const double tickNs = Seconds(started) * 1e9 / static_cast<double>(history.size() - 1u);
-    Check(reachedMs && *reachedMs == static_cast<double>(second->timeMs),
+    Check(reachedMs && *reachedMs == static_cast<double>(second.timeMs),
           "around walls did not reach the checkpoint when the run took it");
 
     // Every state before the checkpoint, each measured on its own.
@@ -138,12 +123,42 @@ void TestAroundWalls(const char *packs, const char *path) {
                       << " -> " << straightDistances[i] << ", moved " << moved << " m)\n";
         }
     }
-    std::cerr << "around walls to checkpoint slot " << second->checkpointSlot << ": graph built in "
+    std::cerr << "around walls to checkpoint slot " << second.checkpointSlot << ": graph built in "
               << buildSeconds << " s, " << tickNs << " ns per tick over " << history.size() - 1u
               << " ticks; beyond the car's move, largest rise " << largestRise
               << " m, largest drop " << largestDrop << " m\n";
     Check(largestRise < 1.0, "around walls rose faster than the car moved");
     Check(largestDrop < 2.5, "around walls dropped faster than the car moved");
+}
+
+void TestAroundWalls(const char *packs, const char *path, Part part) {
+    PhysicsSandboxOptions options;
+    options.backend = SimulationBackend::OptimizedCpu;
+    options.timelineMode = PhysicsSandboxTimelineMode::Canonical;
+    options.simulationHorizonMs = 600000;
+    auto sandbox = Require(CreatePhysicsSandbox(Require(OpenInstalledPackDirectory(packs)), options));
+    ReplayIdentity identity{path};
+    const auto bytes = Require(ReadReplayFileUtf8(path, identity));
+    Require(sandbox.LoadReplay({bytes.data(), bytes.size()}, identity));
+    const auto parsed = ParseInputScript(ExtractReplayInputScript(packs, path));
+    Check(!parsed.error, "replay script failed to parse");
+    const auto baseline = BuildInputScriptBaseline(Require(sandbox.ReadInputs()), parsed.commands, 10);
+    Check(!baseline.error, "replay input conversion failed");
+    Require(sandbox.ReplaceInputs(baseline.events));
+
+    std::vector<PhysicsSandboxStateView> history;
+    std::optional<PhysicsSandboxAcceptedCheckpointEvent> second;
+    std::size_t checkpoints = 0u;
+    for (int tick = 0; tick < 60000 && !second; ++tick) {
+        history.push_back(Require(sandbox.AdvanceTicks(1)));
+        for (const auto &event : history.back().acceptedCheckpointEvents) {
+            if (!event.finish && ++checkpoints == 2u) second = event;
+        }
+        if (history.back().raceCompleted) break;
+    }
+    Check(second.has_value(), "the replay took no second checkpoint");
+
+    if (part == Part::Race) TestRace(sandbox, history, *second);
 
     // The fast way (candidates precomputed around the point) against the
     // search through every node, one radius over the car on every tick of
@@ -169,6 +184,7 @@ void TestAroundWalls(const char *packs, const char *path) {
     AroundWallsDistance::Memory memory;
     double worse = 0.0;
     std::vector<Vector3> missedSight;
+    std::chrono::steady_clock::time_point started;
     double fastSeconds = 0.0;
     double searchSeconds = 0.0;
     for (const auto &state : history) {
@@ -194,6 +210,7 @@ void TestAroundWalls(const char *packs, const char *path) {
               << " ns against " << searchSeconds * 1e9 / history.size()
               << " ns per point (first visits fill the candidates)\n";
     Check(worse < 1.0, "the fast way was much longer than the shortest");
+    if (part == Part::Race) return;
 
     // The GPU's table and query: PathTo's answers (without the memory of
     // earlier queries) on every tick of the run and at points all around
@@ -210,27 +227,41 @@ void TestAroundWalls(const char *packs, const char *path) {
         return reinterpret_cast<const around_walls::Corner *>(bytes.data() + header.corners)[c]
                        .direct == around_walls::kCornerUnfilled;
     };
-    std::vector<std::uint8_t> table = packed;
     started = std::chrono::steady_clock::now();
-    std::uint64_t filledBefore = 0u;
-    {
-        std::atomic<std::uint64_t> next{0u};
+    const std::vector<std::uint8_t> filledHere = graph.GpuTableFilledHere();
+    const double cpuFillSeconds = Seconds(started);
+    if (part != Part::Queries) {
+        // The other corners are as the CPU filled them.
+        const std::uint64_t first = part == Part::OddCorners ? 1u : 0u;
+        std::vector<std::uint8_t> table = filledHere;
+        const auto corner = [&header](auto &bytes, std::uint64_t c) {
+            return bytes.data() + header.corners + c * sizeof(around_walls::Corner);
+        };
+        for (std::uint64_t c = first; c < header.cornerCount; c += 2u) {
+            std::copy_n(corner(packed, c), sizeof(around_walls::Corner), corner(table, c));
+        }
+        started = std::chrono::steady_clock::now();
+        std::atomic<std::uint64_t> next{first};
+        std::atomic<std::uint64_t> filled{0u};
         std::vector<std::thread> fillers;
         for (unsigned t = 0; t < std::max(1u, std::thread::hardware_concurrency()); ++t) {
             fillers.emplace_back([&] {
-                for (std::uint64_t c; (c = next.fetch_add(1u)) < header.cornerCount;) {
-                    if (unfilled(table, c)) around_walls::FillCorner(table.data(), c);
+                for (std::uint64_t c; (c = next.fetch_add(2u)) < header.cornerCount;) {
+                    if (!unfilled(table, c)) continue;
+                    around_walls::FillCorner(table.data(), c);
+                    ++filled;
                 }
             });
         }
         for (auto &filler : fillers) filler.join();
-        for (std::uint64_t c = 0; c < header.cornerCount; ++c) filledBefore += !unfilled(packed, c);
+        std::cerr << "GPU table " << table.size() / 1024 << " KiB, packed in " << tableSeconds << " s; "
+                  << filled << " of " << header.cornerCount << " corners filled by the table's code in "
+                  << Seconds(started) << " s (all by the CPU's: " << cpuFillSeconds << " s)\n";
+        Check(filled > header.cornerCount / 3u, "the table came with most corners filled already");
+        Check(filledHere == table, "the table's corner fill differs from the CPU's");
+        return;
     }
-    const double fillSeconds = Seconds(started);
-    started = std::chrono::steady_clock::now();
-    const std::vector<std::uint8_t> filledHere = graph.GpuTableFilledHere();
-    const double cpuFillSeconds = Seconds(started);
-    Check(filledHere == table, "the table's corner fill differs from the CPU's");
+    const std::vector<std::uint8_t> &table = filledHere;
     // A line of sight the fast way missed: none of the corners and floor
     // points around the point sees the trigger.
     {
@@ -269,7 +300,7 @@ void TestAroundWalls(const char *packs, const char *path) {
     // On demand, as a GPU search asks: a query that needed corners not
     // filled yet marks them; they are filled and it asks again.
     std::vector<std::uint8_t> onDemand = packed;
-    std::size_t onDemandRounds = 0u;
+    std::size_t onDemandRounds = 0u, onDemandAsked = 0u, onDemandFilled = 0u;
     std::size_t onDemandDiffer = 0u;
     const auto askFilling = [&](const Vector3 &point) {
         auto *words = reinterpret_cast<std::uint32_t *>(onDemand.data() + header.missed);
@@ -277,11 +308,17 @@ void TestAroundWalls(const char *packs, const char *path) {
             const auto path = around_walls::PathTo(onDemand.data(), point.x, point.y, point.z);
             if (words[0] == 0u) return path;
             ++onDemandRounds;
+            std::vector<std::uint64_t> missed;
             for (std::uint64_t c = 0; c < header.cornerCount; ++c) {
-                if ((words[1u + c / 32u] >> (c % 32u) & 1u) != 0u && unfilled(onDemand, c)) {
-                    around_walls::FillCorner(onDemand.data(), c);
-                }
+                if ((words[1u + c / 32u] >> (c % 32u) & 1u) != 0u && unfilled(onDemand, c)) missed.push_back(c);
             }
+            const std::size_t asked = missed.size();
+            for (const std::uint64_t c : around_walls::MissedAndNear(onDemand.data(), std::move(missed), 64u)) {
+                Check(unfilled(onDemand, c), "a corner is filled twice");
+                around_walls::FillCorner(onDemand.data(), c);
+                ++onDemandFilled;
+            }
+            onDemandAsked += asked;
             std::fill(words, words + around_walls::MissedBytes(header.cornerCount) / 4u, 0u);
         }
     };
@@ -305,22 +342,103 @@ void TestAroundWalls(const char *packs, const char *path) {
                       << gpu.length << (gpu.inSight ? " in sight" : "") << '\n';
         }
     }
-    std::cerr << "GPU table " << table.size() / 1024 << " KiB, packed in " << tableSeconds
-              << " s with " << filledBefore << "/" << header.cornerCount
-              << " corners filled; the rest filled by the table's code in " << fillSeconds
-              << " s (all by the CPU's: " << cpuFillSeconds << " s); "
-              << points.size() - differ << "/" << points.size() << " points as PathTo; on demand "
-              << onDemandRounds << " fills, " << onDemandDiffer << " answers differ\n";
+    std::cerr << "GPU table: " << points.size() - differ << "/" << points.size()
+              << " points as PathTo; on demand " << onDemandRounds << " fills (" << onDemandAsked
+              << " corners asked for, " << onDemandFilled << " filled), " << onDemandDiffer
+              << " answers differ\n";
     Check(differ == 0u, "the GPU table's query differs from PathTo");
     Check(onDemandDiffer == 0u, "the table filled on demand answers differently");
+}
+
+// Walls counted from far away: a bigger box, not gigabytes of corners.
+void TestFarReach() {
+    const auto triangle = [](Vector3 a, Vector3 b, Vector3 c) {
+        PhysicsSandboxCollisionTriangle t{};
+        t.a = a, t.b = b, t.c = c;
+        return t;
+    };
+    // a gate standing at the origin, and a wall 40 m wide 20 m before it
+    const std::vector<PhysicsSandboxCollisionTriangle> trigger{
+            triangle({-8, 0, 0}, {8, 0, 0}, {8, 8, 0}), triangle({-8, 0, 0}, {8, 8, 0}, {-8, 8, 0})};
+    const std::vector<PhysicsSandboxCollisionTriangle> map{
+            triangle({-20, -40, 20}, {20, -40, 20}, {20, 40, 20}),
+            triangle({-20, -40, 20}, {20, 40, 20}, {-20, 40, 20})};
+    constexpr double kRadius = 0.59;
+    const AroundWallsDistance ordinary(map, trigger, {}, kRadius, 32.0);
+    Check(ordinary.stats().gridCell == 2.0, "the ordinary distance's grid changed");
+    const AroundWallsDistance wide(map, trigger, {}, kRadius, 256.0);
+    std::cerr << "reach 256 m: " << wide.stats().corners << " corners " << wide.stats().gridCell << " m apart, "
+              << (wide.stats().bytes >> 20) << " MiB, " << wide.stats().nodes << " nodes, built in "
+              << wide.stats().buildSeconds << " s\n";
+    Check(wide.stats().bytes < (std::size_t{64} << 20), "a far reach takes too much memory");
+    std::vector<std::uint8_t> table = wide.GpuTable()->bytes;
+    Check(table.size() < (std::size_t{32} << 20), "a far reach's GPU table is too big");
+    const auto &header = *reinterpret_cast<const around_walls::Header *>(table.data());
+    auto *words = reinterpret_cast<std::uint32_t *>(table.data() + header.missed);
+    std::uint32_t random = 4321u;
+    const auto next = [&random] {
+        random = random * 1664525u + 1013904223u;
+        return static_cast<double>(random >> 8) / static_cast<double>(1u << 24) * 2.0 - 1.0;
+    };
+    // In mid-air, away from floors, the few nodes kept near a point may miss
+    // the shortest way, by many metres (at any distance and grid): that must
+    // stay rare, about as rare as at the ordinary distance.
+    constexpr int kPoints = 2000;
+    int longer = 0;
+    double extra = 0.0;
+    for (int i = 0; i < kPoints; ++i) {
+        const double spread = i % 2 == 0 ? 60.0 : 300.0;
+        const Vector3 point{static_cast<float>(next() * spread), static_cast<float>(next() * 30.0),
+                            static_cast<float>(next() * spread)};
+        AroundWallsDistance::Memory fresh;
+        const auto cpu = wide.PathTo(point, fresh);
+        const double more = cpu.length - wide.SearchPathTo(point).length;
+        Check(more >= -1e-9, "a far reach's fast way was shorter than the shortest");
+        extra += more;
+        longer += more > 1.0;
+        if (i >= 400) continue;   // (enough for the GPU's table)
+        around_walls::Path gpu;
+        for (;;) {
+            gpu = around_walls::PathTo(table.data(), point.x, point.y, point.z);
+            if (words[0] == 0u) break;
+            for (std::uint64_t c = 0; c < header.cornerCount; ++c) {
+                if ((words[1u + c / 32u] >> (c % 32u) & 1u) != 0u) around_walls::FillCorner(table.data(), c);
+            }
+            std::fill(words, words + around_walls::MissedBytes(header.cornerCount) / 4u, 0u);
+        }
+        Check(cpu.inSight == gpu.inSight && std::fabs(cpu.length - gpu.length) <= 1e-9,
+              "a far reach's GPU table answers differently");
+    }
+    std::cerr << "reach 256 m: " << longer << " of " << kPoints << " points over 1 m longer than the search "
+              << "through all nodes, " << extra / kPoints << " m on average\n";
+    Check(longer < kPoints / 33 && extra / kPoints < 0.5, "a far reach's fast way is often longer than the shortest");
+
+    // the graphs kept for later searches go by their size too
+    std::weak_ptr<const AroundWallsDistance> first;
+    std::size_t bytes = 0u;
+    for (int i = 0; bytes <= AroundWallsDistance::kSharedBytes; ++i) {
+        const auto graph = AroundWallsDistance::Shared(map, trigger, {}, kRadius, 256.0 - i);
+        Check(graph == AroundWallsDistance::Shared(map, trigger, {}, kRadius, 256.0 - i), "a graph is built twice");
+        if (i == 0) first = graph;
+        bytes += graph->stats().bytes;
+        Check(i < static_cast<int>(AroundWallsDistance::kSharedGraphs), "the fixture's graphs are too small");
+    }
+    Check(first.expired(), "the kept graphs take more than their share of memory");
 }
 
 }  // namespace
 
 int main(int argc, char **argv) {
-    if (argc != 3) return 2;
+    if (argc != 4) return 2;
+    const std::string name = argv[3];
+    const Part part = name == "race"           ? Part::Race
+                      : name == "even-corners" ? Part::EvenCorners
+                      : name == "odd-corners"  ? Part::OddCorners
+                                               : Part::Queries;
+    if (part == Part::Queries && name != "queries") return 2;
     try {
-        TestAroundWalls(argv[1], argv[2]);
+        if (part == Part::Race) TestFarReach();
+        TestAroundWalls(argv[1], argv[2], part);
         return 0;
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';

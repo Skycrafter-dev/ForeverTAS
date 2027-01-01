@@ -87,6 +87,22 @@ ColumnLayout {
                 "autoPromoteBest", checked ? "true" : "false")
     }
 
+    SettingTextField {
+        fieldObjectName: "treeCollectAttemptsField"
+        visible: root.settings["autoPromoteBest"] === "true"
+        label: qsTr("Attempts before building on the best (0 = at once)")
+
+        helpId: "tree.collectAttempts"
+        value: root.settings["collectAttempts"] ?? ""
+        running: root.controller.running
+        minimum: 0
+        maximum: 2000000000
+        dragStep: 100
+        onEdited: value =>
+            root.controller.setSearchAlgorithmSetting(
+                "collectAttempts", value)
+    }
+
     Label {
         objectName: "treeSearchSummary"
         Layout.fillWidth: true
@@ -109,7 +125,14 @@ ColumnLayout {
                                 ? root.leafCount
                                 : Math.pow(2, root.segmentCount))
                                .toLocaleString(Qt.locale(), "f", 0))
-            const islands = root.migrationSeconds > 0
+            const collecting =
+                    root.settings["autoPromoteBest"] === "true" &&
+                    parseInt(root.settings["collectAttempts"] ?? "0", 10) > 0
+            const islands = collecting
+                    ? qsTr(" CPU workers change to the best run together, "
+                           + "every %1 attempts.")
+                          .arg(root.settings["collectAttempts"])
+                    : root.migrationSeconds > 0
                     ? qsTr(" With several CPU workers, each follows its own "
                            + "improvements for %1 s before adopting the "
                            + "shared best.").arg(root.migrationSeconds)

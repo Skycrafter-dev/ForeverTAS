@@ -53,14 +53,20 @@ ColumnLayout {
         ThemedTextField {
             objectName: "poseTargetNameField"
             Layout.fillWidth: true
+            // the one the typed name is for
+            property string typedFor: ""
             text: root.selected.name ?? ""
             enabled: !root.controller.running
             selectByMouse: true
             maximumLength: 80
             placeholderText: qsTr("Name")
+            onTextEdited: typedFor = root.selected.id
             onEditingFinished: {
-                root.targets.setName(root.targets.editedIndex, text)
-                text = root.targets.editedTarget.name
+                if (typedFor.length > 0 && typedFor === root.selected.id)
+                    root.targets.setName(root.targets.editedIndex, text)
+                typedFor = ""
+                // (as stored: trimmed, or the old name when emptied)
+                text = Qt.binding(() => root.selected.name ?? "")
             }
         }
         IconButton {
@@ -271,6 +277,31 @@ ColumnLayout {
         maximum: 10000000
         updateSetting: (key, value) =>
             root.targets.setWheelPointComponent(root.targets.editedIndex, key, value)
+    }
+
+    RowLayout {
+        Layout.fillWidth: true
+        visible: root.wheelKept
+        readonly property bool picking: root.viewport?.wheelVertexPlacementActive
+                                      && root.viewport.wheelVertexPlacement.id === root.selected.id
+        ThemedButton {
+            objectName: "poseTargetPickWheelVertex"
+            text: parent.picking ? qsTr("Cancel pick") : qsTr("Pick vertex")
+            enabled: !!root.viewport && !!root.viewer && root.viewer.wireframeShown
+                     && root.viewport.targetMouseEditingAllowed && root.wheelKept
+            ToolTip.visible: hovered
+            ToolTip.text: qsTr("Place this wheel's lowest point on a visible collision corner in Wireframe.")
+            onClicked: root.viewport.startWheelVertexPlacement(root.targets, root.selected.id,
+                                                               root.selected.wheel)
+        }
+        Label {
+            Layout.fillWidth: true
+            visible: parent.picking || !root.viewer?.wireframeShown
+            text: parent.picking ? root.viewport.wheelVertexHint : qsTr("Switch to Wireframe to pick.")
+            wrapMode: Text.WordWrap
+            color: AppTheme.textMuted
+            font.pixelSize: 11
+        }
     }
 
     ThemedCheckBox {

@@ -24,7 +24,8 @@ CUDA needs its toolkit; HIP needs ROCm (or HIP on NVIDIA). Set either option to
 Tick the card under **Devices** in the Search panel, beside the CPU and the
 other computers if wanted (they search together and share their best runs).
 Each card has its own availability diagnostic, saved batch size and
-throughput-calibration setting. A ticked card that cannot search shows its
+throughput-calibration setting (on unless the user turned it off or set a batch
+size by hand). A ticked card that cannot search shows its
 diagnostic and is left out; a search with no ticked device that can search
 does not start. GPU search winners are sampled with the existing
 reference path for presentation.

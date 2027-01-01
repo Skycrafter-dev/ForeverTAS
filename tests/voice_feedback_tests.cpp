@@ -44,10 +44,40 @@ int main(int argc,char **argv){
     VoiceFeedbackLog single(path,1);
     for(int i=0;i<102;++i)CHECK(single.append(true,"typed","unused","v",QString::number(i),"x","ok","done","now"));
     rows=records(path);CHECK(rows.size()==1&&rows.front()["transcript"]=="101");
+    // Seed valid pages immediately below capacity. Focus the real I/O on the
+    // shipping boundary, instead of racing Windows filesystem scanners through
+    // 5,002 successive QSaveFile replacements. The earlier smaller windows still
+    // exercise starting empty, appending, locks and crossing page boundaries.
     VoiceFeedbackLog shipping(tmp.filePath("shipping"));
-    for(int i=0;i<5002;++i)CHECK(shipping.append(true,"typed","","",QString::number(i),"help","ok","done","now","installed-V"));
+    QDir shippingDir(shipping.folder());
+    CHECK(QDir().mkpath(shipping.folder()));
+    constexpr int recordsPerPage = 100;
+    for (int page = 0; page < 50; ++page) {
+        const auto name = QStringLiteral("commands-%1.jsonl").arg(page, 14, 10, QChar('0'));
+        QFile file(shippingDir.filePath(name));
+        CHECK(file.open(QIODevice::WriteOnly | QIODevice::NewOnly));
+        QByteArray payload;
+        for (int offset = 0; offset < recordsPerPage; ++offset) {
+            const int sequence = page * recordsPerPage + offset;
+            if (sequence >= 4999) break;
+            payload += QJsonDocument(QJsonObject{{"sequence",sequence},{"transcript",QString::number(sequence)}})
+                       .toJson(QJsonDocument::Compact) + '\n';
+        }
+        CHECK(file.write(payload)==payload.size());
+        CHECK(file.flush());
+    }
+    for (int i = 4999; i < 5002; ++i) {
+        CHECK(shipping.append(true,"typed","","",QString::number(i),"help","ok","done","now","installed-V"));
+        rows=records(shipping.folder());
+        const int oldest=i-4999;
+        CHECK(rows.size()==5000 && rows.front()["sequence"].toInteger()==oldest && rows.last()["sequence"].toInteger()==i);
+        CHECK(rows.last()["voice_module_version"]=="installed-V" && rows.last()["module_answered"]==false);
+    }
+    // Clamping an excessive requested capacity also keeps the hard cap.
+    VoiceFeedbackLog oversized(shipping.folder(),6000);
+    CHECK(oversized.append(true,"typed","","","5002","help","ok","done","now","installed-V"));
     rows=records(shipping.folder());
-    CHECK(rows.size()==5000&&rows.front()["sequence"].toInteger()==2&&rows.last()["sequence"].toInteger()==5001);
-    CHECK(rows[0]["voice_module_version"]=="installed-V" && rows[0]["module_answered"]==false);
+    CHECK(rows.size()==5000);
+    for(int i=0;i<rows.size();++i)CHECK(rows[i]["sequence"].toInteger()==i+3);
     std::cout<<"Feedback opt-in, spoken + typed fields, failed-only copy, exact retention, private clear passed.\n";
 }

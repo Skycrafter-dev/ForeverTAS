@@ -25,7 +25,7 @@ void SetLoadedMapCopier(LoadedMapCopier copier) {
 
 std::optional<forevervalidator::experimental::PhysicsSandbox> CopyLoadedMap(
         const std::string &packDirectory, const std::string &replayPath,
-        std::optional<std::uint32_t> validationSeed) {
+        std::optional<std::uint32_t> validationSeed, const forevervalidator::AssetBytes &file) {
     LoadedMapCopier copier;
     {
         Registry &registry = TheRegistry();
@@ -34,7 +34,9 @@ std::optional<forevervalidator::experimental::PhysicsSandbox> CopyLoadedMap(
     }
     if (!copier) return std::nullopt;
     try {
-        return copier(packDirectory, replayPath, validationSeed);
+        std::optional<LoadedMapCopy> copy = copier(packDirectory, replayPath, validationSeed);
+        if (!copy || !copy->file || *copy->file != file) return std::nullopt;
+        return std::move(copy->sandbox);
     } catch (...) {
         return std::nullopt;
     }

@@ -58,6 +58,9 @@ LendCommand LenderCommand(const QString &app, const QString &packs, const QStrin
 // (Linux: LenderCommand's bubblewrap), false.
 bool SandboxLender(QProcess *process, const QString &packs, QStringList readable, QString *why);
 
+// `process` (not started yet) ends when this one does, however it does: closed, crashed or killed.
+void EndWithThisProcess(QProcess *process);
+
 // A group request (create, join, invite, leave: POST with the member's
 // credentials and `body`; status, sessions: GET): its answer, or why it failed.
 using GroupReply = std::function<void(const QJsonObject &answer, const QString &error)>;

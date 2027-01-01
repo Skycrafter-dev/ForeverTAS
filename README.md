@@ -41,9 +41,7 @@ macOS is not supported.
 - **Built-in setups** for the start trick, finish time, speed into a box,
   getting closer to a checkpoint, the uberbug and the nosebug.
 - **CPU and GPU.** Searches run on all CPU cores, on NVIDIA cards (CUDA) and
-  on AMD cards (HIP), on all seven environments. On Stadium, approximate
-  physics tries many more inputs per second and checks every new best on the
-  exact physics.
+  on AMD cards (HIP), on all seven environments, always with the game's exact physics.
 - **Other computers.** Search on a rented GPU, Google Colab or Kaggle, or
   with other players' computers in a group ([remote searching](docs/REMOTE.md)).
 - **Race view.** Every run in 3D, drawn close to the game by the In-game view
@@ -94,6 +92,7 @@ Keys can be changed in **Edit > Preferences > Controls**.
 - [Conditions and custom targets](docs/CONDITIONS.md)
 - [Tabs, TASes and History](docs/TABS.md)
 - [Searching on other computers and TAS together](docs/REMOTE.md)
+- [Local headless search and container example](docs/HEADLESS.md)
 - [GPU backends](docs/GPU_BACKENDS.md) and [GPU safety](docs/GPU_SAFETY.md)
 - [Render modes](docs/RENDERER.md)
 - [Gamepad driving](docs/GAMEPAD.md)
@@ -134,6 +133,26 @@ ctest --preset local-validator
 The committed dependency hash only changes when ForeverTAS deliberately
 adopts a tested ForeverValidator revision. Use the pinned preset as the final
 check before pushing.
+
+### The In-game render mode
+
+The In-game render mode is a library beside the app (`src/render_module`)
+that draws with [ForeverViewer](https://github.com/Skycrafter-dev/ForeverViewer)'s
+renderer. The build fetches ForeverViewer at the commit pinned in
+`cmake/RenderModule.cmake`, builds what the module needs of it, and installs
+the module beside the app with the licenses of what it includes; releases
+ship the module of the same commit. The first build also downloads and builds
+the module's video encoders (OpenH264, SVT-AV1, minimp4) and a Bink-only
+FFmpeg. The test `forevertas-render-module-loads` checks that the app finds
+and loads it.
+
+It builds with GCC or Clang and needs Vulkan headers, libjpeg, OpenSSL, zlib,
+GLM, EGL, Python 3, nasm, bison, flex, make and curl; on Windows, MSYS2's
+MinGW-w64 toolchain (found in `C:/msys64`, or set `FOREVERTAS_MSYS2_ROOT`;
+configuring tells which packages it needs).
+`-DFOREVERTAS_BUILD_RENDER_MODULE=OFF` builds the app without it (no In-game
+mode). `FETCHCONTENT_SOURCE_DIR_FOREVERVIEWER` builds it against a local
+ForeverViewer checkout instead of the pin.
 
 ## Community
 

@@ -110,16 +110,21 @@ def pick_module(modules):
 def unpack(archive, target):
     if (target / "module.json").exists():
         return
-    target.mkdir(parents=True, exist_ok=True)
+    # beside it, then renamed: a start that was stopped halfway leaves nothing that looks complete
+    part = target.with_name(target.name + ".part")
+    shutil.rmtree(part, ignore_errors=True)
+    part.mkdir(parents=True)
     try:
-        subprocess.run(["tar", "--zstd", "-xf", str(archive), "-C", str(target)], check=True)
+        subprocess.run(["tar", "--zstd", "-xf", str(archive), "-C", str(part)], check=True)
     except (OSError, subprocess.CalledProcessError):
         # no zstd: the zstandard module, installed for this
         subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "zstandard"], check=True)
         import zstandard  # noqa: E402
         with archive.open("rb") as raw, zstandard.ZstdDecompressor().stream_reader(raw) as stream:
             with tarfile.open(fileobj=stream, mode="r|") as tar:
-                tar.extractall(target, filter="data")
+                tar.extractall(part, filter="data")
+    shutil.rmtree(target, ignore_errors=True)  # (what an older script left incomplete)
+    part.rename(target)
 
 
 def linux_app(updates):

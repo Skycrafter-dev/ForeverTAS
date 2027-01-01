@@ -6,6 +6,7 @@
 #include "viewer/race_viewer_controller.h"
 #include "viewer/render_module_library.h"
 #include "viewer/return_freed_memory.h"
+#include "viewer/viewer_shutdown.h"
 
 #include <QElapsedTimer>
 #include <QQuickWindow>
@@ -68,6 +69,9 @@ void DrawFirstFrame(const RenderModuleLibrary &library, FtrmModule *module) {
 // replacement), and the frames in flight that used it are done.
 constexpr int kRetireSyncs = 3;
 
+// A frame's image that found no graphics memory is tried again after this.
+constexpr int kImageRetryMs = 2000;
+
 }  // namespace
 
 // The render thread's side: the modules (one per loaded map), the frame
@@ -107,6 +111,9 @@ public:
 
     // --- Called in sync, with the GUI thread blocked.
 
+    // What it reports from here on is said under this round (reloadLater).
+    void setRound(quint64 round) { round_ = round; }
+
     void takeModule(FtrmModule *module, quint64 source, const QString &identity) {
         if (incoming_ != nullptr) {
             LoadedRenderModule().destroy(incoming_);
@@ -138,8 +145,22 @@ public:
 
     void setFrame(bool drawing, const FtrmFrame &frame, const QSize &size,
                   const std::vector<FtrmControl> &controls,
-                  quint64 controlsRevision) {
+                  quint64 controlsRevision, bool showTrackWireframe,
+                  const std::shared_ptr<const TrackWire> &wire, const QString &wireIdentity,
+                  quint64 wireRevision) {
         ageRetired();
+        if (showTrackWireframe != showTrackWireframe_) {
+            showTrackWireframe_ = showTrackWireframe;
+            wireframeSent_ = false;
+            dirty_ = true;
+        }
+        if (wireRevision != wireRevision_) {
+            wire_ = wire;
+            wireIdentity_ = wireIdentity;
+            wireRevision_ = wireRevision;
+            wireframeSent_ = false;
+            dirty_ = true;
+        }
         // Drawn again only when something it shows changed.
         if (drawing && !drawing_) {
             dirty_ = true;
@@ -182,6 +203,12 @@ public:
                                     static_cast<int>(controls_.size()));
                 controlsSent_ = true;
             }
+            if (!wireframeSent_) {
+                if (showTrackWireframe_) sendWire(library);
+                if (library.setTrackWireframe != nullptr)
+                    library.setTrackWireframe(module_, showTrackWireframe_ ? 1 : 0);
+                wireframeSent_ = true;
+            }
             draw(library, &error);
         }
         dirty_ = false;
@@ -203,15 +230,18 @@ public:
     }
 
 signals:
+    // round: the view's when this was so (one it has left tells nothing).
     // notice: the module's note about how it draws, or empty.
-    void uploaded(quint64 source, const QString &identity, const QString &error, const QString &notice);
+    void uploaded(quint64 round, quint64 source, const QString &identity, const QString &error, const QString &notice);
     // A kept map was let go (no tab shows it any more).
     void evicted(const QString &identity);
     // The texture is another image's: the item's node takes it in its next
     // sync (until then the old one stays).
     void textureReplaced();
-    void drawn(quint64 source);
-    void failed(quint64 source, const QString &error);
+    void drawn(quint64 round, quint64 source);
+    void failed(quint64 round, quint64 source, const QString &error);
+    // No memory for the frame's image; the map is still loaded.
+    void imageFailed(quint64 round, quint64 source, const QString &error);
 
 private:
     struct Retired {
@@ -238,22 +268,63 @@ private:
         const quint64 source = incomingSource_;
         const QString identity = incomingIdentity_;
         incoming_ = nullptr;
+        // (loaded again: never two copies of one map)
+        if (identity_ == identity) letGoOfShown(library);
+        for (auto parked = parked_.begin(); parked != parked_.end();) {
+            if (parked->identity != identity) {
+                ++parked;
+                continue;
+            }
+            library.release(parked->module);
+            library.destroy(parked->module);
+            parked = parked_.erase(parked);
+        }
         parkCurrent(library);
         if (!library.upload(module, error->data(),
                             static_cast<int>(error->size()))) {
             library.release(module);
             library.destroy(module);
-            emit uploaded(source, identity, ErrorText(*error, tr("The map could not be loaded.")), QString());
+            emit uploaded(round_, source, identity, ErrorText(*error, tr("The map could not be loaded.")), QString());
             return;
         }
         module_ = module;
         source_ = source;
         identity_ = identity;
         controlsSent_ = false;
+        wireframeSent_ = false;
         dirty_ = true;
         const char *notice = library.deviceNotice != nullptr ? library.deviceNotice(module_) : nullptr;
         if (notice != nullptr) diagnostics::Log("render module: %s", notice);
-        emit uploaded(source, identity, QString(), notice != nullptr ? QString::fromUtf8(notice) : QString());
+        emit uploaded(round_, source, identity, QString(), notice != nullptr ? QString::fromUtf8(notice) : QString());
+    }
+
+    // The viewer's wire to the map shown when it is that map's, else none
+    // (until the map's own is made).
+    void sendWire(const RenderModuleLibrary &library) {
+        if (library.setTrackWire == nullptr) return;
+        std::vector<FtrmWirePart> parts;
+        if (wire_ != nullptr && wireIdentity_ == identity_) {
+            for (const TrackWire::Part &part : wire_->parts) {
+                FtrmWirePart out{};
+                out.motion = part.motion;
+                out.points = reinterpret_cast<const float *>(part.points.constData());
+                out.pointCount = static_cast<int>(part.points.size() / static_cast<qsizetype>(7u * sizeof(float)));
+                out.lines = reinterpret_cast<const unsigned int *>(part.lines.constData());
+                out.indexCount = static_cast<int>(part.lines.size() / static_cast<qsizetype>(sizeof(unsigned int)));
+                parts.push_back(out);
+            }
+        }
+        if (library.setTrackWire(module_, parts.data(), static_cast<int>(parts.size())) != 1)
+            diagnostics::Log("in-game view: the track's wire was not taken");
+    }
+
+    // The shown map let go altogether.
+    void letGoOfShown(const RenderModuleLibrary &library) {
+        if (module_ == nullptr) return;
+        library.release(module_);
+        library.destroy(module_);
+        module_ = nullptr;
+        identity_.clear();
     }
 
     // The shown map steps aside for another: kept loaded while a tab shows
@@ -295,6 +366,7 @@ private:
             source_ = source;
             parked_.erase(parked);
             controlsSent_ = false;
+            wireframeSent_ = false;
             dirty_ = true;
             return;
         }
@@ -315,7 +387,9 @@ private:
                                                static_cast<int>(error->size()));
                 pendingSize_ = size_;
                 if (pending_ == nullptr) {
-                    emit failed(source_, ErrorText(*error, tr("The frame could not be allocated.")));
+                    // The map stays loaded (it is whole): the image is tried
+                    // again a little later (imageFailed).
+                    emit imageFailed(round_, source_, ErrorText(*error, tr("The frame could not be allocated.")));
                     return;
                 }
             }
@@ -328,11 +402,8 @@ private:
         }
         if (result != 1) {
             // The map is let go: the view loads it again (frameFailed).
-            library.release(module_);
-            library.destroy(module_);
-            module_ = nullptr;
-            identity_.clear();
-            emit failed(source_, ErrorText(*error, tr("The map could not be drawn.")));
+            letGoOfShown(library);
+            emit failed(round_, source_, ErrorText(*error, tr("The map could not be drawn.")));
             return;
         }
         if (target == pending_) {
@@ -350,11 +421,12 @@ private:
             emit textureChanged();
             emit textureReplaced();
         }
-        emit drawn(source_);
+        emit drawn(round_, source_);
     }
 
     QQuickWindow *window_;
     FtrmModule *module_ = nullptr;
+    quint64 round_ = 0;
     quint64 source_ = 0;
     FtrmModule *incoming_ = nullptr;
     quint64 incomingSource_ = 0;
@@ -365,6 +437,11 @@ private:
     std::vector<FtrmControl> controls_;
     quint64 controlsRevision_ = 0;
     bool controlsSent_ = false;
+    bool showTrackWireframe_ = false;
+    bool wireframeSent_ = false;
+    std::shared_ptr<const TrackWire> wire_;
+    QString wireIdentity_;
+    quint64 wireRevision_ = 0;
 
     // The size wanted, the image shown (and its texture), one made for a
     // new size that has no frame yet, and those replaced.
@@ -427,6 +504,13 @@ RenderModuleView::RenderModuleView(QQuickItem *parent) : QQuickItem(parent) {
             &RenderModuleView::deviceReplaced);
     loadingTick_.setInterval(1000);
     connect(&loadingTick_, &QTimer::timeout, this, &RenderModuleView::loadingChanged);
+    imageRetry_.setSingleShot(true);
+    imageRetry_.setInterval(kImageRetryMs);
+    connect(&imageRetry_, &QTimer::timeout, this, [this] {
+        if (ready_ || !active_) return;
+        ++controlsRevision_;   // (drawn again though nothing it shows changed)
+        update();
+    });
 }
 
 RenderModuleView::~RenderModuleView() {
@@ -489,6 +573,20 @@ void RenderModuleView::setMapPath(const QString &path) {
     sourceMayHaveChanged();
 }
 
+void RenderModuleView::setMapWorld(int value) {
+    if (mapWorld_ == value) return;
+    mapWorld_ = value;
+    emit sourceChanged();
+    sourceMayHaveChanged();
+}
+
+void RenderModuleView::setRecordedFrames(const RecordedFrames &value) {
+    if (recordedFrames_ == value) return;
+    recordedFrames_ = value;
+    emit sourceChanged();
+    sourceMayHaveChanged();
+}
+
 void RenderModuleView::setMapKey(const QString &key) {
     if (mapKey_ == key) {
         return;
@@ -545,6 +643,10 @@ void RenderModuleView::checkSource() {
         return;
     }
     setReady(false);
+    if (identity_.isEmpty()) {
+        setLoading(false);
+        setStatus({});
+    }
     startLoad();
 }
 
@@ -568,9 +670,11 @@ void RenderModuleView::setViewer(QObject *viewer) {
             connect(controller, signal, this,
                     &RenderModuleView::refreshControls);
         }
+        connect(controller, &RaceViewerController::trackWireChanged, this, &RenderModuleView::refreshTrackWire);
     }
     emit viewerChanged();
     refreshControls();
+    refreshTrackWire();
 }
 
 double RenderModuleView::raceTimeMs() const { return raceTimeMs_; }
@@ -586,6 +690,18 @@ bool RenderModuleView::showCar() const { return showCar_; }
 void RenderModuleView::setShowCar(bool show) {
     const bool changed = showCar_ != show;
     showCar_ = show;
+    setFrameValue(changed);
+}
+
+bool RenderModuleView::trackWireframeAvailable() const {
+    return LoadedRenderModule().setTrackWireframe != nullptr && LoadedRenderModule().setTrackWire != nullptr;
+}
+
+bool RenderModuleView::showTrackWireframe() const { return showTrackWireframe_; }
+
+void RenderModuleView::setShowTrackWireframe(bool show) {
+    const bool changed = showTrackWireframe_ != show;
+    showTrackWireframe_ = show;
     setFrameValue(changed);
 }
 
@@ -711,10 +827,17 @@ void RenderModuleView::ensureRenderer() const {
             &RenderModuleRenderer::render, Qt::DirectConnection);
     connect(window(), &QQuickWindow::sceneGraphInvalidated, self,
             &RenderModuleView::cleanup, Qt::DirectConnection);
+    // (what it says arrives later: not taken once its maps were let go meanwhile)
     connect(renderer_, &RenderModuleRenderer::uploaded, self,
-            &RenderModuleView::uploadFinished, Qt::QueuedConnection);
+            [self](quint64 round, quint64 source, const QString &identity, const QString &error, const QString &notice) {
+                if (round == self->round_) self->uploadFinished(source, identity, error, notice);
+            },
+            Qt::QueuedConnection);
     connect(renderer_, &RenderModuleRenderer::drawn, self,
-            &RenderModuleView::frameDrawn, Qt::QueuedConnection);
+            [self](quint64 round, quint64 source) {
+                if (round == self->round_) self->frameDrawn(source);
+            },
+            Qt::QueuedConnection);
     connect(renderer_, &RenderModuleRenderer::evicted, self,
             [self](const QString &identity) {
                 self->loaded_.remove(identity);
@@ -726,7 +849,15 @@ void RenderModuleView::ensureRenderer() const {
             },
             Qt::QueuedConnection);
     connect(renderer_, &RenderModuleRenderer::failed, self,
-            &RenderModuleView::frameFailed, Qt::QueuedConnection);
+            [self](quint64 round, quint64 source, const QString &error) {
+                if (round == self->round_) self->frameFailed(source, error);
+            },
+            Qt::QueuedConnection);
+    connect(renderer_, &RenderModuleRenderer::imageFailed, self,
+            [self](quint64 round, quint64 source, const QString &error) {
+                if (round == self->round_) self->imageFailed(source, error);
+            },
+            Qt::QueuedConnection);
     connect(renderer_, &RenderModuleRenderer::textureReplaced, self, [self] { self->update(); },
             Qt::QueuedConnection);
 }
@@ -740,6 +871,7 @@ QSGNode *RenderModuleView::updatePaintNode(QSGNode *node,
         return nullptr;
     }
     ensureRenderer();
+    renderer_->setRound(round_);
     if (prepared_ != nullptr) {
         renderer_->takeModule(prepared_, preparedSource_, preparedIdentity_);
         prepared_ = nullptr;
@@ -767,7 +899,8 @@ QSGNode *RenderModuleView::updatePaintNode(QSGNode *node,
     const bool drawing = active_ && loadingSource_ != 0 &&
                          width() > 0 && height() > 0;
     renderer_->setFrame(drawing, frame, imageSize, controls_,
-                        controlsRevision_);
+                        controlsRevision_, showTrackWireframe_, trackWire_, trackWireIdentity_,
+                        trackWireRevision_);
 
     QSGTexture *const texture = renderer_->texture();
     if (texture == nullptr || !ready_) {
@@ -825,10 +958,22 @@ void RenderModuleView::ecoModeChanged() {
 }
 
 void RenderModuleView::letGoOfMaps() {
-    if (renderer_ == nullptr || window() == nullptr || loaded_.isEmpty()) return;
+    letGoOfPrepared();
+    if (renderer_ == nullptr || window() == nullptr || (loaded_.isEmpty() && loadingSource_ == 0)) return;
     window()->scheduleRenderJob(new RendererLetGo(renderer_), QQuickWindow::BeforeSynchronizingStage);
     diagnostics::Log("in-game view: its maps were let go (eco mode)");
     reloadLater();
+}
+
+// A map loaded but not handed to the render thread yet (only a view shown
+// takes it): loaded again when wanted.
+void RenderModuleView::letGoOfPrepared() {
+    if (prepared_ == nullptr) return;
+    LoadedRenderModule().destroy(prepared_);
+    prepared_ = nullptr;
+    loadingSource_ = 0;
+    setLoading(false);
+    setStatus({});
 }
 
 void RenderModuleView::deviceReplaced() {
@@ -851,7 +996,8 @@ void RenderModuleView::cleanup() {
 
 void RenderModuleView::reloadLater() {
     // A new scene graph needs the map uploaded again (and the kept ones are
-    // gone with the old one).
+    // gone with the old one). What the renderer still says about those is old.
+    ++round_;
     loaded_.clear();
     if (prepared_ == nullptr) {
         loadingSource_ = 0;
@@ -870,7 +1016,16 @@ QSize RenderModuleView::pixelSize() const {
 void RenderModuleView::startLoad() {
     if (!available() || !active_ || packsDirectory_.isEmpty() ||
         mapPath_.isEmpty() || loadingSource_ == source_ ||
-        loader_ != nullptr) {
+        loader_ != nullptr || ViewerClosing()) {
+        // Nothing loads or waits to be shown: the last load's status goes.
+        if (loading_ && loader_ == nullptr && loadingSource_ != source_) {
+            setLoading(false);
+            setStatus({});
+        } else if (!loading_ && loader_ != nullptr && active_ && !identity_.isEmpty()) {
+            // (wanted again before the load for no longer wanted one ended)
+            setLoading(true);
+            setStatus(tr("Loading the map…"));
+        }
         return;
     }
     if (loaded_.contains(identity_)) {
@@ -899,7 +1054,10 @@ void RenderModuleView::startLoad() {
     const QByteArray cache = RenderModuleCacheDirectory().toUtf8();
     loadGeneration_ = RenderModuleDeviceGeneration();
     // The slow part of a load; the render thread uploads the result.
-    loader_ = QThread::create([this, packs, map, cache, source] {
+    loader_ = QThread::create([this, packs, map, cache, source, mapWorld = mapWorld_, frames = recordedFrames_,
+                               load = std::make_shared<ViewerMapLoad>()]() mutable {
+        // (counted from here to the thread's end: the app's close waits for it)
+        const std::shared_ptr<ViewerMapLoad> counted = std::move(load);
         const RenderModuleLibrary &library = LoadedRenderModule();
         std::array<char, 1024> error{};
         if (CheckRaceDrawing(QString::fromUtf8(packs), QString::fromUtf8(map)) == RaceDrawing::Fails) {
@@ -911,12 +1069,18 @@ void RenderModuleView::startLoad() {
                     Qt::QueuedConnection);
             return;
         }
+        if (ViewerClosing()) {   // (the check above ended for it)
+            QMetaObject::invokeMethod(this, [this, source] { loadPrepared(nullptr, {}, source); },
+                                      Qt::QueuedConnection);
+            return;
+        }
         // (on the window's device, which the module made at the start)
         FtrmModule *module =
                 library.create(packs.constData(), cache.constData(),
                                error.data(), static_cast<int>(error.size()));
         if (module != nullptr &&
-            !library.prepare(module, map.constData(), 0, error.data(), static_cast<int>(error.size()))) {
+            !PrepareModuleMap(library, module, map.constData(), mapWorld, frames, error.data(),
+                              static_cast<int>(error.size()))) {
             library.destroy(module);
             module = nullptr;
         }
@@ -963,6 +1127,13 @@ void RenderModuleView::loadPrepared(FtrmModule *module, const QString &error,
     prepared_ = module;
     preparedSource_ = source;
     preparedIdentity_ = loadingIdentity_;
+    loadingSource_ = source;   // (cleared when the other maps were let go during this load)
+    if (!active_ && EcoMode::Instance().on()) {
+        // Another view was chosen meanwhile: eco mode keeps no hidden map.
+        diagnostics::Log("in-game view: the map loaded is let go, the view is not shown (eco mode)");
+        letGoOfPrepared();
+        return;
+    }
     setStatus(tr("Sending the map to the graphics card…"));
     update();
 }
@@ -996,7 +1167,7 @@ void RenderModuleView::frameDrawn(quint64 source) {
     setLoading(false);
     setReady(true);
     // The map is in: what preparing it and the previous map used goes back.
-    QTimer::singleShot(0, this, [] { ReturnFreedMemory(); });
+    ReturnFreedMemoryAfterLoads();
 }
 
 void RenderModuleView::frameFailed(quint64 source, const QString &error) {
@@ -1019,6 +1190,14 @@ void RenderModuleView::frameFailed(quint64 source, const QString &error) {
     setStatus(error);
 }
 
+void RenderModuleView::imageFailed(quint64 source, const QString &error) {
+    if (source != source_) return;
+    setReady(false);
+    setLoading(false);
+    setStatus(error);
+    if (!imageRetry_.isActive()) imageRetry_.start();
+}
+
 void RenderModuleView::refreshControls() {
     std::vector<FtrmControl> controls =
             viewer_ != nullptr ? RenderModuleControls(viewer_->selectedRunInputs())
@@ -1037,6 +1216,17 @@ void RenderModuleView::refreshControls() {
     ++controlsRevision_;
     emit frameChanged();
     update();
+}
+
+// The viewer's wire, made or another map's: to the renderer in the next sync.
+void RenderModuleView::refreshTrackWire() {
+    trackWire_ = viewer_ != nullptr ? viewer_->trackWire() : nullptr;
+    trackWireIdentity_.clear();
+    if (trackWire_ != nullptr && !trackWire_->packsDirectory.isEmpty())
+        trackWireIdentity_ = trackWire_->packsDirectory + QLatin1Char('\n') +
+                (trackWire_->lookKey.isEmpty() ? trackWire_->mapFile : trackWire_->lookKey);
+    ++trackWireRevision_;
+    if (active_) update();
 }
 
 void RenderModuleView::setFrameValue(bool changed) {

@@ -190,6 +190,8 @@ std::optional<LocalIntent> DecodeLocalIntent(const QJsonObject &json, QString *e
     v.replayFollowup = LocalReplayFollowup(r.integer("replay_followup", 0, int(LocalReplayFollowup::PlayFromResolvedEvent)));
     v.optionValue = r.string("option_value");
     r.exact(12);
+    // The guided cursor, still highlights or no cues: the app names the mode by this number.
+    if (v.action == LocalAction::CueMode && (v.integer < 0 || v.integer > 2)) r.fail(QStringLiteral("bad cue mode"));
     if (!r.ok()) return std::nullopt;
     return v;
 }
@@ -277,7 +279,8 @@ namespace {
 QString decodeArgs(const QString &capability, const QJsonObject &args)
 {
     QString why;
-    if (capability == QLatin1String("search.apply_plan")) {
+    if (capability == QLatin1String("search.apply_plan") ||
+        capability == QLatin1String("search.apply_plan_if_basic_v1")) {
         if (!DecodeLocalSearchPlan(args, &why)) return why.isEmpty() ? QStringLiteral("not a search plan") : why;
         return {};
     }

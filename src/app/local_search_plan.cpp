@@ -394,11 +394,17 @@ PlanParseResult ParseLocalSearchPlan(QStringView text) {
     if (remaining.size() > 620 || UnsafeOrUnknown(remaining))
         return Bad(QStringLiteral("Command cancelled or has an unsupported qualifier."));
     LocalSearchPlan plan;
+    // A setup can hold a checkpoint condition ("window 3 to 5 seconds, only when after checkpoint 2") or a
+    // checkpoint seek. Without a search goal, a device, a launch or an alert it is no plan: the program grammar
+    // reads it.
+    static const QRegularExpression searchWords(QStringLiteral(
+        R"(\b(?:bruteforce|(?:max|maximum|top|highest|fastest) speed|maximi[sz]e|minimi[sz]e|optimi[sz]ed|cpu|gpu|start|launch|run|search(?:es|ing)?|ping|notify|alert|tell me)\b)"));
+    const bool searches = searchWords.match(remaining).hasMatch();
     const auto checkpoint = CheckpointValue(Take(remaining, Checkpoint()));
-    if (!checkpoint) return Bad(QStringLiteral("Name a checkpoint to use for this plan."));
+    if (!checkpoint) return searches ? Bad(QStringLiteral("Name a checkpoint to use for this plan.")) : PlanParseResult{};
     plan.checkpoint = *checkpoint;
     if (!Take(remaining, WindowStart()).hasMatch())
-        return Bad(QStringLiteral("Specify where to start changing inputs."), PlanParseState::Incomplete);
+        return !searches ? PlanParseResult{} : Bad(QStringLiteral("Specify where to start changing inputs."), PlanParseState::Incomplete);
     const auto times = Take(remaining, WindowRange());
     if (!times.hasMatch())
         return Bad(QStringLiteral("Use a start time and end the changes at that checkpoint."), PlanParseState::Incomplete);

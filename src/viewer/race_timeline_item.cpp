@@ -534,6 +534,8 @@ void RaceTimelineItem::beginCursorGrab(const QMouseEvent *event) {
     } else {
         grabMode_ = GrabMode::Pinned;
     }
+    grabWindow_ = window();
+    if (grabWindow_ != nullptr) grabWindow_->installEventFilter(this);
     setCursor(QCursor(Qt::BlankCursor));
     drawnPointer_ = grabPoint_;
     drawnPointerShown_ = true;
@@ -572,8 +574,18 @@ void RaceTimelineItem::endCursorGrab() {
         QCursor::setPos(window() != nullptr ? window()->screen() : nullptr, mapToGlobal(shown).toPoint());
     }
     grabMode_ = GrabMode::None;
+    if (grabWindow_ != nullptr) grabWindow_->removeEventFilter(this);
+    grabWindow_ = nullptr;
     drawnPointerShown_ = false;
     update();
+}
+
+// The window asked to close (Alt+F4, the desktop) or hidden with the arrow
+// still held: the pointer is let go first, on a window that is still there,
+// and shows again for the dialog that waits for the search to stop.
+bool RaceTimelineItem::eventFilter(QObject *watched, QEvent *event) {
+    if (watched == grabWindow_ && (event->type() == QEvent::Close || event->type() == QEvent::Hide)) finishScrub();
+    return QQuickPaintedItem::eventFilter(watched, event);
 }
 
 void RaceTimelineItem::mouseMoveEvent(QMouseEvent *event) {

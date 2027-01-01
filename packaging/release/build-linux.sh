@@ -22,7 +22,8 @@ export CCACHE_IGNOREOPTIONS="--threads=*"
 common=(-G Ninja -DCMAKE_BUILD_TYPE=Release
         "-DFETCHCONTENT_SOURCE_DIR_FOREVERVALIDATOR="
         -DFOREVERTAS_VALIDATOR_REPOSITORY=file:///validator.git
-        -DFOREVERTAS_ENABLE_TWIN=ON
+        # the In-game render module is built in its own image (release.py) and passed in
+        -DFOREVERTAS_BUILD_RENDER_MODULE=OFF
         -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
 
 step() { printf '\n=== %s (%s)\n' "$1" "$(date +%T)"; }

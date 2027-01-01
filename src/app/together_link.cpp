@@ -2,9 +2,11 @@
 
 #include "app/app_preferences.h"
 #include "app/autorestart_options.h"
+#include "app/background_threads.h"
 #include "app/history_model.h"
 #include "app/remote/remote_search.h"
 #include "app/search_controller.h"
+#include "app/search_diagnostic.h"
 #include "app/search_session_store.h"
 #include "app/share_codes.h"
 #include "app/share_variant.h"
@@ -19,6 +21,7 @@
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QJsonObject>
+#include <QLocale>
 #include <QThread>
 
 #include <forevervalidator/experimental/challenge_content.h>
@@ -98,17 +101,10 @@ QString ResultOf(const QVariantMap &row) {
 
 // A tab's setup as a settings code ("" when it cannot be one).
 QString SettingsCodeOf(const SearchController &controller) {
-    QVariantMap variant{
-            {QStringLiteral("search"), QVariantMap{{QStringLiteral("id"), controller.searchAlgorithmId()},
-                                                   {QStringLiteral("settings"), controller.searchAlgorithmSettings()}}},
-            {QStringLiteral("passes"), controller.modifierPasses()},
-            {QStringLiteral("target"), QVariantMap{{QStringLiteral("id"), controller.evaluationTargetId()},
-                                                   {QStringLiteral("settings"), controller.evaluationTargetSettings()}}},
-            {QStringLiteral("conditionScript"), controller.conditionScript()}};
-    bool number = false;
-    const qint64 horizon = controller.simulationHorizonMs().toLongLong(&number);
-    if (number && horizon > 0) variant.insert(QStringLiteral("simulationHorizonMs"), horizon);
-    const share::ShareEncodeResult encoded = share::EncodeSettingsCode(ShareSettingsFromVariant(variant));
+    share::ShareSettings settings = controller.shareSettings();
+    settings.mapKey.clear();   // (the session's)
+    settings.mapName.clear();
+    const share::ShareEncodeResult encoded = share::EncodeSettingsCode(settings);
     return encoded.problem ? QString() : QString::fromStdString(encoded.text);
 }
 
@@ -183,9 +179,11 @@ TogetherLink::TogetherLink(TabManager &tabs, remote::RemoteSearch *remote, QObje
                         {{QStringLiteral("person"), who}, {QStringLiteral("tasName"), tasName},
                          {QStringLiteral("row"), rowId}});
             });
-    connect(&session_, &remote::TogetherSession::bestReceived, this, [this] {
-        if (!carsTimer_.isActive()) carsTimer_.start();
-    });
+    const auto carsSoon = [this] {
+        if (mapReady_ && !closing_ && !carsTimer_.isActive()) carsTimer_.start();
+    };
+    connect(&session_, &remote::TogetherSession::bestReceived, this, carsSoon);
+    connect(&session_, &remote::TogetherSession::shownTasChanged, this, carsSoon);
     connect(&session_, &remote::TogetherSession::personLeft, this, [this](const QString &person) {
         if (cars_.erase(person) != 0) showCars();
         if (person == following_) setFollowing({});
@@ -207,10 +205,12 @@ TogetherLink::TogetherLink(TabManager &tabs, remote::RemoteSearch *remote, QObje
         else tabs_.setExtraGhosts(mapKey_, {});
     });
     connect(&tabs_, &TabManager::countChanged, this, &TogetherLink::watchTabs);
+    connect(&tabs_, &TabManager::shutdownRequested, this, &TogetherLink::requestShutdown);
     watchTabs();
 }
 
 TogetherLink::~TogetherLink() {
+    if (mapCheckOver_) mapCheckOver_->store(true);
     ++generation_;
 }
 
@@ -221,8 +221,24 @@ void TogetherLink::setBusy(const QString &busy, const QString &problem) {
     emit busyChanged();
 }
 
+void TogetherLink::setMapQuestion(const QString &question) {
+    if (question == mapQuestion_) return;
+    mapQuestion_ = question;
+    emit mapQuestionChanged();
+}
+
+void TogetherLink::requestShutdown() {
+    closing_ = true;
+    publishTimer_.stop();
+    carsTimer_.stop();
+    if (mapCheckOver_) mapCheckOver_->store(true);
+}
+
 void TogetherLink::reset() {
     ++generation_;
+    setMapQuestion({});
+    if (mapCheckOver_) mapCheckOver_->store(true);   // (a session's map still being checked)
+    mapCheckOver_.reset();
     joining_ = false;
     starting_ = false;
     const bool hadMap = mapReady_ || !mapKey_.isEmpty();
@@ -245,6 +261,7 @@ void TogetherLink::reset() {
 }
 
 void TogetherLink::start(const QString &name, const QString &group) {
+    if (closing_) return;
     TabSession *const tab = tabs_.current();
     Tas *const tas = tab != nullptr ? tab->tas() : nullptr;
     if (tas == nullptr || !tas->stored() || tas->scenarioPath().isEmpty()) {
@@ -269,7 +286,8 @@ void TogetherLink::start(const QString &name, const QString &group) {
     const QString scenario = tas->scenarioPath();
     const std::optional<std::uint32_t> seed = tas->validationSeed();
     QPointer<TogetherLink> self(this);
-    QThread *const thread = QThread::create([self, generation, packs, scenario, seed, name, group] {
+    QThread *const thread = NewBackgroundThread("making the session's map code",
+                                                 [self, generation, packs, scenario, seed, name, group] {
         const share::MadeRunCode made = share::MakeRunCode(
                 {packs.toStdString(), scenario.toUtf8().toStdString(), seed}, std::string_view(), kMapCheckMs);
         share::RebuiltMap rebuilt;
@@ -279,9 +297,8 @@ void TogetherLink::start(const QString &name, const QString &group) {
         const QString code = QString::fromStdString(made.text);
         const QString path = QString::fromStdString(rebuilt.path);
         const std::uint32_t mapSeed = made.run.validationSeed;
-        if (self == nullptr) return;
-        QMetaObject::invokeMethod(self, [self, generation, error, code, path, mapSeed, name, group] {
-            if (self == nullptr || generation != self->generation_) return;
+        QMetaObject::invokeMethod(qApp, [self, generation, error, code, path, mapSeed, name, group] {
+            if (self == nullptr || self->closing_ || generation != self->generation_) return;
             if (!error.isEmpty()) {
                 self->setBusy({}, tr("No session: %1").arg(error));
                 return;
@@ -293,7 +310,6 @@ void TogetherLink::start(const QString &name, const QString &group) {
             self->session_.create(self->mapKey_, self->mapName_, code, name, group);
         }, Qt::QueuedConnection);
     });
-    connect(thread, &QThread::finished, thread, &QObject::deleteLater);
     thread->start();
 }
 
@@ -366,7 +382,8 @@ void TogetherLink::sessionStatusChanged() {
             lastSession_.clear();
             emit lastSessionChanged();
         }
-        if (mapReady_ || joining_ || !mapKey_.isEmpty()) reset();
+        // (mapCheckOver_: its map is being built, or waits to be asked for)
+        if (mapReady_ || joining_ || !mapKey_.isEmpty() || mapCheckOver_) reset();
         setBusy({}, why);
         return;
     }
@@ -383,22 +400,36 @@ void TogetherLink::sessionStatusChanged() {
     }
     if (!joining_ || session_.mapRunCode().isEmpty()) return;
     joining_ = false;
-    // the session's map, rebuilt here from its run code and checked
+    rebuildMap(false);
+}
+
+void TogetherLink::buildMap() {
+    if (mapQuestion_.isEmpty()) return;
+    setMapQuestion({});
+    rebuildMap(true);
+}
+
+// The session's map, rebuilt here from its run code and checked.
+void TogetherLink::rebuildMap(bool large) {
+    if (closing_) return;
     const QString code = session_.mapRunCode();
     const QString packs = AppPreferences::Instance().packsDirectory();
     setBusy(tr("Building the session's map..."));
     const quint64 generation = generation_;
     QPointer<TogetherLink> self(this);
-    QThread *const thread = QThread::create([self, generation, code, packs] {
+    const auto over = mapCheckOver_ = std::make_shared<std::atomic<bool>>(false);
+    QThread *const thread = NewBackgroundThread("building the session's map", [self, generation, code, packs, over, large] {
         const share::ParsedShareText parsed = share::ParseShareText(code.toStdString());
         QString error, path, mapKey, mapName;
         std::uint32_t seed = 0u;
+        const std::size_t blocks = parsed.run.blockCount;
+        const bool ask = !large && blocks > share::kLargeShareMapBlocks;
         if (parsed.problem || parsed.kind != share::ShareCodeKind::Run || !parsed.code.run) {
             error = QString::fromStdString(share::ShareCodeErrorMessage(parsed.problem));
             if (error.isEmpty()) error = tr("the session's map is not a run code");
-        } else {
-            const share::AppliedRun applied = share::ApplyRunCode(*parsed.code.run, packs.toStdString(),
-                                                                  ShareMapsDirectory().toUtf8().toStdString());
+        } else if (!ask) {
+            const share::AppliedRun applied = share::ApplyMapCode(*parsed.code.run, packs.toStdString(),
+                                                                  ShareMapsDirectory().toUtf8().toStdString(), over.get());
             if (applied.status != share::RunApplyStatus::Ready) error = QString::fromStdString(applied.message);
             path = QString::fromStdString(applied.scenarioPath);
             seed = applied.validationSeed;
@@ -409,16 +440,23 @@ void TogetherLink::sessionStatusChanged() {
                     mapKey = map.mapKey;
                     mapName = PlainMapName(map.mapName);
                 } catch (const std::exception &failure) {
-                    error = QString::fromUtf8(failure.what());
+                    error = FailureSentence(QString::fromUtf8(failure.what()));
                 }
             }
         }
-        if (self == nullptr) return;
-        QMetaObject::invokeMethod(self, [self, generation, path, seed, mapKey, mapName, error] {
-            if (self != nullptr && generation == self->generation_) self->mapRebuilt(path, seed, mapKey, mapName, error);
+        QMetaObject::invokeMethod(qApp, [self, generation, path, seed, mapKey, mapName, error, ask, blocks] {
+            if (self == nullptr || self->closing_ || generation != self->generation_) return;
+            if (ask && error.isEmpty()) {
+                // (as a pasted run code's: its host chose the map, not whoever joins)
+                self->setBusy({});
+                self->setMapQuestion(tr("The session's map has %1 blocks: building it here takes up to a minute and a "
+                                        "few gigabytes of memory.")
+                                             .arg(QLocale(QLocale::English).toString(static_cast<qint64>(blocks))));
+                return;
+            }
+            self->mapRebuilt(path, seed, mapKey, mapName, error);
         }, Qt::QueuedConnection);
     });
-    connect(thread, &QThread::finished, thread, &QObject::deleteLater);
     thread->start();
 }
 
@@ -708,7 +746,7 @@ QVariantList TogetherLink::runOutline(const QString &person, const QString &tas,
 // Each person's car is the run of the TAS they look at (else their first TAS with a run), simulated here once
 // per run, one at a time.
 void TogetherLink::updateCars() {
-    if (!mapReady_ || !AppPreferences::Instance().togetherCars() || !simulating_.isEmpty()) return;
+    if (closing_ || !mapReady_ || !AppPreferences::Instance().togetherCars() || !simulating_.isEmpty()) return;
     const QString packs = AppPreferences::Instance().packsDirectory();
     const auto *people = static_cast<remote::TogetherListModel *>(session_.people());
     for (int row = 0; row < people->count(); ++row) {
@@ -750,12 +788,12 @@ void TogetherLink::updateCars() {
                 seed >= 0 ? std::optional<std::uint32_t>(static_cast<std::uint32_t>(seed)) : mapSeed_;
         const quint64 generation = generation_;
         QPointer<TogetherLink> self(this);
-        QThread *const thread = QThread::create([self, generation, id, tas, name, inputs, seed, seedValue, packs, scenario] {
+        QThread *const thread = NewBackgroundThread("simulating a person's car",
+                                                     [self, generation, id, tas, name, inputs, seed, seedValue, packs, scenario] {
             QString error;
             std::vector<viewer::RaceViewerFrame> frames =
                     viewer::SimulateRunFrames(packs, scenario, seedValue, inputs, kCarLimitMs, nullptr, &error);
-            if (self == nullptr) return;
-            QMetaObject::invokeMethod(self, [self, generation, id, tas, name, inputs, seed, error,
+            QMetaObject::invokeMethod(qApp, [self, generation, id, tas, name, inputs, seed, error,
                                              frames = std::move(frames)]() mutable {
                 if (self == nullptr || generation != self->generation_) return;
                 self->simulating_.clear();
@@ -770,7 +808,6 @@ void TogetherLink::updateCars() {
                 self->updateCars();
             }, Qt::QueuedConnection);
         });
-        connect(thread, &QThread::finished, thread, &QObject::deleteLater);
         thread->start();
         return;
     }

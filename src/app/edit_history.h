@@ -1,6 +1,8 @@
 #ifndef FOREVERTAS_APP_EDIT_HISTORY_H
 #define FOREVERTAS_APP_EDIT_HISTORY_H
 
+#include "app/local_feature_setup.h"
+
 #include <QObject>
 #include <QPointer>
 #include <QString>
@@ -69,6 +71,7 @@ public:
     // generic history reconstruction that can alter unrelated setup keys.
     void endPassWindowGesture();
     void endBasicBuildOnBestGesture(const BasicBuildOnBestState &before, const BasicBuildOnBestState &after);
+    void endLocalFeatureGesture(const std::optional<LocalFeatureEdit> &edit);
     // Whether there was a step to go to.
     Q_INVOKABLE bool undo();
     Q_INVOKABLE bool redo();
@@ -89,6 +92,10 @@ private:
         // not only the chosen one's: undo restores them exactly, absent keys included.
         QVariantMap storedOptions;
         QVariantList passes;
+        // Not part of state equality: the step's passes in full (window
+        // chains, each type's remembered settings), before it and after it.
+        QVariantList passesBefore;
+        QVariantList passesAfter;
         QVariantList cuboids;
         QVariantList volumes;
         QVariantList poses;
@@ -98,6 +105,7 @@ private:
         quint64 stepSerial = 0;
         QString voiceTab;
         QString voiceCaption;
+        std::optional<LocalFeatureEdit> featureEdit;
         bool operator==(const Snapshot &other) const;
     };
 
@@ -110,19 +118,30 @@ private:
     std::unordered_map<SearchController*,ParkedTab> parked_;
     quint64 sourceGeneration_=0;
     void connectSources(bool resetLater=true);
+    void foldSeeds(std::vector<Snapshot> &states, const QVariantList &before, const QVariantList &after);
     Snapshot capture() const;
-    QVariantList passes() const;
+    static QVariantList PlainPasses(const QVariantList &records);
+    // The passes in full for undoing a step (from: after it, to: before
+    // it) or doing it again (the other way round). What the step did not
+    // change is kept as it is now: a chain linked since stays linked.
+    static QVariantList PassesFor(const QVariantList &current, const QVariantList &from, const QVariantList &to);
+    void notePasses();
     void settle();
-    void endGestureWithKind(bool passWindows, const QVariantMap &buildOnBest = {});
-    void settleWithKind(bool passWindows, const QVariantMap &buildOnBest = {});
-    bool restore(const Snapshot &snapshot, bool passWindows);
+    void endGestureWithKind(bool passWindows, const QVariantMap &buildOnBest = {},
+                            const std::optional<LocalFeatureEdit> &featureEdit = {});
+    void settleWithKind(bool passWindows, const QVariantMap &buildOnBest = {},
+                        const std::optional<LocalFeatureEdit> &featureEdit = {});
+    bool restore(const Snapshot &snapshot, bool passWindows, const QVariantList &from, const QVariantList &to);
     bool restoreBasicBuildOnBest(Snapshot snapshot, const QVariantMap &record, bool undo);
+    bool restoreLocalFeature(LocalFeatureEdit edit, bool undo);
     void pruneWhiteboard();
 
     QPointer<SearchController> controller_;
     QPointer<viewer::RaceViewerController> viewer_;
     std::vector<Snapshot> states_;
     int position_ = 0;
+    // the passes in full at states_[position_], as last seen
+    QVariantList knownPasses_;
     quint64 recordedSteps_ = 0;
     bool restoring_ = false;
     bool pending_ = false;

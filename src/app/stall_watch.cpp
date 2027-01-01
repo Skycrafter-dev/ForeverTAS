@@ -19,6 +19,7 @@
 #include <string>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -72,22 +73,24 @@ using Sample = std::vector<std::uintptr_t>;
 #if defined(_WIN32)
 
 HANDLE guiThread = nullptr;
+// Where ntdll is; read before the watch's thread starts (InLoader).
+std::pair<DWORD64, DWORD64> loaderRange{0, 0};
+
+void ReadLoaderRange() {
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    MODULEINFO info{};
+    if (ntdll == nullptr || !GetModuleInformation(GetCurrentProcess(), ntdll, &info, sizeof info)) return;
+    const auto base = reinterpret_cast<DWORD64>(info.lpBaseOfDll);
+    loaderRange = {base, base + info.SizeOfImage};
+}
 
 // The GUI thread's return addresses, walked while it is suspended: no
 // allocation, no locks it could hold (x64 unwind data only).
 // ntdll, where the loader runs: a thread stopped there may hold the lock
-// the unwinder needs, so it is not walked.
+// the unwinder needs, so it is not walked. Asked while that thread is
+// suspended: it takes no lock itself (the loader's, a static's first use).
 bool InLoader(DWORD64 address) {
-    static const auto range = [] {
-        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-        MODULEINFO info{};
-        if (ntdll == nullptr || !GetModuleInformation(GetCurrentProcess(), ntdll, &info, sizeof info)) {
-            return std::pair<DWORD64, DWORD64>(0, 0);
-        }
-        const auto base = reinterpret_cast<DWORD64>(info.lpBaseOfDll);
-        return std::pair<DWORD64, DWORD64>(base, base + info.SizeOfImage);
-    }();
-    return address >= range.first && address < range.second;
+    return address >= loaderRange.first && address < loaderRange.second;
 }
 
 Sample SampleThreadHandle(HANDLE thread) {
@@ -545,30 +548,30 @@ void Watch() {
     Clock::time_point lastSample;
     Clock::duration sampleEvery = kSample;
     bool ongoingTold = false;
-    Clock::time_point lastLoop = Clock::now();
+    WholeAppStop wholeApp(Clock::now());
     while (running.load(std::memory_order_relaxed)) {
-        // This loop wakes every 2 ms: a second without it is the whole app
-        // stopped (the computer suspended, a virtual machine held back), not
-        // a freeze of the window's: the time from here counts.
-        const Clock::time_point loopAt = Clock::now();
-        if (loopAt - lastLoop > std::chrono::seconds(1)) {
+        // The whole app stopped is not a freeze of the window's: the time from
+        // here counts.
+        if (const auto stopped = wholeApp.roundBegins(Clock::now())) {
             diagnostics::Log("ui stall watch: the whole app was stopped for %lld ms (the computer suspended or "
                              "held back); not a freeze",
-                             static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                     loopAt - lastLoop).count()));
+                             static_cast<long long>(
+                                     std::chrono::duration_cast<std::chrono::milliseconds>(*stopped).count()));
             samples.clear();
             renderSamples.clear();
             sampleEvery = kSample;
             ongoingTold = false;
             pingSent.store(Now(), std::memory_order_relaxed);
         }
-        lastLoop = loopAt;
         std::string reason;
         {
             const std::lock_guard<std::mutex> hold(stacksLock);
             reason.swap(stacksReason);
         }
-        if (!reason.empty()) LogStacks(reason);
+        if (!reason.empty()) {
+            LogStacks(reason);
+            wholeApp.workDone(Clock::now());
+        }
         const std::int64_t now = Now();
         if (!pending.load(std::memory_order_acquire)) {
             const std::int64_t sent = pingSent.load(std::memory_order_relaxed);
@@ -579,6 +582,7 @@ void Watch() {
                     const std::int64_t stalled = (now - sent) / 1000000;
                     if (std::chrono::milliseconds(stalled) >= reported) {
                         Report(stalled, samples, renderSamples);
+                        wholeApp.workDone(Clock::now());
                     }
                     samples.clear();
                     renderSamples.clear();
@@ -596,6 +600,7 @@ void Watch() {
             ongoingTold = true;
             LogStacks("ui stall: the window has not responded for " +
                       std::to_string((now - pingSent.load(std::memory_order_relaxed)) / 1000000) + " ms so far");
+            wholeApp.workDone(Clock::now());
         } else if (now - pingSent.load(std::memory_order_relaxed) >
                            std::chrono::nanoseconds(kStalled).count() &&
                    Clock::now() - lastSample >= sampleEvery) {
@@ -627,6 +632,7 @@ void StartStallWatch() {
         running = false;
         return;
     }
+    ReadLoaderRange();
 #else
     guiThread = static_cast<pid_t>(syscall(SYS_gettid));
     sampleSignal = SIGRTMIN + 5;

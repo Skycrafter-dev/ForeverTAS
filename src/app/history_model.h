@@ -150,6 +150,7 @@ public:
     void setSortKey(const QString &value);
     bool sortAscending() const { return sortAscending_; }
     void setSortAscending(bool value);
+    Q_INVOKABLE void setSortOrder(const QString &key, bool ascending);
     int count() const { return static_cast<int>(rows_.size()); }
     QVariantMap sharedResult() const { return sharedResult_; }
 
@@ -288,6 +289,7 @@ public:
     void setSortKey(const QString &value);
     bool sortAscending() const { return sortAscending_; }
     void setSortAscending(bool value);
+    Q_INVOKABLE void setSortOrder(const QString &key, bool ascending);
     bool allRestarts() const { return allRestarts_; }
     void setAllRestarts(bool value);
     bool truncated() const { return truncated_; }
@@ -427,7 +429,7 @@ private:
     QString search_;
     QString textFilter_;
     bool improvedOnly_ = false;
-    QString sortKey_ = QStringLiteral("result");
+    QString sortKey_ = QStringLiteral("when");
     bool sortAscending_ = false;
     bool allRestarts_ = false;
     bool truncated_ = false;
@@ -442,6 +444,13 @@ private:
     std::vector<Source> sources_;
     // the running restarts on this map (their search's session -> row)
     QHash<QString, RowPtr> running_;
+    // each TAS's kept restarts, as last read (by its edits so far): a TAS
+    // no tab shows has its lineage read from its file at each question
+    struct KeptOfTas {
+        quint64 serial = 0;
+        QList<QPair<QString, QVariantMap>> rows;   // a restart's row key, and what became of it
+    };
+    QHash<QString, KeptOfTas> keptOfTas_;
     // derived
     QHash<QString, QVariantList> kept_;
     QHash<QString, int> searchNumbers_;   // session -> its number

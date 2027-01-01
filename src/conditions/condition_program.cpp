@@ -1,7 +1,16 @@
 #include "conditions/condition_program.h"
+#include "ascii_case.h"
+#include "searches/release_search_features.h"
 #include "conditions/condition_catalog.h"
+#include "evaluators/distance_target_evaluator.h"
+#include "evaluators/box_axes.h"
 
+#include <type_traits>
+#include <new>
+#include <forevervalidator/experimental/search_angle.h>
+#include <forevervalidator/experimental/body_angular_velocity.h>
 #include <forevervalidator/experimental/ellipsoid_distance.h>
+#include <forevervalidator/experimental/trigger_zone.h>
 
 #include <algorithm>
 #include <array>
@@ -11,6 +20,7 @@
 #include <cstdlib>
 #include <limits>
 #include <sstream>
+#include <stdexcept>
 #include <string_view>
 #include <vector>
 
@@ -73,6 +83,8 @@ namespace {
 using namespace forevervalidator::experimental;
 
 constexpr std::size_t kMaximumSourceBytes = 16384u;
+// What a script's let lines may add when they are read as their values.
+constexpr std::size_t kMaximumExpandedBytes = 1u << 20;
 constexpr std::size_t kMaximumNesting = 64u;
 // a shape's distance takes about 90 per corner
 constexpr std::size_t kMaximumInstructions = 2048u;
@@ -90,17 +102,13 @@ struct Value {
     bool vector = false;
 };
 
-std::string Lower(std::string value) {
-    std::transform(value.begin(), value.end(), value.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return value;
-}
+std::string Lower(std::string_view value) { return AsciiLower(value); }
 
 // A trigger's name as the conditions match it: no case, no spaces.
 std::string TriggerKey(std::string_view name) {
     std::string key;
     for (const char c : name) {
-        if (!std::isspace(static_cast<unsigned char>(c))) key.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        if (!std::isspace(static_cast<unsigned char>(c))) key.push_back(AsciiToLower(c));
     }
     return key;
 }
@@ -156,16 +164,151 @@ std::vector<std::array<Corner, 3>> Triangles(const std::vector<Corner> &polygon)
     return result;
 }
 
+// The same polygon as few convex pieces, each counterclockwise: its triangles,
+// joined along a shared side while the result stays convex.
+std::vector<std::vector<Corner>> ConvexPieces(const std::vector<Corner> &polygon) {
+    if (Convex(polygon)) return {polygon};
+    std::vector<std::vector<Corner>> pieces;
+    for (const std::array<Corner, 3> &triangle : Triangles(polygon))
+        pieces.push_back({triangle[0], triangle[1], triangle[2]});
+    const auto join = [](const std::vector<Corner> &a, const std::vector<Corner> &b) -> std::vector<Corner> {
+        for (std::size_t i = 0u; i < a.size(); ++i) {
+            for (std::size_t j = 0u; j < b.size(); ++j) {
+                // a's side i to i + 1 is b's side j to j + 1 the other way
+                if (a[i] != b[(j + 1u) % b.size()] || a[(i + 1u) % a.size()] != b[j]) continue;
+                std::vector<Corner> joined;
+                for (std::size_t k = 1u; k <= a.size(); ++k) joined.push_back(a[(i + k) % a.size()]);
+                for (std::size_t k = 2u; k < b.size(); ++k) joined.push_back(b[(j + k) % b.size()]);
+                return Convex(joined) ? joined : std::vector<Corner>{};
+            }
+        }
+        return {};
+    };
+    for (std::size_t i = 0u; i < pieces.size(); ++i) {
+        for (std::size_t j = i + 1u; j < pieces.size();) {
+            std::vector<Corner> joined = join(pieces[i], pieces[j]);
+            if (joined.empty()) {
+                ++j;
+                continue;
+            }
+            pieces[i] = std::move(joined);
+            pieces.erase(pieces.begin() + static_cast<std::ptrdiff_t>(j));
+            j = i + 1u;  // (a piece passed over may fit now)
+        }
+    }
+    return pieces;
+}
+
+// Host-only opcodes, deliberately outside the compute module's bytecode
+// range. Never reinterpret these as an ordinary source on a device/peer.
+using ConditionOpcode = PhysicsSandboxCudaConditionOpcode;
+namespace trigger_zone = forevervalidator::experimental::trigger_zone;
+constexpr auto kLastImprovementScalar = static_cast<ConditionOpcode>(0xfffffff0u);
+constexpr auto kLastImprovementVector = static_cast<ConditionOpcode>(0xfffffff1u);
+constexpr auto kLastImprovementRule = static_cast<ConditionOpcode>(0xfffffff2u);
+constexpr auto kStuntPoints = ConditionOpcode::StuntPoints;
+constexpr auto kCarTriggerDistance = ConditionOpcode::CarTriggerDistance;
+
+constexpr std::uint32_t kTemporalPhysicsTickMs = 10u;
+using ConditionInstruction = PhysicsSandboxCudaConditionInstruction;
+
+bool TemporalOperand(double value, double minimum, double maximum) {
+    return value >= minimum && value <= maximum && std::floor(value) == value;
+}
+
+constexpr bool IsTemporalScalar(ConditionOpcode op) {
+    return op == ConditionOpcode::TickAgo || op == ConditionOpcode::SumTicks || op == ConditionOpcode::MaxTicks;
+}
+
+constexpr bool IsTemporal(ConditionOpcode op) {
+    return op == ConditionOpcode::TicksAtLeast || op == ConditionOpcode::FirstTick || IsTemporalScalar(op);
+}
+
+// What only a Custom target's lines can use: first(), and a box or shape of
+// the map (experimental/trigger_zone.h).
+constexpr bool IsTriggerZone(ConditionOpcode op) {
+    return op == ConditionOpcode::TriggerEntryTime || op == ConditionOpcode::TriggerEntrySpeed ||
+           op == ConditionOpcode::TriggerDistance;
+}
+
+// The places of a program's reads in the history: answers and values apart, in
+// the order the reads are written, so an outer one comes before those in it.
+struct TemporalSlots {
+    std::uint32_t count = 0u;
+    std::uint32_t scalar = 0u;
+    void Skip(ConditionOpcode op) {
+        count += op == ConditionOpcode::TicksAtLeast || op == ConditionOpcode::FirstTick;
+        scalar += IsTemporalScalar(op);
+    }
+    void SkipBack(ConditionOpcode op) {
+        count -= op == ConditionOpcode::TicksAtLeast || op == ConditionOpcode::FirstTick;
+        scalar -= IsTemporalScalar(op);
+    }
+};
+
+bool ValidTemporalOperands(const ConditionInstruction &i, std::size_t remaining) {
+    if (!TemporalOperand(i.y, 1, kMaximumTemporalTicks) ||
+        !TemporalOperand(i.z, 1, static_cast<double>(remaining))) return false;
+    if (i.opcode == ConditionOpcode::TickAgo)
+        return TemporalOperand(i.x, 0, kMaximumTemporalTicks - 1) && i.y == i.x + 1;
+    if (i.opcode == ConditionOpcode::FirstTick) return i.x == 1 && i.y == 1;
+    return TemporalOperand(i.x, 1, i.y) && (i.opcode == ConditionOpcode::TicksAtLeast || i.y == i.x);
+}
+
+bool ValidTemporalBodyInstruction(const ConditionInstruction &i) {
+    using Source = PhysicsSandboxCudaConditionValue;
+    if (i.opcode == kLastImprovementRule ||
+        i.opcode == kLastImprovementScalar || i.opcode == kLastImprovementVector) return false;
+    if (i.opcode == ConditionOpcode::Previous || i.opcode == ConditionOpcode::Scalar ||
+        i.opcode == ConditionOpcode::Vector) {
+        return i.value != Source::Iterations && i.value != Source::LastImprovementTime &&
+               i.value != Source::LastRestartTime && i.value != Source::CurrentTime;
+    }
+    return true;
+}
+
+bool IsCarTriggerDistance(const PhysicsSandboxCudaConditionInstruction &instruction) {
+    return instruction.opcode == kCarTriggerDistance;
+}
+
+void CheckCarTriggerDistances(
+        const std::vector<PhysicsSandboxCudaConditionInstruction> &instructions,
+        const CarTriggerDistances *geometry) {
+    for (const auto &instruction : instructions) {
+        if (!IsCarTriggerDistance(instruction)) continue;
+        const int slot = static_cast<int>(instruction.x);
+        if (geometry != nullptr && geometry->Has(slot)) continue;
+        const auto target = slot == CarTriggerDistances::kFinish ? std::string("finish")
+                : slot == CarTriggerDistances::kAnyCheckpoint ? std::string("checkpoint")
+                : "checkpoint(" + std::to_string(slot) + ")";
+        throw std::invalid_argument("No collision geometry for distance(car, " + target + ") on this map.");
+    }
+}
+
+bool IsLastImprovementSource(ConditionOpcode op) {
+    return op == kLastImprovementScalar || op == kLastImprovementVector;
+}
+
+bool HasLastImprovementSource(const std::vector<PhysicsSandboxCudaConditionInstruction> &instructions) {
+    return std::any_of(instructions.begin(), instructions.end(), [](const auto &instruction) {
+        return IsLastImprovementSource(instruction.opcode);
+    });
+}
+
 class Parser {
 public:
     // `telemetry`: the telemetry's values of its own names (camera.x...);
     // without it, those names are refused (conditions, custom targets).
+    // `customTarget`: a Custom target's line, with the functions of its own.
     Parser(std::string_view source,
            const ConditionVariables &variables,
            std::vector<PhysicsSandboxCudaConditionInstruction> *output,
            const ConditionVariables *telemetry = nullptr,
-           const ConditionTriggers *triggers = nullptr)
-        : source_(source), variables_(variables), output_(output), telemetry_(telemetry), triggers_(triggers) {}
+           const ConditionTriggers *triggers = nullptr,
+           bool allowLastImprovement = false,
+           bool customTarget = false)
+        : source_(source), variables_(variables), output_(output), telemetry_(telemetry),
+          triggers_(triggers), allowLastImprovement_(allowLastImprovement), customTarget_(customTarget) {}
 
     bool ParseComparison(std::string *error) {
         if (!ParseOr(error)) return false;
@@ -210,16 +353,20 @@ private:
         const std::size_t start = position_;
         const std::size_t instructionCount = output_->size();
         std::string comparisonError;
-        // inside(box1): the car's position in that trigger
+        // Position/segment predicates over the map's named triggers.
         std::string word;
-        if (ParseIdentifier(&word) && Lower(word) == "inside") {
-            SkipSpaces();
-            if (Consume("(")) {
-                const ConditionTrigger *trigger = nullptr;
-                if (!ParseTriggerName(&trigger, true, error)) return false;
+        if (ParseIdentifier(&word)) {
+            const std::string predicate = Lower(word);
+            if (predicate == "inside" || predicate == "outside" || predicate == "avoids") {
                 SkipSpaces();
-                if (!Consume(")")) return Fail(error, "expected ')' after the trigger's name");
-                return EmitInside(*trigger, error);
+                if (Consume("(")) {
+                    const ConditionTrigger *trigger = nullptr;
+                    if (!ParseTriggerName(&trigger, true, error, predicate != "inside")) return false;
+                    SkipSpaces();
+                    if (!Consume(")")) return Fail(error, "expected ')' after the trigger's name");
+                    return predicate == "inside" ? EmitInside(*trigger, error)
+                                                 : EmitUntouched(*trigger, predicate == "avoids", error);
+                }
             }
         }
         position_ = start;
@@ -235,6 +382,7 @@ private:
     }
 
     bool ParseRelation(std::string *error) {
+        std::size_t first = output_->size();
         if (!ParseScalar(error)) return false;
         SkipSpaces();
         PhysicsSandboxCudaConditionOpcode opcode;
@@ -245,7 +393,15 @@ private:
         else if (Consume(">")) opcode = PhysicsSandboxCudaConditionOpcode::Greater;
         else if (Consume("<")) opcode = PhysicsSandboxCudaConditionOpcode::Less;
         else if (Consume("=")) opcode = PhysicsSandboxCudaConditionOpcode::Equal;
-        else return Fail(error, "expected comparison operator");
+        else {
+            // ticks_at_least(...) is a yes or no by itself, and so is what it was some ticks ago
+            const auto &rule = *output_;
+            while (rule[first].opcode == ConditionOpcode::TickAgo &&
+                   rule[first].z == static_cast<double>(rule.size() - first - 1u)) ++first;
+            if (rule[first].opcode == ConditionOpcode::TicksAtLeast &&
+                rule[first].z == static_cast<double>(rule.size() - first - 1u)) return true;
+            return Fail(error, "expected comparison operator");
+        }
         if (!ParseScalar(error)) return false;
         Emit(opcode);
         return true;
@@ -319,6 +475,62 @@ private:
     }
 
     bool ParseFunction(const std::string &name, std::string *error) {
+        if (name == "ticks_at_least") {
+            if (telemetry_ != nullptr)
+                return Fail(error, "ticks_at_least reads a run's earlier ticks: not in the telemetry");
+            std::uint32_t k = 0u, n = 0u;
+            if (!ParseTemporalCount(&k) || !ConsumeComma() || !ParseTemporalCount(&n) || !ConsumeComma() ||
+                k == 0u || k > n || n > kMaximumTemporalTicks)
+                return Fail(error, "write it as ticks_at_least(K, N, condition): K of the last N ticks, from 1 to 32");
+            const auto start = output_->size();
+            output_->push_back({ConditionOpcode::TicksAtLeast, {}, static_cast<double>(k), static_cast<double>(n)});
+            if (!ParseOr(error)) return false;
+            SkipSpaces();
+            if (!Consume(")"))
+                return Fail(error, "expected a condition and ')' after ticks_at_least(K, N,");
+            (*output_)[start].z = static_cast<double>(output_->size() - start - 1u);
+            return true;
+        }
+        if (name == "ticks_ago" || name == "sum_ticks" || name == "max_ticks") {
+            if (telemetry_ != nullptr)
+                return Fail(error, name + " reads a run's earlier ticks: not in the telemetry");
+            const auto op = name == "ticks_ago" ? ConditionOpcode::TickAgo
+                      : name == "sum_ticks" ? ConditionOpcode::SumTicks : ConditionOpcode::MaxTicks;
+            const bool delay = op == ConditionOpcode::TickAgo;
+            std::uint32_t bound = 0u;
+            if (!ParseTemporalCount(&bound) || !ConsumeComma() ||
+                (delay ? bound >= kMaximumTemporalTicks : bound == 0u || bound > kMaximumTemporalTicks))
+                return Fail(error, "write it as " + name + "(N, value), N " + (delay ? "from 0 to 31 ticks" : "from 1 to 32 ticks"));
+            const auto start = output_->size();
+            output_->push_back({op, {}, static_cast<double>(bound), static_cast<double>(bound + (delay ? 1u : 0u))});
+            if (!ParseScalar(error)) return false;
+            SkipSpaces();
+            if (!Consume(")"))
+                return Fail(error, "expected a value and ')' after " + name + "(N,");
+            (*output_)[start].z = static_cast<double>(output_->size() - start - 1u);
+            return true;
+        }
+        if (name == "first" || name == "entry_time" || name == "entry_speed") {
+            if (!customTarget_) return Fail(error, name + " is only for Custom targets");
+            if (name != "first") {
+                const ConditionTrigger *trigger = nullptr;
+                const std::size_t start = position_;
+                if (!ParseTriggerName(&trigger, true, error)) return false;
+                if (trigger->kind == ConditionTrigger::Kind::Pose)
+                    return FailAt(error, start, name + " takes a box or a shape, and '" + trigger->name + "' is a pose");
+                SkipSpaces();
+                if (!Consume(")")) return Fail(error, "expected ')' after the trigger's name");
+                return EmitZone(name == "entry_time" ? ConditionOpcode::TriggerEntryTime
+                                                     : ConditionOpcode::TriggerEntrySpeed, *trigger, error);
+            }
+            const auto start = output_->size();
+            output_->push_back({ConditionOpcode::FirstTick, {}, 1.0, 1.0});
+            if (!ParseOr(error)) return false;
+            SkipSpaces();
+            if (!Consume(")")) return Fail(error, "expected a condition and ')' after first(");
+            (*output_)[start].z = static_cast<double>(output_->size() - start - 1u);
+            return true;
+        }
         if (telemetry_ != nullptr && name == "time_since")
             return Fail(error, "time_since is the search's clock, not the run's: not in the telemetry");
         if (name == "kmh" || name == "deg" || name == "time_since") {
@@ -353,6 +565,11 @@ private:
             return true;
         }
         if (name == "distance") {
+            const std::size_t saved = position_;
+            std::string subject;
+            if (ParseIdentifier(&subject) && Lower(subject) == "car")
+                return ParseCarTriggerDistance(error);
+            position_ = saved;
             // distance(car.wheels.frontleft.geometry, point), either way
             // round: to a wheel's collision shape
             int wheel = -1;
@@ -436,6 +653,37 @@ private:
     }
 
     // distance(a wheel's geometry, ...)'s point and its closing ')'
+    bool ParseCarTriggerDistance(std::string *error) {
+        std::string name;
+        if (!ConsumeComma() || !ParseIdentifier(&name))
+            return Fail(error, "write distance(car, finish), distance(car, checkpoint), or distance(car, checkpoint(0))");
+        name = Lower(name);
+        int target = CarTriggerDistances::kFinish;
+        if (name == "checkpoint") {
+            target = CarTriggerDistances::kAnyCheckpoint;
+            SkipSpaces();
+            if (Consume("(")) {
+                SkipSpaces();
+                const char *const begin = source_.data() + position_;
+                const char *const end = source_.data() + source_.size();
+                int number = 0;
+                const auto parsed = std::from_chars(begin, end, number);
+                if (parsed.ec != std::errc{} || number < 0 || number > 1023)
+                    return Fail(error, "checkpoint number must be a map slot: a whole number from 0 to 1023, as the race view shows it");
+                position_ += static_cast<std::size_t>(parsed.ptr - begin);
+                SkipSpaces();
+                if (!Consume(")")) return Fail(error, "expected ')' after the checkpoint number");
+                target = number;
+            }
+        } else if (name != "finish") {
+            return Fail(error, "expected finish, checkpoint, or checkpoint(number) after car");
+        }
+        SkipSpaces();
+        if (!Consume(")")) return Fail(error, "expected ')' after car-to-trigger distance arguments");
+        output_->push_back({kCarTriggerDistance, {}, static_cast<double>(target)});
+        return true;
+    }
+
     bool ParseWheelDistancePoint(int wheel, std::string *error) {
         const ConditionTrigger *trigger = nullptr;
         const std::size_t start = position_;
@@ -457,16 +705,29 @@ private:
     }
 
     bool ParseVector(std::string *error) {
+        ParseDepth nesting(depth_);
+        if (depth_ > kMaximumNesting) return Fail(error, "expression nesting exceeds 64 levels");
         SkipSpaces();
         if (Consume("(")) {
+            const std::size_t inside = position_;
             double x = 0.0, y = 0.0, z = 0.0;
-            if (!ParseNumber(&x) || !ConsumeComma() || !ParseNumber(&y) ||
-                !ConsumeComma() || !ParseNumber(&z)) {
-                return Fail(error, "vector literal must contain three numbers");
+            if (ParseVectorNumber(&x) && ConsumeComma()) {
+                if (!ParseVectorNumber(&y) || !ConsumeComma() || !ParseVectorNumber(&z))
+                    return Fail(error, "vector literal must contain three numbers");
+                SkipSpaces();
+                if (!Consume(")")) return Fail(error, "expected ')' after vector");
+                EmitConstantVector(x, y, z);
+                return true;
             }
+            // a vector in parentheses, as a let's value is read
+            position_ = inside;
+            SkipSpaces();
+            const char next = position_ < source_.size() ? source_[position_] : '\0';
+            if (next != '(' && next != '_' && !std::isalpha(static_cast<unsigned char>(next)))
+                return Fail(error, "vector literal must contain three numbers");
+            if (!ParseVector(error)) return false;
             SkipSpaces();
             if (!Consume(")")) return Fail(error, "expected ')' after vector");
-            EmitConstantVector(x, y, z);
             return true;
         }
         std::string identifier;
@@ -483,16 +744,49 @@ private:
 
     // A trigger's name (box1, or "Exact name"): `required`, or else nothing
     // read (and *trigger null) when the text is not one of the map's.
-    bool ParseTriggerName(const ConditionTrigger **trigger, bool required, std::string *error) {
+    // In parentheses it is the same name, as a let's value is read.
+    bool ParseTriggerName(const ConditionTrigger **trigger, bool required, std::string *error,
+                          bool unique = false) {
         SkipSpaces();
+        const std::size_t open = position_;
+        std::size_t depth = 0u;
+        while (Consume("(")) {
+            ++depth;
+            SkipSpaces();
+        }
+        if (!ParseBareTriggerName(trigger, required, error, unique)) return false;
+        if (*trigger == nullptr) {
+            position_ = open;
+            return true;
+        }
+        for (; depth != 0u; --depth) {
+            SkipSpaces();
+            if (!Consume(")")) return Fail(error, "expected ')' after the trigger's name");
+        }
+        return true;
+    }
+
+    bool ParseBareTriggerName(const ConditionTrigger **trigger, bool required, std::string *error, bool unique) {
         const std::size_t start = position_;
         std::string name;
         bool quoted = false;
         if (Consume("\"")) {
             quoted = true;
-            while (position_ < source_.size() && source_[position_] != '"') name.push_back(source_[position_++]);
+            while (position_ < source_.size() && source_[position_] != '"') {
+                char next = source_[position_++];
+                // New anti-trigger predicates require an unambiguous exact
+                // name, with escapes for quotes/backslashes. Older predicates
+                // keep their original literal quoting semantics.
+                if (unique && next == '\\') {
+                    if (position_ == source_.size() ||
+                        (source_[position_] != '\\' && source_[position_] != '"'))
+                        return Fail(error, "escape only quotes or backslashes in a trigger name");
+                    next = source_[position_++];
+                }
+                name.push_back(next);
+            }
             if (!Consume("\"")) return Fail(error, "unterminated trigger name");
-        } else if (!ParseIdentifier(&name)) {
+        } else if (!ParseIdentifier(&name, true)) {
             if (required) return Fail(error, "expected a trigger's name, like box1");
             return true;
         }
@@ -500,11 +794,17 @@ private:
         if (triggers_ != nullptr) {
             for (const ConditionTrigger &candidate : *triggers_) {
                 if (TriggerKey(candidate.name) == key) {
+                    if (!unique) {
+                        *trigger = &candidate;
+                        return true;
+                    }
+                    if (*trigger)
+                        return FailAt(error, start, "more than one trigger is named '" + name + "'");
                     *trigger = &candidate;
-                    return true;
                 }
             }
         }
+        if (*trigger) return true;
         if (required || quoted) return FailAt(error, start, "no trigger called '" + name + "' on this map");
         position_ = start;
         return true;
@@ -519,10 +819,12 @@ private:
             EmitConstant(axis == 0 ? only.x : axis == 1 ? only.y : only.z);
             return true;
         }
-        if (only.opcode != PhysicsSandboxCudaConditionOpcode::Vector ||
+        if ((only.opcode != PhysicsSandboxCudaConditionOpcode::Vector && only.opcode != kLastImprovementVector) ||
             (only.value != PhysicsSandboxCudaConditionValue::Position &&
              only.value != PhysicsSandboxCudaConditionValue::PreviousPosition)) return false;
-        EmitSource(PhysicsSandboxCudaConditionOpcode::Scalar, only.value, axis + 1);
+        EmitSource(only.opcode == kLastImprovementVector ? kLastImprovementScalar
+                                                         : PhysicsSandboxCudaConditionOpcode::Scalar,
+                   only.value, axis + 1);
         return true;
     }
 
@@ -587,6 +889,27 @@ private:
         Emit(PhysicsSandboxCudaConditionOpcode::LogicalAnd);
     }
 
+    static bool Turned(const ConditionTrigger &box) {
+        return box.yawDegrees != 0.0 || box.pitchDegrees != 0.0 || box.rollDegrees != 0.0;
+    }
+
+    // How far the point is from a turned box's center along one of its sides
+    void EmitFromCenter(const std::vector<PhysicsSandboxCudaConditionInstruction> &point, const ConditionTrigger &box,
+                        const std::array<double, 3> &side) {
+        bool first = true;
+        for (int axis = 0; axis < 3; ++axis) {
+            if (side[static_cast<std::size_t>(axis)] == 0.0) continue;
+            EmitComponent(point, axis);
+            EmitConstant(side[static_cast<std::size_t>(axis)]);
+            Emit(PhysicsSandboxCudaConditionOpcode::Multiply);
+            if (!first) Emit(PhysicsSandboxCudaConditionOpcode::Add);
+            first = false;
+        }
+        EmitConstant(AlongAxis(side, box.x, box.y, box.z));
+        Emit(PhysicsSandboxCudaConditionOpcode::Subtract);
+        Emit(PhysicsSandboxCudaConditionOpcode::Absolute);
+    }
+
     bool EmitInside(const ConditionTrigger &trigger, std::string *error) {
         const std::vector<PhysicsSandboxCudaConditionInstruction> car{
                 {PhysicsSandboxCudaConditionOpcode::Vector, PhysicsSandboxCudaConditionValue::Position}};
@@ -594,6 +917,16 @@ private:
             return Fail(error, "inside() takes a box or a shape; '" + trigger.name + "' is a car pose");
         if (trigger.kind == ConditionTrigger::Kind::Box) {
             const double half[3] = {trigger.sizeX / 2.0, trigger.sizeY / 2.0, trigger.sizeZ / 2.0};
+            if (Turned(trigger)) {
+                const BoxAxes sides = BoxAxesFromDegrees(trigger.yawDegrees, trigger.pitchDegrees, trigger.rollDegrees);
+                for (std::size_t side = 0u; side < 3u; ++side) {
+                    EmitFromCenter(car, trigger, sides[side]);
+                    EmitConstant(half[side]);
+                    Emit(PhysicsSandboxCudaConditionOpcode::LessOrEqual);
+                    if (side != 0u) Emit(PhysicsSandboxCudaConditionOpcode::LogicalAnd);
+                }
+                return true;
+            }
             for (int axis = 0; axis < 3; ++axis) {
                 EmitBetween(car, axis, Origin(trigger, axis) - half[axis], Origin(trigger, axis) + half[axis]);
                 if (axis != 0) Emit(PhysicsSandboxCudaConditionOpcode::LogicalAnd);
@@ -604,6 +937,188 @@ private:
         EmitBetween(car, normal, Origin(trigger, normal), Origin(trigger, normal) + trigger.depth);
         EmitInPolygon(car, trigger);
         Emit(PhysicsSandboxCudaConditionOpcode::LogicalAnd);
+        return true;
+    }
+
+    // outside(): the car's position is not in the trigger. avoids(): nor did
+    // its step from the previous tick touch it.
+    bool EmitUntouched(const ConditionTrigger &trigger, bool swept, std::string *error) {
+        if (trigger.kind == ConditionTrigger::Kind::Pose)
+            return Fail(error, "outside() and avoids() take a box or a shape; '" + trigger.name + "' is a car pose");
+        if (trigger.kind == ConditionTrigger::Kind::Box) return EmitOutsideBox(trigger, swept, error);
+        if (trigger.polygon.size() < 3u) return Fail(error, "the shape '" + trigger.name + "' has no outline yet");
+        return EmitOutsideShape(trigger, swept, error);
+    }
+
+    // The car's step stays out of a shape (a polygon with a depth) when it
+    // stays out of each convex piece of it. Along the step, t from 0 (the
+    // previous tick) to 1 (this one), each side of a piece allows one interval
+    // of t: from its -min(a, 0) / d to its 1 + min(c, 0) / d, where a and c are
+    // how far inside that side the step starts and ends, and d = |c - a|. The
+    // step is out when the last start comes after the first end.
+    bool EmitOutsideShape(const ConditionTrigger &shape, bool swept, std::string *error) {
+        using Op = PhysicsSandboxCudaConditionOpcode;
+        using Source = PhysicsSandboxCudaConditionValue;
+        const std::string tooLong = "the shape '" + shape.name + "' has too many corners for an anti-trigger: use fewer";
+        // (each side takes over 50 instructions: more corners never fit)
+        if (swept && shape.polygon.size() > 64u) return Fail(error, tooLong);
+        if (!swept) {
+            if (!EmitInside(shape, error)) return false;
+            EmitConstant(0.0);
+            Emit(Op::Equal);
+            return output_->size() <= kMaximumInstructions || Fail(error, tooLong);
+        }
+        const std::array<int, 3> axes = ShapeAxes(shape);
+        const auto position = [&](bool now, int axis) {
+            EmitSource(Op::Scalar, now ? Source::Position : Source::PreviousPosition, axis + 1);
+        };
+        // u * x + v * y + n * z + offset, inside when 0 or more
+        struct Side { double u, v, n, offset; };
+        const auto weighted = [&](const Side &side, const auto &component) {
+            const double weights[3] = {side.u, side.v, side.n};
+            bool any = false;
+            for (std::size_t i = 0u; i < 3u; ++i) {
+                if (weights[i] == 0.0) continue;
+                component(axes[i]);
+                if (weights[i] != 1.0) {
+                    EmitConstant(weights[i]);
+                    Emit(Op::Multiply);
+                }
+                if (any) Emit(Op::Add);
+                any = true;
+            }
+        };
+        // min(how far inside the step starts or ends, 0) / d
+        const auto missed = [&](const Side &side, bool end) {
+            weighted(side, [&](int axis) { position(end, axis); });
+            EmitConstant(side.offset);
+            Emit(Op::Add);
+            EmitConstant(0.0);
+            Emit(Op::Minimum);
+            weighted(side, [&](int axis) {
+                position(true, axis);
+                position(false, axis);
+                Emit(Op::Subtract);
+            });
+            Emit(Op::Absolute);
+            EmitConstant(1e-30);  // (a step along the side)
+            Emit(Op::Maximum);
+            Emit(Op::Divide);
+        };
+        const double low = Origin(shape, axes[2]);
+        const double high = low + shape.depth;
+        bool firstPiece = true;
+        for (const std::vector<Corner> &piece : ConvexPieces(Counterclockwise(shape.polygon))) {
+            std::vector<Side> sides{{0.0, 0.0, 1.0, -low}, {0.0, 0.0, -1.0, high}};
+            for (std::size_t i = 0u; i < piece.size(); ++i) {
+                const Corner &a = piece[i];
+                const Corner &b = piece[(i + 1u) % piece.size()];
+                const double eu = b.first - a.first;
+                const double ev = b.second - a.second;
+                if (eu == 0.0 && ev == 0.0) continue;
+                sides.push_back({-ev, eu, 0.0,
+                                 ev * (a.first + Origin(shape, axes[0])) - eu * (a.second + Origin(shape, axes[1]))});
+            }
+            for (const Side &side : sides) {
+                for (const double value : {side.u, side.v, side.offset})
+                    if (!(std::abs(value) <= 1e30)) return Fail(error, "anti-trigger shape has invalid bounds");
+            }
+            for (int end = 0; end < 2; ++end) {
+                bool firstSide = true;
+                for (const Side &side : sides) {
+                    missed(side, end != 0);
+                    if (!firstSide) Emit(Op::Minimum);
+                    firstSide = false;
+                }
+            }
+            Emit(Op::Add);
+            // (touching counts as a hit, rounding included)
+            EmitConstant(-1.0 - 1e-12);
+            Emit(Op::Less);
+            if (!firstPiece) Emit(Op::LogicalAnd);
+            firstPiece = false;
+            if (output_->size() > kMaximumInstructions) return Fail(error, tooLong);
+        }
+        return true;
+    }
+
+    bool EmitOutsideBox(const ConditionTrigger &box, bool swept, std::string *error) {
+        using Op = PhysicsSandboxCudaConditionOpcode;
+        using Source = PhysicsSandboxCudaConditionValue;
+        const double half[3] = {box.sizeX / 2.0, box.sizeY / 2.0, box.sizeZ / 2.0};
+        double center[3] = {box.x, box.y, box.z};
+        for (int i = 0; i < 3; ++i) {
+            if (!(half[i] >= 0.0 && half[i] <= 1e30) || !(std::abs(center[i]) <= 1e30))
+                return Fail(error, "anti-trigger box has invalid bounds");
+        }
+        // (a turned box is straight along its own sides)
+        const bool turned = Turned(box);
+        const BoxAxes sides = BoxAxesFromDegrees(box.yawDegrees, box.pitchDegrees, box.rollDegrees);
+        const auto place = [&](Source source, int axis) {
+            if (!turned) return EmitSource(Op::Scalar, source, axis + 1);
+            for (int i = 0, terms = 0; i < 3; ++i) {
+                const double part = sides[static_cast<std::size_t>(axis)][static_cast<std::size_t>(i)];
+                if (part == 0.0) continue;
+                EmitSource(Op::Scalar, source, i + 1);
+                EmitConstant(part);
+                Emit(Op::Multiply);
+                if (terms++ != 0) Emit(Op::Add);
+            }
+        };
+        const auto now = [&](int axis) { place(Source::Position, axis); };
+        const auto before = [&](int axis) { place(Source::PreviousPosition, axis); };
+        if (turned) {
+            for (int axis = 0; axis < 3; ++axis) center[axis] = AlongAxis(sides[static_cast<std::size_t>(axis)], box.x, box.y, box.z);
+        }
+        const auto direction = [&](int axis) {
+            now(axis);
+            before(axis);
+            Emit(Op::Subtract);
+        };
+        const auto relative = [&](int axis) {
+            before(axis);
+            EmitConstant(center[axis]);
+            Emit(Op::Subtract);
+        };
+        // Any separating axis makes the segment completely outside. First
+        // the three box normals, followed by their cross products with the
+        // car's step. Strict inequalities keep touching faces/corners inside.
+        for (int axis = 0; axis < 3; ++axis) {
+            now(axis);
+            if (swept) { before(axis); Emit(Op::Minimum); }
+            EmitConstant(center[axis] + half[axis]);
+            Emit(Op::Greater);
+            now(axis);
+            if (swept) { before(axis); Emit(Op::Maximum); }
+            EmitConstant(center[axis] - half[axis]);
+            Emit(Op::Less);
+            Emit(Op::LogicalOr);
+            if (axis != 0) Emit(Op::LogicalOr);
+        }
+        if (swept) {
+            for (int i = 0; i < 3; ++i) {
+                const int j = (i + 1) % 3;
+                relative(i);
+                direction(j);
+                Emit(Op::Multiply);
+                relative(j);
+                direction(i);
+                Emit(Op::Multiply);
+                Emit(Op::Subtract);
+                Emit(Op::Absolute);
+                EmitConstant(half[i]);
+                direction(j);
+                Emit(Op::Absolute);
+                Emit(Op::Multiply);
+                EmitConstant(half[j]);
+                direction(i);
+                Emit(Op::Absolute);
+                Emit(Op::Multiply);
+                Emit(Op::Add);
+                Emit(Op::Greater);
+                Emit(Op::LogicalOr);
+            }
+        }
         return true;
     }
 
@@ -680,6 +1195,11 @@ private:
             return Fail(error, "distance to a box or shape takes car.position, car.prev.position or a point (x, y, z)");
         }
         output_->resize(start);
+        // (one step for a Custom target: a graphics card runs at most 256)
+        if (customTarget_ && (trigger.kind == ConditionTrigger::Kind::Shape || Turned(trigger))) {
+            output_->insert(output_->end(), point.begin(), point.end());
+            return EmitZone(ConditionOpcode::TriggerDistance, trigger, error);
+        }
         // squared distance along each axis outside the trigger, added up
         const auto squared = [&](int axis, double lower, double upper) {
             EmitOutside(point, axis, lower, upper);
@@ -688,8 +1208,21 @@ private:
         };
         if (trigger.kind == ConditionTrigger::Kind::Box) {
             const double half[3] = {trigger.sizeX / 2.0, trigger.sizeY / 2.0, trigger.sizeZ / 2.0};
+            const bool turned = Turned(trigger);
+            const BoxAxes sides = BoxAxesFromDegrees(trigger.yawDegrees, trigger.pitchDegrees, trigger.rollDegrees);
             for (int axis = 0; axis < 3; ++axis) {
-                squared(axis, Origin(trigger, axis) - half[axis], Origin(trigger, axis) + half[axis]);
+                if (turned) {
+                    for (int twice = 0; twice < 2; ++twice) {
+                        EmitFromCenter(point, trigger, sides[static_cast<std::size_t>(axis)]);
+                        EmitConstant(half[axis]);
+                        Emit(PhysicsSandboxCudaConditionOpcode::Subtract);
+                        EmitConstant(0.0);
+                        Emit(PhysicsSandboxCudaConditionOpcode::Maximum);
+                    }
+                    Emit(PhysicsSandboxCudaConditionOpcode::Multiply);
+                } else {
+                    squared(axis, Origin(trigger, axis) - half[axis], Origin(trigger, axis) + half[axis]);
+                }
                 if (axis != 0) Emit(PhysicsSandboxCudaConditionOpcode::Add);
             }
         } else {
@@ -711,12 +1244,68 @@ private:
         return true;
     }
 
+    // A use of a box or a shape: with its numbers after it the first time the
+    // line names it, and pointing back to them from then on.
+    bool EmitZone(ConditionOpcode opcode, const ConditionTrigger &trigger, std::string *error) {
+        const bool box = trigger.kind == ConditionTrigger::Kind::Box;
+        const std::size_t corners = box ? 0u : trigger.polygon.size();
+        if (!box && (corners < 3u || corners > trigger_zone::kMaximumCorners))
+            return Fail(error, "'" + trigger.name + "' needs 3 to 256 corners");
+        std::vector<ConditionInstruction> numbers;
+        const auto row = [&numbers](double x, double y, double z) {
+            numbers.push_back({ConditionOpcode::ConstantVector, {}, x, y, z});
+        };
+        const bool turned = box && Turned(trigger);
+        if (turned) {
+            row(-trigger.sizeX / 2.0, -trigger.sizeY / 2.0, -trigger.sizeZ / 2.0);
+            row(trigger.sizeX / 2.0, trigger.sizeY / 2.0, trigger.sizeZ / 2.0);
+            row(trigger.x, trigger.y, trigger.z);
+            for (const auto &side : BoxAxesFromDegrees(trigger.yawDegrees, trigger.pitchDegrees, trigger.rollDegrees))
+                row(side[0], side[1], side[2]);
+        } else if (box) {
+            row(trigger.x - trigger.sizeX / 2.0, trigger.y - trigger.sizeY / 2.0, trigger.z - trigger.sizeZ / 2.0);
+            row(trigger.x + trigger.sizeX / 2.0, trigger.y + trigger.sizeY / 2.0, trigger.z + trigger.sizeZ / 2.0);
+        } else {
+            row(trigger.x, trigger.y, trigger.z);
+            row(trigger.depth, 0.0, 0.0);
+            std::vector<double> flat;
+            for (const auto &corner : trigger.polygon) {
+                flat.push_back(corner.first);
+                flat.push_back(corner.second);
+            }
+            flat.resize((flat.size() + 2u) / 3u * 3u, 0.0);
+            for (std::size_t i = 0u; i < flat.size(); i += 3u) row(flat[i], flat[i + 1u], flat[i + 2u]);
+        }
+        ConditionInstruction use{opcode, {},
+                static_cast<double>(turned ? trigger_zone::kTurnedBox : box ? trigger_zone::kBox : trigger_zone::kShape + static_cast<std::uint32_t>(trigger.plane)),
+                static_cast<double>(corners), static_cast<double>(numbers.size())};
+        const auto same = [](const ConditionInstruction &a, const ConditionInstruction &b) {
+            return a.x == b.x && a.y == b.y && a.z == b.z;
+        };
+        for (std::size_t i = 0u; i + numbers.size() < output_->size(); ++i) {
+            const ConditionInstruction &earlier = (*output_)[i];
+            if (!IsTriggerZone(earlier.opcode) || static_cast<std::uint32_t>(earlier.value) != 0u || !same(earlier, use) ||
+                !std::equal(numbers.begin(), numbers.end(), output_->begin() + static_cast<std::ptrdiff_t>(i) + 1, same)) continue;
+            use.value = static_cast<PhysicsSandboxCudaConditionValue>(output_->size() - i);
+            use.z = 0.0;
+            output_->push_back(use);
+            return true;
+        }
+        output_->push_back(use);
+        output_->insert(output_->end(), numbers.begin(), numbers.end());
+        return true;
+    }
+
     bool EmitKnownVariable(const std::string &name, bool vector) {
         contextError_.clear();
         for (const ConditionSymbol &entry : ConditionSymbols()) {
             if ((entry.type == "vector") != vector) continue;
             if (name != entry.name &&
                 std::find(entry.aliases.begin(), entry.aliases.end(), name) == entry.aliases.end()) continue;
+            if (entry.constant) {
+                EmitConstant(*entry.constant);
+                return true;
+            }
             if (entry.type == "geometry") {
                 contextError_ = "is a wheel's shape: measure to it with distance(" + entry.name + ", (x, y, z))";
                 return false;
@@ -742,6 +1331,18 @@ private:
                 contextError_ = "is the search's, not the run's: not in the telemetry";
                 return false;
             }
+            if (entry.stuntPoints) {
+                Emit(kStuntPoints);
+                return true;
+            }
+            if (entry.lastImprovement) {
+                if (!allowLastImprovement_) {
+                    contextError_ = "is only for ordinary Conditions lines, not always/once windows or custom targets";
+                    return false;
+                }
+                EmitSource(vector ? kLastImprovementVector : kLastImprovementScalar, entry.value, entry.component);
+                return true;
+            }
             if (entry.previous) {
                 EmitSource(PhysicsSandboxCudaConditionOpcode::Previous, entry.value);
                 return true;
@@ -762,12 +1363,14 @@ private:
         return EmitKnownVariable(name, true);
     }
 
-    bool ParseIdentifier(std::string *value) {
+    // `letters`: also those beyond a to z (é, я), as a trigger's name can have
+    bool ParseIdentifier(std::string *value, bool letters = false) {
         SkipSpaces();
         const std::size_t start = position_;
         while (position_ < source_.size()) {
             const char c = source_[position_];
-            if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_' && c != '.') break;
+            if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_' && c != '.' &&
+                !(letters && static_cast<unsigned char>(c) >= 0x80u)) break;
             ++position_;
         }
         if (position_ == start) return false;
@@ -802,6 +1405,33 @@ private:
         return true;
     }
 
+    // One of a vector literal's numbers, also in parentheses (a let's value).
+    bool ParseVectorNumber(double *value) {
+        std::size_t open = 0u;
+        for (SkipSpaces(); Consume("("); SkipSpaces()) ++open;
+        if (!ParseNumber(value)) return false;
+        for (; open != 0u; --open) {
+            SkipSpaces();
+            if (!Consume(")")) return false;
+        }
+        return true;
+    }
+
+    // A whole number, in parentheses when a let names it (ExpandNames).
+    bool ParseTemporalCount(std::uint32_t *value) {
+        std::size_t open = 0u;
+        for (SkipSpaces(); Consume("("); SkipSpaces()) ++open;
+        const auto *const first = source_.data() + position_;
+        const auto result = std::from_chars(first, source_.data() + source_.size(), *value, 10);
+        if (result.ec != std::errc{}) return false;
+        position_ += static_cast<std::size_t>(result.ptr - first);
+        for (; open != 0u; --open) {
+            SkipSpaces();
+            if (!Consume(")")) return false;
+        }
+        return true;
+    }
+
     bool ConsumeComma() { SkipSpaces(); return Consume(","); }
     bool ConsumeKeyword(std::string_view keyword) {
         const auto identifier = [](char c) {
@@ -810,7 +1440,7 @@ private:
         if ((position_ != 0 && identifier(source_[position_ - 1])) ||
             position_ + keyword.size() > source_.size()) return false;
         for (std::size_t i = 0; i < keyword.size(); ++i)
-            if (std::tolower(static_cast<unsigned char>(source_[position_ + i])) != keyword[i]) return false;
+            if (AsciiToLower(source_[position_ + i]) != keyword[i]) return false;
         const std::size_t end = position_ + keyword.size();
         if (end < source_.size() && identifier(source_[end])) return false;
         position_ = end;
@@ -833,20 +1463,48 @@ private:
     std::vector<PhysicsSandboxCudaConditionInstruction> *output_;
     const ConditionVariables *telemetry_ = nullptr;
     const ConditionTriggers *triggers_ = nullptr;
+    const bool allowLastImprovement_;
+    const bool customTarget_;
     std::string contextError_;
     std::size_t position_ = 0u;
     std::size_t depth_ = 0u;
 };
 
 std::optional<std::string> ValidateInstructionTypes(
-        const std::vector<PhysicsSandboxCudaConditionInstruction> &instructions) {
+        const ConditionInstruction *instructions, std::size_t count) {
     using Opcode = PhysicsSandboxCudaConditionOpcode;
     std::vector<bool> vectors;
-    for (const auto &instruction : instructions) {
+    if (std::count_if(instructions, instructions + count, [](const auto &i) { return IsTemporal(i.opcode); }) >
+        static_cast<std::ptrdiff_t>(kMaximumTemporalPredicates))
+        return "at most eight readings of the latest ticks (ticks_at_least, ticks_ago, sum_ticks, max_ticks, first), those inside another one included";
+    for (std::size_t index = 0u; index < count; ++index) {
+        const auto &instruction = instructions[index];
         const auto opcode = instruction.opcode;
-        if (opcode == Opcode::Constant || opcode == Opcode::Scalar || opcode == Opcode::Previous ||
-            opcode == Opcode::ConstantVector || opcode == Opcode::Vector) {
-            vectors.push_back(opcode == Opcode::ConstantVector || opcode == Opcode::Vector);
+        if (opcode == kLastImprovementRule) continue;
+        if (IsTemporal(opcode)) {
+            if (!ValidTemporalOperands(instruction, count - index - 1u))
+                return "invalid reading of the latest ticks";
+            const auto span = static_cast<std::size_t>(instruction.z);
+            const auto *body = instructions + index + 1u;
+            if (!std::all_of(body, body + span, ValidTemporalBodyInstruction))
+                return "ticks_at_least, ticks_ago, sum_ticks, max_ticks and first take values of the run: not last_improvement values or the search's own time and attempt number";
+            // first() is about the window's first tick: never inside another reading or with one inside it
+            const auto isFirst = [](const ConditionInstruction &i) { return i.opcode == Opcode::FirstTick; };
+            const auto reads = [](const ConditionInstruction &i) { return IsTemporal(i.opcode); };
+            if (std::any_of(body, body + span, isFirst) || (opcode == Opcode::FirstTick && std::any_of(body, body + span, reads)))
+                return "first() cannot be inside ticks_at_least, ticks_ago, sum_ticks, max_ticks or first, or have one inside it";
+            if (const auto error = ValidateInstructionTypes(body, span)) return error;
+            vectors.push_back(false);
+            index += span;
+        } else if (opcode == Opcode::Constant || opcode == Opcode::Scalar || opcode == Opcode::Previous ||
+            opcode == Opcode::ConstantVector || opcode == Opcode::Vector || opcode == kStuntPoints ||
+            opcode == kCarTriggerDistance || IsLastImprovementSource(opcode)) {
+            vectors.push_back(opcode == Opcode::ConstantVector || opcode == Opcode::Vector || opcode == kLastImprovementVector);
+        } else if (IsTriggerZone(opcode)) {
+            if (opcode != Opcode::TriggerDistance) vectors.push_back(false);
+            else if (vectors.empty() || !vectors.back()) return "distance to a shape requires a point";
+            vectors.back() = false;
+            index += static_cast<std::size_t>(instruction.z);
         } else if (opcode == Opcode::WheelShapeDistance) {
             if (vectors.empty() || !vectors.back()) return "distance to a wheel's geometry requires a point";
             vectors.back() = false;
@@ -868,9 +1526,18 @@ std::optional<std::string> ValidateInstructionTypes(
     return std::nullopt;
 }
 
-Value Angles(float x, float y, float z, float w) {
-    const ConditionCarAngles angles = CarAnglesFromRotation(x, y, z, w);
-    return {angles.yaw, angles.pitch, angles.roll, true};
+std::optional<std::string> ValidateInstructionTypes(
+        const std::vector<ConditionInstruction> &instructions) {
+    // (first: the reads below rely on it)
+    if (!trigger_zone::Whole(instructions.data(), static_cast<std::uint32_t>(instructions.size()),
+                [](const ConditionInstruction &i) { return IsTriggerZone(i.opcode); },
+                [](const ConditionInstruction &i) { return i.opcode == ConditionOpcode::ConstantVector; }))
+        return "invalid box or shape";
+    return ValidateInstructionTypes(instructions.data(), instructions.size());
+}
+
+double AngleOf(double (*angle)(float, float, float, float), const PhysicsSandboxStateView &state) {
+    return angle(state.car.rotationX, state.car.rotationY, state.car.rotationZ, state.car.rotationW);
 }
 
 Value Source(PhysicsSandboxCudaConditionValue source,
@@ -888,12 +1555,18 @@ Value Source(PhysicsSandboxCudaConditionValue source,
     case PhysicsSandboxCudaConditionValue::PreviousLocalVelocity: return vec(previous.car.localSpeed);
     case PhysicsSandboxCudaConditionValue::AngularVelocity: return vec(current.car.angularSpeed);
     case PhysicsSandboxCudaConditionValue::PreviousAngularVelocity: return vec(previous.car.angularSpeed);
-    case PhysicsSandboxCudaConditionValue::Yaw: return {Angles(current.car.rotationX,current.car.rotationY,current.car.rotationZ,current.car.rotationW).x};
-    case PhysicsSandboxCudaConditionValue::Pitch: return {Angles(current.car.rotationX,current.car.rotationY,current.car.rotationZ,current.car.rotationW).y};
-    case PhysicsSandboxCudaConditionValue::Roll: return {Angles(current.car.rotationX,current.car.rotationY,current.car.rotationZ,current.car.rotationW).z};
-    case PhysicsSandboxCudaConditionValue::PreviousYaw: return {Angles(previous.car.rotationX,previous.car.rotationY,previous.car.rotationZ,previous.car.rotationW).x};
-    case PhysicsSandboxCudaConditionValue::PreviousPitch: return {Angles(previous.car.rotationX,previous.car.rotationY,previous.car.rotationZ,previous.car.rotationW).y};
-    case PhysicsSandboxCudaConditionValue::PreviousRoll: return {Angles(previous.car.rotationX,previous.car.rotationY,previous.car.rotationZ,previous.car.rotationW).z};
+    case PhysicsSandboxCudaConditionValue::BodyAngularVelocity:
+    case PhysicsSandboxCudaConditionValue::PreviousBodyAngularVelocity: {
+        const auto &sample = source == PhysicsSandboxCudaConditionValue::BodyAngularVelocity ? current : previous;
+        const auto b = forevervalidator::experimental::ProjectBodyAngularVelocity(sample.body, sample.car.angularSpeed);
+        return {b.pitch, b.yaw, b.roll, true};
+    }
+    case PhysicsSandboxCudaConditionValue::Yaw: return {AngleOf(CarYawFromRotation, current)};
+    case PhysicsSandboxCudaConditionValue::Pitch: return {AngleOf(CarPitchFromRotation, current)};
+    case PhysicsSandboxCudaConditionValue::Roll: return {AngleOf(CarRollFromRotation, current)};
+    case PhysicsSandboxCudaConditionValue::PreviousYaw: return {AngleOf(CarYawFromRotation, previous)};
+    case PhysicsSandboxCudaConditionValue::PreviousPitch: return {AngleOf(CarPitchFromRotation, previous)};
+    case PhysicsSandboxCudaConditionValue::PreviousRoll: return {AngleOf(CarRollFromRotation, previous)};
     case PhysicsSandboxCudaConditionValue::Speed: return {length(current.car.linearSpeed)};
     case PhysicsSandboxCudaConditionValue::PreviousSpeed: return {length(previous.car.linearSpeed)};
     case PhysicsSandboxCudaConditionValue::LocalSpeed: return {length(current.car.localSpeed)};
@@ -911,7 +1584,9 @@ Value Source(PhysicsSandboxCudaConditionValue source,
     case PhysicsSandboxCudaConditionValue::LastRestartTime: return {context.lastRestartTimeSeconds};
     case PhysicsSandboxCudaConditionValue::CurrentTime: return {context.currentTimeSeconds};
     case PhysicsSandboxCudaConditionValue::CompletedLaps: return {static_cast<double>(current.completedLaps)};
-    case PhysicsSandboxCudaConditionValue::CheckpointCount: return {static_cast<double>(current.checkpointsCollected)};
+    case PhysicsSandboxCudaConditionValue::CheckpointCount:
+        // with every pass of the lap line and the finish
+        return {static_cast<double>(current.checkpointsCollected) + static_cast<double>(current.completedLaps)};
     case PhysicsSandboxCudaConditionValue::InputSteer: return {static_cast<double>(current.steering) * 65536.0};
     case PhysicsSandboxCudaConditionValue::InputAccelerate: return {current.accelerate};
     case PhysicsSandboxCudaConditionValue::InputBrake: return {current.brake};
@@ -934,19 +1609,270 @@ Value Source(PhysicsSandboxCudaConditionValue source,
 
 }  // namespace
 
-std::optional<Value> EvaluateInstructions(
-        const std::vector<PhysicsSandboxCudaConditionInstruction> &instructions,
+std::optional<std::string> ValidateConditionInstructionTypes(
+        const std::vector<forevervalidator::experimental::PhysicsSandboxCudaConditionInstruction> &instructions) {
+    for (const auto &i : instructions) {
+        if (IsTriggerZone(i.opcode) || i.opcode == ConditionOpcode::FirstTick)
+            return "first, entry_time and entry_speed are only for Custom targets";
+        if (!IsLastImprovementSource(i.opcode)) continue;
+        // The evaluator's generic source enum includes map and engine clock
+        // values; those are not accepted-car reads in the source language.
+        const auto &symbols = ConditionSymbols();
+        if (std::none_of(symbols.begin(), symbols.end(), [&](const auto &symbol) {
+                return symbol.lastImprovement && symbol.value == i.value &&
+                       (symbol.type == "vector") == (i.opcode == kLastImprovementVector) &&
+                       i.x == static_cast<double>(symbol.component);
+            })) return "invalid accepted-car source or component";
+    }
+    return ValidateInstructionTypes(instructions);
+}
+
+// The values an evaluation holds: an instruction adds one at most, and more
+// than 32 end it. Judged every tick, so without memory of its own.
+class ValueStack {
+public:
+    ValueStack() noexcept {}
+    std::size_t size() const { return size_; }
+    bool empty() const { return size_ == 0u; }
+    Value &back() { return values_[size_ - 1u]; }
+    const Value &operator[](std::size_t index) const { return values_[index]; }
+    void push_back(const Value &value) { ::new (static_cast<void *>(&values_[size_++])) Value(value); }
+    // A number alone, written where it stays: one made elsewhere and copied
+    // from there as a whole is read before its parts have arrived.
+    void push_number(double number) {
+        Value &value = *::new (static_cast<void *>(&values_[size_++])) Value;
+        value.x = number;
+    }
+    void pop_back() { --size_; }
+
+private:
+    std::size_t size_ = 0u;
+    union {
+        Value values_[33];
+    };
+};
+static_assert(std::is_trivially_copyable<Value>::value && std::is_trivially_destructible<Value>::value,
+              "ValueStack drops its values");
+
+std::optional<bool> Compare(PhysicsSandboxCudaConditionOpcode opcode, double left, double right) {
+    switch (opcode) {
+    case PhysicsSandboxCudaConditionOpcode::Greater: return left > right;
+    case PhysicsSandboxCudaConditionOpcode::Less: return left < right;
+    case PhysicsSandboxCudaConditionOpcode::GreaterOrEqual: return left >= right;
+    case PhysicsSandboxCudaConditionOpcode::LessOrEqual: return left <= right;
+    case PhysicsSandboxCudaConditionOpcode::Equal: return left == right;
+    case PhysicsSandboxCudaConditionOpcode::NotEqual: return left != right;
+    default: return std::nullopt;
+    }
+}
+
+// The last two values into one. (Number by number: a whole value cannot be
+// read quickly right after its numbers were written.)
+inline void Operate(PhysicsSandboxCudaConditionOpcode opcode, ValueStack &stack) {
+    const double right = stack.back().x;
+    stack.pop_back();
+    Value &value = stack.back();
+    const double left = value.x;
+    const auto answers = [&value](bool holds) {
+        value.x = holds ? 1.0 : 0.0;
+        value.y = value.z = 0.0;
+        value.vector = false;
+    };
+    const auto becomes = [&value](double number) {
+        value.x = number;
+        value.y = value.z = 0.0;
+        value.vector = false;
+    };
+    switch (opcode) {
+    case PhysicsSandboxCudaConditionOpcode::Add: value.x = left + right; break;
+    case PhysicsSandboxCudaConditionOpcode::Subtract: value.x = left - right; break;
+    case PhysicsSandboxCudaConditionOpcode::Multiply: value.x = left * right; break;
+    case PhysicsSandboxCudaConditionOpcode::Divide: value.x = right == 0.0 ? 0.0 : left / right; break;
+    case PhysicsSandboxCudaConditionOpcode::Greater: answers(left > right); break;
+    case PhysicsSandboxCudaConditionOpcode::Less: answers(left < right); break;
+    case PhysicsSandboxCudaConditionOpcode::GreaterOrEqual: answers(left >= right); break;
+    case PhysicsSandboxCudaConditionOpcode::LessOrEqual: answers(left <= right); break;
+    case PhysicsSandboxCudaConditionOpcode::Equal: answers(left == right); break;
+    case PhysicsSandboxCudaConditionOpcode::NotEqual: answers(left != right); break;
+    case PhysicsSandboxCudaConditionOpcode::LogicalAnd: answers(left != 0.0 && right != 0.0); break;
+    case PhysicsSandboxCudaConditionOpcode::LogicalOr: answers(left != 0.0 || right != 0.0); break;
+    case PhysicsSandboxCudaConditionOpcode::Minimum: becomes(right < left ? right : left); break;
+    case PhysicsSandboxCudaConditionOpcode::Maximum: becomes(right > left ? right : left); break;
+    default: break;
+    }
+}
+
+std::optional<Value> EvaluateRange(
+        const ConditionInstruction *instructions, std::size_t instructionCount,
         const PhysicsSandboxStateView &previous,
         const PhysicsSandboxStateView &current,
-        const ConditionExecutionContext &context) {
-    std::vector<Value> stack;
-    stack.reserve(32u);
-    for (const auto &instruction : instructions) {
-        if (instruction.opcode == PhysicsSandboxCudaConditionOpcode::Constant) stack.push_back({instruction.x});
-        else if (instruction.opcode == PhysicsSandboxCudaConditionOpcode::ConstantVector) stack.push_back({instruction.x,instruction.y,instruction.z,true});
-        else if (instruction.opcode == PhysicsSandboxCudaConditionOpcode::Scalar || instruction.opcode == PhysicsSandboxCudaConditionOpcode::Vector) {
-            Value value = Source(instruction.value, previous, current, context);
-            if (instruction.opcode == PhysicsSandboxCudaConditionOpcode::Scalar && value.vector) {
+        const ConditionExecutionContext &context,
+        const CarTriggerDistances *carTriggerDistances,
+        const TemporalHistory *history = nullptr, TemporalSlots slots = {}) {
+    ValueStack stack;
+    for (std::size_t index = 0u; index < instructionCount; ++index) {
+        const auto &instruction = instructions[index];
+        // Most instructions are one of these.
+        switch (instruction.opcode) {
+        case PhysicsSandboxCudaConditionOpcode::Constant:
+            stack.push_number(instruction.x);
+            if (stack.size() > 32u) return std::nullopt;
+            continue;
+        case PhysicsSandboxCudaConditionOpcode::Scalar: {
+            const Value value = Source(instruction.value, previous, current, context);
+            const int component = value.vector ? static_cast<int>(instruction.x) : 1;
+            double number = component == 1 ? value.x : component == 2 ? value.y : component == 3 ? value.z : 0.0;
+            if (stack.size() > 30u) {
+                stack.push_number(number);
+                if (stack.size() > 32u) return std::nullopt;
+                continue;
+            }
+            // Mostly it is compared with a constant at once, and that is one
+            // of several that all have to hold.
+            const auto next = [&](std::size_t ahead) {
+                return index + ahead < instructionCount ? instructions[index + ahead].opcode
+                                                        : PhysicsSandboxCudaConditionOpcode::Scalar;
+            };
+            if (next(1u) == PhysicsSandboxCudaConditionOpcode::KilometersPerHour) {
+                number *= 3.6;
+                ++index;
+            }
+            if (next(1u) == PhysicsSandboxCudaConditionOpcode::Constant) {
+                if (const std::optional<bool> holds = Compare(next(2u), number, instructions[index + 1u].x)) {
+                    number = *holds ? 1.0 : 0.0;
+                    index += 2u;
+                    if (next(1u) == PhysicsSandboxCudaConditionOpcode::LogicalAnd && !stack.empty()) {
+                        Value &before = stack.back();
+                        before.x = before.x != 0.0 && *holds ? 1.0 : 0.0;
+                        before.y = before.z = 0.0;
+                        before.vector = false;
+                        ++index;
+                        continue;
+                    }
+                }
+            }
+            stack.push_number(number);
+            continue;
+        }
+        case PhysicsSandboxCudaConditionOpcode::Add:
+        case PhysicsSandboxCudaConditionOpcode::Subtract:
+        case PhysicsSandboxCudaConditionOpcode::Multiply:
+        case PhysicsSandboxCudaConditionOpcode::Divide:
+        case PhysicsSandboxCudaConditionOpcode::Greater:
+        case PhysicsSandboxCudaConditionOpcode::Less:
+        case PhysicsSandboxCudaConditionOpcode::GreaterOrEqual:
+        case PhysicsSandboxCudaConditionOpcode::LessOrEqual:
+        case PhysicsSandboxCudaConditionOpcode::Equal:
+        case PhysicsSandboxCudaConditionOpcode::NotEqual:
+        case PhysicsSandboxCudaConditionOpcode::LogicalAnd:
+        case PhysicsSandboxCudaConditionOpcode::LogicalOr:
+        case PhysicsSandboxCudaConditionOpcode::Minimum:
+        case PhysicsSandboxCudaConditionOpcode::Maximum:
+            if (stack.size() < 2u) return std::nullopt;
+            Operate(instruction.opcode, stack);
+            continue;
+        default: break;
+        }
+        if (IsTemporal(instruction.opcode)) {
+            if (!ValidTemporalOperands(instruction, instructionCount - index - 1u) || stack.size() >= 32u)
+                return std::nullopt;
+            if (history == nullptr) return std::nullopt;
+            const auto width = static_cast<std::uint32_t>(instruction.x);
+            if (instruction.opcode == ConditionOpcode::TicksAtLeast) {
+                const auto answer = history->ticks.AtLeast(slots.count++, width, static_cast<std::uint32_t>(instruction.y));
+                if (!answer.known) return std::nullopt;
+                stack.push_back({answer.holds ? 1.0 : 0.0});
+            } else if (instruction.opcode == ConditionOpcode::FirstTick) {
+                stack.push_back({history->ticks.First(slots.count++) ? 1.0 : 0.0});
+            } else {
+                const auto &values = history->scalars;
+                const auto channel = slots.scalar++;
+                const auto answer = instruction.opcode == ConditionOpcode::TickAgo ? values.Ago(channel, width)
+                                  : instruction.opcode == ConditionOpcode::SumTicks ? values.Sum(channel, width)
+                                                                                   : values.Maximum(channel, width);
+                if (!answer.known) return std::nullopt;
+                stack.push_back({answer.value});
+            }
+            // (its body was judged when the tick was recorded)
+            for (const auto end = index + static_cast<std::size_t>(instruction.z); index < end;)
+                slots.Skip(instructions[++index].opcode);
+            continue;
+        }
+        if (instruction.opcode == kLastImprovementRule) {
+            // The whole line depends on a reference. There isn't one until
+            // the independent target/rules have picked the base's score.
+            if (context.seedLastImprovement) {
+                if (!TemporalOperand(instruction.x, 1, static_cast<double>(instructionCount - index - 1u)))
+                    return std::nullopt;
+                stack.push_back({1.0});
+                const auto end = index + static_cast<std::size_t>(instruction.x);
+                while (index < end) slots.Skip(instructions[++index].opcode);
+            }
+            continue;
+        }
+        if (IsTriggerZone(instruction.opcode)) {
+            // (the GPU's TriggerZoneValue; ValidateInstructionTypes checked its numbers)
+            const auto *const zone = trigger_zone::Zone(&instruction);
+            if (instruction.opcode == ConditionOpcode::TriggerDistance) {
+                if (stack.empty() || !stack.back().vector) return std::nullopt;
+                const Value point = stack.back();
+                stack.back() = {trigger_zone::Distance(zone, {point.x, point.y, point.z})};
+            } else {
+                const auto point = [](const forevervalidator::Vector3 &value) {
+                    return trigger_zone::Point{value.x, value.y, value.z};
+                };
+                double fraction = 0.0, value = 0.0;
+                if (trigger_zone::Enters(zone, point(previous.car.position), point(current.car.position), &fraction))
+                    value = instruction.opcode == ConditionOpcode::TriggerEntryTime
+                            ? trigger_zone::EntrySeconds(static_cast<double>(current.timeMs), fraction)
+                            : trigger_zone::EntrySpeed(point(previous.car.linearSpeed), point(current.car.linearSpeed), fraction);
+                stack.push_back({value});
+            }
+            index += static_cast<std::size_t>(instruction.z);
+        } else if (IsCarTriggerDistance(instruction)) {
+            if (carTriggerDistances == nullptr) return std::nullopt;
+            // Mostly it is compared with a number at once: how far above that
+            // it is says nothing then.
+            const auto next = [&](std::size_t ahead) {
+                return index + ahead < instructionCount ? instructions[index + ahead].opcode : ConditionOpcode::Scalar;
+            };
+            double enough = std::numeric_limits<double>::infinity();
+            if (next(1u) == ConditionOpcode::Constant && Compare(next(2u), 0.0, 0.0)) enough = instructions[index + 1u].x;
+            else if (!stack.empty() && !stack.back().vector && Compare(next(1u), 0.0, 0.0)) enough = stack.back().x;
+            const auto distance = carTriggerDistances->Measure(static_cast<int>(instruction.x), current, enough);
+            if (!distance) return std::nullopt;
+            stack.push_back({*distance});
+        } else if (instruction.opcode == kStuntPoints) {
+            // An ordinary track has no points, distinct from a real Stunts
+            // score of zero. Don't let !=, negation, or arithmetic turn an
+            // unavailable score into a valid tick.
+            if (!current.stuntsScore) return std::nullopt;
+            stack.push_back({static_cast<double>(*current.stuntsScore)});
+        } else if (instruction.opcode == PhysicsSandboxCudaConditionOpcode::ConstantVector) stack.push_back({instruction.x,instruction.y,instruction.z,true});
+        else if (instruction.opcode == PhysicsSandboxCudaConditionOpcode::Vector ||
+                 IsLastImprovementSource(instruction.opcode)) {
+            const bool accepted = IsLastImprovementSource(instruction.opcode);
+            Value value;
+            if (accepted && context.lastImprovementNativeReadings) {
+                const auto &readings = *context.lastImprovementNativeReadings;
+                const auto it = std::find_if(readings.begin(), readings.end(), [&](const auto &reading) {
+                    return reading.source == instruction.value;
+                });
+                if (it == readings.end()) return std::nullopt;
+                const auto &native = it->value;
+                if ((instruction.opcode == kLastImprovementVector && !native.vector) ||
+                    !std::isfinite(native.x) ||
+                    (native.vector && (!std::isfinite(native.y) || !std::isfinite(native.z))))
+                    return std::nullopt;
+                value = {native.x, native.y, native.z, native.vector};
+            } else if (accepted) {
+                if (!context.lastImprovementState) return std::nullopt;
+                value = Source(instruction.value, *context.lastImprovementState,
+                               *context.lastImprovementState, context);
+            } else {
+                value = Source(instruction.value, previous, current, context);
+            }
+            if (instruction.opcode == kLastImprovementScalar && value.vector) {
                 const int component = static_cast<int>(instruction.x);
                 value = {component == 1 ? value.x : component == 2 ? value.y : component == 3 ? value.z : 0.0};
             }
@@ -990,26 +1916,9 @@ std::optional<Value> EvaluateInstructions(
                 : instruction.opcode == PhysicsSandboxCudaConditionOpcode::SquareRoot ? std::sqrt(x)
                                                                                       : std::round(x);
         } else {
-            if (stack.size() < 2u) return std::nullopt;
-            Value right = stack.back(); stack.pop_back(); Value &left = stack.back();
-            switch (instruction.opcode) {
-            case PhysicsSandboxCudaConditionOpcode::Distance: left = {std::sqrt((left.x-right.x)*(left.x-right.x)+(left.y-right.y)*(left.y-right.y)+(left.z-right.z)*(left.z-right.z))}; break;
-            case PhysicsSandboxCudaConditionOpcode::Add: left.x += right.x; break;
-            case PhysicsSandboxCudaConditionOpcode::Subtract: left.x -= right.x; break;
-            case PhysicsSandboxCudaConditionOpcode::Multiply: left.x *= right.x; break;
-            case PhysicsSandboxCudaConditionOpcode::Divide: left.x = right.x == 0.0 ? 0.0 : left.x/right.x; break;
-            case PhysicsSandboxCudaConditionOpcode::Greater: left={left.x>right.x?1.0:0.0}; break;
-            case PhysicsSandboxCudaConditionOpcode::Less: left={left.x<right.x?1.0:0.0}; break;
-            case PhysicsSandboxCudaConditionOpcode::GreaterOrEqual: left={left.x>=right.x?1.0:0.0}; break;
-            case PhysicsSandboxCudaConditionOpcode::LessOrEqual: left={left.x<=right.x?1.0:0.0}; break;
-            case PhysicsSandboxCudaConditionOpcode::Equal: left={left.x==right.x?1.0:0.0}; break;
-            case PhysicsSandboxCudaConditionOpcode::NotEqual: left={left.x!=right.x?1.0:0.0}; break;
-            case PhysicsSandboxCudaConditionOpcode::LogicalAnd: left={left.x!=0.0&&right.x!=0.0?1.0:0.0}; break;
-            case PhysicsSandboxCudaConditionOpcode::LogicalOr: left={left.x!=0.0||right.x!=0.0?1.0:0.0}; break;
-            case PhysicsSandboxCudaConditionOpcode::Minimum: left={right.x<left.x?right.x:left.x}; break;
-            case PhysicsSandboxCudaConditionOpcode::Maximum: left={right.x>left.x?right.x:left.x}; break;
-            default: return std::nullopt;
-            }
+            if (instruction.opcode != PhysicsSandboxCudaConditionOpcode::Distance || stack.size() < 2u) return std::nullopt;
+            const Value right = stack.back(); stack.pop_back(); Value &left = stack.back();
+            left = {std::sqrt((left.x-right.x)*(left.x-right.x)+(left.y-right.y)*(left.y-right.y)+(left.z-right.z)*(left.z-right.z))};
         }
         if (stack.size() > 32u) return std::nullopt;
     }
@@ -1020,14 +1929,383 @@ std::optional<Value> EvaluateInstructions(
     return stack[0];
 }
 
+namespace {
+std::optional<Value> EvaluateInstructions(
+        const std::vector<ConditionInstruction> &instructions,
+        const PhysicsSandboxStateView &previous, const PhysicsSandboxStateView &current,
+        const ConditionExecutionContext &context, const CarTriggerDistances *geometry,
+        const TemporalHistory *history = nullptr, TemporalSlots slots = {}) {
+    return EvaluateRange(instructions.data(), instructions.size(), previous, current, context,
+                         geometry, history, slots);
+}
+
+// The tick's answers and values of a program's reads, from its last read to its
+// first: one inside another is there when the outer one's body is judged.
+// Returns the places after the program's.
+TemporalSlots AdvanceTemporalRange(const std::vector<ConditionInstruction> &instructions,
+        const PhysicsSandboxStateView &previous, const PhysicsSandboxStateView &current,
+        const ConditionExecutionContext &context, const CarTriggerDistances *geometry,
+        TemporalHistory &history, TemporalSlots slots = {}) {
+    for (const auto &instruction : instructions) slots.Skip(instruction.opcode);
+    const auto after = slots;
+    for (std::size_t index = instructions.size(); index-- > 0u;) {
+        const auto &instruction = instructions[index];
+        if (!IsTemporal(instruction.opcode)) continue;
+        const auto inside = slots;
+        slots.SkipBack(instruction.opcode);
+        std::optional<Value> value;
+        if (ValidTemporalOperands(instruction, instructions.size() - index - 1u))
+            value = EvaluateRange(instructions.data() + index + 1u, static_cast<std::size_t>(instruction.z), previous,
+                                  current, context, geometry, &history, inside);
+        if (instruction.opcode == ConditionOpcode::TicksAtLeast)
+            history.ticks.Record(slots.count, value.has_value(), value && value->x != 0.0);
+        else if (instruction.opcode == ConditionOpcode::FirstTick)
+            history.ticks.RecordFirst(slots.count, value && value->x != 0.0);
+        else
+            history.scalars.Record(slots.scalar, value.has_value(), value ? value->x : 0.0);
+    }
+    return after;
+}
+
+// How many ticks a program looks at, the current one included (0: it has no
+// read): a read inside another one looks that much further back.
+std::uint32_t LookBackTicks(const ConditionInstruction *instructions, std::size_t count) {
+    std::uint32_t longest = 0u;
+    for (std::size_t index = 0u; index < count; ++index) {
+        const auto &instruction = instructions[index];
+        if (!IsTemporal(instruction.opcode)) continue;
+        if (!ValidTemporalOperands(instruction, count - index - 1u)) return longest;
+        const auto span = static_cast<std::size_t>(instruction.z);
+        const auto inner = LookBackTicks(instructions + index + 1u, span);
+        longest = std::max(longest, static_cast<std::uint32_t>(instruction.y) + (inner == 0u ? 0u : inner - 1u));
+        index += span;
+    }
+    return longest;
+}
+}  // namespace
+
+std::uint32_t CountTemporalPredicates(const std::vector<ConditionInstruction> &instructions) {
+    return static_cast<std::uint32_t>(std::count_if(instructions.begin(), instructions.end(),
+        [](const auto &i) { return IsTemporal(i.opcode); }));
+}
+
+std::uint32_t CountTemporalScalars(const std::vector<ConditionInstruction> &instructions) {
+    return static_cast<std::uint32_t>(std::count_if(instructions.begin(), instructions.end(),
+        [](const auto &i) { return IsTemporalScalar(i.opcode); }));
+}
+
+bool ConditionProgram::RefreshTemporalMetadata() {
+    const auto longest = [](const std::vector<ConditionInstruction> &instructions) {
+        return LookBackTicks(instructions.data(), instructions.size());
+    };
+    temporalCount_ = CountTemporalPredicates(cuda.instructions);
+    temporalScalarCount_ = CountTemporalScalars(cuda.instructions);
+    temporalPlainLength_ = longest(cuda.instructions);
+    if (cuda.windows.size() > PhysicsSandboxCudaMaximumConditionWindows) return false;
+    for (std::size_t index = 0; index < cuda.windows.size(); ++index) {
+        const auto &window = cuda.windows[index];
+        temporalCount_ += CountTemporalPredicates(window.instructions);
+        temporalScalarCount_ += CountTemporalScalars(window.instructions);
+        temporalWindowLengths_[index] = longest(window.instructions);
+    }
+    return temporalCount_ <= kMaximumTemporalPredicates;
+}
+
+std::int64_t ConditionProgram::FirstTemporalScoringTickMs(std::int64_t startMs, std::uint32_t tickDurationMs) const {
+    if (temporalPlainLength_ == 0u) return startMs;
+    return std::max<std::int64_t>(tickDurationMs,
+            startMs - static_cast<std::int64_t>(temporalPlainLength_ - 1u) * tickDurationMs);
+}
+
 bool ConditionProgram::Evaluate(
         const PhysicsSandboxStateView &previous,
         const PhysicsSandboxStateView &current,
         const ConditionExecutionContext &context) const {
-    if (cuda.instructions.empty()) return true;   // (windowed rules only)
+    if (cuda.instructions.empty()) return true;
     const auto value = EvaluateInstructions(
-            cuda.instructions, previous, current, context);
+            cuda.instructions, previous, current, context, carTriggerDistances_.get());
     return value && value->x != 0.0;
+}
+
+bool ConditionProgram::UsesLastImprovementState() const {
+    return HasLastImprovementSource(cuda.instructions) ||
+           std::any_of(cuda.windows.begin(), cuda.windows.end(), [](const auto &window) {
+               return HasLastImprovementSource(window.instructions);
+           });
+}
+
+std::vector<PhysicsSandboxCudaConditionValue> ConditionProgram::LastImprovementReads() const {
+    std::vector<PhysicsSandboxCudaConditionValue> result;
+    for (const auto &instruction : cuda.instructions) {
+        if (IsLastImprovementSource(instruction.opcode) &&
+            std::find(result.begin(), result.end(), instruction.value) == result.end()) {
+            result.push_back(instruction.value);
+        }
+    }
+    return result;
+}
+
+std::vector<NativeConditionReading> ConditionProgram::ReadLastImprovementState(
+        const PhysicsSandboxStateView &acceptedScoringTick) const {
+    const auto fields = LastImprovementReads();
+    std::vector<NativeConditionReading> result;
+    result.reserve(fields.size());
+    const ConditionExecutionContext context{};
+    for (const auto field : fields) {
+        // Use the CPU judge's existing current-tick reader without re-deriving
+        // wheel, quaternion, burnout or velocity semantics in the transport.
+        const auto v = Source(field, acceptedScoringTick, acceptedScoringTick, context);
+        if (!std::isfinite(v.x) || (v.vector && (!std::isfinite(v.y) || !std::isfinite(v.z))))
+            throw std::invalid_argument("The accepted CPU scoring tick has a non-finite car reading.");
+        result.push_back({field, {v.x, v.y, v.z, v.vector}});
+    }
+    return result;
+}
+
+std::optional<PhysicsSandboxCudaConditionProgram> ConditionProgram::BakeLastImprovementReferences(
+        const std::vector<NativeConditionReading> *accepted) const {
+    // The grammar only permits accepted-car reads in ordinary rules. A
+    // malformed saved/decoded program must not pass those opcodes to compute.
+    if (std::any_of(cuda.windows.begin(), cuda.windows.end(), [](const auto &window) {
+            return HasLastImprovementSource(window.instructions);
+        })) return std::nullopt;
+    const auto reads = LastImprovementReads();
+    if (accepted && (accepted->size() != reads.size() ||
+        !std::equal(reads.begin(), reads.end(), accepted->begin(),
+                    [](auto wanted, const auto &received) { return wanted == received.source; })))
+        return std::nullopt;
+
+    auto bound = cuda;
+    bound.instructions.clear();
+    bound.instructions.reserve(cuda.instructions.size());
+    std::size_t dependentThrough = 0u;  // exclusive
+    for (std::size_t index = 0u; index < cuda.instructions.size(); ++index) {
+        const auto &instruction = cuda.instructions[index];
+        if (instruction.opcode == kLastImprovementRule) {
+            const double n = instruction.x;
+            const auto remaining = cuda.instructions.size() - index - 1u;
+            if (index < dependentThrough || !(n >= 1.0 && n <= static_cast<double>(remaining)) ||
+                n != std::trunc(n)) return std::nullopt;
+            dependentThrough = index + 1u + static_cast<std::size_t>(n);
+            const auto first = cuda.instructions.begin() + static_cast<std::ptrdiff_t>(index + 1u);
+            const auto end = cuda.instructions.begin() + static_cast<std::ptrdiff_t>(dependentThrough);
+            const auto read = [](const auto &op) { return IsLastImprovementSource(op.opcode); };
+            const auto nested = [](const auto &op) { return op.opcode == kLastImprovementRule; };
+            if (std::none_of(first, end, read) || std::any_of(first, end, nested)) return std::nullopt;
+            if (!accepted) {
+                bound.instructions.push_back({ConditionOpcode::Constant, {}, 1.0});
+                index = dependentThrough - 1u;
+            }
+            continue;
+        }
+        if (!IsLastImprovementSource(instruction.opcode)) {
+            bound.instructions.push_back(instruction);
+            continue;
+        }
+        if (!accepted || index >= dependentThrough) return std::nullopt;
+        const auto it = std::find(reads.begin(), reads.end(), instruction.value);
+        if (it == reads.end()) return std::nullopt;
+        ConditionVariable value = (*accepted)[static_cast<std::size_t>(it - reads.begin())].value;
+        const bool vector = instruction.opcode == kLastImprovementVector;
+        if (vector && !value.vector) return std::nullopt;
+        if (!vector && value.vector) {
+            if (instruction.x == 2.0) value.x = value.y;
+            else if (instruction.x == 3.0) value.x = value.z;
+            else if (instruction.x != 1.0) return std::nullopt;
+        }
+        if (!std::isfinite(value.x) ||
+            (vector && (!std::isfinite(value.y) || !std::isfinite(value.z))))
+            return std::nullopt;
+        bound.instructions.push_back({vector ? ConditionOpcode::ConstantVector : ConditionOpcode::Constant,
+                                      {}, value.x, vector ? value.y : 0.0, vector ? value.z : 0.0});
+    }
+    if (ValidateInstructionTypes(bound.instructions)) return std::nullopt;
+    return bound;
+}
+
+bool UsesStuntPoints(const std::vector<PhysicsSandboxCudaConditionInstruction> &instructions) {
+    return std::any_of(instructions.begin(), instructions.end(), [](const auto &instruction) {
+        return instruction.opcode == kStuntPoints;
+    });
+}
+
+bool ConditionProgram::UsesStuntPoints() const {
+    return forevertas::UsesStuntPoints(cuda.instructions) ||
+           std::any_of(cuda.windows.begin(), cuda.windows.end(), [](const auto &window) {
+               return forevertas::UsesStuntPoints(window.instructions);
+           });
+}
+
+bool UsesCarTriggerDistance(const std::vector<PhysicsSandboxCudaConditionInstruction> &instructions) {
+    return std::any_of(instructions.begin(), instructions.end(), IsCarTriggerDistance);
+}
+
+std::optional<int> CarTriggerDistanceSlot(const PhysicsSandboxCudaConditionInstruction &instruction) {
+    return IsCarTriggerDistance(instruction) ? std::optional<int>(static_cast<int>(instruction.x)) : std::nullopt;
+}
+
+bool ConditionProgram::UsesCarTriggerDistance() const {
+    return forevertas::UsesCarTriggerDistance(cuda.instructions) ||
+           std::any_of(cuda.windows.begin(), cuda.windows.end(), [](const auto &window) {
+               return forevertas::UsesCarTriggerDistance(window.instructions);
+           });
+}
+
+void ConditionProgram::BindCarTriggerDistances(
+        std::shared_ptr<const CarTriggerDistances> geometry, bool strict) {
+    if (strict) {
+        CheckCarTriggerDistances(cuda.instructions, geometry.get());
+        for (const auto &window : cuda.windows)
+            CheckCarTriggerDistances(window.instructions, geometry.get());
+    }
+    carTriggerDistances_ = std::move(geometry);
+}
+
+bool UsesSearchClock(const std::vector<PhysicsSandboxCudaConditionInstruction>& instructions) {
+    using Value = PhysicsSandboxCudaConditionValue;
+    return std::any_of(instructions.begin(),instructions.end(),[](const auto &op){
+        return (op.opcode == ConditionOpcode::Scalar || op.opcode == ConditionOpcode::Previous) &&
+               (op.value == Value::CurrentTime || op.value == Value::LastImprovementTime || op.value == Value::LastRestartTime);
+    });
+}
+bool ConditionProgram::UsesSearchClock() const {
+    return forevertas::UsesSearchClock(cuda.instructions) ||
+           std::any_of(cuda.windows.begin(),cuda.windows.end(),[](const auto &w){return forevertas::UsesSearchClock(w.instructions);});
+}
+
+bool UsesAttemptNumber(const std::vector<PhysicsSandboxCudaConditionInstruction> &instructions) {
+    return std::any_of(instructions.begin(), instructions.end(), [](const auto &op) {
+        return (op.opcode == ConditionOpcode::Scalar || op.opcode == ConditionOpcode::Previous) &&
+               op.value == PhysicsSandboxCudaConditionValue::Iterations;
+    });
+}
+bool ConditionProgram::UsesAttemptNumber() const {
+    return forevertas::UsesAttemptNumber(cuda.instructions) ||
+           std::any_of(cuda.windows.begin(), cuda.windows.end(),
+                       [](const auto &window) { return forevertas::UsesAttemptNumber(window.instructions); });
+}
+// What PhysicsSandboxTicks::Read puts into a state after KeepCarCondition only.
+static bool ReadsCarCondition(const PhysicsSandboxCudaConditionInstruction &op) {
+    using Value = PhysicsSandboxCudaConditionValue;
+    if (op.opcode == kStuntPoints) return true;
+    if (op.opcode != ConditionOpcode::Scalar && op.opcode != ConditionOpcode::Vector &&
+        op.opcode != ConditionOpcode::Previous) return false;
+    switch (op.value) {
+    case Value::FreeWheeling:
+    case Value::LateralContact:
+    case Value::Sliding:
+    case Value::Gear:
+    case Value::Rpm:
+    case Value::TurningRate:
+    case Value::TurboType:
+    case Value::TurboBoostFactor:
+    case Value::Burnout:
+    case Value::BurnoutPhase:
+        return true;
+    default:
+        break;
+    }
+    const auto isWheel = [&](Value first) {
+        const auto raw = static_cast<std::uint32_t>(op.value), from = static_cast<std::uint32_t>(first);
+        return raw >= from && raw < from + 4u;
+    };
+    return isWheel(Value::WheelGroundContact0) || isWheel(Value::WheelSliding0) || isWheel(Value::WheelSurface0);
+}
+// The same after KeepWheelShapes.
+static bool ReadsWheelShapes(const PhysicsSandboxCudaConditionInstruction &op) {
+    return op.opcode == ConditionOpcode::WheelShapeDistance || IsCarTriggerDistance(op);
+}
+bool ReadsDriveOnly(const std::vector<PhysicsSandboxCudaConditionInstruction> &instructions) {
+    return std::all_of(instructions.begin(), instructions.end(), [](const auto &op) {
+        using Value = PhysicsSandboxCudaConditionValue;
+        if (ReadsWheelShapes(op)) return true;
+        if (op.opcode != ConditionOpcode::Scalar && op.opcode != ConditionOpcode::Vector &&
+            op.opcode != ConditionOpcode::Previous) return true;
+        switch (op.value) {
+        case Value::Position:
+        case Value::PreviousPosition:
+        case Value::Velocity:
+        case Value::PreviousVelocity:
+        case Value::LocalVelocity:
+        case Value::PreviousLocalVelocity:
+        case Value::AngularVelocity:
+        case Value::PreviousAngularVelocity:
+        case Value::BodyAngularVelocity:
+        case Value::PreviousBodyAngularVelocity:
+        case Value::Yaw:
+        case Value::Pitch:
+        case Value::Roll:
+        case Value::PreviousYaw:
+        case Value::PreviousPitch:
+        case Value::PreviousRoll:
+        case Value::Speed:
+        case Value::PreviousSpeed:
+        case Value::LocalSpeed:
+        case Value::PreviousLocalSpeed:
+        case Value::CompletedLaps:
+        case Value::CheckpointCount:
+        case Value::InputSteer:
+        case Value::InputAccelerate:
+        case Value::InputBrake:
+        case Value::RaceTime:
+        case Value::MapCheckpoints:
+        case Value::MapLaps:
+            return true;
+        default:
+            return ReadsCarCondition(op);
+        }
+    });
+}
+bool ReadsCarCondition(const std::vector<PhysicsSandboxCudaConditionInstruction> &instructions) {
+    return std::any_of(instructions.begin(), instructions.end(), [](const auto &op) { return ReadsCarCondition(op); });
+}
+bool ConditionProgram::ReadsCarCondition() const {
+    return forevertas::ReadsCarCondition(cuda.instructions) ||
+           std::any_of(cuda.windows.begin(), cuda.windows.end(),
+                       [](const auto &window) { return forevertas::ReadsCarCondition(window.instructions); });
+}
+bool ReadsWheelShapes(const std::vector<PhysicsSandboxCudaConditionInstruction> &instructions) {
+    return std::any_of(instructions.begin(), instructions.end(), [](const auto &op) { return ReadsWheelShapes(op); });
+}
+bool ConditionProgram::ReadsWheelShapes() const {
+    return forevertas::ReadsWheelShapes(cuda.instructions) ||
+           std::any_of(cuda.windows.begin(), cuda.windows.end(),
+                       [](const auto &window) { return forevertas::ReadsWheelShapes(window.instructions); });
+}
+bool ConditionProgram::ReadsDriveOnly() const {
+    return forevertas::ReadsDriveOnly(cuda.instructions) &&
+           std::all_of(cuda.windows.begin(), cuda.windows.end(),
+                       [](const auto &window) { return forevertas::ReadsDriveOnly(window.instructions); });
+}
+bool ConditionProgram::WindowsUseAttemptContext() const {
+    using Value = PhysicsSandboxCudaConditionValue;
+    return std::any_of(cuda.windows.begin(), cuda.windows.end(), [](const auto &window) {
+        return std::any_of(window.instructions.begin(), window.instructions.end(), [](const auto &instruction) {
+            if (instruction.opcode != ConditionOpcode::Scalar &&
+                instruction.opcode != ConditionOpcode::Previous) return false;
+            switch (instruction.value) {
+            case Value::Iterations:
+            case Value::LastImprovementTime:
+            case Value::LastRestartTime:
+            case Value::CurrentTime:
+                return true;
+            default:
+                return false;
+            }
+        });
+    });
+}
+
+std::int64_t ConditionProgram::FirstWindowTickMs(std::uint32_t tickDurationMs) const {
+    std::int64_t first = std::numeric_limits<std::int64_t>::max();
+    for (std::size_t index = 0; index < cuda.windows.size(); ++index) {
+        const auto &window = cuda.windows[index];
+        auto start = ((window.fromMs + tickDurationMs - 1) / tickDurationMs) * tickDurationMs;
+        if (index < PhysicsSandboxCudaMaximumConditionWindows && temporalWindowLengths_[index] != 0u)
+            start -= static_cast<std::int64_t>(temporalWindowLengths_[index] - 1u) * tickDurationMs;
+        first = std::min(first, std::max<std::int64_t>(tickDurationMs, start));
+    }
+    return first;
 }
 
 std::int64_t ConditionProgram::WindowsEndMs() const {
@@ -1039,12 +2317,33 @@ std::int64_t ConditionProgram::WindowsEndMs() const {
 bool ConditionProgram::Tick(const PhysicsSandboxStateView &previous, const PhysicsSandboxStateView &current,
                             const ConditionExecutionContext &context, ConditionWindowState &state) const {
     const auto time = static_cast<std::int64_t>(current.timeMs);
+    TemporalSlots slots;
+    const auto temporalCount = TemporalPredicateCount();
+    TemporalHistory *history = nullptr;
+    if (temporalCount > kMaximumTemporalPredicates) return false;
+    if (temporalCount != 0u) {
+        if (state.history.empty()) state.history.emplace_back();
+        history = &state.history.front();
+        history->Begin(time, kTemporalPhysicsTickMs, temporalCount - temporalScalarCount_, temporalScalarCount_);
+        slots = AdvanceTemporalRange(cuda.instructions, previous, current, context,
+                                    carTriggerDistances_.get(), *history);
+        auto advanceSlots = slots;
+        for (const auto &window : cuda.windows)
+            advanceSlots = AdvanceTemporalRange(window.instructions, previous, current,
+                       context, carTriggerDistances_.get(), *history, advanceSlots);
+    }
     for (std::size_t index = 0; index < cuda.windows.size() && !state.failed; ++index) {
         const auto &window = cuda.windows[index];
         const std::uint32_t bit = 1u << index;
+        const auto windowSlots = slots;
+        if (temporalCount != 0u) {
+            for (const auto &instruction : window.instructions) slots.Skip(instruction.opcode);
+        }
         if (window.once && (state.met & bit) != 0u) continue;
         if (time >= window.fromMs && time <= window.toMs) {
-            const auto value = EvaluateInstructions(window.instructions, previous, current, context);
+            const auto value = EvaluateInstructions(
+                    window.instructions, previous, current, context, carTriggerDistances_.get(),
+                    history, windowSlots);
             const bool holds = value && value->x != 0.0;
             if (window.once && holds) state.met |= bit;
             if (!window.once && !holds) state.failed = true;
@@ -1052,7 +2351,12 @@ bool ConditionProgram::Tick(const PhysicsSandboxStateView &previous, const Physi
             state.failed = true;   // (its window is over, unmet)
         }
     }
-    return !state.failed && Evaluate(previous, current, context);
+    if (state.failed) return false;
+    if (temporalCount == 0u) return Evaluate(previous, current, context);
+    if (cuda.instructions.empty()) return true;
+    const auto value = EvaluateInstructions(cuda.instructions, previous, current, context,
+                                             carTriggerDistances_.get(), history);
+    return value && value->x != 0.0;
 }
 
 bool ConditionProgram::Met(const ConditionWindowState &state) const {
@@ -1063,36 +2367,75 @@ bool ConditionProgram::Met(const ConditionWindowState &state) const {
     return true;
 }
 
+void ScalarExpressionProgram::BindCarTriggerDistances(
+        std::shared_ptr<const CarTriggerDistances> geometry, bool strict) {
+    if (strict) CheckCarTriggerDistances(instructions, geometry.get());
+    carTriggerDistances_ = std::move(geometry);
+}
+
 std::optional<double> ScalarExpressionProgram::Evaluate(
         const PhysicsSandboxStateView &previous,
         const PhysicsSandboxStateView &current,
-        const ConditionExecutionContext &context) const {
+        const ConditionExecutionContext &context,
+        double enough) const {
+    if (instructions.size() == 1u && IsCarTriggerDistance(instructions.front())) {
+        if (carTriggerDistances_ == nullptr) return std::nullopt;
+        const auto distance =
+                carTriggerDistances_->Measure(static_cast<int>(instructions.front().x), current, enough);
+        return distance && std::isfinite(*distance) ? distance : std::nullopt;
+    }
     const auto value = EvaluateInstructions(
-            instructions, previous, current, context);
+            instructions, previous, current, context, carTriggerDistances_.get());
+    return value ? std::optional<double>(value->x) : std::nullopt;
+}
+
+void ScalarExpressionProgram::AdvanceTemporal(
+        const PhysicsSandboxStateView &previous, const PhysicsSandboxStateView &current,
+        const ConditionExecutionContext &context, TemporalHistory &history) const {
+    const auto count = CountTemporalPredicates(instructions);
+    if (count == 0u || count > kMaximumTemporalPredicates) return;
+    const auto numerics = CountTemporalScalars(instructions);
+    history.Begin(current.timeMs, kTemporalPhysicsTickMs, count - numerics, numerics);
+    AdvanceTemporalRange(instructions, previous, current, context, carTriggerDistances_.get(), history);
+}
+
+std::optional<double> ScalarExpressionProgram::ReadTemporal(
+        const PhysicsSandboxStateView &previous, const PhysicsSandboxStateView &current,
+        const ConditionExecutionContext &context, const TemporalHistory &history) const {
+    const auto value = EvaluateInstructions(instructions, previous, current, context,
+                                             carTriggerDistances_.get(), &history);
     return value ? std::optional<double>(value->x) : std::nullopt;
 }
 
 ScalarExpressionCompileResult CompileScalarExpression(
         const std::string &source,
         const ConditionVariables &variables,
-        const ConditionTriggers &triggers) {
+        const ConditionTriggers &triggers,
+        bool customTarget) {
     if (source.size() > kMaximumSourceBytes) return {{}, "expression exceeds the 16384-byte source limit"};
     ScalarExpressionProgram program;
     std::string error;
     const std::string text = BlankBlockComments(source);
-    Parser parser(StripScriptComment(text), variables, &program.instructions, nullptr, &triggers);
+    Parser parser(StripScriptComment(text), variables, &program.instructions, nullptr, &triggers, false, customTarget);
     if (!parser.ParseExpression(&error)) return {{}, error};
     if (program.instructions.size() > kMaximumInstructions) {
         return {{}, "expression exceeds the 2048-instruction limit"};
     }
     if (const auto typeError = ValidateInstructionTypes(program.instructions)) return {{}, typeError};
-    // (a car at rest with wheels: an expression that has a value somewhere)
-    PhysicsSandboxStateView emptyState;
-    for (auto &wheel : emptyState.wheelShapes) wheel.radii = {1.0f, 1.0f, 1.0f};
-    if (!program.Evaluate(emptyState, emptyState, {})) {
+    // A constant without a value has none on any tick. One that reads the
+    // car may have none on some (sqrt below 0): those ticks don't count.
+    if (!ReadsState(program.instructions) && !program.Evaluate({}, {}, {})) {
         return {{}, "expression must produce a finite scalar"};
     }
     return {std::move(program), std::nullopt};
+}
+
+bool ReadsState(const std::vector<PhysicsSandboxCudaConditionInstruction> &instructions) {
+    using Opcode = PhysicsSandboxCudaConditionOpcode;
+    return std::any_of(instructions.begin(), instructions.end(), [](const auto &instruction) {
+        return instruction.opcode == Opcode::Scalar || instruction.opcode == Opcode::Vector ||
+               instruction.opcode > Opcode::Maximum;
+    });
 }
 
 ScalarExpressionCompileResult CompileTelemetryExpression(
@@ -1144,7 +2487,7 @@ std::optional<WindowPrefix> ReadWindowPrefix(std::string_view line, std::string 
     const auto word = [&](std::string_view name) {
         if (line.size() - at <= name.size()) return false;
         for (std::size_t i = 0; i < name.size(); ++i)
-            if (std::tolower(static_cast<unsigned char>(line[at + i])) != name[i]) return false;
+            if (AsciiToLower(line[at + i]) != name[i]) return false;
         return std::isspace(static_cast<unsigned char>(line[at + name.size()])) != 0;
     };
     if (word("always")) at += 6;
@@ -1153,7 +2496,9 @@ std::optional<WindowPrefix> ReadWindowPrefix(std::string_view line, std::string 
     const auto seconds = [&](std::int64_t *ms) {
         skip();
         double value = 0.0;
-        const auto [end, failure] = std::from_chars(line.data() + at, line.data() + line.size(), value);
+        // ("2..4.5": the number ends before the dots, not after the first)
+        const std::size_t stop = std::min(line.find("..", at), line.size());
+        const auto [end, failure] = std::from_chars(line.data() + at, line.data() + stop, value);
         if (failure != std::errc{} || !std::isfinite(value) || value < 0.0) return false;
         at = static_cast<std::size_t>(end - line.data());
         *ms = std::llround(value * 1000.0);
@@ -1186,12 +2531,6 @@ namespace {
 bool IdentifierStart(char c) { return std::isalpha(static_cast<unsigned char>(c)) || c == '_'; }
 bool IdentifierChar(char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; }
 
-std::string Lower(std::string_view text) {
-    std::string result(text);
-    std::transform(result.begin(), result.end(), result.begin(), [](unsigned char c) { return std::tolower(c); });
-    return result;
-}
-
 std::string_view TrimView(std::string_view text) {
     while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) text.remove_prefix(1);
     while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) text.remove_suffix(1);
@@ -1220,7 +2559,7 @@ std::optional<LetLine> ReadLet(std::string_view line, std::string *error) {
     }
     static const std::vector<std::string> reserved{"car", "race", "input", "map", "previous", "prev", "let", "and",
                                                    "or", "not", "min", "max", "target", "always", "once", "true",
-                                                   "false", "var", "variable"};
+                                                   "false", "var", "variable", "last_improvement"};
     if (std::find(reserved.begin(), reserved.end(), Lower(name)) != reserved.end()) {
         *error = std::string(name) + " is a word the scripts already use: pick another name";
         return std::nullopt;
@@ -1235,7 +2574,9 @@ std::optional<LetLine> ReadLet(std::string_view line, std::string *error) {
 
 // The line with each name defined so far read as its value, outside quoted
 // names and comments; a member (`.name`) or a function (`name(`) is left.
-std::string ExpandNames(std::string_view line, const std::vector<std::pair<std::string, std::string>> &names) {
+// Stops (and leaves *full true) before the line gets longer than `room`.
+std::string ExpandNames(std::string_view line, const std::vector<std::pair<std::string, std::string>> &names,
+                        std::size_t room, bool *full) {
     std::string out;
     out.reserve(line.size());
     for (std::size_t i = 0; i < line.size();) {
@@ -1265,6 +2606,10 @@ std::string ExpandNames(std::string_view line, const std::vector<std::pair<std::
             const auto found = std::find_if(names.rbegin(), names.rend(),
                                             [&](const auto &entry) { return entry.first == key; });
             if (!member && !call && found != names.rend()) {
+                if (found->second.size() > room - std::min(room, out.size())) {
+                    *full = true;
+                    return out;
+                }
                 out += '(';
                 out += found->second;
                 out += ')';
@@ -1290,22 +2635,38 @@ ScriptLetsResult ExpandScriptLets(const std::string &written) {
     std::string line;
     std::size_t lineNumber = 0;
     bool first = true;
+    // Each let may hold the ones above it several times: what they expand
+    // to, together, is bounded (far above what the rules may hold).
+    std::size_t room = source.size() + kMaximumExpandedBytes;
+    const auto expand = [&](std::string_view text, bool *full) {
+        std::string expanded = ExpandNames(text, names, room, full);
+        *full = *full || expanded.size() > room;
+        room -= std::min(room, expanded.size());
+        return expanded;
+    };
     while (std::getline(lines, line)) {
         ++lineNumber;
         if (!first) result.expanded += '\n';
         first = false;
         std::string error;
+        bool full = false;
         const std::optional<LetLine> let = ReadLet(line, &error);
         if (!error.empty()) {
             result.error = "line " + std::to_string(lineNumber) + ": " + error;
             return result;
         }
         if (let) {
-            names.emplace_back(Lower(let->name), ExpandNames(let->value, names));
+            names.emplace_back(Lower(let->name), expand(let->value, &full));
             result.lets.push_back({std::string(let->name), std::string(let->value), lineNumber});
-            continue;   // (an empty line in its place)
+        } else {   // (a let leaves an empty line in its place)
+            result.expanded += names.empty() ? line : expand(line, &full);
         }
-        result.expanded += names.empty() ? line : ExpandNames(line, names);
+        if (full) {
+            result.expanded.clear();
+            result.error = "line " + std::to_string(lineNumber) +
+                    ": the let values it uses are too long together";
+            return result;
+        }
     }
     if (!source.empty() && source.back() == '\n') result.expanded += '\n';
     return result;
@@ -1340,6 +2701,22 @@ std::string SetScriptLet(const std::string &source, const std::string &name, con
     return out;
 }
 
+bool UsesBodyAngularVelocity(
+        const std::vector<forevervalidator::experimental::PhysicsSandboxCudaConditionInstruction> &instructions) {
+    using Source = forevervalidator::experimental::PhysicsSandboxCudaConditionValue;
+    return std::any_of(instructions.begin(), instructions.end(), [](const auto &i) {
+        return i.value == Source::BodyAngularVelocity || i.value == Source::PreviousBodyAngularVelocity;
+    });
+}
+
+bool UsesPitchAndLapsOf052(
+        const std::vector<forevervalidator::experimental::PhysicsSandboxCudaConditionInstruction> &instructions) {
+    using Source = forevervalidator::experimental::PhysicsSandboxCudaConditionValue;
+    return std::any_of(instructions.begin(), instructions.end(), [](const auto &i) {
+        return (i.value >= Source::Yaw && i.value <= Source::PreviousRoll) || i.value == Source::CheckpointCount;
+    });
+}
+
 ConditionCompileResult CompileConditionScript(
         const std::string &written,
         const ConditionVariables &variables,
@@ -1365,7 +2742,7 @@ ConditionCompileResult CompileConditionScript(
         if (prefix) {
             if (result.cuda.windows.size() == PhysicsSandboxCudaMaximumConditionWindows)
                 return {{}, "Condition line " + std::to_string(lineNumber) + ": at most " +
-                                    std::to_string(PhysicsSandboxCudaMaximumConditionWindows) + " always/once lines"};
+                                    std::to_string(PhysicsSandboxCudaMaximumConditionWindows) + " always/once lines, anti-triggers included"};
             PhysicsSandboxCudaConditionWindow window;
             window.once = prefix->once;
             window.fromMs = prefix->fromMs;
@@ -1379,19 +2756,46 @@ ConditionCompileResult CompileConditionScript(
             result.cuda.windows.push_back(std::move(window));
             continue;
         }
-        Parser parser(expression, variables, &result.cuda.instructions, nullptr, &triggers);
+        std::vector<PhysicsSandboxCudaConditionInstruction> rule;
+        Parser parser(expression, variables, &rule, nullptr, &triggers, true);
         if (!parser.ParseComparison(&error)) return {{}, "Condition line " + std::to_string(lineNumber) + ": " + error};
+        if (HasLastImprovementSource(rule))
+            result.cuda.instructions.push_back({kLastImprovementRule, {}, static_cast<double>(rule.size())});
+        result.cuda.instructions.insert(result.cuda.instructions.end(), rule.begin(), rule.end());
         if (count++ != 0u) result.cuda.instructions.push_back({PhysicsSandboxCudaConditionOpcode::LogicalAnd});
         if (result.cuda.instructions.size() > kMaximumInstructions)
             return {{}, "Condition script exceeds the 2048-instruction limit"};
         if (const auto typeError = ValidateInstructionTypes(result.cuda.instructions))
             return {{}, "Condition line " + std::to_string(lineNumber) + ": " + *typeError};
     }
+    if (!result.RefreshTemporalMetadata())
+        return {{}, "Conditions allow at most eight readings of the latest ticks (ticks_at_least, ticks_ago, sum_ticks, max_ticks), those inside another one included"};
     if (count == 0u && result.cuda.windows.empty()) return {std::nullopt, std::nullopt};
     return {std::move(result), std::nullopt};
 }
 
 // One line per trigger: its kind, its name and its numbers, tab-separated.
+std::string ConditionTriggerName(std::string_view name) {
+    std::string plain;
+    for (const char c : name) {
+        const bool letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+        const bool digit = c >= '0' && c <= '9';
+        if (letter || (digit && !plain.empty())) {
+            plain.push_back(c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c);
+        } else if (c != ' ') {
+            std::string quoted = "\"";
+            for (const char exact : name) {
+                if (exact == '"' || exact == '\\') quoted.push_back('\\');
+                quoted.push_back(exact);
+            }
+            return quoted + '"';
+        }
+    }
+    return plain;
+}
+
+bool SameConditionTriggerName(std::string_view a, std::string_view b) { return TriggerKey(a) == TriggerKey(b); }
+
 std::string EncodeConditionTriggers(const ConditionTriggers &triggers) {
     std::ostringstream text;
     text.imbue(std::locale::classic());
@@ -1401,7 +2805,12 @@ std::string EncodeConditionTriggers(const ConditionTriggers &triggers) {
         std::replace_if(name.begin(), name.end(), [](char c) { return c == '\t' || c == '\n' || c == '\r'; }, ' ');
         text << (trigger.kind == ConditionTrigger::Kind::Box ? "box" : trigger.kind == ConditionTrigger::Kind::Shape ? "shape" : "pose")
              << '\t' << name << '\t' << trigger.x << ' ' << trigger.y << ' ' << trigger.z;
-        if (trigger.kind == ConditionTrigger::Kind::Box) text << ' ' << trigger.sizeX << ' ' << trigger.sizeY << ' ' << trigger.sizeZ;
+        if (trigger.kind == ConditionTrigger::Kind::Box) {
+            text << ' ' << trigger.sizeX << ' ' << trigger.sizeY << ' ' << trigger.sizeZ;
+            // (only a turned box has angles)
+            if (trigger.yawDegrees != 0.0 || trigger.pitchDegrees != 0.0 || trigger.rollDegrees != 0.0)
+                text << ' ' << trigger.yawDegrees << ' ' << trigger.pitchDegrees << ' ' << trigger.rollDegrees;
+        }
         if (trigger.kind == ConditionTrigger::Kind::Shape) {
             text << ' ' << trigger.plane << ' ' << trigger.depth;
             for (const auto &[u, v] : trigger.polygon) text << ' ' << u << ' ' << v;
@@ -1429,6 +2838,9 @@ ConditionTriggers DecodeConditionTriggers(std::string_view text) {
         numbers.imbue(std::locale::classic());
         if (!(numbers >> trigger.x >> trigger.y >> trigger.z)) continue;
         if (trigger.kind == ConditionTrigger::Kind::Box && !(numbers >> trigger.sizeX >> trigger.sizeY >> trigger.sizeZ)) continue;
+        if (trigger.kind == ConditionTrigger::Kind::Box &&
+            !(numbers >> trigger.yawDegrees >> trigger.pitchDegrees >> trigger.rollDegrees))
+            trigger.yawDegrees = trigger.pitchDegrees = trigger.rollDegrees = 0.0;
         if (trigger.kind == ConditionTrigger::Kind::Shape) {
             if (!(numbers >> trigger.plane >> trigger.depth)) continue;
             double u = 0.0, v = 0.0;
@@ -1440,17 +2852,109 @@ ConditionTriggers DecodeConditionTriggers(std::string_view text) {
     return triggers;
 }
 
-ConditionCarAngles CarAnglesFromRotation(float x, float y, float z, float w) {
+// In double from the start, as the GPU's ConditionAngles: near vertical a
+// float product's rounding moves the angles by up to 4e-4. Each angle alone:
+// a rule mostly reads one of the three.
+// A turn has two sets of angles. The one whose roll is within 90 degrees is
+// read: past vertical the pitch goes on to 180, and the yaw and the roll stay
+// as they were. (The products are exact, so that every engine takes the same
+// set.)
+namespace {
+constexpr double kHalfTurn = 3.14159265358979323846;
+double RollCosine(double x, double z) { return 1.0 - 2.0 * (x * x + z * z); }
+bool PastVertical(double x, double z) { return RollCosine(x, z) < 0.0; }
+}  // namespace
+double CarYawFromRotation(float qx, float qy, float qz, float qw) {
+    const double x = qx, y = qy, z = qz, w = qw;
+    const double yaw = forevervalidator::experimental::SearchAtan2(2.0 * (w * y + x * z), 1.0 - 2.0 * (x * x + y * y));
+    return PastVertical(x, z) ? yaw - std::copysign(kHalfTurn, yaw) : yaw;
+}
+double CarPitchFromRotation(float qx, float qy, float qz, float qw) {
+    const double x = qx, y = qy, z = qz, w = qw;
     const double sinPitch = 2.0 * (w * x - y * z);
-    const double sinYaw = 2.0 * (w * y + x * z);
-    const double cosYaw = 1.0 - 2.0 * (x * x + y * y);
-    const double sinRoll = 2.0 * (w * z + x * y);
-    const double cosRoll = 1.0 - 2.0 * (x * x + z * z);
-    return {std::atan2(sinYaw, cosYaw),
-            std::abs(sinPitch) >= 1.0
-                    ? std::copysign(1.5707963267948966, sinPitch)
-                    : std::asin(sinPitch),
-            std::atan2(sinRoll, cosRoll)};
+    const double pitch = std::abs(sinPitch) >= 1.0 ? std::copysign(1.5707963267948966, sinPitch)
+                                                   : forevervalidator::experimental::SearchAsin(sinPitch);
+    return PastVertical(x, z) ? std::copysign(kHalfTurn, sinPitch) - pitch : pitch;
+}
+double CarRollFromRotation(float qx, float qy, float qz, float qw) {
+    const double x = qx, y = qy, z = qz, w = qw;
+    const double roll = forevervalidator::experimental::SearchAtan2(2.0 * (w * z + x * y), RollCosine(x, z));
+    return PastVertical(x, z) ? roll - std::copysign(kHalfTurn, roll) : roll;
+}
+
+ConditionCarAngles CarAnglesFromRotation(float x, float y, float z, float w) {
+    return {CarYawFromRotation(x, y, z, w), CarPitchFromRotation(x, y, z, w), CarRollFromRotation(x, y, z, w)};
+}
+
+
+const char *release_search::HeldConditionOpcode(std::uint32_t opcode) {
+    const auto typed = static_cast<ConditionOpcode>(opcode);
+    if (!kLastImprovementCar && (IsLastImprovementSource(typed) || typed == kLastImprovementRule))
+        return kLastCarNotice;
+    if (!kStuntExpressions && typed == kStuntPoints) return kStuntNotice;
+    if (!kTemporalTickPredicates && IsTemporal(typed)) return kTemporalTickNotice;
+    if (!kCarTriggerDistance && typed == forevertas::kCarTriggerDistance) return kCarTriggerNotice;
+    return nullptr;
+}
+
+const char *release_search::HeldScriptFeature(std::string_view source) {
+    if constexpr (kStuntExpressions && kCarTriggerDistance && kLastImprovementCar && kTemporalTickPredicates) return nullptr;
+    const auto isIdentifierChar = [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '.';
+    };
+    const auto spaces = [](std::string_view &text) {
+        while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) text.remove_prefix(1);
+    };
+    const auto takeIdentifier = [&](std::string_view &text) {
+        spaces(text);
+        const auto start = text;
+        while (!text.empty() && isIdentifierChar(text.front())) text.remove_prefix(1);
+        return Lower(start.substr(0, start.size() - text.size()));
+    };
+    const auto take = [&](std::string_view &text, char expected) {
+        spaces(text);
+        if (text.empty() || text.front() != expected) return false;
+        text.remove_prefix(1);
+        return true;
+    };
+    const std::string blanked = BlankBlockComments(source);
+    std::string_view lines = blanked;
+    while (!lines.empty()) {
+        const auto newline = lines.find('\n');
+        std::string_view line = StripScriptComment(lines.substr(0, newline));
+        lines.remove_prefix(newline == std::string_view::npos ? lines.size() : newline + 1);
+        while (!line.empty()) {
+            if (line.front() == '"') {
+                line.remove_prefix(1);
+                while (!line.empty()) {
+                    const char c = line.front();
+                    line.remove_prefix(1);
+                    if (c == '"') break;
+                    if (c == '\\' && !line.empty()) line.remove_prefix(1);
+                }
+            } else if (isIdentifierChar(line.front())) {
+                const auto id = takeIdentifier(line);
+                if (!kStuntExpressions && (id == "race.stunts" || id == "car.points")) return kStuntNotice;
+                if (!kTemporalTickPredicates && (id == "ticks_at_least" || id == "ticks_ago" || id == "sum_ticks" || id == "max_ticks")) {
+                    auto tail = line;
+                    if (take(tail, '(')) return kTemporalTickNotice;
+                }
+
+                if (!kLastImprovementCar && id.rfind("last_improvement.", 0) == 0 && id != "last_improvement.time")
+                    return kLastCarNotice;
+                if (!kCarTriggerDistance && id == "distance") {
+                    auto tail = line;
+                    if (take(tail, '(') && takeIdentifier(tail) == "car" && take(tail, ',')) {
+                        const auto gate = takeIdentifier(tail);
+                        if (gate == "finish" || gate == "checkpoint") return kCarTriggerNotice;
+                    }
+                }
+            } else {
+                line.remove_prefix(1);
+            }
+        }
+    }
+    return nullptr;
 }
 
 }  // namespace forevertas

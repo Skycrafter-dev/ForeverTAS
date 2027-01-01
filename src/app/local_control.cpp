@@ -4,12 +4,14 @@
 #include "viewer/go_to.h"
 #include "app/local_clarification.h"
 #include "app/local_control.h"
+#include "searches/release_search_features.h"
 #include "app/local_pass_subset_intent.h"
 #include "app/local_pass_window.h"
 
 #include "app/tab_manager.h"
 #include "app/guided_run.h"
 #include "app/edit_history.h"
+#include "app/dock_layout.h"
 #include "app/help_catalog.h"
 #include "app/manual_catalog.h"
 #include "app/local_option_discovery.h"
@@ -25,6 +27,7 @@
 #include "app/unit_display.h"
 #include "app/share_codes.h"
 #include "searches/algorithm_registry.h"
+#include "conditions/anti_trigger_rules.h"
 #include "conditions/condition_program.h"
 #include "app/cuboid_target_model.h"
 #include "app/local_program.h"
@@ -33,8 +36,10 @@
 #include "diagnostics/diagnostics_log.h"
 #include "app/local_voice_codec.h"
 #include <QJsonArray>
+#include <QJsonDocument>
 #include <QJsonObject>
 #include "mutations/input_event_formatter.h"
+#include "evaluators/distance_target_evaluator.h"
 
 #include <QCryptographicHash>
 #include <QDataStream>
@@ -123,8 +128,6 @@ QString DevicesWords(const QStringList &ids) {
     return words.join(QStringLiteral(" and "));
 }
 QString BackendWords(const QString &id) {
-    if (id == QLatin1String("physics-approximate")) return QStringLiteral("approximate physics");
-    if (id == QLatin1String("physics-exact")) return QStringLiteral("exact physics");
     if (id == QLatin1String("reference")) return QStringLiteral("the reference CPU engine");
     if (id == QLatin1String("optimized-cpu")) return QStringLiteral("the optimized CPU engine");
     if (id == QLatin1String("multi-threaded-cpu")) return QStringLiteral("the optimized CPU engine on several threads");
@@ -302,7 +305,7 @@ std::optional<LocalHistoryCopyPin> SelectedHistoryCopy(const TabManager &tabs, c
     LocalResultRequest query;
     query.scope=LocalResultScopeKind::SelectedHistory; query.selection=LocalResultSelection::SelectedCompleted;
     const auto result=DiscoverLocalResult(cached,query);
-    if (!result.result || result.status!=LocalResultStatus::Ok || result.result->approximateComparison ||
+    if (!result.result || result.status!=LocalResultStatus::Ok ||
         !result.result->savedInputDeclared || !result.result->observedSaveUtcMs ||
         !result.result->attempts || *result.result->attempts==0) return {};
     return LocalHistoryCopyPin{key,directory,record,restart,
@@ -713,6 +716,23 @@ QString LocalControl::begin() {
 }
 
 
+QObject *LocalControl::voiceDockLayout() const { return voiceDock_.data(); }
+void LocalControl::setVoiceDockLayout(QObject *layout) {
+    voiceDock_ = qobject_cast<DockLayoutModel *>(layout);
+}
+
+void LocalControl::setVoiceInGameWireframeReady(bool ready) {
+    if (graphicsView_->ingameWireframeReady == ready) return;
+    graphicsView_->ingameWireframeReady = ready;
+    ++graphicsView_->revision;
+}
+
+void LocalControl::setVoiceSimplifiedRealCarReady(bool ready) {
+    if (graphicsView_->simplifiedRealCarReady == ready) return;
+    graphicsView_->simplifiedRealCarReady = ready;
+    ++graphicsView_->revision;
+}
+
 LocalControl::Request LocalControl::requestFor(TabSession &tab) {
     Request request;
     request.ticket=QString::number(++serial_);
@@ -724,6 +744,18 @@ LocalControl::Request LocalControl::requestFor(TabSession &tab) {
     request.run=tab.viewer()->selectedRunId();
     request.searchSerial=tab.controller()->searchSerial();
     request.setupRevision=tab.setup()->revision();
+    request.settledComparison=tab.viewer()->localSettledComparisonSerial();
+    request.comparisonOffset=tab.viewer()->comparisonOffsetMs();
+    auto &prefs = AppPreferences::Instance();
+    request.trajectoryTail = prefs.trajectoryTailMs();
+    request.graphicsViewRevision = graphicsView_->revision;
+    request.graphicsScenario = tab.viewer()->localScenarioLoadSerial();
+    request.graphicsPreferences = {prefs.graphicsViewPreference(GraphicsViewOption::InGameWireframe),
+                                   prefs.graphicsViewPreference(GraphicsViewOption::SimplifiedRealCar)};
+    request.voiceDock=voiceDock_;
+    request.voiceDockReady=voiceDockReady_;
+    request.voiceDockRevision=voiceDock_ ? voiceDock_->revision() : -1;
+    request.comparisonDocument=tab.viewer()->comparisonSourceContext();
     return request;
 }
 
@@ -844,6 +876,12 @@ std::optional<LocalIntent> LocalControl::bindSpeechCandidate(const Request&reque
                 if(found!=1)return {};}
             return v;}
         case A::Horizon:case A::CpuWorkers:case A::RestartAfterAttempts:return !search.running()&&v.integer>0?std::optional<LocalIntent>(v):std::nullopt;
+        case A::SetBackend: {
+            const auto &preferences=AppPreferences::Instance();
+            const bool available=v.argument==QLatin1String("cuda") ? preferences.cudaAvailable() :
+                                 v.argument==QLatin1String("hip") && preferences.hipAvailable();
+            return !search.running() && available ? std::optional<LocalIntent>(v) : std::nullopt;
+        }
         case A::Start:return !search.running()&&race.loaded()?std::optional<LocalIntent>(v):std::nullopt;
         case A::Stop:return search.running()?std::optional<LocalIntent>(v):std::nullopt;
         case A::Play:case A::Pause:case A::JumpBack:case A::Rewind:case A::Step:case A::Speed:
@@ -859,8 +897,46 @@ std::optional<LocalIntent> LocalControl::bindSpeechCandidate(const Request&reque
 QJsonObject LocalControl::voiceContext() const {
     const bool replay=replayChoice_&&!replayChoice_->age.hasExpired(16000)&&scopedView(*replayChoice_);
     const bool comparison=comparisonChoice_&&!comparisonChoice_->age.hasExpired(16000)&&scopedView(*comparisonChoice_);
-    return replay||comparison?QJsonObject{{"pending_choice",true}}:QJsonObject{};
+    QJsonObject context;
+    context.insert(QStringLiteral("search_controls_panel_ready_v1"), voiceDockReady_ && voiceDock_);
+    context.insert(QStringLiteral("ingame_wireframe_ready_v1"), voiceInGameWireframeReady());
+    context.insert(QStringLiteral("simplified_real_car_ready_v1"), voiceSimplifiedRealCarReady());
+    // Exposed only by a host whose engine understands search-clock/ordinal
+    // windows. An older host's generic setup.condition proves no such support.
+    context.insert(QStringLiteral("condition_search_windows_v1"), true);
+    if(replay||comparison) context.insert(QStringLiteral("pending_choice"),true);
+    if(auto *tab=tabs_.current();tab && tab->viewer()) {
+        QJsonArray rows;
+        for(const auto &row:comparisonSources(tab->viewer()->comparisonSourceContext()))
+            rows.append(QJsonObject{{"id",row.id},{"kind",row.kind},{"name",row.name}});
+        context.insert(QStringLiteral("comparison_input_sources_v1"),rows);
+    }
+    if(auto *const tab=tabs_.current()) {
+        const auto &search = *tab->controller();
+        QJsonArray goals;
+        for (const auto &row : search.evaluationTargetOptions()) {
+            const auto id = row.toMap().value(QStringLiteral("id")).toString();
+            if (id == u"stunt-points")
+                goals.append(id);
+        }
+        context.insert(QStringLiteral("race_goal_choices_v1"),
+                       QJsonObject{{"available",goals},{"selected",search.evaluationTargetId()},
+                                   {"editable",search.localVoiceSearchSetupEditable() && !(blocked_ && blocked_())}});
+        const auto ready = search.localVoiceGpuBackends();
+        const auto devices = QJsonArray::fromStringList(ready);
+        const auto configured = search.simulationBackendId();
+        const bool selectedReady = ready.contains(configured);
+        // Keep the older request fields for modules already in use.
+        context.insert(QStringLiteral("local_gpu_choices_v1"), devices);
+        if (selectedReady) context.insert(QStringLiteral("selected_local_gpu_v1"), configured);
+        context.insert(QStringLiteral("local_gpu_setter_v1"),
+                       QJsonObject{{"available",devices},
+                                   {"selected",selectedReady ? QJsonValue(configured) : QJsonValue(QJsonValue::Null)},
+                                   {"editable",search.localVoiceSearchSetupEditable() && !(blocked_ && blocked_())}});
+    }
+    return context;
 }
+
 bool LocalControl::freshChoice(const QString &id) const {
     if(id.isEmpty()||!choiceReview_||choiceReview_->id!=id||choiceReview_->age.hasExpired(30000)||!active_||
        active_->ticket!=choiceReview_->origin||!valid(*active_)||dispatching_||QThread::currentThread()!=thread())return false;
@@ -950,9 +1026,30 @@ QVariantMap LocalControl::answerNativeAlternative(const QString &offer,const QSt
     // focused card, and the complete final must match a displayed option.
     return choiceResponse(offer,reply,words,-1.,true,guided);
 }
-QVariantMap LocalControl::choiceResponse(const QString &offer,const QString &reply,const QString &words,double confidence,bool nativeFinal,bool guided){
+QVariantMap LocalControl::answerAlternativeFinal(const QString &offer,const QString &reply,const QString &words,
+                                              const QVariantList &readings,double confidence,bool nativeFinal,bool guided) {
+    return choiceResponse(offer, reply, words, nativeFinal ? -1. : confidence, nativeFinal, guided, readings);
+}
+
+QVariantMap LocalControl::choiceResponse(const QString &offer,const QString &reply,const QString &words,double confidence,
+                                        bool nativeFinal,bool guided,const QVariantList &readings){
     if(!freshChoice(offer)||reply.isEmpty()||reply!=choiceReview_->reply||choiceReview_->replyAge.hasExpired(15000))return Stale();
     choiceReview_->reply.clear();
+    if (words.size() > 256 || words.contains(u'\n') || words.contains(u'\r') ||
+        words.contains(QChar::Null) || readings.size() > 12)
+        return Result("unrelated", tr("Choose an option or cancel."));
+    const auto alternatives = SpeechReadings(readings);
+    double best = -std::numeric_limits<double>::infinity();
+    for (const auto &row : alternatives) {
+        const auto item = row.toObject();
+        const auto text = item.value(QStringLiteral("text"));
+        const auto score = item.value(QStringLiteral("logprob"));
+        if (!text.isString() || text.toString().trimmed().isEmpty() || text.toString().size() > 256 ||
+            text.toString().contains(u'\n') || text.toString().contains(u'\r') || text.toString().contains(QChar::Null) ||
+            item.value(QStringLiteral("nonfinite")).toBool() || !score.isDouble() || !std::isfinite(score.toDouble()))
+            return Result("unrelated", tr("Choose an option or cancel."));
+        best = std::max(best, score.toDouble());
+    }
     // The words are understood by the voice module against the options shown; the card's
     // freshness, the binding and the execution stay here.
     QJsonArray options;
@@ -963,10 +1060,32 @@ QVariantMap LocalControl::choiceResponse(const QString &offer,const QString &rep
     LocalVoiceInput input;
     input.text=words;input.speech=true;input.confidence=confidence;input.nativeFinal=nativeFinal;
     input.pending=LocalVoicePending{choiceReview_->id,options,choiceReview_->allowDefault};
+    auto context = voiceContext();
+    context.insert(QStringLiteral("choice_reply_readings_v1"), true);
     QString error;
-    const auto decision=UnderstandVoiceText(input,&error,voiceContext());
+    const auto decision=UnderstandVoiceText(input,&error,context,alternatives);
     if(!decision)return Blocked(error);
     using B=LocalVoiceDecision::Branch;
+    if (decision->branch == B::Cancelled || decision->branch == B::Choice) {
+        if (!freshChoice(offer)) return Stale();
+        // An older module may still answer from top-1. Rebind the displayed
+        // reply independently before allowing it to choose or dismiss a card.
+        const auto agrees = [&](const QString &heard) {
+            const auto v = ResolveChoiceAnswer(heard, choiceReview_->choices, true);
+            if (decision->branch == B::Cancelled) return v.action == ChoiceAnswer::Cancel;
+            return v.action == ChoiceAnswer::Select && v.index == decision->choice &&
+                   (!v.genericDefault || choiceReview_->allowDefault);
+        };
+        const bool observed = nativeFinal || (std::isfinite(confidence) && confidence <= 1. &&
+                                              confidence >= (decision->branch == B::Cancelled ? .5 : .92));
+        bool agree = observed && agrees(words);
+        for (const auto &row : alternatives) {
+            const auto item = row.toObject();
+            if (item.value(QStringLiteral("logprob")).toDouble() >= best - 3. &&
+                !agrees(item.value(QStringLiteral("text")).toString())) agree = false;
+        }
+        if (!agree) return Result("unrelated", tr("I heard more than one choice. Say its number or click it."));
+    }
     if(decision->branch==B::Cancelled){cancel();return Result("cancelled",decision->message);}
     if(decision->branch==B::Choice)return clickAlternative(offer,decision->choice,guided);
     return Result("unrelated",decision->branch==B::Unrelated?decision->message:QStringLiteral("Choose an option or cancel."));
@@ -1014,7 +1133,7 @@ QVariantMap LocalControl::submit(const QString &ticket, const QString &text) {
     if (!active_ || active_->ticket != ticket || active_->review || active_->guided || active_->composed) return Stale();
     if(moduleStarting_){
         if(!valid(*active_))return Stale();
-        if(text.size()>4096)return Blocked(tr("Command too long. Nothing ran."));
+        if(text.size()>kMaxVoiceText)return Blocked(VoiceTextTooLong());
         return holdFinal(ticket,"typed",[this,ticket,text]{return submit(ticket,text);});
     }
     std::optional<LocalIntent> intent;
@@ -1079,12 +1198,14 @@ QVariantMap LocalControl::speakFinal(const QString &ticket,const QString &text,c
     if (QThread::currentThread() != thread() || dispatching_) return Busy();
     if (!active_ || active_->ticket != ticket || active_->review || active_->guided ||
         active_->composed || !valid(*active_)) return Stale();
+    if(text.size()>kMaxVoiceText)return Blocked(VoiceTextTooLong());
+    if(readings.size()>32)return Blocked(tr("Too much recognition data. Nothing ran."));
+    for(const auto &row:readings){
+        const auto v=row.toMap();
+        if(v.value("text").toString().size()>kMaxVoiceText)return Blocked(VoiceTextTooLong());
+        if(v.size()>4)return Blocked(tr("Too much recognition data. Nothing ran."));
+    }
     if(moduleStarting_){
-        if(text.size()>4096||readings.size()>32)return Blocked(tr("Too much recognition data. Nothing ran."));
-        for(const auto &row:readings){
-            const auto v=row.toMap();if(v.size()>4||v.value("text").toString().size()>4096)
-                return Blocked(tr("Too much recognition data. Nothing ran."));
-        }
         return holdFinal(ticket,"spoken",[this,ticket,text,readings,confidence,nativeFinal,stable,guidePasses]{
             return speakFinal(ticket,text,readings,confidence,nativeFinal,stable,guidePasses);
         });
@@ -1171,7 +1292,7 @@ QVariantMap LocalControl::submitPresented(const QString &ticket,const QString &t
     if(QThread::currentThread()!=thread() || dispatching_)return Busy();
     if(!active_||active_->ticket!=ticket||active_->review||active_->guided||active_->composed||!valid(*active_))return Stale();
     if(moduleStarting_){
-        if(text.size()>4096)return Blocked(tr("Command too long. Nothing ran."));
+        if(text.size()>kMaxVoiceText)return Blocked(VoiceTextTooLong());
         return holdFinal(ticket,"typed",[this,ticket,text]{return submitPresented(ticket,text);});
     }
     LocalVoiceInput input;input.text=text;QString error;
@@ -1200,6 +1321,35 @@ QVariantMap LocalControl::followSpeech(const QString &ticket, const QString &tex
                     if(!problem.isEmpty())return Blocked(problem);
                 }
                 visit["key"]=step.command ? QString::fromLatin1(LocalActionId(step.command->action)) : step.kind;
+                if (step.kind == u"race_goal_v1")
+                    visit["race_goal"] = step.fields.value(QStringLiteral("goal")).toString();
+                if(step.kind==QLatin1String("gpu_basic_v1"))
+                    visit["backend"]=step.fields.value(QStringLiteral("backend")).toString();
+                if(step.kind==QLatin1String("distance_to_finish_configure_v1"))
+                    visit["basic"]=step.fields.value(QStringLiteral("basic")).toBool();
+                if (const auto feature = LocalFeatureSetupKind(step.kind, step.fields)) {
+                    const auto failFeature = [&](const QString &problem) {
+                        restorePreview(request);
+                        return problem.isEmpty() ? Stale() : Blocked(problem + tr(" Nothing changed."));
+                    };
+                    if (decision->program->steps.size() != 1)
+                        return failFeature(tr("Give that setting on its own."));
+                    QString problem;
+                    if (!stageFeatureSetup(request, *feature, step.fields, problem)) return failFeature(problem);
+                    // The view locates the actual controls just before visiting
+                    // them. In particular, visit the named pass's dropdown first.
+                    if (*feature == LocalFeatureSetup::SteeringHold) {
+                        visit["pass_number"] = step.fields.value("pass_number").toInt();
+                        QStringList keys;
+                        if (step.fields.contains("minimum_ms")) keys << QStringLiteral("steerMinHoldMs");
+                        if (step.fields.contains("maximum_ms")) keys << QStringLiteral("steerMaxHoldMs");
+                        visit["feature_fields"] = keys;
+                    }
+                    if (*feature == LocalFeatureSetup::ComparisonShift)
+                        visit["key"] = QStringLiteral("comparison_offset_v1"); // the same Graphics control
+                    if (*feature == LocalFeatureSetup::VelocityHold)
+                        visit["feature_field"] = QStringLiteral("holdTicks");
+                }
                 if(step.kind==QLatin1String("window")){
                     const auto from=qRound64(step.fields.value("from_s").toDouble()*1000.);
                     const auto to=qRound64(step.fields.value("to_s").toDouble()*1000.);
@@ -1482,7 +1632,7 @@ QVariantMap LocalControl::previewSpeechPrefix(const QString &ticket, const QStri
           {QStringLiteral("stage_target"), stage && next->maximumSpeed},
           {QStringLiteral("choose_algorithm"), stage && next->maximumSpeed &&
              search.searchAlgorithmId() != QString::fromLatin1(kBasicBruteForceSearchId)},
-          {QStringLiteral("choose_cpu"), stage && next->optimizedCpu && (search.cpuReference() || search.approximatePhysics() ||
+          {QStringLiteral("choose_cpu"), stage && next->optimizedCpu && (search.cpuReference() ||
              search.searchDeviceIds() != QStringLiteral("cpu"))},
           {QStringLiteral("condition"), stage && next->minimumWorldY
             ? QStringLiteral("car.position.y >= %1").arg(*next->minimumWorldY) : QString()},
@@ -1513,9 +1663,17 @@ QVariantMap LocalControl::prepareComposed(Request request, const LocalSearchPlan
     }
     if (!request.preview) {
         const auto time = ResolveLocalPlanCheckpoint(plan.checkpoint,race.localReplayEventSnapshot());
-        if (!time || *time % 10 || *time < 0)
+        if (!time || *time % 10 || *time < 0) {
+            if (plan.keepBasicStrategy)
+                return Result("clarify", tr("Which checkpoint? Give its number, or say next checkpoint in the full plan."));
             return Blocked(QStringLiteral("No single checkpoint pickup was resolved. Name its number or say next checkpoint."));
+        }
         request.preview = ViewPreview{plan.checkpoint, *time};
+    }
+    if (plan.keepBasicStrategy && search.searchAlgorithmId()!=QLatin1String(kBasicBruteForceSearchId)) {
+        restorePreview(request);
+        return Result("clarify", tr("This checkpoint plan uses Basic brute force. Use Basic, or keep your current setup? "
+                                    "To run it, say the full plan with Basic brute force."));
     }
     QString problem;
     auto prepared = search.prepareLocalSpeedSearch(plan, request.preview->timeMs, problem);
@@ -1541,7 +1699,7 @@ QVariantMap LocalControl::prepareComposed(Request request, const LocalSearchPlan
          {QStringLiteral("min_ms"), setup.plan.modificationStartMs},
          {QStringLiteral("horizon_ms"), setup.horizonMs},
          {QStringLiteral("choose_algorithm"), search.searchAlgorithmId() != QString::fromLatin1(kBasicBruteForceSearchId)},
-         {QStringLiteral("choose_cpu"), search.cpuReference() || search.approximatePhysics() ||
+         {QStringLiteral("choose_cpu"), search.cpuReference() ||
                                         search.searchDeviceIds() != QStringLiteral("cpu")},
          {QStringLiteral("condition"), setup.plan.minimumWorldY
             ? QStringLiteral("car.position.y >= %1").arg(*setup.plan.minimumWorldY) : QString()},
@@ -1556,20 +1714,302 @@ QVariantMap LocalControl::prepareComposed(Request request, const LocalSearchPlan
     return result;
 }
 
+namespace {
+// A change the edit history records: inside a program it belongs to the program's one step.
+bool EditHistoryRecords(LocalAction action) {
+    switch (action) {
+    case A::PassDisable: case A::PassEnable: case A::PassWindow: case A::BuildOnBest:
+    case A::Horizon: case A::AddInput:
+    case A::RestartEvery: case A::RestartsOff: case A::RestartAfterAttempts: case A::RestartOnStall: case A::RestartGoal:
+    case A::SetStrategy: case A::SetTarget: case A::UseCpu: case A::KeepBest: case A::UndoBase:
+    case A::DeleteInputsAfter: case A::PassSetOne: case A::PassRemove: case A::PassMove: case A::PassAdd:
+    case A::CpuWorkers: case A::DeleteInputsBetween: case A::SetOption: case A::SetupUse: case A::UseHistorySetup:
+    case A::ShiftInputs: case A::ConditionClear: case A::RandomizeSeeds: case A::SetBackend: case A::HistoryKeep:
+    case A::PassRange: case A::DeleteInputsAt: case A::ChangeInput: case A::PassDuplicate: case A::PassReset:
+        return true;
+    default:
+        return false;  // searches, tabs, files, app preferences, undo itself
+    }
+}
+
+// Views run after the change. One said before it that picks the tab, result or moment the change is about would
+// come too late, and the change would act on the wrong one.
+bool PicksWhatToChange(LocalAction view, LocalAction change) {
+    switch (view) {
+    case A::JumpTab: case A::NextTab: case A::PreviousTab: case A::TabByName: case A::TabNew: case A::TabDuplicate:
+        return true;
+    case A::HistorySelect:
+        return change == A::HistoryKeep || change == A::UseHistorySetup || change == A::OpenHistoryCopy;
+    case A::SelectRun: case A::Seek: case A::Step: case A::InputJump: case A::JumpBack: case A::Rewind:
+        return change == A::PassWindow || change == A::TasBranchHere;
+    default:
+        return false;
+    }
+}
+}  // namespace
+
 // A spoken program: validate every step, then write the setup steps in one
 // edit gesture (one Undo), then run the catalog commands it names.
 QVariantMap LocalControl::programConsentOrRun(Request request,const LocalProgram &program) {
-    for(const auto &step:program.steps)if(step.command && ClearCommandKeepsCard(step.command->action)){
-        if(!scopedView(request))return Stale();
-        auto response=Result("review",QStringLiteral("Apply this command sequence, including %1?")
-                                  .arg(QString::fromLatin1(LocalActionId(step.command->action))));
-        response["ticket"]=request.ticket;response["command"]=QStringLiteral("voice.program");
-        request.guidedProgram=std::make_shared<LocalProgram>(program);request.confirmProgram=true;
-        active_=std::move(request);return response;
-    }
-    return runProgram(std::move(request),program);
+    for(const auto &step:program.steps)if(step.command && ClearCommandKeepsCard(step.command->action))
+        return programCard(std::move(request),program,step.command->action);
+    // "Review every transcript": a change waits for its card in a sequence too, once the sequence is known to be possible.
+    return runProgram(std::move(request),program,AppPreferences::Instance().voiceRunClearCommands());
 }
-QVariantMap LocalControl::runProgram(Request request, const LocalProgram &program) {
+QVariantMap LocalControl::programCard(Request request,const LocalProgram &program,LocalAction action) {
+    if(!scopedView(request))return Stale();
+    auto response=Result("review",QStringLiteral("Apply this command sequence, including %1?")
+                              .arg(QString::fromLatin1(LocalActionId(action))));
+    response["ticket"]=request.ticket;response["command"]=QStringLiteral("voice.program");
+    request.guidedProgram=std::make_shared<LocalProgram>(program);request.confirmProgram=true;
+    active_=std::move(request);return response;
+}
+bool LocalControl::stageComparisonDraft(const QString &script, const QString &document) {
+    auto *tab=tabs_.current();
+    if (!tab || !tab->viewer() || !tab->controller() || script.isEmpty() || script.size()>262144 ||
+        document.isEmpty() || document!=tab->viewer()->comparisonSourceContext() ||
+        tab->viewer()->comparisonLoading() || !tab->controller()->localVoiceSearchSetupEditable()) return false;
+    const auto parsed=ParseInputScript(script.toStdString());
+    if (!parsed || parsed.commands.empty()) return false;
+    comparisonDraft_=script; comparisonDraftDocument_=document; comparisonDraftTab_=tab;
+    comparisonDraftNonce_=QUuid::createUuid().toString(QUuid::WithoutBraces);
+    return true;
+}
+
+QList<LocalControl::ComparisonSource> LocalControl::comparisonSources(const QString &document, bool completing, const QString &wanted) const {
+    QList<ComparisonSource> out;
+    auto *tab=tabs_.current();
+    if(!tab || !tab->tas() || !tab->viewer() || !tab->controller() || document.isEmpty()) return out;
+    auto &view=*tab->viewer(); auto &search=*tab->controller(); auto &tas=*tab->tas();
+    if((blocked_ && blocked_()) || !view.loaded() || view.loading() || view.manualDriving() || view.rewinding() ||
+       view.comparisonLoading() || view.loadedMapKey()!=tas.mapKey() || !search.localVoiceSearchSetupEditable() ||
+       (!completing && view.comparisonSourceContext()!=document)) return out;
+    const auto append=[&](QString kind, QString label, QStringList identity, QString script, const Tas *saved=nullptr) {
+        if ((!saved && script.isEmpty()) || script.size()>262144) return;
+        // A digest is an opaque reference, not authority. Rebuild the eligible
+        // list and compare actual native source bytes before and after the worker.
+        QJsonArray fields=QJsonArray::fromStringList({tab->id(),tas.id(),tas.mapKey(),document,
+                        QString::number(view.comparisonOffsetMs()),kind,label});
+        for (const auto &part:identity) fields.append(part);
+        const auto id=QString::fromLatin1(QCryptographicHash::hash(QJsonDocument(fields).toJson(QJsonDocument::Compact),
+                                        QCryptographicHash::Sha256).toHex());
+        if (saved && id==wanted) {
+            script=saved->boundedComparisonBase(identity.back());
+            if(script.isEmpty()) return;
+        }
+        out.append({id,std::move(kind),label.simplified().left(120),std::move(script)});
+    };
+    const auto &base=search.baseInputScript();
+    if (!base.isEmpty() && base.size()<=262144 && search.baseInputScriptError().isEmpty())
+        append("base",tr("Current Base"),{QString::number(tas.baseRevision()),QString::fromLatin1(ScriptToken(base).toHex())},base);
+    if(auto pin=SelectedHistoryCopy(tabs_,historyPanel_))
+        append("history",tr("Selected History result"),{pin->key,QString::number(pin->restart),
+               QString::number(pin->selectionVersion),QString::fromLatin1(pin->scriptHash.toHex())},search.selectedInputsText());
+    for(const auto *known:tabs_.library().knownTasesForComparison(tas.mapKey())) {
+        const auto stamp=known->comparisonBaseStamp();
+        if(!stamp.isEmpty()) append("tas",known->name(),{known->id(),stamp},{},known);
+    }
+    if(comparisonDraftTab_==tab && comparisonDraftDocument_==document)
+        append("pasted",tr("Staged pasted inputs"),{comparisonDraftNonce_},comparisonDraft_);
+    return out;
+}
+
+std::optional<LocalControl::ComparisonSource> LocalControl::resolveComparisonSource(
+        const Request &request, const QJsonObject &args, bool completing) const {
+    if(args.size()!=1 || !args.value("source_id").isString() || !scopedView(request)) return {};
+    const auto id=args.value("source_id").toString();
+    if(id.size()!=64 || request.comparisonDocument.isEmpty()) return {};
+    for(const auto &row:comparisonSources(request.comparisonDocument,completing,id))
+        if(id==row.id) return row;
+    return {};
+}
+
+QVariantMap LocalControl::runComparisonSource(Request request, const QJsonObject &args) {
+    restorePreview(request);
+    const auto opt=resolveComparisonSource(request,args);
+    const QPointer<EditHistory> history=history_;
+    const QPointer<LocalControl> self=this;
+    if(!opt || !history || !scopedView(request) || history->controller()!=request.tab->controller() ||
+       history->viewer()!=request.tab->viewer() || history->gestureDepth()!=0)
+        return Blocked(tr("That comparison source is no longer available. Nothing changed."));
+    const auto eligible=[self,history,request,args,source=*opt]() {
+        if(!self || !history || history!=self->history_ || !request.tab ||
+           history->controller()!=request.tab->controller() || history->viewer()!=request.tab->viewer()) return false;
+        const auto now=self->resolveComparisonSource(request,args,true);
+        return now && now->id==source.id && now->kind==source.kind && now->name==source.name && now->script==source.script;
+    };
+    auto &view=*request.tab->viewer();
+    const auto ready=[self,history,request,eligible,label=opt->name](const std::shared_ptr<viewer::LocalComparisonHistoryEdge> &edge) {
+        if(!eligible() || history->gestureDepth()!=0) return false;
+        history->flush();
+        if(!eligible() || history->gestureDepth()!=0) return false;
+        const auto count=history->recordedSteps();
+        history->beginGesture();
+        LocalFeatureEdit edit{}; edit.scope=LocalFeatureEdit::Scope::ComparisonInputs;
+        edit.speech=tr("Comparison car: %1.").arg(label); edit.comparisonEdge=edge;
+        const bool ok=eligible() && history->gestureDepth()==1 && request.tab->viewer()->applyLocalComparisonEdge(edge,false);
+        if(history) history->endLocalFeatureGesture(ok?std::optional<LocalFeatureEdit>(edit):std::nullopt);
+        if(ok && self && history) self->recordVoiceEdit(request.tab,count,edit.speech);
+        return ok;
+    };
+    if(!view.stageLocalComparisonInputs(opt->script,opt->name,request.comparisonDocument,view.loadedMapKey(),ready)) return Stale();
+    // Accepted for simulation, not "applied": a failed candidate never changes the
+    // old comparison, inputs, selected replay, or the user's undo stack.
+    auto result=Result("accepted",tr("Preparing comparison from %1.").arg(opt->name));
+    result["command"]="voice.program"; return result;
+}
+
+std::optional<LocalFeatureEdit> LocalControl::stageFeatureSetup(
+        const Request &request, LocalFeatureSetup kind, const QJsonObject &args, QString &problem) const {
+    problem.clear();
+    if (!scopedView(request)) return {};
+    auto &search = *request.tab->controller();
+    auto &race = *request.tab->viewer();
+    const auto fail = [&](QString why) -> std::optional<LocalFeatureEdit> { problem = std::move(why); return {}; };
+    using F = LocalFeatureSetup;
+    using S = LocalFeatureEdit::Scope;
+    // This existing View operation has no dependency on the search job.
+    const bool graphics = kind == F::InGameWireframe || kind == F::SimplifiedRealCar;
+    if (!graphics && kind != F::SearchControlsPanel && !search.localVoiceSearchSetupEditable())
+        return fail(tr("Finish the current operation first."));
+    if (graphics) {
+        const auto enabled = args.value(QStringLiteral("enabled"));
+        if (args.size() != 1 || !enabled.isBool()) return fail(tr("Say whether to turn that setting on or off."));
+        const bool wireframe = kind == F::InGameWireframe;
+        const auto option = wireframe ? GraphicsViewOption::InGameWireframe : GraphicsViewOption::SimplifiedRealCar;
+        if (graphicsView_->revision != request.graphicsViewRevision ||
+            race.localScenarioLoadSerial() != request.graphicsScenario) return {};
+        if (!race.loaded() || !graphicsView_->ready(option))
+            return fail(wireframe ? tr("Rendered wireframe is unavailable in this In-game view.")
+                                  : tr("The real car model is unavailable in this Simplified view."));
+        const auto expected = request.graphicsPreferences[static_cast<size_t>(option)];
+        if (AppPreferences::Instance().graphicsViewPreference(option).revision != expected.revision) return {};
+        const bool on = enabled.toBool();
+        LocalFeatureEdit edit{S::GraphicsView, {}, {}, {},
+            wireframe ? (on ? tr("In-game wireframe overlay on.") : tr("In-game wireframe overlay off."))
+                      : (on ? tr("Real car model on in Simplified.") : tr("Real car model off in Simplified.")),
+            expected.enabled, on, {}, request.graphicsScenario};
+        edit.graphicsView = std::make_shared<LocalFeatureGraphicsEdit>(LocalFeatureGraphicsEdit{
+            graphicsView_, option, expected.externalRevision});
+        return edit;
+    }
+    if (kind == F::TrajectoryTail) {
+        const auto n = LocalFeatureInteger(args.value(QStringLiteral("tail_ms")), 0, AppPreferences::kMaxTrajectoryTailMs);
+        if (args.size() != 1 || !n) return fail(tr("Choose a trail from 0 to 120 seconds."));
+        if (AppPreferences::Instance().trajectoryTailMs() != request.trajectoryTail) return {};
+        return LocalFeatureEdit{S::TrajectoryTail, {}, {}, {},
+            *n ? tr("Trajectory trail: %1 s.").arg(*n / 1000., 0, 'g', 6) : tr("Showing the full trajectory."),
+            request.trajectoryTail, *n, {}};
+    }
+    if (kind == F::ComparisonInputs) {
+        const auto opt = resolveComparisonSource(request,args);
+        if (!opt) return fail(tr("That comparison source is no longer available."));
+        LocalFeatureEdit edit{}; edit.scope = S::ComparisonInputs;
+        edit.speech = tr("Use %1 as the comparison car.").arg(opt->name);
+        return edit;
+    }
+    if (kind == F::ComparisonOffset || kind == F::ComparisonShift) {
+        if (!request.settledComparison) return fail(tr("Add a comparison replay first."));
+        if (race.localSettledComparisonSerial() != request.settledComparison ||
+            race.comparisonOffsetMs() != request.comparisonOffset) return {};
+        const auto limit = static_cast<int>(race.comparisonOffsetLimitMs());
+        const bool relative = kind == F::ComparisonShift;
+        const auto n = LocalFeatureInteger(args.value(relative ? QStringLiteral("delta_ms") :
+                                                                 QStringLiteral("offset_ms")), -limit, limit);
+        if (args.size() != 1 || !n) return fail(tr("Use a signed offset within the comparison's range."));
+        // The signed shift is relative to the replay and offset captured when
+        // this request began, not whatever replay/offset happens to be live.
+        const auto next = relative ? request.comparisonOffset + *n : *n;
+        if (next < -limit || next > limit)
+            return fail(tr("That shift would put the offset outside the comparison's range."));
+        return LocalFeatureEdit{S::ComparisonOffset, {}, {}, {},
+            tr("Comparison offset: %1 s.").arg(next / 1000., 0, 'g', 6),
+            request.comparisonOffset, next, request.settledComparison};
+    }
+    if (kind == F::SearchControlsPanel) {
+        const auto op = args.value(QStringLiteral("operation")).toString();
+        if (args.size() != 1 || (op != u"show" && op != u"hide"))
+            return fail(tr("Say whether to show or hide Search controls."));
+        if (!request.voiceDockReady || !voiceDockReady_ || !request.voiceDock || request.voiceDock != voiceDock_)
+            return fail(tr("Search controls cannot be changed in the current layout."));
+        if (request.voiceDockRevision != voiceDock_->revision()) return {};
+        const auto wanted = voiceDock_->stageVoiceSearchControls(op == u"show");
+        if (!wanted) return fail(tr("Search controls cannot be changed in the current layout."));
+        LocalFeatureEdit edit{S::SearchControlsPanel, {}, {}, {},
+              op == u"show" ? tr("Showing Search controls.") : tr("Hiding Search controls."), 0, 0, {}};
+        edit.panel = std::make_shared<LocalFeaturePanelEdit>(LocalFeaturePanelEdit{voiceDock_, voiceDock_->state(), *wanted});
+        return edit;
+    }
+    if (kind == F::CheckpointCollisionDistance) {
+        const auto cp = args.contains(QStringLiteral("checkpoint"))
+                ? LocalFeatureInteger(args.value(QStringLiteral("checkpoint")), 0, 1023)
+                : std::optional<qint64>{CarTriggerDistances::kAnyCheckpoint};
+        if (!cp || !race.localHasCheckpointCollisionDistance(static_cast<int>(*cp)))
+            return fail(tr("That checkpoint collision geometry is unavailable on this map."));
+        auto edit = search.stageLocalFeatureEdit(kind, args, problem);
+        if (edit) edit->scenarioLoadSerial = race.localScenarioLoadSerial();
+        return edit;
+    }
+    return search.stageLocalFeatureEdit(kind, args, problem);
+}
+
+QVariantMap LocalControl::runFeatureSetup(Request request, LocalFeatureSetup kind, const QJsonObject &args) {
+    if (kind == LocalFeatureSetup::ComparisonInputs) return runComparisonSource(std::move(request),args);
+    restorePreview(request); // an unrelated staged seek is not part of this edit
+    const auto history = history_;
+    if (!scopedView(request) || !history || history->controller() != request.tab->controller() ||
+        history->viewer() != request.tab->viewer()) return Stale();
+    QString problem;
+    const auto edit = stageFeatureSetup(request, kind, args, problem);
+    if (!edit) return problem.isEmpty() ? Stale() : Blocked(problem + tr(" Nothing changed."));
+    history->flush();
+    if (!history || !scopedView(request) || history->controller() != request.tab->controller() ||
+        history->viewer() != request.tab->viewer()) return Stale();
+    const auto before = history->recordedSteps();
+    history->beginGesture();
+    auto applied = false;
+    if (history && history == history_ && history->gestureDepth() == 1 && scopedView(request) &&
+        history->controller() == request.tab->controller() && history->viewer() == request.tab->viewer() &&
+        (edit->searchIndependent() || request.tab->controller()->localVoiceSearchSetupEditable())) {
+        auto &view = *request.tab->viewer();
+        if ((!edit->scenarioLoadSerial || view.localScenarioLoadSerial() == *edit->scenarioLoadSerial) &&
+            (!edit->comparisonSerial || view.localSettledComparisonSerial() == edit->comparisonSerial) &&
+            (!edit->panel || (voiceDockReady_ && voiceDock_ == request.voiceDock && voiceDock_ &&
+                              voiceDock_->revision() == request.voiceDockRevision)) &&
+            (!edit->graphicsView || (graphicsView_->revision == request.graphicsViewRevision &&
+              AppPreferences::Instance().graphicsViewPreference(edit->graphicsView->option).revision ==
+                  request.graphicsPreferences[static_cast<size_t>(edit->graphicsView->option)].revision)))
+            applied = edit->isView() ? ApplyLocalFeatureViewEdit(view, *edit, false)
+                                     : request.tab->controller()->applyLocalFeatureEdit(*edit, false);
+    }
+    if (history) history->endLocalFeatureGesture(applied ? edit : std::nullopt);
+    if (!applied) return Stale();
+    recordVoiceEdit(request.tab, before, edit->speech);
+    auto result = Result("ok", edit->speech);
+    result[QStringLiteral("command")] = QStringLiteral("voice.program");
+    result[QStringLiteral("brief")] = edit->speech;
+    return result;
+}
+
+QVariantMap LocalControl::runProgramCommand(const Request &spoken, const LocalIntent &command, bool apply) {
+    auto *const tab = tabs_.current();
+    if (!tab || !tab->tas()) return Stale();
+    Request request = requestFor(*tab);
+    if (spoken.tab == tab) request.setup = spoken.setup;  // the run, moment and rows meant when it was said
+    if (const auto option = tab->controller()->localBasicBuildOnBest())
+        request.setup.insert(kBuildOnBestBefore, RememberBuildOnBest(*option));
+    // Prepared and applied like one command with its card: what is applied is exactly what was prepared.
+    auto result = dispatch(std::move(request), command, false);
+    if (result.value(QStringLiteral("status")).toString() != QLatin1String("review")) return result;
+    if (!active_ || !active_->review) return Stale();
+    Request prepared = std::move(*active_);
+    active_.reset();
+    if (!apply) return result;
+    if (!valid(prepared) || prepared.setupRevision != prepared.tab->setup()->revision()) return Stale();
+    return dispatch(std::move(prepared), command, true);
+}
+
+QVariantMap LocalControl::runProgram(Request request, const LocalProgram &program, bool approved) {
     if (!valid(request) || !request.tab) return Stale();
     auto &search = *request.tab->controller();
     auto &race = *request.tab->viewer();
@@ -1577,7 +2017,96 @@ QVariantMap LocalControl::runProgram(Request request, const LocalProgram &progra
     const QPointer<EditHistory> history = history_;
     if (!history || history->controller() != &search || history->gestureDepth() || history->restoring())
         return Blocked(QStringLiteral("Finish editing first, then say it again."));
+    // Setup steps, then the changing command, then the views: a program whose own order means something else
+    // ("go to the next tab, start the search") is refused, whichever module version sent it.
+    if (const QString order = LocalProgramOrderProblem(program.steps); !order.isEmpty()) {
+        restorePreview(request);
+        return Blocked(order);
+    }
+    for (const auto &step : program.steps) {
+        if (const auto feature = LocalFeatureSetupKind(step.kind, step.fields)) {
+            if (program.steps.size() != 1) {
+                restorePreview(request);
+                return Blocked(tr("Give that setting on its own. Nothing changed."));
+            }
+            return runFeatureSetup(std::move(request), *feature, step.fields);
+        }
+    }
+    using Kind = LocalVoiceSearchSetup::Kind;
+    const auto newSetup = [](const QString &kind) -> std::optional<Kind> {
+        if (kind == QLatin1String("gpu_basic_v1")) return Kind::GpuWithBasic;
+        if (kind == QLatin1String("basic_start_v1")) return Kind::BasicStart;
+        if (kind == QLatin1String("distance_to_finish_configure_v1")) return Kind::ConfigureFinishDistance;
+        return std::nullopt;
+    };
+    const auto paired = std::find_if(program.steps.cbegin(), program.steps.cend(),
+                                     [&](const auto &step) { return newSetup(step.kind).has_value(); });
+    if (paired != program.steps.cend()) {
+        // None of these capabilities can be smuggled into another command.
+        // Keep setup-only and launch shapes disjoint, even through a bad module reply.
+        const auto kind = *newSetup(paired->kind);
+        if (paired != program.steps.cbegin() ||
+            (kind == Kind::BasicStart
+             ? (program.steps.size() != 2 || !program.steps.at(1).command ||
+                program.steps.at(1).command->action != A::Start ||
+                EncodeLocalIntent(*program.steps.at(1).command) != EncodeLocalIntent(LocalIntent{A::Start,{}}))
+             : program.steps.size() != 1))
+            return Blocked(tr("That search setup needs its own request. Nothing changed."));
+        if (!scopedView(request)) return Stale();
+        LocalVoiceSearchSetup edit{kind, {}};
+        QString summary;
+        const auto &args = paired->fields;
+        switch (kind) {
+        case Kind::GpuWithBasic:
+            edit.gpu = args.value(QStringLiteral("backend")).toString();
+            if (args.size() != 1 || !search.localVoiceGpuBackends().contains(edit.gpu))
+                return Blocked(tr("That GPU isn't available for search. Nothing changed."));
+            summary = tr("Basic bruteforce on %1").arg(DeviceWords(edit.gpu));
+            break;
+        case Kind::BasicStart:
+            if (!args.isEmpty() || !race.loaded())
+                return Blocked(tr("Open a run before starting a search. Nothing changed."));
+            summary = tr("Basic bruteforce search started.");
+            break;
+        case Kind::ConfigureFinishDistance: {
+            const auto time = args.value(QStringLiteral("at_ms"));
+            const auto basic = args.value(QStringLiteral("basic"));
+            const double n = time.toDouble(-1);
+            if (args.size() != 2 || !time.isDouble() || !basic.isBool() || !race.loaded() ||
+                !std::isfinite(n) || n < 10 || n > 36000000 || race.tickDurationMs() <= 0 ||
+                std::fmod(n, double(race.tickDurationMs())) != 0)
+                return Blocked(tr("Open a run and choose an exact 10 ms race time. Nothing changed."));
+            edit.atMs = qint64(n);
+            edit.useBasic = basic.toBool();
+            for (const auto &item : race.checkpointChoices()) {
+                const auto row = item.toMap();
+                if (row.value(QStringLiteral("finish")).toBool()) {
+                    edit.lap = row.value(QStringLiteral("lap")).toInt();
+                    break;
+                }
+            }
+            if (edit.lap < 1) return Blocked(tr("I couldn't identify this map's finish. Nothing changed."));
+            summary = tr("Distance to the finish at %1 s. Search not started.").arg(n / 1000., 0, 'f', 2);
+            break;
+        }
+        }
+        history->flush();
+        const auto before = history->recordedSteps();
+        history->beginGesture();
+        QString problem;
+        const bool ok = scopedView(request) && search.applyLocalVoiceSearchSetup(edit, problem);
+        if (history) history->endGesture();
+        if (!ok) return problem.isEmpty() ? Stale() : Blocked(problem + tr(" Nothing changed."));
+        recordVoiceEdit(request.tab, before, summary);
+        auto result = Result(kind == Kind::BasicStart ? "accepted" : "ok", summary);
+        result[QStringLiteral("command")] = QStringLiteral("voice.program");
+        result[QStringLiteral("brief")] = summary;
+        return result;
+    }
     LocalTargetGeometry geometry(search, race);
+    std::optional<share::ShareSettings> distanceSetup;
+    double distanceTimeMs=0;
+
     bool box = false, place = false, size = false, window = false;
     double ahead = 0, up = 0, length = 0, width = 0, fromMs = 0, toMs = 0;
     std::optional<double> height;
@@ -1590,6 +2119,32 @@ QVariantMap LocalControl::runProgram(Request request, const LocalProgram &progra
                 request.setupRevision != request.tab->setup()->revision()) return Stale();
             const QString error = geometry.stage(step);
             if (!error.isEmpty()) return Blocked(error + QStringLiteral(" Nothing changed."));
+        } else if (step.kind == QLatin1String("distance_to_finish_v1")) {
+            if (distanceSetup || search.running() || !race.loaded() || race.loading() ||
+                search.searchSerial()!=request.searchSerial || request.setupRevision!=request.tab->setup()->revision())
+                return Blocked(QStringLiteral("Open a run and stop searching before changing the target. Nothing changed."));
+            bool horizonOk=false;
+            const auto horizon=search.simulationHorizonMs().toLongLong(&horizonOk);
+            const auto t=f.value(QStringLiteral("at_ms"));
+            const double n=t.toDouble(-1);
+            if(f.size()!=1 || !t.isDouble() || !std::isfinite(n) || n<10.0 || n>36000000.0 ||
+                !horizonOk || n>horizon || std::fmod(n,double(race.tickDurationMs()))!=0)
+                return Blocked(QStringLiteral("Pick a 10 ms race time within the search horizon. Nothing changed."));
+            int lap=0;
+            for(const auto &item:race.checkpointChoices()) {
+                const auto row=item.toMap();
+                if(row.value(QStringLiteral("finish")).toBool()) {
+                    lap=row.value(QStringLiteral("lap")).toInt();
+                    break;
+                }
+            }
+            if(lap<1)return Blocked(QStringLiteral("I couldn't identify this map's finish. Nothing changed."));
+            const auto value=QString::number(qint64(n)).toStdString();
+            share::ShareSettings settings;
+            settings.search=OptionConfiguration{kBasicBruteForceSearchId,{}};
+            settings.target=OptionConfiguration{kDistanceTargetEvaluationId,
+                {{"eventType","finish"},{"minTimeMs",value},{"maxTimeMs",value},{"lap",std::to_string(lap)},{"eventIndex","0"},{"checkpointSlot","-1"}}};
+            distanceSetup=std::move(settings);distanceTimeMs=n;
         } else if (step.kind == QLatin1String("target")) box = true;
         else if (step.kind == QLatin1String("box_place")) {
             if (f.value(QStringLiteral("left_m")).toDouble() != 0)
@@ -1608,6 +2163,8 @@ QVariantMap LocalControl::runProgram(Request request, const LocalProgram &progra
                 return Blocked(QStringLiteral("A time window is two 10 ms times, the first earlier. Nothing changed."));
         } else if (step.kind == QLatin1String("condition")) {
             const auto expr = f.value(QStringLiteral("expr")).toString();
+            if (const auto *notice = release_search::HeldScriptFeature(expr.toStdString()))
+                return Blocked(QString::fromLatin1(notice));
             if (!expr.startsWith(QLatin1String("inside("))) {
                 const auto compiled = CompileConditionScript(expr.toStdString());
                 if (compiled.error) return Blocked(QStringLiteral("I could not use the condition “%1”. Nothing changed.").arg(expr));
@@ -1615,10 +2172,35 @@ QVariantMap LocalControl::runProgram(Request request, const LocalProgram &progra
             conditions << expr;
         } else if (step.kind == QLatin1String("command") && step.command) {
             commands << *step.command;
+        } else {
+            return Blocked(tr("This ForeverTAS doesn't support that setup step. Nothing changed."));
         }
     }
     const bool boxEdit = box || place || size;
+    if(distanceSetup && (boxEdit || geometry.pending() || window || !conditions.isEmpty() ||
+                         commands.size()!=1 || commands.front().action!=A::Start))
+        return Blocked(QStringLiteral("Give the finish-distance search as one request. Nothing changed."));
     if (boxEdit && geometry.pending()) return Blocked(QStringLiteral("Finish creating the box before editing the selected target. Nothing changed."));
+    const LocalIntent *change = nullptr;
+    for (const auto &command : commands) {
+        const auto effect = LocalActionEffect(command.action);
+        if (effect == LocalEffect::Read || effect == LocalEffect::View) continue;
+        if (change) return Blocked(QStringLiteral("Say those changes one at a time. Nothing changed."));
+        change = &command;
+    }
+    if (change) {
+        // As for the same command on its own: not on another setup or search than the one it was said about.
+        if (request.setupRevision != request.tab->setup()->revision() || request.searchSerial != search.searchSerial())
+            return Stale();
+        for (const auto &command : commands) {
+            if (&command == change) break;
+            if (PicksWhatToChange(command.action, change->action))
+                return Blocked(QStringLiteral("Say those one at a time. Nothing changed."));
+        }
+    }
+    // Nothing of the setup is written while a search runs (as in the Search and Conditions panels).
+    if ((boxEdit || !conditions.isEmpty()) && !search.localVoiceSearchSetupEditable())
+        return Blocked(QStringLiteral("This tab is busy. Wait for its current task to finish. Nothing changed."));
     QVector3D center;
     QVector3D heading;
     bool byHeading = false;
@@ -1647,24 +2229,63 @@ QVariantMap LocalControl::runProgram(Request request, const LocalProgram &progra
     auto *boxes = search.cuboidTargets();
     if (boxEdit && (!boxes || boxes->count() >= boxes->maximumCount()))
         return Blocked(QStringLiteral("No room for another box. Nothing changed."));
+    static const QStringList refused{QStringLiteral("blocked"), QStringLiteral("busy"), QStringLiteral("cancelled"),
+        QStringLiteral("clarify"), QStringLiteral("invalid"), QStringLiteral("stale"), QStringLiteral("unrelated")};
+    const bool setup = boxEdit || geometry.pending() || distanceSetup || window || !conditions.isEmpty();
+    if (!approved && change && LocalActionEffect(change->action) == LocalEffect::Review) {
+        if (!setup) {
+            // On its own such a command says at once that it is not possible, instead of asking first.
+            const auto possible = runProgramCommand(request, *change, false);
+            if (refused.contains(possible.value(QStringLiteral("status")).toString())) return possible;
+        }
+        return programCard(std::move(request), program, change->action);
+    }
     QStringList done;
     // Settle an earlier human edit before measuring the step this program owns.
     history->flush();
     const auto stepsBefore = history->recordedSteps();
     history->beginGesture();
     if (geometry.pending()) failed = geometry.apply(done);
+    if(distanceSetup) {
+        const auto id=QString::fromLatin1(kDistanceTargetEvaluationId);
+        const auto expected=QString::number(qint64(distanceTimeMs));
+        if(!search.applyShareSettings(*distanceSetup) ||
+            search.searchAlgorithmId()!=QLatin1String(kBasicBruteForceSearchId) ||
+            search.evaluationTargetId()!=id) {
+            failed=QStringLiteral("I couldn't set up Basic bruteforce for distance to the finish.");
+        } else {
+            const auto values=search.evaluationTargetSettings();
+            if(values.value(QStringLiteral("eventType")).toString()!=QLatin1String("finish") ||
+               values.value(QStringLiteral("minTimeMs")).toString()!=expected ||
+               values.value(QStringLiteral("maxTimeMs")).toString()!=expected)
+                failed=QStringLiteral("The finish-distance window didn't accept that exact time.");
+            else done<<QStringLiteral("distance to the finish at %1 s").arg(distanceTimeMs/1000.);
+        }
+    }
+
     if (box && search.evaluationTargetId() != QLatin1String(kVolumeEntryEvaluationId)) {
         search.setEvaluationTargetId(QString::fromLatin1(kVolumeEntryEvaluationId));
-        done << QStringLiteral("box target");
+        if (search.evaluationTargetId() != QLatin1String(kVolumeEntryEvaluationId))
+            failed = QStringLiteral("The box target could not be chosen.");
+        else done << QStringLiteral("box target");
     }
-    if (boxEdit) {
+    if (failed.isEmpty() && boxEdit) {
         const int index = boxes->addTarget(center.x(), center.y(), center.z());
-        if (index >= 0) {
+        if (index < 0) {
+            failed = QStringLiteral("The box could not be placed.");
+        } else {
             if (size) {
                 const bool alongX = std::abs(heading.x()) >= std::abs(heading.z());
-                boxes->setSizeComponent(index, alongX ? QStringLiteral("x") : QStringLiteral("z"), QString::number(length));
-                boxes->setSizeComponent(index, alongX ? QStringLiteral("z") : QStringLiteral("x"), QString::number(width));
-                if (height) boxes->setSizeComponent(index, QStringLiteral("y"), QString::number(*height));
+                const auto resize = [&](const QString &axis, double metres) {
+                    // (false also means "it already had that size": what the box says now decides)
+                    boxes->setSizeComponent(index, axis, QString::number(metres));
+                    const auto now = boxes->targets().value(index).toMap().value(QStringLiteral("size") + axis.toUpper());
+                    if (!now.isValid() || std::abs(now.toDouble() - metres) > 1e-4 * std::max(1., metres))
+                        failed = QStringLiteral("The box did not take that size.");
+                };
+                resize(alongX ? QStringLiteral("x") : QStringLiteral("z"), length);
+                resize(alongX ? QStringLiteral("z") : QStringLiteral("x"), width);
+                if (height) resize(QStringLiteral("y"), *height);
             }
             boxes->selectTarget(index);
             done << (place ? QStringLiteral("box %1 m %2 the car").arg(std::abs(ahead)).arg(ahead >= 0 ? QStringLiteral("in front of") : QStringLiteral("behind"))
@@ -1686,34 +2307,53 @@ QVariantMap LocalControl::runProgram(Request request, const LocalProgram &progra
         search.setConditionScript(script);
         done << QStringLiteral("conditions: %1").arg(conditions.join(QStringLiteral("; ")));
     }
-    // The one command that changes something (the parser allows at most one)
-    // runs inside this undo step; if it is refused, the whole request is taken back.
-    static const QStringList refused{QStringLiteral("blocked"), QStringLiteral("busy"), QStringLiteral("cancelled"),
-        QStringLiteral("clarify"), QStringLiteral("invalid"), QStringLiteral("stale"), QStringLiteral("unrelated")};
+    // The one command that changes something (the parser allows at most one). An edit joins this undo step; what the
+    // edit history does not record (a search, a tab, a file) runs once the step is complete. If it is refused, the
+    // whole request is taken back.
     QVariantList results;
-    QList<LocalIntent> views;
-    for (const auto &command : commands) {
-        const auto effect = LocalActionEffect(command.action);
-        if (effect == LocalEffect::Read || effect == LocalEffect::View) { views << command; continue; }
-        if (!failed.isEmpty() || !valid(request)) { if (failed.isEmpty()) failed = QStringLiteral("The tab changed."); break; }
-        const auto r = dispatch(requestFor(*request.tab), command, true);
-        if (refused.contains(r.value(QStringLiteral("status")).toString())) {
+    const QPointer<TabSession> tab = request.tab;
+    bool unverified = false;
+    const auto runChange = [&] {
+        if (!valid(request)) { failed = QStringLiteral("The tab changed."); return; }
+        const auto r = runProgramCommand(request, *change);
+        const auto status = r.value(QStringLiteral("status")).toString();
+        unverified = status == QLatin1String("changed");  // it may have happened, but not as asked
+        if (unverified || refused.contains(status)) {
             failed = r.value(QStringLiteral("message")).toString();
             failed.remove(QStringLiteral(" Nothing changed."));
-            break;
+            return;
         }
         results << r;
         done << StepWords(r);
+    };
+    // (alone, the change keeps its own step, with what that step remembers for its exact Undo)
+    const bool joined = change && setup && EditHistoryRecords(change->action);
+    if (failed.isEmpty() && joined) {
+        const QScopedValueRollback<int> own(ownedGesture_, 1);
+        runChange();
     }
-    history->endGesture();
+    if (history) history->endGesture();
+    const auto stepsAfter = history ? history->recordedSteps() : stepsBefore;
+    if (failed.isEmpty() && change && !joined) {
+        // Marked now: once a search runs or another tab is shown, this step can no longer be.
+        if (stepsAfter != stepsBefore) recordVoiceEdit(tab, stepsBefore, done.join(QStringLiteral(" · ")));
+        runChange();
+    }
     if (!failed.isEmpty()) {
-        // All or nothing: take back what this gesture wrote (only its own step).
-        if (history->recordedSteps() != stepsBefore) history->undo();
-        return Blocked(failed + QStringLiteral(" Nothing changed."));
+        // All or nothing: take back what this program wrote (only its own step).
+        bool restored = stepsAfter == stepsBefore;
+        if (!restored && history && tab && history->controller() == tab->controller()) {
+            history->flush();
+            restored = history->recordedSteps() == stepsAfter && history->undo();
+        }
+        if (restored && (joined || !unverified)) return Blocked(failed + QStringLiteral(" Nothing changed."));
+        return Result("changed", failed);
     }
-    for (const auto &command : views) {
-        if (!valid(request)) break;
-        results << dispatch(requestFor(*request.tab), command, true);
+    // Each view acts on the tab shown when its turn comes: the change or an earlier view may have picked another one.
+    for (const auto &command : commands) {
+        if (&command == change) continue;
+        if (!tabs_.current() || !tabs_.current()->tas()) break;
+        results << runProgramCommand(request, command);
         done << StepWords(results.back().toMap());
     }
     done.removeAll(QString());
@@ -1722,7 +2362,7 @@ QVariantMap LocalControl::runProgram(Request request, const LocalProgram &progra
     result.insert(QStringLiteral("brief"), done.join(QStringLiteral(" · ")));
     // Typed and spoken commands share this exact transaction. A refused,
     // rolled-back, or read-only program must never claim a human Undo step.
-    recordVoiceEdit(request.tab, stepsBefore, result.value(QStringLiteral("brief")).toString());
+    recordVoiceEdit(tab, stepsBefore, result.value(QStringLiteral("brief")).toString());
     return result;
 }
 
@@ -1785,8 +2425,26 @@ void LocalControl::watchGuidedInput(QObject *window) {
     watchedWindow_->installEventFilter(this);
 }
 
+// A key held down goes on sending presses. They are no new action: the talk key is held for the whole utterance.
+bool LocalControl::heldKeyRepeat(const QEvent *event) {
+    const auto type = event->type();
+    if (type != QEvent::KeyPress && type != QEvent::KeyRelease) return false;
+    const auto *const key = static_cast<const QKeyEvent *>(event);
+    if (type == QEvent::KeyRelease) {
+        releasedKey_ = key->key();
+        releasedScan_ = key->nativeScanCode();
+        releasedStamp_ = key->timestamp();
+        return false;
+    }
+    // Core X11 repeats arrive as a release and a press with one timestamp, not always marked as repeats
+    // (RaceControls::eventFilter).
+    return key->isAutoRepeat() || (key->key() == releasedKey_ && releasedScan_ && releasedStamp_ &&
+                                   key->nativeScanCode() == releasedScan_ && key->timestamp() == releasedStamp_);
+}
+
 bool LocalControl::eventFilter(QObject *watched, QEvent *event) {
-    if (watched != watchedWindow_ || dispatching_) return QObject::eventFilter(watched,event);
+    if (watched != watchedWindow_) return QObject::eventFilter(watched,event);
+    if (heldKeyRepeat(event) || dispatching_) return QObject::eventFilter(watched,event);
     const auto kind = event->type();
     if ((firstRunPending() || openedReplayLoading()) && (kind==QEvent::WindowDeactivate || kind==QEvent::Hide ||
         kind==QEvent::MouseButtonPress || kind==QEvent::TouchBegin || kind==QEvent::KeyPress)) {
@@ -1796,6 +2454,13 @@ bool LocalControl::eventFilter(QObject *watched, QEvent *event) {
         if (!escape) cancel();
     }
     if (!active_ || (!active_->guided && !active_->preview && !active_->composed))
+        return QObject::eventFilter(watched,event);
+    // The cursor has finished when a review card is offered. Its request
+    // may still carry the guided/composed context for confirm() to recheck,
+    // but the input that presses Apply belongs to the review, not the
+    // cursor-interruption path. The ordinary review shortcuts and native
+    // confirmation/context checks still decide whether anything is applied.
+    if (active_->review || active_->confirmProgram || active_->confirmPlan)
         return QObject::eventFilter(watched,event);
     if (kind == QEvent::KeyPress || kind == QEvent::MouseButtonPress || kind == QEvent::Wheel ||
         kind == QEvent::TouchBegin || kind == QEvent::WindowDeactivate || kind == QEvent::Hide) {
@@ -1962,7 +2627,7 @@ QVariantMap LocalControl::confirm(const QString &ticket) {
         Request r=std::move(*active_);active_.reset();
         const auto program=r.guidedProgram;
         if(!program || !scopedView(r))return Stale();
-        auto value=runProgram(std::move(r),*program);value["command"]=QStringLiteral("voice.program");return value;
+        auto value=runProgram(std::move(r),*program,true);value["command"]=QStringLiteral("voice.program");return value;
     }
     if(active_ && active_->ticket==ticket && active_->confirmPlan){
         QScopedValueRollback<bool> guard(dispatching_,true);
@@ -2092,14 +2757,14 @@ QVariantMap LocalControl::editBuildOnBest(Request request, const LocalIntent &in
         return result;
     }
     const auto historyOwns = [&] { return history && history->controller() == search && history->viewer() == view; };
-    if (!historyOwns() || history->gestureDepth() || history->restoring())
+    if (!historyOwns() || history->gestureDepth() != ownedGesture_ || history->restoring())
         return Blocked(QStringLiteral("Finish editing before changing the strategy."));
     if (guide) return prepare(std::move(request), intent, data);
     const BasicBuildOnBestState after{enabled, enabled ? QStringLiteral("true") : QStringLiteral("false")};
     history->beginGesture();
     // Listeners of beginGesture can switch the tab or change a native control.
     // Revalidate the exact originally requested setup after that signal.
-    const bool admitted = historyOwns() && history->gestureDepth() == 1 && !history->restoring() && exact();
+    const bool admitted = historyOwns() && history->gestureDepth() == ownedGesture_ + 1 && !history->restoring() && exact();
     const bool applied = admitted && search->setLocalBasicBuildOnBest(request.setupRevision, *before, after);
     const auto ownsWrite = [&] {
         return valid(request) && search && view && request.tab->controller() == search &&
@@ -2668,7 +3333,13 @@ QVariantMap LocalControl::dispatch(Request request, const LocalIntent &intent, b
     case A::ConditionRead: {
         const auto script = search.conditionScript().trimmed();
         if (script.isEmpty()) return Answer(QStringLiteral("No condition: every result counts."), {{QStringLiteral("empty"), true}});
-        const auto lines = script.split(u'\n', Qt::SkipEmptyParts);
+        const auto parts = SplitConditionScript(script.toStdString());
+        auto lines = QString::fromStdString(parts.rules).split(u'\n', Qt::SkipEmptyParts);
+        for (const auto &rule : parts.antiTriggers)
+            lines << QStringLiteral("anti-trigger ") + QString::fromStdString(rule.trigger) +
+                             QStringLiteral(", %1 to %2 s").arg(rule.fromMs / 1000.0, 0, 'f', 2)
+                                     .arg(rule.toMs / 1000.0, 0, 'f', 2) +
+                             (rule.enabled ? QString() : QStringLiteral(" (off)"));
         auto answer = Answer(QStringLiteral("Condition (%1 line%2): %3").arg(lines.size()).arg(lines.size() == 1 ? QString() : QStringLiteral("s"))
                                      .arg(lines.mid(0, 3).join(QStringLiteral(" · ")).left(220)),
                              {{QStringLiteral("lines"), lines.size()}});
@@ -3010,10 +3681,12 @@ QVariantMap LocalControl::dispatch(Request request, const LocalIntent &intent, b
     }
     if (action == A::CueMode) {
         // Not guided: it changes how guidance itself is shown.
+        const char *const names[]{"Guided cursor", "Still highlights", "Cues off"};
+        if (intent.integer < 0 || intent.integer >= int(std::size(names)))
+            return Blocked(QStringLiteral("There is no such cue setting. Nothing changed."));
         uiResult_.reset();
         emit uiAction(QStringLiteral("settings.cue_mode"), {{QStringLiteral("mode"), intent.integer}});
         const auto done = std::exchange(uiResult_, std::nullopt);
-        const char *const names[]{"Guided cursor", "Still highlights", "Cues off"};
         if (done && !*done) return Blocked(QStringLiteral("The cue setting did not change."));
         return done ? Answer(QStringLiteral("%1.").arg(QLatin1String(names[intent.integer])))
                     : Result("accepted", QStringLiteral("%1 requested.").arg(QLatin1String(names[intent.integer])));
@@ -3517,7 +4190,7 @@ QVariantMap LocalControl::dispatch(Request request, const LocalIntent &intent, b
         }
         const QPointer<EditHistory> history = history_;
         if (!history || history->controller() != &search || history->viewer() != &race ||
-            history->gestureDepth() || history->restoring())
+            history->gestureDepth() != ownedGesture_ || history->restoring())
             return Blocked(QStringLiteral("Finish the current edit before setting pass windows."));
         if (guidePasses) {
             request.setup.insert(kWindowReceipt, QVariant::fromValue(LocalPassWindowReceipt{clocks, subset, before}));
@@ -3694,7 +4367,7 @@ QVariantMap LocalControl::dispatch(Request request, const LocalIntent &intent, b
         if (!plan.changed.isEmpty()) {
             const QPointer<EditHistory> history = history_;
             if (!history || history->controller() != &search || history->viewer() != &race ||
-                history->gestureDepth() || history->restoring())
+                history->gestureDepth() != ownedGesture_ || history->restoring())
                 return Blocked(QStringLiteral("Finish the current edit before changing passes."));
             if (guidePasses) {
                 QVariantList rows;
@@ -4135,8 +4808,14 @@ QVariantMap LocalControl::dispatch(Request request, const LocalIntent &intent, b
     }
     case A::ConditionClear:
         if (search.conditionScript().trimmed().isEmpty()) return Answer(QStringLiteral("There is no condition. Nothing changed."));
-        preview = QStringLiteral("Clear the condition (%1 line(s)); every result will count.")
-                          .arg(search.conditionScript().trimmed().split(u'\n', Qt::SkipEmptyParts).size());
+        preview = [&search] {
+            const auto parts = SplitConditionScript(search.conditionScript().toStdString());
+            const auto lines = QString::fromStdString(parts.rules).split(u'\n', Qt::SkipEmptyParts).size();
+            if (parts.antiTriggers.empty())
+                return QStringLiteral("Clear the condition (%1 line(s)); every result will count.").arg(lines);
+            return QStringLiteral("Clear the condition (%1 line(s) and %2 anti-trigger(s)); every result will count.")
+                    .arg(lines).arg(parts.antiTriggers.size());
+        }();
         break;
     case A::RandomizeSeeds:
         if (search.randomizeSeedsOnStart() == (intent.integer != 0))
@@ -4146,14 +4825,13 @@ QVariantMap LocalControl::dispatch(Request request, const LocalIntent &intent, b
                                  : QStringLiteral("Keep the same seeds when a search starts (repeatable).");
         break;
     case A::SetBackend:
-        if(intent.argument == QLatin1String("physics-exact") || intent.argument == QLatin1String("physics-approximate")) {
-            const bool approximate = intent.argument == QLatin1String("physics-approximate");
-            if (approximate && !search.approximateOffered()) return Blocked(QStringLiteral("Approximate physics is unavailable on the selected device."));
-            if (search.approximatePhysics() == approximate) return Answer(QStringLiteral("Already using %1. Nothing changed.").arg(BackendWords(intent.argument)));
-            candidate=intent.argument;
-            preview=QStringLiteral("Use %1 with the selected search device.").arg(BackendWords(intent.argument));
-            break;
-        }
+        if ((intent.argument==QLatin1String("cuda") && !AppPreferences::Instance().cudaAvailable()) ||
+            (intent.argument==QLatin1String("hip") && !AppPreferences::Instance().hipAvailable()))
+            return Blocked(QStringLiteral("That GPU isn't available for search."));
+        if (intent.argument == QLatin1String("physics-exact"))
+            return Answer(QStringLiteral("Searches always run on exact physics. Nothing changed."));
+        if (intent.argument == QLatin1String("physics-approximate"))
+            return Blocked(SearchController::ApproximateGoneText());
         if (search.simulationBackendId() == intent.argument)
             return Answer(QStringLiteral("Already using %1. Nothing changed.").arg(BackendWords(intent.argument)));
         candidate = intent.argument;
@@ -4449,7 +5127,7 @@ QVariantMap LocalControl::dispatch(Request request, const LocalIntent &intent, b
         // One history step, so the app's Undo restores exactly this edit.
         const QPointer<EditHistory> history = history_;
         const bool owned = history && history->controller() == &search && !history->restoring() &&
-                           !history->gestureDepth();
+                           history->gestureDepth() == ownedGesture_;
         if (history && !owned) return Blocked(QStringLiteral("Finish editing before this change."));
         if (owned) history->flush();
         const auto stepsBefore = owned ? history->recordedSteps() : 0;
@@ -4540,14 +5218,8 @@ QVariantMap LocalControl::dispatch(Request request, const LocalIntent &intent, b
             ok = search.randomizeSeedsOnStart() == (intent.integer != 0);
             break;
         case A::SetBackend:
-            if (candidate == QLatin1String("physics-exact") || candidate == QLatin1String("physics-approximate")) {
-                const bool approximate = candidate == QLatin1String("physics-approximate");
-                if (!approximate || search.approximateOffered()) search.setApproximatePhysics(approximate);
-                ok = search.approximatePhysics() == approximate;
-            } else {
-                search.setSimulationBackendId(candidate);
-                ok = search.simulationBackendId() == candidate;
-            }
+            search.setSimulationBackendId(candidate);
+            ok = search.simulationBackendId() == candidate;
             break;
         case A::UseHistorySetup: {
             auto *const library = qobject_cast<SetupLibrary *>(tabs_.setups());
@@ -4587,7 +5259,8 @@ QVariantMap LocalControl::dispatch(Request request, const LocalIntent &intent, b
         if (action == A::SetOption && couldStart && !search.canStart()) {
             // The value is not one this setup accepts: take back exactly this step.
             const auto reason = search.validationMessage();
-            if (history && history->canUndo()) history->undo();
+            // (inside a program's step the program takes the whole step back)
+            if (history && !ownedGesture_ && history->canUndo()) history->undo();
             return Blocked(QStringLiteral("Not applied: %1").arg(reason.left(200)));
         }
         if (owned)

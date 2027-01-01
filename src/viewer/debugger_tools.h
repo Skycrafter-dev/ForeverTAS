@@ -4,6 +4,7 @@
 #include <QStringList>
 
 #include <optional>
+#include <vector>
 
 namespace forevertas::viewer {
 
@@ -45,6 +46,13 @@ inline QString DescribeEditInterrupt(const QString &message,EditInterrupt result
 QStringList DebuggerPipeSessionArguments();
 // The debugged process's id from LLDB's "Process <id> launched" line (the last one), else `previous`.
 std::optional<qint64> DebuggerLaunchedProcessId(const QString &output, std::optional<qint64> previous);
+// The values shown beside the code: for each line, "name = value" of the first three variables, in their order, whose
+// name is in it as a word of its own (no letter, digit or _ right before or after). "this" is left out.
+struct InlineVariable {
+    QString name;
+    QString value;
+};
+QStringList InlineValuesByLine(const std::vector<InlineVariable> &variables, const QStringList &lines);
 QString ProbeDebuggerTools(const DebuggerTools &tools, const QString &worker, int timeoutMs = 5000);
 
 }

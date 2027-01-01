@@ -51,7 +51,7 @@ public:
         if (SegmentPassIsEmpty(request)) return UnchangedSegmentPass(request);
         std::vector<SandboxInputEvent> inputs = request.baselineInputs;
         const std::vector<SandboxInputEvent> original = inputs;
-        std::mt19937 random = ModifierRandom(
+        ModifierRandomEngine random = ModifierRandom(
                 settings_.window.seed, request.iterationIndex, request.passIndex);
 
         // A segment draw deletes uniformly among the segment's events, which
@@ -87,9 +87,18 @@ public:
         deleteChannel(settings_.brake, IsBrakeAction, 2u);
         NormalizeMutableInputEvents(inputs,
                                     request.baselineInputs,
-                                    request.tickDurationMs,
+                                    request.AlignmentTickMs(),
                                     request.mutableFromTimeMs);
         return {inputs, EffectiveInputChangeCount(original, inputs)};
+    }
+
+    std::uint32_t RandomSeed() const override { return settings_.window.seed; }
+
+    std::unique_ptr<InputMutator> WithinTimes(
+            const MutationTimeRange &range) const override {
+        Settings part = settings_;
+        if (!ClipModifierWindow(part.window, range)) return nullptr;
+        return std::make_unique<InputDeletionMutator>(part);
     }
 
     std::int64_t EarliestMutationTimeMs() const override {

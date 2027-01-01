@@ -26,6 +26,10 @@ With the same seeds and settings, a search makes the same attempts again when ev
 
 Adds new inputs at random times in the window: a steering value, or a flip of acceleration or brake. Each lasts a random time up to its longest hold, then goes back to what the run had at the end of the hold.
 
+For steering, raise **Held at least** to keep each new input in place for a minimum
+time. The pass only picks starts with enough time left. Leave it at zero for the
+old behavior, including insertions that last until the next steering input.
+
 [[diagram:pass-insertion]]
 
 It finds inputs the run doesn't have: a small steer at the right tick, a short release, a brake tap. Few insertions per attempt make small steps that are easy to build on; many make big jumps that rarely all help at once.

@@ -26,7 +26,7 @@ the retained row's recorded first objective score when that source is
 known, not the differently presented metric or the script text. The
 read does not rerank results or claim a multi-objective winner. The
 distance target's compound result is not described by this command.
-Approximation and older-base context are labeled when part of the row.
+Older-base context is labeled when part of the row.
 
 ## Verification
 

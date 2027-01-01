@@ -40,9 +40,9 @@ SetupStore &MapTriggers::Store(const QString &mapKey) {
         AppSettings &settings = AppSettings::Instance();
         const QVariantMap now = kept->values();
         for (const QString &key : settings.keys(prefix)) {
-            if (!now.contains(key.mid(prefix.size()))) settings.remove(key);
+            if (!now.contains(key.mid(prefix.size()))) settings.setShared(key, {});
         }
-        for (auto entry = now.cbegin(); entry != now.cend(); ++entry) settings.setValue(prefix + entry.key(), entry.value());
+        for (auto entry = now.cbegin(); entry != now.cend(); ++entry) settings.setShared(prefix + entry.key(), entry.value());
     });
     return *store;
 }
@@ -69,6 +69,7 @@ ConditionTriggers MapTriggers::ForConditions(const QString &mapKey) {
         box.name = value[QStringLiteral("name")].toString().toStdString();
         three(value[QStringLiteral("center")], &box.x, &box.y, &box.z);
         three(value[QStringLiteral("size")], &box.sizeX, &box.sizeY, &box.sizeZ);
+        three(value[QStringLiteral("angles")], &box.yawDegrees, &box.pitchDegrees, &box.rollDegrees);
         triggers.push_back(std::move(box));
     }
     for (const QJsonValue &value : list("targets/customVolumes")) {

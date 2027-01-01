@@ -19,9 +19,10 @@ ColumnLayout {
         const d=voiceCpuDevice()
         return d && d.open ? (threads?d.threadField:d.engineControl):null
     }
-    function voiceCpuRow() {
-        return deviceRows.itemAt(controller.searchDeviceRows.indexOf("cpu"))?.voiceCheck
+    function voiceDeviceRow(id) {
+        return deviceRows.itemAt(controller.searchDeviceRows.indexOf(id))?.voiceCheck
     }
+    function voiceCpuRow() { return voiceDeviceRow("cpu") }
 
     spacing: 4
 
@@ -88,6 +89,7 @@ ColumnLayout {
                 Label {
                     objectName: "searchDeviceSummary_" + row.deviceId
                     visible: false
+                    textFormat: Text.PlainText   // (names of other people's computers)
                     text: row.device.summary
                 }
 

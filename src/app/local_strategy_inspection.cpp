@@ -5,6 +5,8 @@
 #include "app/tab_session.h"
 #include "searches/option_settings_utils.h"
 
+#include <algorithm>
+
 #include <QStringList>
 #include <QThread>
 
@@ -78,7 +80,12 @@ QVariantMap InspectLocalStrategySettings(const TabManager &tabs, const LocalOpti
     QString concise;
     QString buildOnBest;
     QVariantList settings;
+    const bool building = std::any_of(reply.fields.begin(), reply.fields.end(), [](const auto &field) {
+        return field.key == QLatin1String("autoPromoteBest") && DisplayValue(field).toLower() == QLatin1String("on");
+    });
     for (const auto &field : reply.fields) {
+        // (as in the form: only with Build on each new best)
+        if (field.key == QLatin1String("collectAttempts") && !building) continue;
         const auto label = field.label.isEmpty() ? field.key : field.label;
         const auto value = DisplayValue(field);
         if (value.isEmpty()) {

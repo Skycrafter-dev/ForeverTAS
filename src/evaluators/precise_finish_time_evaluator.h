@@ -4,6 +4,7 @@
 #include "evaluators/iteration_evaluator.h"
 #include "searches/option_configuration.h"
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -23,6 +24,9 @@ public:
     EvaluationPlan Plan(std::int64_t simulationHorizonMs,
                         std::int64_t earliestMutationTimeMs,
                         std::uint32_t tickDurationMs) const override;
+    bool ReadsDriveOnly() const override { return true; }
+    std::uint64_t LatestFinishTimeNs(const EvaluationSample &incumbent) const override;
+
     std::unique_ptr<IterationEvaluationSession> CreateSession()
             const override;
     bool IsBetter(const EvaluationSample &iteration,

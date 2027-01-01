@@ -28,5 +28,7 @@ build no_selftest $MAX -DVARIANT_NO_SELFTEST
 build traps_on_start $MAX -DVARIANT_TRAPS_ON_START
 build app_good $MAX -DVARIANT_APP
 build app_invalid $MAX -DVARIANT_APP_INVALID
+build many_steps $MAX -DVARIANT_MANY_STEPS
+build app_many_steps $MAX -DVARIANT_APP -DVARIANT_MANY_STEPS
 build no_max
 build big_max -Wl,--max-memory=67108864

@@ -31,7 +31,7 @@ LocalResultContext Scope() {
 
 // Use the native serialization of a real SearchLiveUpdate and its
 // registered TargetColumns, without starting a worker or writing history.
-QVariantMap Live(const char *target,double value,quint64 restart=2,int base=4,bool twin=false) {
+QVariantMap Live(const char *target,double value,quint64 restart=2,int base=4) {
     SearchRequest request{"",""};
     request.evaluationTarget.id=target;
     request.evaluationTarget.settings=FindEvaluationTarget(target)->defaultSettings;
@@ -40,7 +40,6 @@ QVariantMap Live(const char *target,double value,quint64 restart=2,int base=4,bo
     report.mutationImprovementCount=2u;
     report.bestScore=value;
     report.bestEvaluationTimeMs=6380.;
-    if (twin) report.approximate=ApproximateResult{value+1.,"comparison",0.003};
     return SearchSessionStore::LiveRow(request,restart,report,base);
 }
 QVariantMap Archive(QVariantMap row) {
@@ -110,10 +109,10 @@ void CurrentJobOnly() {
     missing.remove(QStringLiteral("metrics"));
     Check(DiscoverLocalResult(ReadLocalCachedResults(c,missing,{},-1,false,false),{}).status==S::Missing,
           "native row without a valid metric was reported as retained result");
-    const auto approx=DiscoverLocalResult(ReadLocalCachedResults(c,Live(kVelocityEvaluationId,50.,2,3,true),
-                                                                 {},-1,false,false),{});
-    Check(approx.status==S::Ok && approx.result->approximateComparison && approx.result->fromOlderBase &&
-          approx.result->searchedBaseRevision==3,"approximate metadata or earlier base was concealed");
+    const auto older=DiscoverLocalResult(ReadLocalCachedResults(c,Live(kVelocityEvaluationId,50.,2,3),
+                                                                {},-1,false,false),{});
+    Check(older.status==S::Ok && older.result->fromOlderBase && older.result->searchedBaseRevision==3,
+          "an earlier base was concealed");
 }
 void HistoryCompletionAndPageBoundary() {
     const auto c=Scope();

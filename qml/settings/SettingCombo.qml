@@ -44,7 +44,7 @@ RowLayout {
         model: root.options
         textRole: "label"
         valueRole: "value"
-        currentIndex: root.valueIndex()
+        selectedIndex: root.valueIndex()
         enabled: !root.running
         onActivated: selectedIndex =>
             root.selected(valueAt(selectedIndex).toString())

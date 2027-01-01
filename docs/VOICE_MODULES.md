@@ -47,6 +47,37 @@ Before anything runs (`src/app/voice_answer_check.cpp`):
 - an answer to an older state of the app changes nothing;
 - review and create steps show the app's confirmation first.
 
+### Standalone setting steps
+
+The following settings are available only when the host advertises the
+corresponding typed capability. A reflective member of the same name is not
+a voice action. Each step must be given on its own; it never starts a search
+or replaces a pass, and only the entry step chooses another target.
+
+| Typed capability | Live grounding |
+| --- | --- |
+| setup.velocity_hold_v1 | Velocity selected. `kind` is `speed`: how many ticks in a row the speed must hold, 1–16. |
+| setup.steering_hold_v1 | A numbered input-insertion pass; whole 10 ms ticks fitting its editing window. Update either bound or both at once. |
+| setup.trigger_weight_v1 | Selects the built-in target Entry time + speed and sets its speed weight (`speed_percent`, 0–100: 0 is the earliest entry, 100 the fastest), as one undo step. Needs a box or a shape on the map: the one the Box or shape target has, or the one already set when Entry time + speed is the target. |
+| setup.anti_trigger_v1 | An existing, unambiguous numbered box and a whole-tick interval inside the search horizon. Adds one anti-trigger, listed in the Conditions panel. |
+| setup.pose_secondary_v1 | Pose selected; speed or time. |
+| setup.last_improvement_condition_v1 | One comparison of the same current and last-improvement fields; native condition compiler validates it. |
+| setup.checkpoint_collision_distance_v1 | One condition on the distance between the car's collision shape and a checkpoint of the map: `relation` (lt, lte, gt, gte) and `millimetres`. Optional `checkpoint` is the checkpoint's number in the race view, from 0; without it, the nearest one. |
+| setup.race_goal_v1 | Selects the Stunt points target. |
+| setup.search_controls_panel_v1 | Shows or hides the Search controls panel. |
+| setup.trajectory_tail_v1 | A 0–120 s trail (0 means the whole trajectory). |
+| setup.comparison_offset_v1 | The same, settled comparison replay in the current tab. Sets its display offset, not its recorded inputs. |
+| setup.comparison_shift_v1 | Adds signed whole milliseconds to the captured display offset (positive is later). Refuses stale replay/offset or a resulting offset outside the range; does not clamp. |
+| setup.comparison_inputs_v1 | One `source_id` ref from the live `comparison_input_sources_v1` list. Simulates that exact source as the comparison car on this tab/map; no Base edit or search. |
+
+Comparison source rows have `id`, `kind` and `name`: current Base (`base`), a selected retained History result (`history`), a known same-map saved TAS (`tas`), or a draft the user explicitly staged via **Compare with inputs… → Keep for voice** (`pasted`). An unavailable, ambiguous or stale source is not a request for another ghost. Never pass script bytes, clipboard text or a file name as `source_id`. The app rechecks the native source before adopting its simulation; a failed replacement leaves the current comparison and Undo stack intact. Undo restores the previous comparison and its offset without rerunning the source. This step must stand alone.
+
+
+The host rechecks the tab and the particular setting at the point of use,
+after any guided cursor visits. A changed setting adds one scoped Undo/Redo
+step; it never restores unrelated search fields or changes a replacement
+comparison replay. Manual graphics changes still stay out of edit history.
+
 ## Versions and updates
 
 The list of module versions, `voice-index.json`, is published with
@@ -64,8 +95,10 @@ A version is used only when:
    "Needs ForeverTAS x or later");
 3. the voice host loads it and its built-in self-test passes.
 
-A version that fails is remembered and not tried again; the previous version,
-then the module that comes with ForeverTAS, takes over.
+A version that fails is not tried again on its own; the previous version, then
+the module that comes with ForeverTAS, takes over. Choosing a version or
+**Check for updates** tries it again. A downloaded file is hashed again before
+it is loaded: a file changed on disk is not used.
 
 **Edit > Preferences > Voice** lists the versions with their changes:
 **Latest compatible** (the default) follows new versions; choosing a version
@@ -153,14 +186,20 @@ and `context_revision`, and a `kind` of `program` (1-16 steps of
 `{capability, args}`), `clarify` (`question_id`, `question`, 0-8 options with
 a label and steps), `refuse` (`reason`) or `none`.
 
-A trap, a fuel stop, a result outside memory or over its limit, or a bad shape
-is a fault: no action from that module, and its instance is discarded and
-rebuilt from the file before its next request.
+A trap, a result outside memory or over its limit, or a bad shape is a fault: no
+action from that module, and its instance is discarded and rebuilt from the file
+before its next request. A request that runs out of fuel, or is answered with a
+well-formed program of more than 16 steps, gets no action either but is no
+fault: it was too much for one request, and the module stays in use.
 
 `VoiceModuleChain` holds the modules in order of preference (selected,
-previous, bundled). A request goes to the first module; on a fault, or when the
+previous, bundled). A request goes to the first module; when that gives no answer, or the
 app's validator rejects the answer, the same request goes to the next one.
-A module with 3 faults is skipped for the rest of the session.
+A module with 3 faults is skipped for the rest of the session. A request larger
+than the host accepts is refused without asking a module and is no fault. When no
+module answers and the request was too much for one, the user is told: "That
+request was too complex." (fuel) or "That was too much at once." (steps), with
+"Please say it in shorter steps. Nothing changed."
 
 `kind` may also be `bind` (`intents`: 1-16 command intents in the
 `local_voice_codec/1` encoding): the module needs to know whether those intents
@@ -173,7 +212,10 @@ answer). Binding reads the live state only, so the rounds see one state.
 
 At start, and whenever the selected module changes, the modules the store
 chose (selected, previous, bundled) are loaded on a background thread and every
-request goes through them (a request that arrives first waits for them). When
+request goes through them (at start, a request that arrives first waits for
+them; later, the modules in use go on answering until the new ones are loaded).
+A command of more than 750 characters (`kMaxVoiceText`), typed or heard, is refused
+before any module sees it, so it is never a module's fault. When
 no module passes its checks, or none loads, voice control is off: requests get
 no answer and the app says why ("the voice module that comes with ForeverTAS
 failed its checks; reinstall ForeverTAS or pick another voice version"). The
@@ -203,3 +245,25 @@ confirmations and the one undo step are unchanged).
 for a text set in six input modes; with `--module FILE` it requires a module to
 give the same answer to every request (the bundled module's gate:
 `forevertas-voice-module-golden`).
+
+
+### Voice search setup operations (post-0.5.2 host)
+Only use an operation after the host advertises its exact version.
+
+- The request's local GPU setter context lists devices already ready for search on this computer,
+  the selected device if it is in that list, and whether the active setup is editable. An empty
+  list or two devices with no single selection is not evidence for a generic “use the GPU”.
+- The GPU + Basic operation takes exactly one ready backend ID. It sets Basic bruteforce and the
+  selected local backend together, without starting a search. The existing remote-device setting
+  is not changed by this local backend selection.
+- The Basic + Start operation consists of its setup step followed by the one ordinary Start
+  command. The prospective strategy is checked using the current target, conditions, inputs and
+  local devices. A rejected launch does not leave Basic selected or add an Undo step. The user's
+  search-consequence review preference still applies.
+- The configure-only finish-distance operation takes an exact positive race tick and whether
+  Basic was explicitly requested. It sets Distance to finish at that tick, using the loaded map's
+  finish lap. Setup-only never launches, including when a module offers it together with Start.
+- A spoken reply to the active card can carry that reply's own recognizer alternatives. The reply
+  is tied to the card and the tab state. Plausible alternatives (within 3 log score units) that name
+  different choices, or cancel versus select, do not choose anything. A recognizer that returns
+  only a native final still works. Mouse selection is unchanged.

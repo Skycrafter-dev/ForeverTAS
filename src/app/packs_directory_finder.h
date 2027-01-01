@@ -6,6 +6,7 @@
 
 namespace forevertas::app {
 
+QStringList SteamLibraryPacksDirectorySearchPatterns(const QString &libraryRoot);
 QStringList DefaultPacksDirectorySearchPatterns();
 QString FindInstalledPacksDirectory(const QStringList &patterns);
 QString FindInstalledPacksDirectory();

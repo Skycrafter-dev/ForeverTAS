@@ -26,6 +26,7 @@ struct Settings {
     AnalogInputState steeringAbsoluteMaximum = kAnalogInputMaximum;
     AnalogInputState steeringOffsetMinimum = 0;
     AnalogInputState steeringOffsetMaximum = 0;
+    std::int64_t steeringMinimumHoldMs = 0;
 };
 
 std::optional<ChannelSettings> ParseChannel(const OptionSettings &settings,
@@ -64,11 +65,15 @@ std::optional<Settings> ParseSettings(const OptionSettings &settings) {
     const auto absoluteMaximum =
             ParseNormalizedAnalogInput(settings.at("steerAbsoluteMax"));
     const auto offsetMinimum =
-            ParseNormalizedAnalogInput(settings.at("steerOffsetMin"));
+            ParseSteeringChange(settings.at("steerOffsetMin"));
     const auto offsetMaximum =
-            ParseNormalizedAnalogInput(settings.at("steerOffsetMax"));
+            ParseSteeringChange(settings.at("steerOffsetMax"));
     const std::string &mode = settings.at("steerMode");
-    if (!window || !steering || !accelerate || !brake || !absoluteMinimum ||
+    const auto minimumHoldSetting = settings.find("steerMinHoldMs");
+    const auto minimumHold = minimumHoldSetting == settings.end()
+            ? std::optional<std::int64_t>(0)
+            : ParseSignedDecimal(minimumHoldSetting->second);
+    if (!window || !steering || !accelerate || !brake || !absoluteMinimum || !minimumHold ||
         !absoluteMaximum || !offsetMinimum || !offsetMaximum ||
         (mode != "absolute" && mode != "offset")) {
         return std::nullopt;
@@ -81,7 +86,8 @@ std::optional<Settings> ParseSettings(const OptionSettings &settings) {
                     *absoluteMinimum,
                     *absoluteMaximum,
                     *offsetMinimum,
-                    *offsetMaximum};
+                    *offsetMaximum,
+                    *minimumHold};
 }
 
 void RemoveChannelEvents(std::vector<SandboxInputEvent> &inputs,
@@ -105,7 +111,7 @@ public:
         if (SegmentPassIsEmpty(request)) return UnchangedSegmentPass(request);
         std::vector<SandboxInputEvent> inputs = request.baselineInputs;
         const std::vector<SandboxInputEvent> original = inputs;
-        std::mt19937 random = ModifierRandom(
+        ModifierRandomEngine random = ModifierRandom(
                 settings_.window.seed, request.iterationIndex, request.passIndex);
         const std::int64_t tick = request.tickDurationMs;
         // A segment draw inserts uniformly inside the segment, which is an
@@ -133,18 +139,32 @@ public:
                            random, 0, maximum / tick) * tick;
         };
 
-        const std::uint32_t steeringCount = !settings_.steering.enabled
+        // A positive hold is a real lower bound, including at the window
+        // tail. In Tree/Adaptive only the anchor (not the whole hold) must
+        // be inside the segment, as with ordinary steering insertions.
+        const std::int64_t minimumHold = settings_.steeringMinimumHoldMs;
+        const std::int64_t passEnd = settings_.window.maximumTimeMs;
+        const std::int64_t steeringLastTick = std::min(lastTick, (passEnd - minimumHold) / tick);
+        const std::uint32_t steeringCount = !settings_.steering.enabled || firstTick > steeringLastTick
                 ? 0u
                 : request.segment != nullptr
-                ? (insertable ? SegmentSlotCount(request, 0u) : 0u)
+                ? SegmentSlotCount(request, 0u)
                 : RandomInteger(random,
                                 settings_.steering.minimumCount,
                                 settings_.steering.maximumCount);
         for (std::uint32_t index = 0u; index < steeringCount; ++index) {
-            const std::int64_t start = randomTime();
-            const std::int64_t end = std::min(
-                    settings_.window.maximumTimeMs,
-                    start + randomHold(settings_.steering.maximumHoldMs));
+            const std::int64_t start = minimumHold == 0 ? randomTime()
+                    : RandomInteger(random, firstTick, steeringLastTick) * tick;
+            const std::int64_t maximumHold = settings_.steering.maximumHoldMs;
+            // Keep the legacy distribution and random consumption at zero.
+            std::int64_t hold;
+            if (minimumHold == 0) {
+                hold = std::min(passEnd - start, randomHold(maximumHold));
+            } else {
+                hold = RandomInteger(random, minimumHold / tick,
+                                     std::min(maximumHold, passEnd - start) / tick) * tick;
+            }
+            const std::int64_t end = start + hold;
             const AnalogInputState previous = SteeringStateAt(inputs, start);
             const AnalogInputState value = settings_.steeringOffset
                     ? SaturateAnalogInputState(
@@ -197,10 +217,12 @@ public:
         insertSwitch(settings_.brake, SandboxInputAction::Brake, 2u);
         NormalizeMutableInputEvents(inputs,
                                     request.baselineInputs,
-                                    request.tickDurationMs,
+                                    request.AlignmentTickMs(),
                                     request.mutableFromTimeMs);
         if (request.pruneRedundantAnalogInsertions &&
-            InputEventsAreCanonical(original, request.tickDurationMs)) {
+            (request.keepInputTimes
+                     ? InputEventsAreCanonical(MutableInputEvents(original, request.mutableFromTimeMs), 0u)
+                     : InputEventsAreCanonical(original, request.tickDurationMs))) {
             AnalogInputState held = 0;
             std::size_t source = 0u;
             std::size_t retained = 0u;
@@ -221,6 +243,15 @@ public:
             inputs.resize(retained);
         }
         return {inputs, EffectiveInputChangeCount(original, inputs)};
+    }
+
+    std::uint32_t RandomSeed() const override { return settings_.window.seed; }
+
+    std::unique_ptr<InputMutator> WithinTimes(
+            const MutationTimeRange &range) const override {
+        Settings part = settings_;
+        if (!ClipModifierWindow(part.window, range)) return nullptr;
+        return std::make_unique<InputInsertionMutator>(part);
     }
 
     std::int64_t EarliestMutationTimeMs() const override {
@@ -249,6 +280,10 @@ std::optional<std::string> ValidateChannel(const ChannelSettings &channel,
         return std::string(name) +
                 " minimum count must not exceed maximum count";
     }
+    if (channel.enabled && channel.maximumCount > kMaximumChangesPerAttempt) {
+        return std::string(name) + " maximum count must not exceed " +
+                std::to_string(kMaximumChangesPerAttempt);
+    }
     return std::nullopt;
 }
 
@@ -266,6 +301,7 @@ OptionSettings DefaultInputInsertionSettings() {
             {"steerOffsetMax", "0.2"},
             {"steerMinCount", "0"},
             {"steerMaxCount", "2"},
+            {"steerMinHoldMs", "0"},
             {"steerMaxHoldMs", "200"},
             {"accelerateEnabled", "false"},
             {"accelerateMinCount", "0"},
@@ -280,14 +316,25 @@ OptionSettings DefaultInputInsertionSettings() {
 std::optional<std::string> ValidateInputInsertionSettings(
         const OptionSettings &settings,
         std::uint32_t tickDurationMs) {
-    if (const auto error = ValidateOptionSettingKeys(
-                settings, DefaultInputInsertionSettings())) return error;
+    auto defaults = DefaultInputInsertionSettings();
+    // Existing saved/shared settings predate this optional zero default.
+    if (settings.find("steerMinHoldMs") == settings.end())
+        defaults.erase("steerMinHoldMs");
+    if (const auto error = ValidateOptionSettingKeys(settings, defaults)) return error;
     const auto parsed = ParseSettings(settings);
     if (!parsed) return kUnreadableSetting;
     if (const auto error = ValidateModifierWindow(parsed->window,
                                                    tickDurationMs)) return error;
     if (const auto error = ValidateChannel(
                 parsed->steering, tickDurationMs, "steering")) return error;
+    const std::int64_t minimumHold = parsed->steeringMinimumHoldMs;
+    if (minimumHold % tickDurationMs != 0)
+        return "steering minimum hold time must be a non-negative whole-tick value";
+    if (minimumHold > parsed->steering.maximumHoldMs)
+        return "steering minimum hold time must not exceed maximum hold time";
+    if (parsed->steering.enabled && parsed->steering.maximumCount != 0u &&
+        minimumHold > parsed->window.maximumTimeMs - parsed->window.minimumTimeMs)
+        return "steering minimum hold time must fit inside the pass window";
     if (const auto error = ValidateChannel(
                 parsed->accelerate, tickDurationMs, "accelerate")) return error;
     if (const auto error = ValidateChannel(

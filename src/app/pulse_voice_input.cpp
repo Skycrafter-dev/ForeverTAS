@@ -13,6 +13,7 @@ struct PulseVoiceInput::State {
     const QString selected;
     QByteArray source, pcm;
     QString error;
+    bool missed=false;
     QMutex lock;
     std::atomic_bool accepting{true}, ready{false};
     QElapsedTimer connecting;
@@ -78,12 +79,12 @@ struct PulseVoiceInput::State {
             {
                 QMutexLocker locker(&s.lock);
                 if(!s.accepting.load())return;
-                // At most one second of undelivered PCM. Never skip forward and
-                // decode a clipped command; fault explicitly instead.
-                if(n>32000 || n%2 || s.pcm.size()+static_cast<qsizetype>(n)>32000){
-                    s.accepting=false;s.pcm.clear();s.error=QStringLiteral("Microphone input fell behind. Try again.");return;
-                }
-                if(data)s.pcm.append(static_cast<const char*>(data),static_cast<qsizetype>(n));
+                if(n%2){s.accepting=false;s.pcm.clear();s.error=QStringLiteral("Could not read the microphone.");return;}
+                // At most one second of undelivered PCM. The reader is told about the gap, so that it never
+                // decodes a clipped command; the microphone itself is fine and goes on.
+                if(s.pcm.size()+static_cast<qsizetype>(n)>32000){s.pcm.clear();s.missed=true;}
+                if(n>32000)s.missed=true;
+                else if(data)s.pcm.append(static_cast<const char*>(data),static_cast<qsizetype>(n));
                 else s.pcm.append(QByteArray(static_cast<qsizetype>(n),'\0'));
             }
             if(pa_stream_drop(in)<0){s.fail(QStringLiteral("Could not advance microphone input."));return;}
@@ -101,9 +102,10 @@ bool PulseVoiceInput::start(){
    if(pa_context_connect(s.context,nullptr,PA_CONTEXT_NOAUTOSPAWN,nullptr)<0)return false;
    s.started=pa_threaded_mainloop_start(s.loop)>=0;return s.started;
 }
-QByteArray PulseVoiceInput::take(QString &error){
+QByteArray PulseVoiceInput::take(QString &error,bool *missed){
     if(!d_->ready.load()&&d_->connecting.elapsed()>2500)d_->fail(QStringLiteral("Timed out opening the microphone."));
-    QMutexLocker locker(&d_->lock);error=std::exchange(d_->error,{});return std::exchange(d_->pcm,{});
+    QMutexLocker locker(&d_->lock);error=std::exchange(d_->error,{});
+    const bool gap=std::exchange(d_->missed,false);if(missed)*missed=gap;return std::exchange(d_->pcm,{});
 }
 void PulseVoiceInput::revoke(){
     d_->accepting=false;QMutexLocker locker(&d_->lock);d_->pcm.clear();

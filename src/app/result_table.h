@@ -64,8 +64,8 @@ public:
     // "Search 3, restart 12"
     Q_INVOKABLE static QString place(const QVariantMap &row);
     // A row's figures beside its result, as the History panel shows them:
-    // [{label, value, tip}] (its target's other columns, what approximate
-    // physics expected, attempts, time spent, when).
+    // [{label, value, tip}] (its target's other columns, attempts, time
+    // spent, when).
     Q_INVOKABLE static QVariantList figures(const QVariantMap &row);
     // ... and what it was: [{label, value}] (TAS, tab and search, base
     // revision, target, settings, passes, source, where it was kept).
@@ -87,7 +87,7 @@ private:
 };
 
 // A results table's lines (ResultTable.qml): the target's result columns,
-// Approximate and Drift for approximate searches, Attempts, Elapsed, Restart.
+// Attempts, Elapsed, Restart.
 // Rows are SearchSessionStore rows; the live row (the restart still running)
 // stays on top, the others sort by a column (best result first to begin
 // with); the best row is marked. One list entry per line: a new set of rows
@@ -164,6 +164,7 @@ private:
         std::function<QVariant(const QVariantMap &)> sortValue;
         std::function<QString(const QVariantMap &)> text;
         std::function<QString(const QVariantMap &)> cellTip;
+        QString layoutKey;  // metric label and kind before display formatting
     };
     struct Line {
         int source = -1;

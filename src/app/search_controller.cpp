@@ -1,7 +1,10 @@
 #include "app/search_controller.h"
+#include "app/background_threads.h"
 #include "app/gbx_file.h"
 
 #include "app/map_triggers.h"
+#include "app/script_bank.h"
+#include "evaluators/built_in_targets.h"
 #include "evaluators/scripted_target_evaluator.h"
 #include "app/remote/remote_search.h"
 #include "app/remote/remote_worker.h"
@@ -22,6 +25,7 @@
 #include "conditions/condition_catalog.h"
 #include "mutations/input_event_formatter.h"
 #include "mutations/replay_input_script.h"
+#include "searches/cuda_search_configuration.h"
 #include "searches/algorithm_registry.h"
 #include "searches/setting_labels.h"
 #include "searches/option_settings_utils.h"
@@ -56,6 +60,12 @@
 namespace forevertas::app {
 namespace {
 
+// Every controller there is (one per open tab), on the UI's thread.
+std::vector<SearchController *> &Controllers() {
+    static std::vector<SearchController *> controllers;
+    return controllers;
+}
+
 // A search's number, counted over every tab and every run of the app (its
 // log lines say "search N", its History session's searchId).
 constexpr char kLastSearchNumberKey[] = "search/lastNumber";
@@ -70,6 +80,8 @@ std::uint64_t NextSearchNumber() {
         last = settings.value(QLatin1String(kLastSearchNumberKey)).toULongLong();
         read = true;
     }
+    // (another window's searches count too)
+    last = std::max<std::uint64_t>(last, AppSettings::Saved(QLatin1String(kLastSearchNumberKey)).toULongLong());
     settings.setValue(QLatin1String(kLastSearchNumberKey), QVariant::fromValue<qulonglong>(++last));
     return last;
 }
@@ -89,12 +101,11 @@ constexpr char kSearchDevicesKey[] = "physics/devices";
 constexpr char kCpuEngineKey[] = "physics/cpuEngine";
 // 0.4.3 and before: one backend (and the GPU backend's two cards), read once
 constexpr char kSimulationBackendKey[] = "physics/backend";
+// (setups saved by 0.5.1 and before: read to say that approximate search is gone)
 constexpr char kApproximatePhysicsKey[] = "physics/approximate";
 constexpr char kApproximateToleranceKey[] = "physics/approximateTolerance";
 constexpr char kCudaCardEnabledKey[] = "physics/cudaCard";
 constexpr char kHipCardEnabledKey[] = "physics/hipCard";
-// a custom target on the GPU path: its lines' operations, all together (FV keeps them in a fixed array)
-constexpr std::size_t kGpuCustomTargetOperations = 256u;
 constexpr char kSimulationHorizonKey[] = "search/simulationHorizonMs";
 constexpr char kPreviewExtentKey[] = "viewer/previewExtentMs";
 constexpr char kPreviewExtentAfterInputsKey[] = "viewer/previewExtentAfterInputs";
@@ -206,7 +217,10 @@ QString WhyBaseHasNoScore(SearchRequest request, const QString &script, const Co
         auto compiled = CompileConditionScript(rule.toStdString(), variables, triggers);
         if (!compiled.program) continue;
         request.condition = std::move(compiled.program);
-        if (!EvaluateBaseline(request, &control)) never.push_back(QStringLiteral("line %1: %2").arg(index + 1).arg(rule));
+        if (EvaluateBaseline(request, &control)) continue;
+        const auto anti = ReadAntiTriggerRule(line);
+        never.push_back(anti ? QStringLiteral("anti-trigger %1: the car touches it").arg(QString::fromStdString(anti->trigger))
+                             : QStringLiteral("line %1: %2").arg(index + 1).arg(rule));
     }
     if (never.size() == 1)
         return QStringLiteral("No score: this line of the Conditions never holds where the target looks.\n%1")
@@ -252,6 +266,20 @@ SearchController::SearchController(SetupStore *setup, Tas *tas, QObject *parent)
 
 void SearchController::initialize() {
     tas_->pinPayload();
+    Controllers().push_back(this);
+    const auto refuse = [this](const QString &name, const QString &tab) {
+        const QString message = tr("\"%1\" was not removed: the target of the tab \"%2\" uses it. "
+                                   "Choose another target in that tab first.").arg(name, tab);
+        diagnostics::Log("triggers: %s", qUtf8Printable(message));
+        emit triggerRemovalRefused(message);
+    };
+    cuboidTargets_.setUsedElsewhere([this](const QString &id) { return tabTargeting(kVolumeEntryEvaluationId, id); });
+    customVolumeTargets_.setUsedElsewhere(
+            [this](const QString &id) { return tabTargeting(kCustomVolumeEntryEvaluationId, id); });
+    poseTargets_.setUsedElsewhere([this](const QString &id) { return tabTargeting(kPoseTargetEvaluationId, id); });
+    connect(&cuboidTargets_, &CuboidTargetModel::removalRefused, this, refuse);
+    connect(&customVolumeTargets_, &CustomVolumeTargetModel::removalRefused, this, refuse);
+    connect(&poseTargets_, &PoseTargetModel::removalRefused, this, refuse);
     // FOREVERTAS_STUCK_MS: a shorter limit than two minutes (for tests)
     const int stuckMs = qEnvironmentVariableIntValue("FOREVERTAS_STUCK_MS");
     stuckAfterMs_ = stuckMs > 0 ? stuckMs : 2 * 60 * 1000;
@@ -276,6 +304,9 @@ void SearchController::initialize() {
             &CustomVolumeTargetModel::drawingChanged,
             this,
             &SearchController::customVolumeDrawingChanged);
+    connect(&customVolumeTargets_, &CustomVolumeTargetModel::drawingChanged, this, [this] {
+        if (!customVolumeDrawing() && followTargetAfterDrawing_) followTargetTrigger();
+    });
     // (the Triggers panel's rows: once for a burst of edits, as a drag makes)
     triggersTimer_.setSingleShot(true);
     triggersTimer_.setInterval(150);
@@ -284,6 +315,15 @@ void SearchController::initialize() {
         if (!triggersTimer_.isActive()) triggersTimer_.start();
     };
     connect(&cuboidTargets_, &CuboidTargetModel::targetsChanged, this, later);
+    // (before the list is asked for again: a renamed trigger's anti-triggers keep it)
+    const auto follow = [this] { followAntiTriggerNames(true); };
+    connect(&cuboidTargets_, &CuboidTargetModel::targetsChanged, this, follow);
+    connect(&customVolumeTargets_, &CustomVolumeTargetModel::targetsChanged, this, follow);
+    connect(this, &SearchController::conditionScriptChanged, this, [this] {
+        followAntiTriggerNames(false);
+        emit antiTriggersChanged();
+    });
+    connect(this, &SearchController::triggersChanged, this, &SearchController::antiTriggersChanged);
     connect(&cuboidTargets_, &CuboidTargetModel::selectedTargetChanged, this, later);
     connect(&customVolumeTargets_, &CustomVolumeTargetModel::targetsChanged, this, later);
     connect(&customVolumeTargets_, &CustomVolumeTargetModel::selectedTargetChanged, this, later);
@@ -303,10 +343,11 @@ void SearchController::initialize() {
     connect(this, &SearchController::evaluationTargetIdChanged, this, &SearchController::followTargetTrigger);
     AppPreferences &preferences = Preferences();
     connect(&preferences, &AppPreferences::searchPreferencesChanged, this,
-            &SearchController::refreshValidation);
+            &SearchController::checkValidation);
     // (the devices' lines: their threads, their batches)
     connect(&preferences, &AppPreferences::searchPreferencesChanged, this, &SearchController::searchDevicesChanged);
     connect(&preferences, &AppPreferences::packsDirectoryChanged, this, [this] {
+        dropBaseEvaluation();
         emit replayInputStateChanged();
         refreshSessions();
     });
@@ -339,8 +380,9 @@ void SearchController::loadSetup() {
     previewExtentAfterInputs_ = setup.value(QLatin1String(kPreviewExtentAfterInputsKey), true).toBool();
     previewExtentAfterMs_ = setup.value(QLatin1String(kPreviewExtentAfterMsKey), QStringLiteral("3000")).toString();
     conditionScript_ = setup.value(QLatin1String(kConditionScriptKey)).toString();
-    approximatePhysics_ = setup.value(QLatin1String(kApproximatePhysicsKey), false).toBool();
-    approximateTolerance_ = std::clamp(setup.value(QLatin1String(kApproximateToleranceKey), 1).toInt(), 0, 50);
+    if (setup.value(QLatin1String(kApproximatePhysicsKey), false).toBool()) noteApproximateGone();
+    setup_->remove(QLatin1String(kApproximatePhysicsKey));
+    setup_->remove(QLatin1String(kApproximateToleranceKey));
     randomizeSeedsOnStart_ = setup.value(QLatin1String(kRandomizeSeedsOnStartKey), true).toBool();
     autoRestartDuration_ =
             setup.value(QLatin1String(kAutoRestartDurationKey), QStringLiteral("00:05:00")).toString();
@@ -408,8 +450,6 @@ void SearchController::reloadSetup() {
     synchronizeSelectedPoseTarget();
     ++windowChainRevision_;
     emit searchDevicesChanged();
-    emit approximatePhysicsChanged();
-    emit approximateToleranceChanged();
     emit simulationHorizonMsChanged();
     emit previewExtentMsChanged();
     emit conditionScriptChanged();
@@ -455,6 +495,10 @@ void SearchController::useMapTriggers() {
     synchronizeSelectedCuboid();
     synchronizeSelectedCustomVolume();
     synchronizeSelectedPoseTarget();
+    // (names are followed on one map only, once all its triggers are here)
+    antiTriggerMap_ = key;
+    antiTriggerIds_.clear();
+    followAntiTriggerNames(false);
 }
 
 bool SearchController::setTas(Tas *tas) {
@@ -509,6 +553,8 @@ void SearchController::setSearchBaseRevision(int revision) {
 }
 
 SearchController::~SearchController() {
+    std::vector<SearchController *> &controllers = Controllers();
+    controllers.erase(std::remove(controllers.begin(), controllers.end(), this), controllers.end());
     waitForWorker();
     tas_->unpinPayload();
 }
@@ -556,7 +602,7 @@ void SearchController::refreshComputeBackends() {
     // (a GPU module installed or gone: the tab's ticks stay, its rows change)
     emit computeBackendsChanged();
     emit searchDevicesChanged();
-    refreshValidation();
+    checkValidation();
 }
 
 void SearchController::setRemoteSearch(remote::RemoteSearch *remoteSearch) {
@@ -567,9 +613,9 @@ void SearchController::setRemoteSearch(remote::RemoteSearch *remoteSearch) {
     if (remoteSearch_ != nullptr)
         connect(remoteSearch_, &remote::RemoteSearch::devicesChanged, this, [this] {
             emit searchDevicesChanged();
-            refreshValidation();
+            checkValidation();
         });
-    refreshValidation();
+    checkValidation();
 }
 
 QStringList SearchController::usedDeviceIds() const {
@@ -592,21 +638,6 @@ bool SearchController::deviceAvailable(const QString &id, QString *reason) const
         why = tr("No other computer is in this computer's room or groups.");
     if (reason != nullptr) *reason = why;
     return why.isEmpty();
-}
-
-QString SearchController::approximateBlocker(const QString &id) const {
-    const AppPreferences &preferences = Preferences();
-    if (id == QLatin1String("cpu")) {
-        if (cpuReference_) return tr("Reference runs exact physics only.");
-        if (!preferences.approximatePhysicsCpuAvailable()) return tr("This build has no Approximate physics.");
-        const std::optional<std::uint32_t> threads = preferences.cpuThreads();
-        if (!threads || *threads < 2u) return tr("Approximate physics on the CPU needs 2 threads or more.");
-    }
-    if (id == QLatin1String("cuda") && !preferences.cudaApproximate())
-        return tr("%1 runs exact physics only.").arg(preferences.cudaCardName());
-    if (id == QLatin1String("hip") && !preferences.hipApproximate())
-        return tr("%1 runs exact physics only.").arg(preferences.hipCardName());
-    return {};
 }
 
 QStringList SearchController::remoteMachineNames() const {
@@ -638,7 +669,6 @@ QVariantList SearchController::searchDevices() const {
                                    {QStringLiteral("used"), used.contains(id)},
                                    {QStringLiteral("available"), available},
                                    {QStringLiteral("reason"), reason},
-                                   {QStringLiteral("approximate"), approximateBlocker(id).isEmpty()},
                                    {QStringLiteral("sharedWith"), devicesInOtherTabs_.value(id).toStringList().join(
                                                                           QStringLiteral(", "))}});
     };
@@ -665,6 +695,25 @@ QVariantList SearchController::searchDevices() const {
     return rows;
 }
 
+QVariant SearchController::searchDeviceChoice() const {
+    return deviceIdsSet_ ? QVariant(deviceIds_.join(QLatin1Char(','))) : QVariant();
+}
+
+void SearchController::setSearchDeviceChoice(const QVariant &choice) {
+    if (choice.isValid()) {
+        setSearchDeviceIds(choice.toString());
+        return;
+    }
+    if (!deviceIdsSet_) return;
+    deviceIds_.clear();
+    deviceIdsSet_ = false;
+    setup_->remove(QLatin1String(kSearchDevicesKey));
+    setup_->remove(QLatin1String(kSimulationBackendKey));
+    diagnostics::Log("settings: search devices not chosen");
+    emit searchDevicesChanged();
+    refreshValidation();
+}
+
 QString SearchController::searchDeviceIds() const {
     return usedDeviceIds().join(QLatin1Char(','));
 }
@@ -677,7 +726,7 @@ void SearchController::setSearchDeviceIds(const QString &ids) {
     persist(kSearchDevicesKey, devices.join(QLatin1Char(',')));
     diagnostics::Log("settings: search devices %s", qUtf8Printable(devices.join(QLatin1Char(','))));
     emit searchDevicesChanged();
-    refreshValidation();
+    checkValidation();
 }
 
 void SearchController::setDeviceUsed(const QString &id, bool used) {
@@ -694,7 +743,7 @@ void SearchController::setCpuReference(bool reference) {
     persist(kCpuEngineKey, reference ? QStringLiteral("reference") : QString());
     diagnostics::Log("settings: CPU physics %s", reference ? "reference" : "optimized");
     emit searchDevicesChanged();
-    refreshValidation();
+    checkValidation();
 }
 
 QString SearchController::simulationBackendId() const {
@@ -820,6 +869,16 @@ bool SearchController::extendSimulationHorizon() {
     return true;
 }
 
+bool SearchController::applyValidationFix() {
+    if (running_ || validationFix_.isEmpty()) return false;
+    // (each change validates again, and this fix with it)
+    const QVariantMap fix = validationFix_;
+    if (fix.value(QStringLiteral("onlyCpu")).toBool()) setSearchDeviceIds(QStringLiteral("cpu"));
+    if (const qint64 horizonMs = fix.value(QStringLiteral("horizonMs")).toLongLong(); horizonMs > 0)
+        setSimulationHorizonMs(QString::number(horizonMs));
+    return true;
+}
+
 void SearchController::previewBaseInputs() {
     // Leaving the history: no restart stays highlighted, and new restarts
     // saved by a running search are not selected behind the base preview.
@@ -834,14 +893,20 @@ QString SearchController::conditionScript() const {
     return conditionScript_;
 }
 
-bool SearchController::approximatePhysics() const {
-    return approximatePhysics_;
+QString SearchController::ApproximateGoneText() {
+    return tr("Approximate search is gone: searches always run on the game's exact physics now.");
 }
 
-bool SearchController::approximateOffered() const {
-    for (const QString &id : usedDeviceIds())
-        if (deviceAvailable(id) && approximateBlocker(id).isEmpty()) return true;
-    return false;
+void SearchController::noteApproximateGone() {
+    diagnostics::Log("settings: saved for approximate search, which is gone: exact physics");
+    setupNote_ = ApproximateGoneText();
+    emit setupNoteChanged();
+}
+
+void SearchController::clearSetupNote() {
+    if (setupNote_.isEmpty()) return;
+    setupNote_.clear();
+    emit setupNoteChanged();
 }
 
 bool SearchController::randomizeSeedsOnStart() const {
@@ -914,6 +979,9 @@ ConditionTriggers SearchController::conditionTriggers() const {
         box.sizeX = number(item, "sizeX");
         box.sizeY = number(item, "sizeY");
         box.sizeZ = number(item, "sizeZ");
+        box.yawDegrees = number(item, "yawDegrees");
+        box.pitchDegrees = number(item, "pitchDegrees");
+        box.rollDegrees = number(item, "rollDegrees");
         triggers.push_back(std::move(box));
     }
     for (const QVariant &value : customVolumeTargets_.targets()) {
@@ -949,16 +1017,13 @@ ConditionTriggers SearchController::conditionTriggers() const {
 QVariantList SearchController::triggers() const {
     const auto number = [](const QVariant &value) { return QString::number(value.toDouble(), 'g', 6); };
     const auto condition = [](const QString &name) {
-        QString key = name.toLower();
-        key.remove(QLatin1Char(' '));
-        return key;
+        return QString::fromStdString(ConditionTriggerName(name.toStdString()));
     };
     QVariantList rows;
     const auto add = [&](const QString &kind, const QVariantList &items, int count, const auto &detail) {
         for (qsizetype index = 0; index < items.size(); ++index) {
             const QVariantMap item = items[index].toMap();
             const QString name = item.value(QStringLiteral("name")).toString();
-            const bool chosen = item.value(QStringLiteral("selected")).toBool();
             const bool edited = kind == editedTriggerKind_ && static_cast<int>(index) == editedIndexOf(kind);
             const QString summary = tr("%1 · conditions: %2").arg(detail(item), condition(name));
             rows.append(QVariantMap{{QStringLiteral("kind"), kind},
@@ -966,7 +1031,6 @@ QVariantList SearchController::triggers() const {
                                     {QStringLiteral("name"), name},
                                     {QStringLiteral("condition"), condition(name)},
                                     {QStringLiteral("summary"), summary},
-                                    {QStringLiteral("chosen"), chosen},
                                     {QStringLiteral("edited"), edited},
                                     {QStringLiteral("removable"), count > 1}});
         }
@@ -990,7 +1054,40 @@ QVariantList SearchController::triggers() const {
     return rows;
 }
 
+QVariantList SearchController::entryTriggers() const {
+    QVariantList rows = triggers();
+    rows.removeIf([](const QVariant &row) {
+        return row.toMap().value(QStringLiteral("kind")).toString() == QLatin1String("pose");
+    });
+    return rows;
+}
+
+QString SearchController::builtInTargetScript(const QString &name) const {
+    for (const BuiltInTarget &target : BuiltInTargets()) {
+        if (QString::fromStdString(target.name) != name) continue;
+        QString script = QString::fromStdString(target.kinds.front().script);
+        const QVariantList choices = entryTriggers();
+        if (choices.isEmpty()) return script;
+        // the shape the Shape target uses while it is the target, else the box the Box target uses (the one
+        // chosen in the Target panel); the map's first box or shape when it uses none
+        QString chosen = choices.front().toMap().value(QStringLiteral("condition")).toString();
+        const bool shape = evaluationTargetId() == QLatin1String(kCustomVolumeEntryEvaluationId);
+        for (const QVariant &row : shape ? customVolumeTargets_.targets() : cuboidTargets_.targets()) {
+            const QVariantMap item = row.toMap();
+            if (item.value(QStringLiteral("selected")).toBool())
+                chosen = QString::fromStdString(ConditionTriggerName(item.value(QStringLiteral("name")).toString().toStdString()));
+        }
+        for (const BuiltInTargetInput &input : target.inputs) {
+            if (input.as == "trigger")
+                script = ScriptBank::Instance().setLet(script, QString::fromStdString(input.let), chosen);
+        }
+        return script;
+    }
+    return {};
+}
+
 int SearchController::addTrigger(const QString &kind, const QVector3D &at) {
+    if (customVolumeDrawing()) return -1;   // (the new one would be the edited one)
     int added = -1;
     if (kind == QLatin1String("box")) added = cuboidTargets_.addTarget(at.x(), at.y(), at.z());
     if (kind == QLatin1String("shape")) added = customVolumeTargets_.addTarget(QStringLiteral("xz"), at.x(), at.y(), at.z());
@@ -1008,12 +1105,19 @@ int SearchController::editedIndexOf(const QString &kind) const {
 
 void SearchController::setEditedTriggerKind(const QString &kind) {
     if (editedTriggerKind_ == kind) return;
+    // (a shape's outline is drawn with its editor open)
+    if (kind != QLatin1String("shape")) customVolumeTargets_.endDrawing();
     editedTriggerKind_ = kind;
     emit editedTriggerKindChanged();
     if (!triggersTimer_.isActive()) triggersTimer_.start();
 }
 
 void SearchController::editTrigger(const QString &kind, int index) {
+    // An outline being drawn is the edited shape's, which stays the edited one
+    // until the outline is finished or cancelled.
+    if (customVolumeDrawing() &&
+        (kind != QLatin1String("shape") || index != customVolumeTargets_.editedIndex()))
+        return;
     if (kind == QLatin1String("box")) cuboidTargets_.editTarget(index);
     else if (kind == QLatin1String("shape")) customVolumeTargets_.editTarget(index);
     else if (kind == QLatin1String("pose")) poseTargets_.editTarget(index);
@@ -1030,7 +1134,8 @@ void SearchController::editTargetTrigger(bool editing) {
 }
 
 void SearchController::followTargetTrigger() {
-    if (!targetTriggerEditing_) return;
+    followTargetAfterDrawing_ = targetTriggerEditing_ && customVolumeDrawing();
+    if (!targetTriggerEditing_ || followTargetAfterDrawing_) return;
     const QString target = evaluationTargetId();
     if (target == QLatin1String(kVolumeEntryEvaluationId)) {
         editTrigger(QStringLiteral("box"), cuboidTargets_.selectedIndex());
@@ -1052,25 +1157,29 @@ bool SearchController::renameTrigger(const QString &kind, int index, const QStri
     return false;
 }
 
+QString SearchController::tabTargeting(const char *targetId, const QString &triggerId) const {
+    if (triggersMapKey_.isEmpty()) return {};
+    for (const SearchController *other : Controllers()) {
+        // (one without a tab edits a setup: it searches nothing; one whose tab
+        // was closed only ends its work)
+        if (other == this || other->tabId_.isEmpty() || other->tabClosed_ || other->triggersMapKey_ != triggersMapKey_ ||
+            other->evaluationTargetId() != QLatin1String(targetId))
+            continue;
+        const QString target = QString::fromLatin1(targetId);
+        const QVariantMap used = target == QLatin1String(kVolumeEntryEvaluationId) ? other->cuboidTargets_.selectedTarget()
+                : target == QLatin1String(kCustomVolumeEntryEvaluationId)
+                        ? other->customVolumeTargets_.selectedTarget()
+                        : other->poseTargets_.selectedTarget();
+        if (used.value(QStringLiteral("id")).toString() == triggerId) return other->tabName_;
+    }
+    return {};
+}
+
 bool SearchController::removeTrigger(const QString &kind, int index) {
     if (kind == QLatin1String("box")) return cuboidTargets_.removeTarget(index);
     if (kind == QLatin1String("shape")) return customVolumeTargets_.removeTarget(index);
     if (kind == QLatin1String("pose")) return poseTargets_.removeTarget(index);
     return false;
-}
-
-void SearchController::chooseTrigger(const QString &kind, int index) {
-    editTrigger(kind, index);
-    if (kind == QLatin1String("box")) {
-        cuboidTargets_.selectTarget(index);
-        focusSelectedCuboid();
-    } else if (kind == QLatin1String("shape")) {
-        customVolumeTargets_.selectTarget(index);
-        focusSelectedCustomVolume();
-    } else if (kind == QLatin1String("pose")) {
-        poseTargets_.selectTarget(index);
-        focusSelectedPoseTarget();
-    }
 }
 
 bool SearchController::canStart() const {
@@ -1098,6 +1207,7 @@ void SearchController::evaluateBase() {
                                              script = conditionScript_,
                                              variables = std::move(validation.conditionVariables),
                                              triggers = conditionTriggers()] {
+        BackgroundThreadPoint("evaluating the base");
         QVariantMap data{{QStringLiteral("backend"), QStringLiteral("optimized-cpu")},
                          {QStringLiteral("targetId"), QString::fromStdString(request.evaluationTarget.id)},
                          {QStringLiteral("horizonMs"), request.simulationHorizonMs}};
@@ -1196,7 +1306,7 @@ QString SearchController::validationMessage() const {
 QVariantList SearchController::conditionReference() const {
     QVariantList result;
     const auto append = [&](const auto &entry, const QString &insertion, bool needsPointTarget, bool telemetryOnly,
-                            bool notInCustomTargets) {
+                            bool notInCustomTargets, bool notInTelemetry, bool customTargetsOnly) {
         QStringList aliases;
         for (const auto &alias : entry.aliases) aliases.push_back(QString::fromStdString(alias));
         result.push_back(QVariantMap{
@@ -1209,11 +1319,18 @@ QVariantList SearchController::conditionReference() const {
             {QStringLiteral("conditionsOnly"), entry.conditionsOnly},
             {QStringLiteral("needsPointTarget"), needsPointTarget},
             {QStringLiteral("telemetryOnly"), telemetryOnly},
-            {QStringLiteral("notInCustomTargets"), notInCustomTargets}});
+            {QStringLiteral("notInCustomTargets"), notInCustomTargets},
+            {QStringLiteral("notInTelemetry"), notInTelemetry},
+            {QStringLiteral("customTargetsOnly"), customTargetsOnly}});
     };
-    for (const auto &entry : ConditionSymbols()) append(entry, QString::fromStdString(entry.name), false, entry.telemetryOnly, false);
+    for (const auto &entry : ConditionSymbols()) {
+        if ((!release_search::kStuntExpressions && entry.stuntPoints) ||
+            (!release_search::kLastImprovementCar && entry.lastImprovement)) continue;
+        append(entry, QString::fromStdString(entry.name), false, entry.telemetryOnly, false, false, false);
+    }
     for (const auto &entry : ConditionFunctions())
-        append(entry, QString::fromStdString(entry.example), entry.needsPointTarget, false, entry.notInCustomTargets);
+        append(entry, QString::fromStdString(entry.example), entry.needsPointTarget, false, entry.notInCustomTargets,
+               entry.notInTelemetry, entry.customTargetsOnly);
     return result;
 }
 
@@ -1515,6 +1632,7 @@ void SearchController::setSimulationHorizonMs(const QString &value) {
     simulationHorizonMs_ = value;
     persist(kSimulationHorizonKey, value);
     emit simulationHorizonMsChanged();
+    setConditionScript(conditionScript_);  // (anti-triggers that last to the search's end)
     refreshValidation();
     propagateWindowChain(QStringLiteral("searchEnd"));
 }
@@ -1562,7 +1680,8 @@ qint64 SearchController::previewEndMs() const {
     return std::clamp<qint64>(end, 10, kMaximumSimulationHorizonMs);
 }
 
-void SearchController::setConditionScript(const QString &value) {
+void SearchController::setConditionScript(const QString &given) {
+    const QString value = withSearchEnd(given);
     if (conditionScript_ == value) {
         return;
     }
@@ -1570,16 +1689,6 @@ void SearchController::setConditionScript(const QString &value) {
     persist(kConditionScriptKey, value);
     emit conditionScriptChanged();
     refreshValidation();
-}
-
-void SearchController::setApproximatePhysics(bool value) {
-    if (approximatePhysics_ == value) {
-        return;
-    }
-    approximatePhysics_ = value;
-    diagnostics::Log("settings: %s physics", value ? "approximate" : "exact");
-    persist(kApproximatePhysicsKey, value);
-    emit approximatePhysicsChanged();
 }
 
 void SearchController::noteSearchActivity() {
@@ -1601,14 +1710,6 @@ void SearchController::checkSearchActivity() {
                          std::to_string(searchActivity_.elapsed() / 1000) + " s");
     setStatusText(tr("The search has made no progress for 2 minutes: it may be stuck (a graphics card that stopped "
                      "responding can do this). Stop it and start it again; the log says where it stopped."));
-}
-
-void SearchController::setApproximateTolerance(int percent) {
-    percent = std::clamp(percent, 0, 50);
-    if (approximateTolerance_ == percent) return;
-    approximateTolerance_ = percent;
-    persist(kApproximateToleranceKey, percent);
-    emit approximateToleranceChanged();
 }
 
 void SearchController::setRandomizeSeedsOnStart(bool value) {
@@ -1689,6 +1790,23 @@ bool SearchController::setModifierPassFlags(const QVariantList &expected, const 
     emit modifierPassesChanged();
     refreshValidation();
     return true;
+}
+
+void SearchController::restoreModifierPasses(const QVariantList &recorded) {
+    const auto chains = [this] {
+        QVariantList result;
+        for (int index = 0; index < configuration_.modifierPasses().size(); ++index)
+            result.push_back(configuration_.modifierPassChain(index));
+        return result;
+    };
+    const QVariantList before = chains();
+    if (!configuration_.restoreModifierPasses(recorded)) return;
+    emit modifierPassesChanged();
+    if (chains() != before) {
+        ++windowChainRevision_;
+        emit windowChainsChanged();
+    }
+    refreshValidation();
 }
 
 bool SearchController::restoreModifierPassWindows(const QVariantList &wanted) {
@@ -1837,6 +1955,21 @@ void SearchController::applyChainWindow(const QString &key,
     set(QStringLiteral("maxTimeMs"), window.end);
 }
 
+void SearchController::beginWindowRestore() { propagatingWindowChain_ = true; }
+
+void SearchController::endWindowRestore() {
+    const QString shown = QStringLiteral("previewExtent");
+    const QVariantMap chain = windowChain(shown);
+    for (const QString &other : windowChainKeys()) {
+        if (other == shown || !ChainedTogether(chain, windowChain(other))) continue;
+        if (const auto window = chainWindow(other)) {
+            applyChainWindow(shown, *window);
+            break;
+        }
+    }
+    propagatingWindowChain_ = false;
+}
+
 void SearchController::propagateWindowChain(const QString &key) {
     if (propagatingWindowChain_) return;
     const QVariantMap chain = windowChain(key);
@@ -1910,7 +2043,8 @@ void SearchController::synchronizeSelectedCuboid() {
     const QVariantMap target = cuboidTargets_.selectedTarget();
     bool changed = false;
     constexpr const char *keys[] = {
-            "centerX", "centerY", "centerZ", "sizeX", "sizeY", "sizeZ"};
+            "centerX", "centerY", "centerZ", "sizeX", "sizeY", "sizeZ",
+            "yawDegrees", "pitchDegrees", "rollDegrees"};
     for (const char *const key : keys) {
         const QString qKey = QString::fromLatin1(key);
         changed |= configuration_.setEvaluationTargetSetting(
@@ -1937,6 +2071,8 @@ void SearchController::synchronizeCuboidSetting(const QString &key,
         cuboidTargets_.setSizeComponent(index, QStringLiteral("y"), value);
     } else if (key == QStringLiteral("sizeZ")) {
         cuboidTargets_.setSizeComponent(index, QStringLiteral("z"), value);
+    } else if (key.endsWith(QStringLiteral("Degrees"))) {
+        cuboidTargets_.setAngle(index, key.chopped(7), value);
     }
 }
 
@@ -2001,10 +2137,8 @@ void SearchController::focusSelectedCustomVolume() {
 }
 
 void SearchController::beginCustomVolumeDrawing() {
-    if (configuration_.evaluationTargetId() ==
-        QString::fromLatin1(kCustomVolumeEntryEvaluationId)) {
-        customVolumeTargets_.beginDrawing();
-    }
+    // The shape edited, whatever the target: conditions use shapes too.
+    customVolumeTargets_.beginDrawing();
 }
 
 void SearchController::finishCustomVolumeDrawing() {
@@ -2095,11 +2229,15 @@ void SearchController::extractReplayInputs() {
     const QString packsDirectory = QFileInfo(this->packsDirectory())
             .absoluteFilePath();
     const QString replayPath = QFileInfo(this->replayPath()).absoluteFilePath();
+    const QString tasId = tas_->id();
+    const int baseRevision = tas_->baseRevision();
+    const QString base = tas_->baseScript();
     setExtractingReplayInputs(true);
     setReplayInputStatusText(QStringLiteral("Extracting replay inputs..."));
 
     QThread *const thread = QThread::create(
-            [this, packsDirectory, replayPath]() {
+            [this, packsDirectory, replayPath, tasId, baseRevision, base]() {
+                BackgroundThreadPoint("extracting inputs");
                 ReplayInputExtractionResult result =
                         ExtractReplayInputScript(packsDirectory, replayPath);
                 QMetaObject::invokeMethod(
@@ -2107,8 +2245,9 @@ void SearchController::extractReplayInputs() {
                         [this,
                          packsDirectory,
                          replayPath,
+                         tasId, baseRevision, base,
                          result = std::move(result)]() mutable {
-                            if (packsDirectory !=
+                            if (tasId != tas_->id() || packsDirectory !=
                                         QFileInfo(this->packsDirectory())
                                                 .absoluteFilePath() ||
                                 replayPath !=
@@ -2117,6 +2256,11 @@ void SearchController::extractReplayInputs() {
                                 setReplayInputStatusText(QStringLiteral(
                                         "Replay selection changed; extracted "
                                         "inputs were discarded."));
+                            } else if (baseRevision != tas_->baseRevision() ||
+                                       base != tas_->baseScript()) {
+                                setReplayInputStatusText(QStringLiteral(
+                                        "Base inputs changed; extracted inputs "
+                                        "were discarded."));
                             } else if (!result.error.isEmpty()) {
                                 const QVariantMap failure = SearchDiagnostic(
                                         QStringLiteral("Extracting replay inputs"),
@@ -2130,11 +2274,21 @@ void SearchController::extractReplayInputs() {
                                 diagnostics::Log("replay inputs failed: %s",
                                                  qUtf8Printable(result.error));
                                 emit replayInputStateChanged();
+                            } else if (result.script.trimmed().isEmpty()) {
+                                setReplayInputStatusText(QStringLiteral(
+                                        "This replay has no recorded input events. "
+                                        "Base inputs were left unchanged."));
                             } else {
-                                baseInputScriptUndoHistory_.push_back(tas_->baseScript());
-                                tas_->setBase(result.script,
-                                              {QStringLiteral("replay"), tabId_, tabName_,
-                                               {{QStringLiteral("replay"), replayPath}}, {}});
+                                if (result.script != base) {
+                                    constexpr std::size_t MaximumUndoEntries = 100u;
+                                    if (baseInputScriptUndoHistory_.size() == MaximumUndoEntries) {
+                                        baseInputScriptUndoHistory_.erase(baseInputScriptUndoHistory_.begin());
+                                    }
+                                    baseInputScriptUndoHistory_.push_back(base);
+                                    tas_->setBase(result.script,
+                                                  {QStringLiteral("replay"), tabId_, tabName_,
+                                                   {{QStringLiteral("replay"), replayPath}}, {}});
+                                }
                                 setReplayInputStatusText(
                                         QStringLiteral(
                                                 "Replay inputs extracted"));
@@ -2166,6 +2320,117 @@ void SearchController::startLocalSearch(const QStringList &reviewedDevices) {
     startSearchChecked(reviewedDevices);
 }
 
+
+QStringList SearchController::localVoiceGpuBackends() const {
+    // Read existing discovery results. This does not load a driver or probe a device.
+    QStringList choices;
+    if (Preferences().cudaAvailable()) choices << QStringLiteral("cuda");
+    if (Preferences().hipAvailable()) choices << QStringLiteral("hip");
+    return choices;
+}
+
+bool SearchController::localVoiceSearchSetupEditable() const {
+    return !shuttingDown_ && !running_ && !stopping() && !evaluatingBase() && !extractingReplayInputs_;
+}
+
+bool SearchController::applyLocalVoiceSearchSetup(const LocalVoiceSearchSetup &edit, QString &problem) {
+    problem.clear();
+    const auto fail = [&](QString why) { problem = std::move(why); return false; };
+    if (!localVoiceSearchSetupEditable()) return fail(tr("Finish the current operation first."));
+    const auto before = setup_->values();
+    SetupStore shadow(before);
+    SearchConfigurationModel configuration(shadow);
+    const auto basic = QString::fromLatin1(kBasicBruteForceSearchId);
+    using Kind = LocalVoiceSearchSetup::Kind;
+    if ((edit.kind != Kind::ConfigureFinishDistance || edit.useBasic) && !FindSearchAlgorithm(kBasicBruteForceSearchId))
+        return fail(tr("Basic bruteforce is not available in this build."));
+    if (edit.kind != Kind::ConfigureFinishDistance || edit.useBasic)
+        configuration.setSearchAlgorithmId(basic);
+
+    switch (edit.kind) {
+    case Kind::GpuWithBasic: {
+        if (!localVoiceGpuBackends().contains(edit.gpu))
+            return fail(tr("That GPU isn't available for search."));
+        if (simulationBackendId() != edit.gpu) {
+            // Match the native backend setter, including preserving the remote checkbox.
+            // No search is started, locally or remotely.
+            QStringList devices{edit.gpu};
+            if (usedDeviceIds().contains(QStringLiteral("remote"))) devices << QStringLiteral("remote");
+            shadow.setValue(QLatin1String(kSearchDevicesKey), devices.join(u','));
+            shadow.setValue(QLatin1String(kCpuEngineKey), QString());
+        }
+        break;
+    }
+    case Kind::ConfigureFinishDistance: {
+        bool ok = false;
+        const auto horizon = simulationHorizonMs_.toLongLong(&ok);
+        if (!ok || edit.lap < 1 || edit.atMs < kSearchTickDurationMs || edit.atMs > horizon ||
+            edit.atMs > kMaximumSimulationHorizonMs || edit.atMs % kSearchTickDurationMs)
+            return fail(tr("Pick a 10 ms race time within the search horizon."));
+        if (!FindEvaluationTarget(kDistanceTargetEvaluationId)) return fail(tr("Distance is unavailable in this build."));
+        configuration.setEvaluationTargetId(QString::fromLatin1(kDistanceTargetEvaluationId));
+        const auto at = QString::number(edit.atMs);
+        const QList<std::pair<QString, QString>> values{
+            {QStringLiteral("eventType"), QStringLiteral("finish")},
+            {QStringLiteral("minTimeMs"), at}, {QStringLiteral("maxTimeMs"), at},
+            {QStringLiteral("maxTimeMode"), QStringLiteral("fixed")},
+            {QStringLiteral("checkpointIndex"), QStringLiteral("1")},
+            {QStringLiteral("lap"), QString::number(edit.lap)}, {QStringLiteral("eventIndex"), QStringLiteral("0")},
+            {QStringLiteral("checkpointSlot"), QStringLiteral("-1")}};
+        for (const auto &[key, value] : values) configuration.setEvaluationTargetSetting(key, value);
+        const auto accepted = configuration.evaluationTargetSettings();
+        for (const auto &[key, value] : values)
+            if (accepted.value(key).toString() != value) return fail(tr("The finish-distance target did not accept these values."));
+        break;
+    }
+    case Kind::BasicStart:
+        break;
+    }
+
+    QStringList devices;
+    if (edit.kind == Kind::BasicStart) {
+        // Validate the proposed strategy before any write, not the old
+        // strategy. The selected devices, horizon, base and target are unchanged.
+        const auto prepared = validate(false, &configuration);
+        if (!prepared.request) return fail(prepared.error);
+        devices = prepared.deviceIds;
+        if (devices.isEmpty() || devices.contains(QStringLiteral("remote")))
+            return fail(tr("Choose local devices only before starting from this palette."));
+    }
+    const auto commit = [&](const QVariantMap &values, bool rollback = false) {
+        if (setup_->values() == values) return;
+        const bool updateTarget = edit.kind == Kind::ConfigureFinishDistance;
+        const auto oldAlgorithm = searchAlgorithmId();
+        const auto oldTarget = evaluationTargetId();
+        setup_->replace(values);
+        configuration_.reloadVoiceSelections(updateTarget, rollback);
+        if (rollback) emit modifierPassesChanged();
+        if (edit.kind == Kind::GpuWithBasic && simulationBackendId() != edit.gpu) {
+            deviceIds_ = CanonicalDevices(values.value(QLatin1String(kSearchDevicesKey)).toString().split(u','));
+            deviceIdsSet_ = true;
+            cpuReference_ = false;
+            emit searchDevicesChanged();
+        }
+        if (oldAlgorithm != searchAlgorithmId()) {
+            emit searchAlgorithmIdChanged();
+            emit searchAlgorithmSettingsChanged();
+        }
+        if (updateTarget) {
+            if (oldTarget != evaluationTargetId()) emit evaluationTargetIdChanged();
+            emit evaluationTargetSettingsChanged();
+            ++windowChainRevision_;
+            emit windowChainsChanged();
+        }
+        refreshValidation();
+    };
+    const auto serial = searchSerial_;
+    commit(shadow.values());
+    if (edit.kind != Kind::BasicStart) return true;
+    startLocalSearch(devices); // revalidates the same full allocation at the launch point
+    if (running_ && searchSerial_ != serial) return true;
+    if (!running_ && searchSerial_ == serial) commit(before, true);
+    return fail(tr("The search did not start. Check the Search panel."));
+}
 
 namespace {
 
@@ -2224,6 +2489,8 @@ std::optional<LocalSpeedSearchSetup> SearchController::prepareLocalSpeedSearch(
     };
     if (running_ || stopping() || evaluatingBase() || extractingReplayInputs_ || shuttingDown_)
         return fail(tr("Finish the current operation before preparing a search."));
+    if (plan.keepBasicStrategy && searchAlgorithmId()!=QLatin1String(kBasicBruteForceSearchId))
+        return fail(tr("The current strategy is not Basic brute force. Nothing applied."));
     if (autoRestarts())
         return fail(tr("Disable autorestarts for a one-search ping rule."));
     if (!Preferences().cpuThreads())
@@ -2255,7 +2522,7 @@ std::optional<LocalSpeedSearchSetup> SearchController::prepareLocalSpeedSearch(
     SetupStore shadow(result.before);
     SearchConfigurationModel configuration(shadow);
     configuration.setConditionTriggers(conditionTriggers());
-    configuration.setSearchAlgorithmId(QString::fromLatin1(kBasicBruteForceSearchId));
+    if (!plan.keepBasicStrategy) configuration.setSearchAlgorithmId(QString::fromLatin1(kBasicBruteForceSearchId));
     configuration.setEvaluationTargetId(QString::fromLatin1(kVelocityEvaluationId));
     const auto start = QString::number(plan.modificationStartMs);
     for (const auto &[name, value] : std::initializer_list<std::pair<QString, QString>>{
@@ -2286,7 +2553,6 @@ std::optional<LocalSpeedSearchSetup> SearchController::prepareLocalSpeedSearch(
     shadow.setValue(QLatin1String(kConditionScriptKey), condition);
     shadow.setValue(QLatin1String(kSearchDevicesKey), QStringLiteral("cpu"));
     shadow.setValue(QLatin1String(kCpuEngineKey), QString());
-    shadow.setValue(QLatin1String(kApproximatePhysicsKey), false);
     const auto validated = configuration.validate(kSearchTickDurationMs, horizon);
     if (!validated.configuration) return fail(validated.error);
     result.after = shadow.values();
@@ -2297,7 +2563,8 @@ bool SearchController::startLocalSpeedSearch(const LocalSpeedSearchSetup &prepar
     problem.clear();
     if (running_ || stopping() || evaluatingBase() || extractingReplayInputs_ || shuttingDown_ ||
         autoRestarts() || searchSerial_ != prepared.searchSerial || setup_->revision() != prepared.setupRevision ||
-        setup_->values() != prepared.before || tas_->baseRevision() != prepared.baseRevision) {
+        setup_->values() != prepared.before || tas_->baseRevision() != prepared.baseRevision ||
+        (prepared.plan.keepBasicStrategy && searchAlgorithmId()!=QLatin1String(kBasicBruteForceSearchId))) {
         problem = tr("The tab or search settings changed. Nothing applied.");
         return false;
     }
@@ -2305,7 +2572,8 @@ bool SearchController::startLocalSpeedSearch(const LocalSpeedSearchSetup &prepar
     // the native controls and record one EditHistory gesture in the caller.
     setup_->replace(prepared.after);
     reloadSetup();
-    if (canStart() && !cpuReference_ && !approximatePhysics_ &&
+    if (canStart() && !cpuReference_ &&
+        (!prepared.plan.keepBasicStrategy || searchAlgorithmId()==QLatin1String(kBasicBruteForceSearchId)) &&
         resolvedSearchDevices() == QStringList{QStringLiteral("cpu")}) {
         startSearchChecked({QStringLiteral("cpu")}, LocalSearchWatchSpec{
             prepared.plan.improvementKph, prepared.plan.attemptsLimit, prepared.baseCondition});
@@ -2333,9 +2601,11 @@ void SearchController::startSearchChecked(const QStringList &requiredDevices,
         refreshValidation();
         return;
     }
+    const auto passesBefore = modifierPasses();
     if (!watch && randomizeSeedsOnStart_ &&
         configuration_.randomizeModifierSeeds(
                 QRandomGenerator::system()->generate())) {
+        emit modifierSeedsDrawn(passesBefore, modifierPasses());
         emit modifierPassesChanged();
         validation = validate();
         if (!validation.request || (!requiredDevices.isEmpty() && validation.deviceIds != requiredDevices)) {
@@ -2437,6 +2707,8 @@ void SearchController::startSearchChecked(const QStringList &requiredDevices,
             [this](const QString &status, bool indeterminate) {
                 noteSearchActivity();
                 diagnostics::Log("search: %s", qUtf8Printable(status));
+                // (a stage reached after Stop: it still says that it stops)
+                if (stopping_ && indeterminate) return;
                 setStatusText(status);
                 setProgress(indeterminate, progressValue_);
             });
@@ -2490,11 +2762,8 @@ void SearchController::startSearchChecked(const QStringList &requiredDevices,
                 const auto gpu = std::find_if(runningDeviceIds_.begin(), runningDeviceIds_.end(), [](const QString &id) {
                     return id == QLatin1String("cuda") || id == QLatin1String("hip");
                 });
-                if (gpu != runningDeviceIds_.end() && *gpu == QLatin1String("hip")) {
-                    Preferences().setHipParallelSampleCount(QString::number(batchSize));
-                } else {
-                    Preferences().setCudaParallelSampleCount(QString::number(batchSize));
-                }
+                Preferences().noteCalibratedSampleCount(
+                        gpu != runningDeviceIds_.end() && *gpu == QLatin1String("hip"), QString::number(batchSize));
             });
     connect(worker,
             &SearchWorker::bestChanged,
@@ -2534,6 +2803,10 @@ void SearchController::startSearchChecked(const QStringList &requiredDevices,
                 historyHasOlder_ = historyHasNewer_ = false;
                 emit historyChanged();
             });
+    connect(worker, &SearchWorker::saveProblem, this, [this](const QString &message) {
+        diagnostics::Log("search: %s", qUtf8Printable(message));
+        emit resultSaveProblem(message);
+    });
     connect(worker, &SearchWorker::cycleSaved, this,
             [this](const QString &mapKey, const QString &directory, std::uint64_t restart) {
                 emit historyRowSaved(mapKey, directory, static_cast<qint64>(restart));
@@ -2588,6 +2861,9 @@ void SearchController::startSearchChecked(const QStringList &requiredDevices,
             this,
             [this](const QString &message) {
                 failureDiagnostic_ = SearchDiagnostic(statusText_, message);
+                const auto category = failureDiagnostic_.value(QStringLiteral("category")).toString();
+                if (category == QLatin1String("gpu-restart") || category == QLatin1String("gpu-reset"))
+                    Preferences().refreshComputeBackends();
                 const QString diagnostic = FormatSearchDiagnostic(failureDiagnostic_);
                 qWarning().noquote() << diagnostic;
                 setResultText(diagnostic);
@@ -2633,7 +2909,16 @@ void SearchController::stopSearch() {
     setStatusText(QStringLiteral("Stopping..."));
 }
 
-SearchController::ValidationResult SearchController::validate(bool baselineOnly) const {
+SearchController::ValidationResult SearchController::validate(bool baselineOnly,
+                                                               const SearchConfigurationModel *strategyPreview) const {
+    const auto fixable = [](const QString &error, const QVariantMap &fix) {
+        ValidationResult result{{}, error};
+        result.fix = fix;
+        return result;
+    };
+    const auto &selected = strategyPreview ? *strategyPreview : configuration_;
+    if (const QString notice = selected.releaseHoldNotice(conditionScript_); !notice.isEmpty())
+        return {{}, notice};
     if (!baselineOnly && autoRestartTimeEnabled_ && !ParseRestartDuration(autoRestartDuration_)) {
         return {{}, QStringLiteral(
                 "Autorestart duration must be HH:MM:SS and greater than zero.")};
@@ -2692,7 +2977,7 @@ SearchController::ValidationResult SearchController::validate(bool baselineOnly)
         return {
                 {},
                 QStringLiteral(
-                        "Simulation horizon must be a whole number of "
+                        "The search end must be a whole number of "
                         "milliseconds between 10 and %1, aligned to 10 ms.")
                         .arg(kMaximumSimulationHorizonMs)};
     }
@@ -2700,11 +2985,11 @@ SearchController::ValidationResult SearchController::validate(bool baselineOnly)
             static_cast<std::uint32_t>(horizonValue);
     configuration_.setConditionTriggers(conditionTriggers());
     const SearchConfigurationValidation configurationValidation =
-            configuration_.validate(
-                    kSearchTickDurationMs,
-                    simulationHorizonMs, baselineOnly);
+            configuration_.validate(kSearchTickDurationMs, simulationHorizonMs, baselineOnly, strategyPreview);
     if (!configurationValidation.configuration) {
-        return {{}, configurationValidation.error};
+        const qint64 horizonMs = configurationValidation.fixingHorizonMs;
+        return fixable(configurationValidation.error,
+                       horizonMs > 0 ? QVariantMap{{QStringLiteral("horizonMs"), horizonMs}} : QVariantMap{});
     }
     const SearchComponentConfiguration &configuration =
             *configurationValidation.configuration;
@@ -2714,7 +2999,6 @@ SearchController::ValidationResult SearchController::validate(bool baselineOnly)
     std::vector<SearchDevice> devices;
     QStringList deviceIds;
     bool otherComputers = false;
-    const bool approximate = !baselineOnly && approximatePhysics_ && approximateOffered();
     if (!baselineOnly) {
         const QStringList used = usedDeviceIds();
         for (const QString &id : {QStringLiteral("cuda"), QStringLiteral("hip")}) {
@@ -2759,13 +3043,6 @@ SearchController::ValidationResult SearchController::validate(bool baselineOnly)
             return {{}, shown ? tr("None of the ticked devices can search here: tick another one under Devices.")
                               : tr("Tick a device to search on, under Devices.")};
         }
-        if (approximate) {
-            for (const QString &id : used) {
-                if (!deviceAvailable(id)) continue;
-                if (const QString blocker = approximateBlocker(id); !blocker.isEmpty())
-                    return {{}, tr("%1 Untick it, or choose Exact physics.").arg(blocker)};
-            }
-        }
         // several devices search through the GPU path, as a graphics card does
         const bool pool = devices.size() > 1u || otherComputers;
         const bool gpu = std::any_of(devices.begin(), devices.end(),
@@ -2773,26 +3050,20 @@ SearchController::ValidationResult SearchController::validate(bool baselineOnly)
         const SearchAlgorithmRegistration *const searchRegistration =
                 FindSearchAlgorithm(configuration.searchAlgorithm.id);
         if ((pool || gpu) && searchRegistration != nullptr && !searchRegistration->supportsGpuBackends) {
-            return {{}, tr("%1 searches on the CPU alone: untick the graphics cards and the other computers.")
-                                .arg(QString::fromStdString(searchRegistration->displayName))};
+            return fixable(tr("%1 searches on the CPU alone: untick the graphics cards and the other computers.")
+                                   .arg(QString::fromStdString(searchRegistration->displayName)),
+                           {{QStringLiteral("onlyCpu"), true}});
         }
-        // The Gates target has no GPU or twin version.
-        if (configuration.evaluationTarget.id == kGateEntryEvaluationId && (pool || gpu || approximate)) {
-            return {{}, tr("The Gates target runs on this computer's CPU with exact physics: untick the "
-                           "graphics cards and the other computers, and choose Exact physics.")};
-        }
-        // A custom target's lines on the GPU path: 256 operations at most, all lines together.
+        // A custom target on the GPU path: 2048 operations at most, all lines together.
         if ((pool || gpu) && configuration.evaluationTarget.id == kScriptedTargetEvaluationId) {
-            std::size_t operations = 0u;
-            for (const auto &objective :
-                 BuildCudaScriptedTargetEvaluator(configuration.evaluationTarget.settings, kSearchTickDurationMs).objectives)
-                operations += objective.instructions.size();
-            if (operations > kGpuCustomTargetOperations) {
-                return {{}, tr("This custom target is too long for a graphics card or several devices: %1 operations, "
-                               "%2 at most (a shape's distance takes about 100 per corner). Search on this "
-                               "computer's CPU alone, or use fewer lines or a box.")
-                                    .arg(operations)
-                                    .arg(kGpuCustomTargetOperations)};
+            const ScriptedTargetSize size =
+                    MeasureScriptedTarget(configuration.evaluationTarget.settings, kSearchTickDurationMs);
+            if (size.operations > kSharedScriptedTargetOperations) {
+                const QString much = tr("%1 operations, %2 at most (a shape's distance takes about 100 per corner)")
+                                             .arg(size.operations).arg(kSharedScriptedTargetOperations);
+                return fixable(tr("This custom target is too long for a graphics card or several devices: %1. Search on "
+                                  "this computer's CPU alone, or use fewer lines or a box.").arg(much),
+                               {{QStringLiteral("onlyCpu"), true}});
             }
         }
     }
@@ -2819,12 +3090,12 @@ SearchController::ValidationResult SearchController::validate(bool baselineOnly)
     ConditionCompileResult condition = CompileConditionScript(
             conditionScript_.toStdString(), conditionVariables, conditionTriggers());
     if (condition.error) {
-        return {{}, QString::fromStdString(*condition.error)};
+        return {{}, QString::fromStdString(ConditionErrorInPanel(conditionScript_.toStdString(), *condition.error))};
     }
     if (configuration.evaluationTarget.id == kTimeEvaluationId && !condition.program) {
         return {{}, QStringLiteral(
                 "The Time target needs at least one condition. Add one under "
-                "Conditions in the Target panel.")};
+                "Rules in the Conditions panel.")};
     }
     if (!baseInputScriptError_.isEmpty()) {
         return {{}, baseInputScriptError_};
@@ -2844,8 +3115,6 @@ SearchController::ValidationResult SearchController::validate(bool baselineOnly)
             packsInfo.absoluteFilePath().toUtf8().toStdString(),
             replayInfo.absoluteFilePath().toUtf8().toStdString()};
     request.backend = backend;
-    request.approximatePhysics = approximate;
-    request.approximateTolerancePercent = static_cast<std::uint32_t>(approximateTolerance_);
     request.parallelSampleCount = parallelSampleCount;
     request.calibrateCudaParallelSampleCount =
             calibrateCudaParallelSampleCount;
@@ -2855,6 +3124,13 @@ SearchController::ValidationResult SearchController::validate(bool baselineOnly)
     request.baseInputCommands = parsedBaseInputCommands_;
     request.simulationHorizonMs = simulationHorizonMs;
     request.condition = std::move(condition.program);
+    if (const auto *reason = HeldSearchFeature(request)) return {{}, QString::fromLatin1(reason)};
+    if (const auto *error = LastImprovementSearchRestriction(request, otherComputers || !devices.empty()))
+        return {{}, QString::fromUtf8(error)};
+    if (const auto *error = StuntPointsSearchRestriction(request, otherComputers || !devices.empty()))
+        return {{}, QString::fromUtf8(error)};
+    if (const auto *error = CarTriggerDistanceSearchRestriction(request, otherComputers || !devices.empty()))
+        return {{}, QString::fromUtf8(error)};
     // a map rebuilt from a run code: the run's seed, for this computer's
     // searches and the room's and group's machines alike
     request.validationSeed = validationSeed();
@@ -2940,7 +3216,7 @@ void SearchController::identifyMap() {
     if (identifyingMap_ == packs + QLatin1Char('\n') + replay) return;
     identifyingMap_ = packs + QLatin1Char('\n') + replay;
     QPointer<SearchController> self(this);
-    QThread *const thread = QThread::create([self, packs, replay] {
+    QThread *const thread = NewBackgroundThread("identifying a map", [self, packs, replay] {
         std::optional<SearchSessionLocation> map;
         try {
             map = SearchSessionStore::Identify(SearchRequest{packs.toUtf8().toStdString(),
@@ -2961,7 +3237,6 @@ void SearchController::identifyMap() {
             self->applyingMapKey_ = false;
         }, Qt::QueuedConnection);
     });
-    connect(thread, &QThread::finished, thread, &QObject::deleteLater);
     thread->start();
 }
 
@@ -3037,19 +3312,30 @@ void SearchController::changeCyclePage(bool older) {
 }
 
 void SearchController::refreshValidation() {
+    dropBaseEvaluation();
+    checkValidation();
+}
+
+void SearchController::dropBaseEvaluation() {
     ++baselineEvaluationGeneration_;
     cancelBaseEvaluation();
     if (!evaluatingBase() && !baseEvaluationResult_.isEmpty()) {
         baseEvaluationResult_.clear();
         baseEvaluationText_ = QStringLiteral("Settings changed; evaluate base inputs again.");
+        emit baseEvaluationChanged();
     }
+}
+
+void SearchController::checkValidation() {
     emit baseEvaluationChanged();
-    const QString newMessage = validate().error;
+    const ValidationResult validation = validate();
+    const QString newMessage = validation.error;
     const bool newValid = newMessage.isEmpty();
     const bool oldCanStart = canStart();
     const bool messageChanged = validationMessage_ != newMessage;
     valid_ = newValid;
     validationMessage_ = newMessage;
+    validationFix_ = validation.fix;
     if (messageChanged) {
         emit validationChanged();
     }

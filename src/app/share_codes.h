@@ -60,6 +60,10 @@ public:
     std::optional<std::uint32_t> effectiveSeed(const QString &scenarioPath,
                                                std::optional<std::uint32_t> seed) const;
 
+    // The app closes: a run being simulated for a code, or for the check of
+    // one, ends (it can be hours of race time), and no other starts.
+    void requestShutdown();
+
     // ---- copying ----
     // A run code is made off the UI thread (its run is simulated):
     // runCodeReady(request, text, error) follows; the copy functions then
@@ -156,6 +160,9 @@ private:
     TabManager &tabs_;
     int nextRequest_ = 1;
     int making_ = 0;
+    bool closing_ = false;
+    // The run codes being made, all of them: cancelled when the app closes.
+    const std::shared_ptr<std::atomic<bool>> makeCancelled_ = std::make_shared<std::atomic<bool>>(false);
     QVariantMap pending_;
     // What the pending paste decoded to, shared with its check (never copied).
     std::shared_ptr<const share::DecodedShareCode> pendingCode_;

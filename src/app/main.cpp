@@ -5,13 +5,19 @@
 #include "app/voice_modules.h"
 #include "app/voice_wasm_host.h"
 #include "app/app_preferences.h"
+#include "app/search_session_store.h"
 #include "app/tab_manager.h"
+#include "app/window_instance.h"
 #include "app/together_link.h"
 #include "app/tas_library.h"
 #include "app/app_settings.h"
+#include "app/appimage_replace.h"
 #include "app/file_writer.h"
+#include "app/finish_saves.h"
 #include "app/network_ready.h"
 #include "app/compute_check.h"
+#include "app/replay_verdict.h"
+#include "app/search_cli.h"
 #include "app/diagnostics_startup.h"
 #include "app/stall_watch.h"
 #include "diagnostics/diagnostics_log.h"
@@ -31,6 +37,9 @@
 #include "app/remote/remote_worker.h"
 #include "app/update_controller.h"
 #include "app/numeric_locale.h"
+#include "app/compute_modules.h"
+#include "app/background_threads.h"
+#include "app/code_font.h"
 #include "app/shutdown_controller.h"
 #include "viewer/eco_mode.h"
 #include "viewer/race_timeline_item.h"
@@ -38,13 +47,13 @@
 #include "viewer/render_module_library.h"
 #include "viewer/race_drawing_check.h"
 #include "viewer/video_export_process.h"
+#include "viewer/viewer_shutdown.h"
 
 #include <QProcess>
 #include <QMessageBox>
 #include <atomic>
 #include <memory>
 #include <QApplication>
-#include <QFont>
 #include <QCoreApplication>
 #include <QGuiApplication>
 #include <QIcon>
@@ -109,11 +118,30 @@ void RelaunchOnSoftwareIfAsked() {
 }
 
 int Run(int argc, char **argv) {
+    // Local batch search: no GUI, profile creation, remote worker or relay.
+    if (argc >= 2 && QString::fromLocal8Bit(argv[1]) == QStringLiteral("--search")) {
+        QCoreApplication cli(argc, argv);
+        QCoreApplication::setOrganizationName(QStringLiteral("ForeverTAS"));
+        QCoreApplication::setOrganizationDomain(QStringLiteral("forevertas.local"));
+        QCoreApplication::setApplicationName(QStringLiteral("ForeverTAS"));
+        QCoreApplication::setApplicationVersion(QStringLiteral(FOREVERTAS_VERSION));
+        forevertas::app::UseDecimalPointNumbers();
+        return forevertas::app::RunSearchCli();
+    }
+    // A replay's validity: for scripts, and for the check of the window's own replay.
+    if (argc >= 2 && QString::fromLocal8Bit(argv[1]) == QLatin1String(forevertas::app::kValidateArgument)) {
+        QCoreApplication cli(argc, argv);
+        QCoreApplication::setApplicationName(QStringLiteral("ForeverTAS"));
+        QCoreApplication::setApplicationVersion(QStringLiteral(FOREVERTAS_VERSION));
+        return forevertas::app::RunValidateCli();
+    }
     // Answers of voice modules carry today's commands in this codec (src/app/local_voice_codec.h).
     forevertas::app::RegisterLocalVoiceCodec();
     forevertas::app::AddSurfaceObjects({
             {"updates", &forevertas::app::UpdateController::staticMetaObject, "app"},
+#ifdef FOREVERTAS_LOCAL_VOICE
             {"voice_model", &forevertas::app::VoiceModelInstaller::staticMetaObject, "app"},
+#endif
             {"logs", &forevertas::app::DiagnosticsLogs::staticMetaObject, "app"},
     });
     if(argc==2 && QString::fromLocal8Bit(argv[1])==QStringLiteral("--check-local-voice")){
@@ -155,7 +183,7 @@ int Run(int argc, char **argv) {
     if (argc == 3 && QString::fromLocal8Bit(argv[1]) == QStringLiteral("--export-capabilities")) {
         QCoreApplication exporter(argc, argv);
         QString problem;
-        if (!forevertas::app::ExportCapabilities(QString::fromLocal8Bit(argv[2]), QStringLiteral(FOREVERTAS_VERSION), &problem)) {
+        if (!forevertas::app::ExportCapabilities(exporter.arguments().at(2), QStringLiteral(FOREVERTAS_VERSION), &problem)) {
             std::cerr << "capabilities not written: " << problem.toStdString() << "\n";
             return 1;
         }
@@ -214,7 +242,8 @@ int Run(int argc, char **argv) {
         forevertas::app::UseDecimalPointNumbers();
         const forevertas::viewer::RenderModuleLibrary &module = forevertas::viewer::LoadedRenderModule();
         // (loaded: its version is this app's, with every function it calls)
-        if (!module.loaded || module.carState == nullptr) {
+        if (!module.loaded || module.carState == nullptr || module.setMapWorld == nullptr ||
+            module.flatMapCreateInWorld == nullptr || module.exportVideoInWorld == nullptr) {
             std::cerr << "the render module is missing, cannot be loaded, or is older than this app\n";
             return 1;
         }
@@ -233,7 +262,7 @@ int Run(int argc, char **argv) {
         QCoreApplication::setApplicationName(QStringLiteral("ForeverTAS"));
         QCoreApplication::setApplicationVersion(QStringLiteral(FOREVERTAS_VERSION));
         forevertas::app::StartDiagnostics(QStringLiteral("RaceDrawingCheck"));
-        const int exitCode = forevertas::viewer::RunRaceDrawingCheck(argc, argv);
+        const int exitCode = forevertas::viewer::RunRaceDrawingCheck(checker.arguments());
         forevertas::diagnostics::Log("closed (%d)", exitCode);
         forevertas::app::FinishDiagnostics();
         // (no teardown: a driver's, once the frame is drawn, says nothing)
@@ -249,7 +278,7 @@ int Run(int argc, char **argv) {
         QCoreApplication::setApplicationName(QStringLiteral("ForeverTAS"));
         QCoreApplication::setApplicationVersion(QStringLiteral(FOREVERTAS_VERSION));
         forevertas::app::StartDiagnostics(QStringLiteral("VideoExport"));
-        const int exitCode = forevertas::viewer::RunVideoExport(QString::fromLocal8Bit(argv[2]));
+        const int exitCode = forevertas::viewer::RunVideoExport(exporter.arguments().at(2));
         forevertas::diagnostics::Log("closed (%d)", exitCode);
         forevertas::app::FinishDiagnostics();
         // (no teardown: the driver's, after the file is written, cannot change it)
@@ -280,14 +309,7 @@ int Run(int argc, char **argv) {
 #endif
     QQuickStyle::setStyle(QStringLiteral("Basic"));
     QApplication application(argc, argv);
-#if defined(Q_OS_WIN)
-    // "monospace" (the code boxes, the figures): Windows has no font by that
-    // name and fell back on a proportional one, where Up and Down landed a
-    // letter off in the text above or below.
-    QFont::insertSubstitutions(QStringLiteral("monospace"),
-                               {QStringLiteral("Consolas"), QStringLiteral("Cascadia Mono"),
-                                QStringLiteral("Courier New")});
-#endif
+    forevertas::app::UseCodeFont();
     forevertas::app::UseDecimalPointNumbers();
     QCoreApplication::setOrganizationName(QStringLiteral("ForeverTAS"));
     QCoreApplication::setOrganizationDomain(
@@ -299,6 +321,27 @@ int Run(int argc, char **argv) {
             QIcon(QStringLiteral(":/icons/forevertas.svg")));
     const bool smokeTest = application.arguments().contains(
             QStringLiteral("--qml-smoke-test"));
+    // One window per results folder: this start shows the one already open.
+    // (before the log: this start is no session of its own then)
+    forevertas::app::WindowInstance instance;
+    if (!smokeTest) {
+        using Start = forevertas::app::WindowInstance::Start;
+        switch (instance.start(forevertas::app::SearchSessionStore::Root())) {
+        case Start::Go:
+            break;
+        case Start::Shown:
+            return EXIT_SUCCESS;
+        case Start::NoAnswer:
+            QMessageBox::warning(nullptr, QStringLiteral("ForeverTAS"),
+                                 QStringLiteral("ForeverTAS is already open, but its window does not answer. "
+                                                "Wait until it does, or end it, then start ForeverTAS again."));
+            return EXIT_FAILURE;
+        case Start::Closing:
+            QMessageBox::warning(nullptr, QStringLiteral("ForeverTAS"),
+                                 QStringLiteral("ForeverTAS is still closing. Start it again in a moment."));
+            return EXIT_FAILURE;
+        }
+    }
     if (!smokeTest) forevertas::app::StartDiagnostics();
     forevertas::app::StartNetworkWarmUp();
     forevertas::app::DiagnosticsLogs logs;
@@ -320,23 +363,31 @@ int Run(int argc, char **argv) {
     tabs.restore();
     preferences.detectPacksDirectory();
     forevertas::app::ShutdownController shutdown(
-            [&] { tabs.requestShutdown(); updates.cancelDownload(); },
-            [&] { return tabs.shutdownReady() &&
+            [&] { forevertas::viewer::BeginViewerShutdown(); tabs.requestShutdown(); updates.cancelDownload(); },
+            [&] { return tabs.shutdownReady() && forevertas::viewer::ViewerIdle() &&
                          QThreadPool::globalInstance()->activeThreadCount() == 0; },
             [&] { tabs.flush(); forevertas::app::AppSettings::Instance().sync(); },
-            [] {
+            [&presence] {
+                forevertas::viewer::EndViewerProcesses();
                 forevertas::app::AppSettings::Instance().shutDown();
                 forevertas::app::FileWriter::Instance().shutDown();
                 forevertas::app::StopStallWatch();
                 forevertas::diagnostics::Log("closed");
+                presence.unlock();   // (the process ends without destroying it)
                 RelaunchOnSoftwareIfAsked();
                 forevertas::app::FinishDiagnostics();
                 EndProcess(EXIT_SUCCESS);
             });
+    instance.setClosing([&shutdown] { return shutdown.closing(); });
+    QObject::connect(&preferences, &forevertas::app::AppPreferences::resultsSavingChanged, &instance, [&instance, smokeTest] {
+        if (!smokeTest) instance.follow(forevertas::app::SearchSessionStore::Root());
+    });
     shutdown.setPendingDescription([&] {
         const int background = QThreadPool::globalInstance()->activeThreadCount();
         const QString tabsPending = tabs.shutdownPending();
+        const QString viewPending = forevertas::viewer::ViewerPending();
         return (tabsPending.isEmpty() ? QString() : tabsPending + QStringLiteral("; ")) +
+               (viewPending.isEmpty() ? QString() : viewPending + QStringLiteral("; ")) +
                QStringLiteral("%1 background task(s)").arg(background);
     });
     forevertas::viewer::RegisterRaceViewerQmlTypes();
@@ -356,9 +407,14 @@ int Run(int argc, char **argv) {
         const forevertas::viewer::EcoMode &eco = forevertas::viewer::EcoMode::Instance();
         forevertas::diagnostics::Log("eco mode: %s", !eco.on() ? "off" : eco.automatic() ? "on by itself" : "on");
     }
+    forevertas::app::ReplayVerdicts &verdicts = forevertas::app::ReplayVerdicts::Instance();
+    verdicts.enable(QCoreApplication::applicationFilePath());
+    QObject::connect(&application, &QCoreApplication::aboutToQuit, &verdicts, &forevertas::app::ReplayVerdicts::stop);
     // Other machines searching for this one (docs/REMOTE.md): off until a room is opened
     forevertas::app::remote::RemoteSearch remote;
     tabs.setRemoteSearch(&remote);
+    // (on Windows the process ends without destroying anything: the lending process is ended here)
+    QObject::connect(&application, &QCoreApplication::aboutToQuit, &remote, &forevertas::app::remote::RemoteSearch::endLending);
     QObject::connect(&preferences, &forevertas::app::AppPreferences::computeBackendsChanged, &remote,
                      &forevertas::app::remote::RemoteSearch::refreshLocalGpus);
     // TAS together (docs/REMOTE.md): a session on the relay, tied to the tabs
@@ -410,7 +466,7 @@ int Run(int argc, char **argv) {
         const auto generation=localControl.nextVoiceLoad();
         if (voiceModules.checking()) return; // A final may arrive while the bundled self-test is running.
         const QPointer<forevertas::app::LocalControl> control(&localControl);
-        forevertas::app::InstallVoiceModuleChain(voiceModules.chain(),QStringLiteral(FOREVERTAS_VERSION),
+        forevertas::app::InstallVoiceModuleChain(voiceModules.chainFiles(),QStringLiteral(FOREVERTAS_VERSION),
             [control,generation](bool usable){
                 if (auto *app=QCoreApplication::instance())
                     QMetaObject::invokeMethod(app,[control,generation,usable]{
@@ -459,7 +515,14 @@ int Run(int argc, char **argv) {
             forevertas::diagnostics::Log("in-game: the window draws on a device of its own");
         }
         window->setProperty("shown", true);
+        // ForeverTAS started again: this window comes to the front
+        QObject::connect(&instance, &forevertas::app::WindowInstance::showRequested, window, [window](const QByteArray &token) {
+            forevertas::diagnostics::Log("window: started again, shown");
+            forevertas::app::BringToFront(*window, token);
+        });
     }
+    tabs.addStartNotice(forevertas::app::UpdateFailedMessage(QCoreApplication::arguments()));
+    QTimer::singleShot(0, &tabs, &forevertas::app::TabManager::tellStartNotice);
     forevertas::diagnostics::Log("window loaded");
     forevertas::app::LogQmlSetup(engine);
     forevertas::app::WatchWindow(
@@ -527,16 +590,61 @@ int Run(int argc, char **argv) {
         QTimer::singleShot(0, &updates,
                            &forevertas::app::UpdateController::installComputeModule);
     }
+    // On Wayland the window is neither hidden nor destroyed at the end. Both wait without limit for Qt's render
+    // thread, and a graphics driver can hold that thread for good while it shows a frame (NVIDIA: in
+    // vkQueuePresentKHR, waiting for an event of the compositor). So, once everything is saved, the teardown runs
+    // without the window: what each destructor of Run would finish, in their order, then the process ends. No event
+    // is handled in between: a frame of the window could wait for that thread too. (Searches, the viewer's work and
+    // its processes ended before the close was ready. X11 keeps the whole teardown: Qt hands what was copied to the
+    // clipboard manager there.)
+    const auto endInPlace = [&](int exitCode) {
+        forevertas::app::StopStallWatch();
+        forevertas::diagnostics::Log("closed (%d)", exitCode);
+        presence.unlock();   // (the process ends without destroying it)
+        RelaunchOnSoftwareIfAsked();
+        forevertas::app::FinishDiagnostics();
+        forevertas::app::WaitForBackgroundThreads();
+        voiceModules.shutDown();
+        mcp.shutDown();
+#ifdef FOREVERTAS_LOCAL_VOICE
+        localVoice.shutDown();
+        voiceInstaller.dropUnfinished();
+#endif
+        remote.setRoomLending({});
+        remote.setSessionRoomOpen(false);
+        remote.shutDown();
+        forevertas::viewer::EndViewerProcesses();
+        tabs.flush();
+        forevertas::app::AppPreferences::FlushVoiceFeedback();
+        QThreadPool::globalInstance()->waitForDone();
+        forevertas::app::ComputeModules::ReleaseSearchCachesAtExit();
+        forevertas::app::AppSettings::Instance().shutDown();
+        forevertas::app::FileWriter::Instance().shutDown();
+        instance.release();
+        EndProcess(exitCode);
+    };
+    const bool endsInPlace = QGuiApplication::platformName().startsWith(QLatin1String("wayland"));
+    if (endsInPlace) shutdown.setFinish([&endInPlace] { endInPlace(EXIT_SUCCESS); });
     const int exitCode = application.exec();
+    if (endsInPlace) endInPlace(exitCode);
+#if defined(_WIN32)
+    // (the process ends below without destroying anything: what the close saved last is still being written)
+    if (!smokeTest) forevertas::app::FinishSaves(tabs);
+#endif
     forevertas::app::StopStallWatch();
     forevertas::diagnostics::Log("closed (%d)", exitCode);
+    presence.unlock();   // (on Windows the process ends without destroying it)
     RelaunchOnSoftwareIfAsked();
     forevertas::app::FinishDiagnostics();
 #if defined(_WIN32)
     // (no teardown on Windows: destroying the window system at exit crashed in Qt's platform plugin after the log
     // said "closed normally")
+    forevertas::viewer::EndViewerProcesses();
+    forevertas::app::ComputeModules::ReleaseSearchCachesAtExit();
     EndProcess(exitCode);
 #endif
+    // (the close waited for them already; one could still have started since)
+    forevertas::app::WaitForBackgroundThreads();
     return exitCode;
 }
 
@@ -544,6 +652,7 @@ int Run(int argc, char **argv) {
 
 int main(int argc, char **argv) {
     const int exitCode = Run(argc, argv);
+    forevertas::app::ComputeModules::ReleaseSearchCachesAtExit();
 #if defined(_WIN32)
     EndProcess(exitCode);
 #else

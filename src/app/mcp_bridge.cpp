@@ -5,6 +5,7 @@
 #include "app/app_settings.h"
 #include "app/mcp_protocol.h"
 #include "diagnostics/diagnostics_log.h"
+#include "app/replay_verdict.h"
 #include "app/search_controller.h"
 #include "app/script_editor.h"
 #include "app/app_preferences.h"
@@ -580,7 +581,7 @@ QJsonObject SimulateScript(McpSimulationCache &cache,
     bool stalled = false;
     record(view);
     captureSnapshot(view);
-    while (static_cast<std::uint64_t>(view.timeMs) < horizonMs && !view.raceCompleted) {
+    while (static_cast<std::uint64_t>(view.timeMs) < horizonMs && !view.raceCompleted && !view.raceGivenUp) {
         CheckGoingOn(options);
         const fvx::PhysicsSandboxStateView previous = view;
         view = Require(sandbox.AdvanceTicks(1u), "simulating");
@@ -627,6 +628,8 @@ QJsonObject SimulateScript(McpSimulationCache &cache,
     }
     if (!view.raceCompleted) {
         result.insert(QStringLiteral("stalled"), stalled);
+        // A script of the map ended the attempt.
+        result.insert(QStringLiteral("gave_up"), view.raceGivenUp);
         result.insert(QStringLiteral("end_position"), Vec(view.car.position));
         result.insert(QStringLiteral("end_speed_kmh"), Round(Length(view.car.linearSpeed) * 3.6, 2));
     }
@@ -838,8 +841,10 @@ namespace {
 
 constexpr char kEnabledSetting[] = "mcp/enabled";
 
-QString IdKey(const QJsonValue &id) {
-    return QString::fromUtf8(QJsonDocument(QJsonArray{id}).toJson(QJsonDocument::Compact));
+// A client's request: the clients number theirs alike, so whose it is belongs to it.
+QString IdKey(const QObject *client, const QJsonValue &id) {
+    return client->property("mcpClient").toString() + QLatin1Char('/') +
+           QString::fromUtf8(QJsonDocument(QJsonArray{id}).toJson(QJsonDocument::Compact));
 }
 
 // Runs `work`, turning anything it throws into a log line: a tool's mistake
@@ -883,7 +888,9 @@ McpBridge::McpBridge(TabManager &tabs, QQmlApplicationEngine *engine, bool sessi
     apply();
 }
 
-McpBridge::~McpBridge() {
+McpBridge::~McpBridge() { shutDown(); }
+
+void McpBridge::shutDown() {
     stopListening();
     cancelJobs();
     simulationLane_.disable();
@@ -987,6 +994,7 @@ void McpBridge::acceptConnections() {
             socket->deleteLater();
             continue;
         }
+        socket->setProperty("mcpClient", QString::number(++clients_));
         buffers_.insert(socket, {});
         diagnostics::Log("mcp: client connected (%lld)", static_cast<long long>(buffers_.size()));
         connect(socket, &QLocalSocket::readyRead, this,
@@ -1039,7 +1047,7 @@ void McpBridge::handleMessage(const QPointer<QLocalSocket> &socket, const QJsonO
     if (!message.contains(QStringLiteral("id"))) {
         // a client giving up on a request: its simulation stops
         if (method == QLatin1String("notifications/cancelled")) {
-            const auto job = jobs_.constFind(IdKey(params.value(QStringLiteral("requestId"))));
+            const auto job = jobs_.constFind(IdKey(socket.data(), params.value(QStringLiteral("requestId"))));
             if (job != jobs_.constEnd()) job.value()->store(true);
         }
         return;
@@ -1066,7 +1074,7 @@ void McpBridge::handleMessage(const QPointer<QLocalSocket> &socket, const QJsonO
         auto answered = std::make_shared<bool>(false);
         auto started = std::make_shared<QElapsedTimer>();
         started->start();
-        callTool(name, params.value(QStringLiteral("arguments")).toObject(), IdKey(id),
+        callTool(name, params.value(QStringLiteral("arguments")).toObject(), IdKey(socket.data(), id),
                  [send, id, name, answered, started](const QJsonObject &payload, bool isError) {
                      if (*answered) return;
                      *answered = true;
@@ -1183,7 +1191,9 @@ void McpBridge::runSimulationJob(const QString &requestKey, SimulationWork work,
     workersIdle_.stop();
     // the flag a cancel, MCP turned off or the app closing sets
     auto cancelled = std::make_shared<std::atomic<bool>>(false);
-    const QString key = requestKey.isEmpty() ? QStringLiteral("internal-%1").arg(++internalJobs_) : requestKey;
+    // (a request numbered as one still running is one more: each is answered)
+    const QString key = requestKey.isEmpty() || jobs_.contains(requestKey)
+            ? QStringLiteral("internal-%1").arg(++internalJobs_) : requestKey;
     jobs_.insert(key, cancelled);
     const QPointer<McpBridge> self(this);
     auto cache = cache_;
@@ -1262,9 +1272,6 @@ QJsonObject McpBridge::configurationObject() const {
             {QStringLiteral("devices"), devices},
             {QStringLiteral("cpu_reference"), controller().cpuReference()},
             {QStringLiteral("backend"), controller().simulationBackendId()},
-            {QStringLiteral("approximate_physics"), controller().approximatePhysics()},
-            {QStringLiteral("approximate_physics_available"), AppPreferences::Instance().approximatePhysicsAvailable()},
-            {QStringLiteral("approximate_tolerance_percent"), controller().approximateTolerance()},
             {QStringLiteral("simulation_horizon_ms"), controller().simulationHorizonMs()},
             {QStringLiteral("preview_extent_ms"), controller().previewExtentMs()},
             {QStringLiteral("preview_after_last_input_ms"),
@@ -1313,6 +1320,8 @@ QJsonObject McpBridge::searchProgressObject() const {
 
 QJsonObject McpBridge::statusObject(bool includeInputs) const {
     const QString script = controller().baseInputScript();
+    const QJsonObject verdict =
+            ReplayVerdicts::Instance().report(controller().packsDirectory(), controller().replayPath());
     QJsonObject status{
             {QStringLiteral("version"), QCoreApplication::applicationVersion()},
             {QStringLiteral("packs_directory"), controller().packsDirectory()},
@@ -1322,6 +1331,9 @@ QJsonObject McpBridge::statusObject(bool includeInputs) const {
             {QStringLiteral("base_script_error"), controller().baseInputScriptError()},
             {QStringLiteral("replay_input_status"), controller().replayInputStatusText()},
             {QStringLiteral("configuration"), configurationObject()},
+            // null until the replay has been checked, and for a map
+            {QStringLiteral("replay_verdict"),
+             verdict.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(ReplayVerdictSummary(verdict))},
             {QStringLiteral("validation_message"), controller().validationMessage()},
             {QStringLiteral("can_start"), controller().canStart()},
             {QStringLiteral("search"), searchProgressObject()},
@@ -1381,9 +1393,6 @@ void McpBridge::toolListComponents(const QJsonObject &arguments, Reply reply) {
         QJsonObject target{{QStringLiteral("id"), Q(registration.id)},
                            {QStringLiteral("name"), Q(registration.displayName)},
                            {QStringLiteral("default_settings"), OptionSettingsJson(registration.defaultSettings)}};
-        if (registration.id == kGateEntryEvaluationId) {
-            target.insert(QStringLiteral("cpu_only"), true);
-        }
         targets.append(target);
     }
     QJsonObject result{{QStringLiteral("algorithms"), algorithms},
@@ -1393,8 +1402,7 @@ void McpBridge::toolListComponents(const QJsonObject &arguments, Reply reply) {
                         QStringLiteral("Modifier settings ending in TimeMs use the input timeline "
                                        "(script clock). maxTimeMode='horizon' (where supported) "
                                        "follows the search end. Steering values in settings are "
-                                       "normalised -1..1; scripts use -65536..65536. cpu_only targets "
-                                       "need a CPU backend and exact physics.")}};
+                                       "normalised -1..1; scripts use -65536..65536.")}};
     if (arguments.value(QStringLiteral("include_condition_reference")).toBool()) {
         result.insert(QStringLiteral("condition_reference"),
                       QJsonArray::fromVariantList(controller().conditionReference()));
@@ -1992,14 +2000,8 @@ void McpBridge::toolConfigureSearch(const QJsonObject &arguments, Reply reply) {
     }
     if (arguments.contains(QStringLiteral("cpu_reference")))
         controller().setCpuReference(arguments.value(QStringLiteral("cpu_reference")).toBool());
-    if (arguments.contains(QStringLiteral("approximate_physics"))) {
-        const bool wanted = arguments.value(QStringLiteral("approximate_physics")).toBool();
-        controller().setApproximatePhysics(wanted);
-        if (controller().approximatePhysics() != wanted) note(QStringLiteral("approximate physics is not available here"));
-    }
-    if (arguments.contains(QStringLiteral("approximate_tolerance_percent"))) {
-        controller().setApproximateTolerance(arguments.value(QStringLiteral("approximate_tolerance_percent")).toInt());
-    }
+    // (a client written for an older version)
+    if (arguments.value(QStringLiteral("approximate_physics")).toBool()) note(SearchController::ApproximateGoneText());
     if (arguments.contains(QStringLiteral("simulation_horizon_ms"))) {
         controller().setSimulationHorizonMs(SettingString(arguments.value(QStringLiteral("simulation_horizon_ms"))));
     }
@@ -2092,6 +2094,11 @@ void McpBridge::toolConfigureSearch(const QJsonObject &arguments, Reply reply) {
         const QString size = SettingString(arguments.value(QStringLiteral("gpu_batch_size")));
         AppPreferences::Instance().setCudaParallelSampleCount(size);
         AppPreferences::Instance().setHipParallelSampleCount(size);
+        // (a size asked for is the size used)
+        if (!arguments.contains(QStringLiteral("gpu_calibration"))) {
+            AppPreferences::Instance().setCudaCalibrationEnabled(false);
+            AppPreferences::Instance().setHipCalibrationEnabled(false);
+        }
     }
     if (arguments.contains(QStringLiteral("gpu_calibration"))) {
         const bool enabled = arguments.value(QStringLiteral("gpu_calibration")).toBool();
@@ -2426,9 +2433,11 @@ void McpBridge::toolUiItems(const QJsonObject &arguments, Reply reply) {
         for (auto child = children.crbegin(); child != children.crend(); ++child) {
             if (QQuickItem *taker = takerAt(*child, point)) return taker;
         }
-        // (the popups' layer passes presses on; a modal popup's dimmer, one of its children, takes them)
+        // Children were checked above. A popup's dimmer can still take
+        // presses, but a passive observer only takes notice of them.
         return item->contains(local) && (item->acceptedMouseButtons() & Qt::LeftButton) &&
-                               !Inherits(item, "QQuickOverlay")
+                               !Inherits(item, "QQuickOverlay") &&
+                               !item->property("pointerTransparent").toBool()
                        ? item
                        : nullptr;
     };
@@ -2531,7 +2540,7 @@ void McpBridge::toolRaceView(const QJsonObject &, Reply reply) {
     if (race.tickCount() > 0) {
         // the corners of the boxes around the car's ellipsoids, in the scene
         std::vector<QVector3D> corners;
-        const QVariantList ellipsoids = race.carEllipsoids();
+        const QVariantList ellipsoids = race.carShapes(race.cars().value(race.carNumber()).toList(), race.carSize());
         for (const QVariant &value : ellipsoids) {
             const QVariantMap ellipsoid = value.toMap();
             const QVector3D centre = ellipsoid.value(QStringLiteral("position")).value<QVector3D>();

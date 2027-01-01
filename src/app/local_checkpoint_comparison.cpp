@@ -104,7 +104,6 @@ LocalCheckpointComparisonReply InspectLocalCheckpointComparison(
     if (session.isEmpty() || session.value(QStringLiteral("mapKey")).toString()!=map ||
         session.value(QStringLiteral("tasId")).toString()!=tab->tas()->id() ||
         session.value(QStringLiteral("backend")).toString()!=QLatin1String("optimized-cpu") ||
-        session.value(QStringLiteral("approximate")).toBool() ||
         session.value(QStringLiteral("replayPath")).toString()!=search.replayPath())
         return fail(Status::Unavailable,QStringLiteral("The selected result lacks an exact local replay source."));
     const auto inputs=search.selectedInputsText();
@@ -120,7 +119,7 @@ LocalCheckpointComparisonReply InspectLocalCheckpointComparison(
     LocalResultRequest query;
     query.scope=LocalResultScopeKind::SelectedHistory; query.selection=LocalResultSelection::SelectedCompleted;
     const auto result=DiscoverLocalResult(cached,query);
-    if (result.status!=LocalResultStatus::Ok || !result.result || result.result->approximateComparison ||
+    if (result.status!=LocalResultStatus::Ok || !result.result ||
         !result.result->savedInputDeclared || !result.result->observedSaveUtcMs ||
         !result.result->attempts || !*result.result->attempts)
         return fail(Status::Unavailable,QStringLiteral("That exact completed local result is not available."));

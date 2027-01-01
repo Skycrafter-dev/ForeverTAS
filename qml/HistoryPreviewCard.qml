@@ -201,6 +201,7 @@ Popup {
             Layout.fillWidth: true
             text: {
                 const parts = []
+                if (card.row.record?.recovered) parts.push(qsTr("Recovered after interruption"))
                 if ((card.row.attemptsExactText ?? "").length > 0)
                     parts.push(qsTr("%1 attempts in %2").arg(card.row.attemptsExactText).arg(HistoryFormat.elapsed(card.row.elapsedMs)))
                 else if ((card.row.attemptsText ?? "").length > 0)
@@ -208,18 +209,6 @@ Popup {
                 parts.push(HistoryFormat.when(card.row.at))
                 return parts.join(" · ")
             }
-            color: AppTheme.textMuted
-            font.pixelSize: 11
-            wrapMode: Text.WordWrap
-        }
-        Label {
-            Layout.fillWidth: true
-            readonly property var approximate: card.row.record ? card.row.record.approximate : undefined
-            visible: approximate !== undefined && approximate !== null
-            text: approximate ? qsTr("Approximate physics expected %1, the run strayed %2 mm")
-                                .arg(ResultFormat.format(card.row.resultKind, approximate.score, ResultFormat.bounds(card.row.resultKind)[1]))
-                                .arg(ResultFormat.isValue(approximate.driftMm) ? Number(approximate.driftMm).toFixed(2) : "—")
-                              : ""
             color: AppTheme.textMuted
             font.pixelSize: 11
             wrapMode: Text.WordWrap

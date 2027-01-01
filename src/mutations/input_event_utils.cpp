@@ -3,7 +3,10 @@
 #include "mutations/input_mutator.h"
 
 #include <algorithm>
+#include <array>
+#include <iterator>
 #include <limits>
+#include <utility>
 
 namespace forevertas {
 namespace {
@@ -234,18 +237,24 @@ void ConvertKeyboardSteeringToAnalog(
     events.swap(converted);
 }
 
+std::vector<SandboxInputEvent> MutableInputEvents(
+        const std::vector<SandboxInputEvent> &events,
+        std::int64_t mutableFromTimeMs) {
+    std::vector<SandboxInputEvent> mutableEvents;
+    mutableEvents.reserve(events.size());
+    for (const SandboxInputEvent &event : events) {
+        if (event.timeMs >= mutableFromTimeMs) mutableEvents.push_back(event);
+    }
+    return mutableEvents;
+}
+
 void NormalizeMutableInputEvents(
         std::vector<SandboxInputEvent> &events,
         const std::vector<SandboxInputEvent> &baseline,
         std::uint32_t tickDurationMs,
         std::int64_t mutableFromTimeMs) {
-    std::vector<SandboxInputEvent> mutableEvents;
-    mutableEvents.reserve(events.size());
-    for (const SandboxInputEvent &event : events) {
-        if (event.timeMs >= mutableFromTimeMs) {
-            mutableEvents.push_back(event);
-        }
-    }
+    std::vector<SandboxInputEvent> mutableEvents =
+            MutableInputEvents(events, mutableFromTimeMs);
     NormalizeInputEvents(mutableEvents, tickDurationMs);
 
     std::vector<SandboxInputEvent> combined;
@@ -385,6 +394,190 @@ bool InputEventsAreCanonical(
         previousTimeMs = event.timeMs;
     }
     return true;
+}
+
+namespace {
+struct HeldControls {
+    // All driving axes start neutral. Do not elide control events before
+    // the race anchor or fold across an unrecognized action.
+    std::array<std::int32_t, 3> held{};
+    bool steeringClockArmed = false;
+    bool Consume(const SandboxInputEvent &event, bool digitalDrive, bool analogSteer) {
+        std::size_t channel;
+        std::int32_t value;
+        if (analogSteer && event.action == SandboxInputAction::Steer &&
+            event.value.kind == PhysicsSandboxInputValueKind::Analog) {
+            channel = 0u;
+            value = event.value.analog;
+        } else if (digitalDrive && (event.action == SandboxInputAction::Brake ||
+                    event.action == SandboxInputAction::Accelerate) &&
+                   event.value.kind == PhysicsSandboxInputValueKind::Switch) {
+            channel = event.action == SandboxInputAction::Accelerate ? 1u : 2u;
+            value = event.value.switchState == PhysicsSandboxSwitchState::Pressed ? 1 : 0;
+        } else {
+            // Fixed commands stay in the trace. The race-running marker
+            // flips the clock flag without touching held controls; fence
+            // elimination at other unmodeled events.
+            if (event.action != SandboxInputAction::RaceRunning)
+                held.fill(std::numeric_limits<std::int32_t>::min());
+            return true;
+        }
+        // A nonzero steering value at time zero can lose the timestamp
+        // tie to neutral digital steering. The first later analog event
+        // activates it even if the numeric value repeats.
+        const bool firstPositiveSteer = channel == 0u && event.timeMs > 0 && !steeringClockArmed;
+        if (firstPositiveSteer) steeringClockArmed = true;
+        const bool changed = held[channel] != value;
+        held[channel] = value;
+        return changed || firstPositiveSteer;
+    }
+};
+
+bool HasAction(const std::vector<SandboxInputEvent> &events, SandboxInputAction action) {
+    return std::any_of(events.begin(), events.end(), [action](const auto &event) {
+        return event.action == action;
+    });
+}
+
+bool SameControlTrace(std::vector<SandboxInputEvent>::const_iterator lhs,
+                      std::vector<SandboxInputEvent>::const_iterator lhsEnd,
+                      std::vector<SandboxInputEvent>::const_iterator rhs,
+                      std::vector<SandboxInputEvent>::const_iterator rhsEnd,
+                      HeldControls first, bool digitalDrive, bool analogSteering) {
+    HeldControls second = first;
+    while (true) {
+        while (lhs != lhsEnd && !first.Consume(*lhs, digitalDrive, analogSteering))
+            ++lhs;
+        while (rhs != rhsEnd && !second.Consume(*rhs, digitalDrive, analogSteering))
+            ++rhs;
+        if (lhs == lhsEnd || rhs == rhsEnd)
+            return lhs == lhsEnd && rhs == rhsEnd;
+        if (!SameInputEvent(*lhs++, *rhs++))
+            return false;
+    }
+}
+}  // namespace
+
+void DropRepeatedRaceControls(std::vector<SandboxInputEvent> &events,
+                               std::uint32_t tickDurationMs) {
+    if (!InputEventsAreCanonical(events, tickDurationMs)) return;
+    const bool digitalDrive = !HasAction(events, SandboxInputAction::Gas);
+    const bool analogSteering = !HasAction(events, SandboxInputAction::SteerLeft) &&
+                               !HasAction(events, SandboxInputAction::SteerRight);
+    if (!digitalDrive && !analogSteering) return;
+    HeldControls controls;
+    const auto anchor = std::find_if(events.cbegin(), events.cend(), [](const auto &event) {
+        return event.action == SandboxInputAction::RaceRunning;
+    });
+    if (anchor == events.cend()) return;
+
+    // Learn held controls before the race marker, but never remove them.
+    // Leave either mixed input family alone; unmodelled events fence the
+    // reduction. For pure analog, HeldControls keeps its first positive
+    // timestamp, even if its value repeats time zero.
+    const auto consume = [&](const SandboxInputEvent &event) {
+        const auto action = event.action;
+        if (!analogSteering && (action == SandboxInputAction::Steer ||
+                                action == SandboxInputAction::SteerLeft ||
+                                action == SandboxInputAction::SteerRight)) return true;
+        return controls.Consume(event, digitalDrive, analogSteering);
+    };
+    auto read = std::next(anchor);
+    for (auto it = events.cbegin(); it != read; ++it) consume(*it);
+    auto write = events.begin() + (read - events.cbegin());
+    for (; read != events.cend(); ++read)
+        if (consume(*read)) *write++ = *read;
+    events.erase(write, events.end());
+}
+
+void DropOverriddenSteeringKeys(std::vector<SandboxInputEvent> &events,
+                                std::uint32_t tickDurationMs) {
+    using forevervalidator::experimental::PhysicsSandboxInputValueKind;
+    using forevervalidator::experimental::PhysicsSandboxSwitchState;
+    const auto anchor = std::find_if(events.cbegin(), events.cend(), [](const auto &event) {
+        return event.action == SandboxInputAction::RaceRunning;
+    });
+    if (anchor == events.cend() || tickDurationMs == 0u) return;
+    const std::int64_t origin = anchor->timeMs;
+    const std::int64_t duration = tickDurationMs;
+    // the tick that reads an event of the race
+    const auto tick = [&](const SandboxInputEvent &event) {
+        return (event.timeMs - origin + duration - 1) / duration;
+    };
+    std::array<bool, 2> held{};
+    std::size_t write = 0u;
+    for (std::size_t read = 0u; read < events.size(); ++read) {
+        const SandboxInputEvent event = events[read];
+        const bool left = event.action == SandboxInputAction::SteerLeft;
+        if ((left || event.action == SandboxInputAction::SteerRight) &&
+            event.value.kind == PhysicsSandboxInputValueKind::Switch) {
+            const bool pressed = event.value.switchState != PhysicsSandboxSwitchState::Released;
+            const bool repeats = std::exchange(held[left ? 0u : 1u], pressed) == pressed;
+            // The newest input steers, so the event would only make the key
+            // newer, and the steer after it is newer still.
+            bool overridden = false;
+            for (std::size_t next = read + 1u;
+                 repeats && !overridden && event.timeMs > origin && next < events.size() &&
+                 tick(events[next]) == tick(event); ++next) {
+                overridden = events[next].action == SandboxInputAction::Steer &&
+                        events[next].value.kind == PhysicsSandboxInputValueKind::Analog &&
+                        events[next].timeMs > event.timeMs;
+            }
+            if (overridden) continue;
+        }
+        events[write++] = event;
+    }
+    events.resize(write);
+}
+
+DrivingInputTrace::DrivingInputTrace(const std::vector<SandboxInputEvent> &baseline,
+                                     std::uint32_t tickDurationMs)
+    : baseline_(baseline),
+      tickDurationMs_(tickDurationMs),
+      valid_(InputEventsAreCanonical(baseline, tickDurationMs)),
+      digitalDrive_(!HasAction(baseline, SandboxInputAction::Gas)),
+      analogSteering_(!HasAction(baseline, SandboxInputAction::SteerLeft) &&
+                      !HasAction(baseline, SandboxInputAction::SteerRight)) {}
+
+bool DrivingInputTrace::Same(const std::vector<SandboxInputEvent> &candidate) const {
+    // Mutators currently edit only three channels, but the public interface
+    // also allows custom/non-driving events. Do not assume their kind.
+    if (!valid_ || !InputEventsAreCanonical(candidate, tickDurationMs_) ||
+        (digitalDrive_ && HasAction(candidate, SandboxInputAction::Gas)) ||
+        (analogSteering_ && (HasAction(candidate, SandboxInputAction::SteerLeft) ||
+                             HasAction(candidate, SandboxInputAction::SteerRight)))) {
+        return false;
+    }
+    return SameControlTrace(baseline_.cbegin(), baseline_.cend(),
+                            candidate.cbegin(), candidate.cend(), {},
+                            digitalDrive_, analogSteering_);
+}
+
+bool DrivingInputTrace::Same(const MutationWindowPatch &candidate) const {
+    if (!valid_ || !InputEventsAreCanonical(candidate.events, tickDurationMs_) ||
+        (!candidate.events.empty() &&
+            (candidate.events.front().timeMs < candidate.minimumTimeMs ||
+             candidate.events.back().timeMs > candidate.maximumTimeMs)) ||
+        (digitalDrive_ && HasAction(candidate.events, SandboxInputAction::Gas)) ||
+        (analogSteering_ && (HasAction(candidate.events, SandboxInputAction::SteerLeft) ||
+                             HasAction(candidate.events, SandboxInputAction::SteerRight)))) {
+        return false;
+    }
+    if (!windowStart_ || windowStart_->timeMs != candidate.minimumTimeMs) {
+        const auto first = std::lower_bound(baseline_.cbegin(), baseline_.cend(), candidate.minimumTimeMs,
+            [](const auto &event, std::int64_t time) { return event.timeMs < time; });
+        HeldControls prefix;
+        for (auto it = baseline_.cbegin(); it != first; ++it)
+            prefix.Consume(*it, digitalDrive_, analogSteering_);
+        windowStart_ = WindowStart{candidate.minimumTimeMs,
+            static_cast<std::size_t>(first - baseline_.cbegin()), prefix.held, prefix.steeringClockArmed};
+    }
+    const auto begin = baseline_.cbegin() + static_cast<std::ptrdiff_t>(windowStart_->offset);
+    const auto end = std::upper_bound(begin, baseline_.cend(), candidate.maximumTimeMs,
+        [](std::int64_t time, const auto &event) { return time < event.timeMs; });
+    return SameControlTrace(begin, end, candidate.events.cbegin(), candidate.events.cend(),
+                            HeldControls{windowStart_->held, windowStart_->steeringClockArmed},
+                            digitalDrive_, analogSteering_);
 }
 
 AnalogInputState SteeringStateAt(

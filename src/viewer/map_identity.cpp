@@ -5,6 +5,8 @@
 
 #include <QHash>
 
+#include <forevervalidator/experimental/challenge_content.h>
+
 #include <cstdint>
 #include <cstring>
 #include <mutex>
@@ -13,8 +15,17 @@ namespace forevertas::viewer {
 
 namespace {
 
-std::mutex legacyKeysLock;
-QHash<QString, QString> legacyKeys;   // MapKey -> 0.3's key
+// MapKey -> 0.3's key. Never destroyed: a map is identified on a background
+// thread that the program does not wait for, and may still be here while the
+// program exits.
+std::mutex &LegacyKeysLock() {
+    static auto *const lock = new std::mutex;
+    return *lock;
+}
+QHash<QString, QString> &LegacyKeys() {
+    static auto *const keys = new QHash<QString, QString>;
+    return *keys;
+}
 
 // 0.3's key: the collision triangles' positions.
 QString CollisionPositionsKey(const forevervalidator::experimental::PhysicsSandboxSceneView &scene) {
@@ -51,8 +62,8 @@ QString CollisionPositionsKey(const forevervalidator::experimental::PhysicsSandb
 }  // namespace
 
 QString LegacyMapKey(const QString &mapKey) {
-    const std::lock_guard<std::mutex> hold(legacyKeysLock);
-    return legacyKeys.value(mapKey);
+    const std::lock_guard<std::mutex> hold(LegacyKeysLock());
+    return LegacyKeys().value(mapKey);
 }
 
 QString MapKey(const forevervalidator::experimental::PhysicsSandboxSceneView &scene) {
@@ -119,14 +130,62 @@ QString MapKey(const forevervalidator::experimental::PhysicsSandboxSceneView &sc
     appendU32(rules.lapRace ? 1u : 0u);
     appendU32(rules.requiredLaps);
     appendU32(rules.stuntsTimeLimitMs);
+    if (rules.carChanges != 0u) {
+        appendU32(static_cast<std::uint32_t>(rules.carChanges));
+        appendU32(static_cast<std::uint32_t>(rules.carChanges >> 32u));
+    }
+    if (!scene.blockMotions.empty()) {
+        // What moves, and how.
+        appendU32(scene.blockClockWaitsForStart ? 1u : 0u);
+        for (const PhysicsSandboxBlockMotion &motion : scene.blockMotions) {
+            appendU32(motion.wave);
+            appendCount(motion.keys.size());
+            for (const PhysicsSandboxBlockMotion::Key &key : motion.keys) {
+                appendU32(key.timeMs);
+                appendVector(key.position);
+                appendVector(key.angles);
+            }
+            for (const PhysicsSandboxTransform &place : {motion.blockTransform, motion.restTransform}) {
+                appendVector(place.basisX);
+                appendVector(place.basisY);
+                appendVector(place.basisZ);
+                appendVector(place.translation);
+            }
+        }
+        for (const PhysicsSandboxCollisionTriangle &triangle : scene.collisionTriangles) {
+            appendU32(static_cast<std::uint32_t>(triangle.blockMotion));
+        }
+        for (const PhysicsSandboxCheckpointTrigger &trigger : scene.checkpointTriggers) {
+            appendU32(static_cast<std::uint32_t>(trigger.blockMotion));
+        }
+    }
     flush();
     QString key = QStringLiteral("map-sha256:") + QString::fromLatin1(hash.result().toHex());
     const QString legacy = CollisionPositionsKey(scene);
     {
-        const std::lock_guard<std::mutex> hold(legacyKeysLock);
-        legacyKeys.insert(key, legacy);
+        const std::lock_guard<std::mutex> hold(LegacyKeysLock());
+        LegacyKeys().insert(key, legacy);
     }
     return key;
+}
+
+QString MapLookKey(const QString &mapKey, forevervalidator::ByteView file) {
+    using namespace forevervalidator::experimental;
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    hash.addData(mapKey.toUtf8());
+    // The map as written back from what it holds: the same for every replay of
+    // it. (A saved map gets a new UID: signs and textures changed show in it.)
+    const auto content = ReadScenarioContent(file);
+    const forevervalidator::AssetBytes challenge =
+            content ? WriteChallengeGbx(content.Value().challenge) : forevervalidator::AssetBytes{};
+    if (!challenge.empty()) {
+        hash.addData(QByteArrayView(reinterpret_cast<const char *>(challenge.data()),
+                                    static_cast<qsizetype>(challenge.size())));
+    } else {
+        // (content it cannot describe: the file itself)
+        hash.addData(QByteArrayView(reinterpret_cast<const char *>(file.data), static_cast<qsizetype>(file.size)));
+    }
+    return QStringLiteral("look-sha256:") + QString::fromLatin1(hash.result().toHex());
 }
 
 }  // namespace forevertas::viewer

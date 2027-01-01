@@ -130,6 +130,18 @@ const status = await (await fetch(http(`/groups/${id}/status?${q(a)}`))).json();
 const bob = status.credits.find((credit) => credit.name === "Bob");
 expect(`status: ${status.machines} machines, ${status.searches} search, ${status.shards} shard, Bob ${bob?.attempts} attempts`,
   status.machines === 4 && status.searches === 1 && bob?.attempts === 1500 && status.owner === true);
+// a name a window could take for markup comes out plain
+const eve = { member: secret(), secret: secret(), memberName: '<img src="http://ab.cd/x">Eve\u202e' };
+const plain = await post("/groups", { name: "<b>Plain</b>", ...eve });
+expect(`names are kept plain (${plain.body.name})`, plain.body.name === "bPlain/b");
+// (a local relay only: from one address, more than a minute's rooms)
+if (base.protocol === "http:") {
+  const opened = [];
+  for (let i = 0; i < 25; ++i)
+    opened.push((await fetch(http("/rooms"), { method: "POST", headers: { "CF-Connecting-IP": "10.9.9.9" } })).status);
+  expect(`rooms from one address are limited (${opened.filter((status) => status === 200).length} opened)`,
+    opened[0] === 200 && opened.includes(429));
+}
 expect("only the owner makes invites", (await post(`/groups/${id}/invite`, { member: b.member, secret: b.secret })).status === 403);
 const renewed = await post(`/groups/${id}/invite`, { member: a.member, secret: a.secret });
 const dave = { member: secret(), secret: secret(), memberName: "Dave" };

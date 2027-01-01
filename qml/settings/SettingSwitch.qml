@@ -23,6 +23,7 @@ RowLayout {
 
         Label {
             Layout.fillWidth: true
+            textFormat: Text.PlainText
             text: root.label
             wrapMode: Text.WordWrap
         }

@@ -5,6 +5,7 @@ import ".." as ThemeControls
 
 ThemeControls.ThemedTextField {
     id: control
+    readonly property Item inputRoot: control
 
     property string value: ""
     property string scrubLabel: "↔"
@@ -17,17 +18,29 @@ ThemeControls.ThemedTextField {
     property real maximum: Number.MAX_VALUE
     property real pixelsPerStep: 4
     property bool liveScrub: true
+    // Cyclic fields can wrap a drag without changing typed range validation.
+    property bool wrapScrub: false
     property var valueParser: null
+    // A unit-aware editor may convert a calculated scalar from the shown
+    // units into the same units its formatter already uses.
+    property var expressionValueParser: null
+    property bool validationFailed: false
     // A caller with a custom syntax can supply its own lexical grammar.
     // Integer fields round typed decimals at commit; exact integer strings
     // (including seeds beyond 2^53) never need a numeric round trip.
     property var inputPattern: null
-    inputMethodHints: Qt.ImhFormattedNumbersOnly
+    readonly property var ordinaryLexeme: control.inputPattern || (control.integer
+        ? /^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)$/
+        : /^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/)
+    inputMethodHints: Qt.ImhPreferNumbers
+    readonly property var arithmeticLexeme: /^[0-9eE+*\x2f().,\s−×÷-]+$/
     validator: control.valueParser && !control.inputPattern ? null : numericLexeme
     RegularExpressionValidator {
         id: numericLexeme
-        regularExpression: control.inputPattern || (control.integer ? /^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)$/ :
-                            /^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/)
+        regularExpression: control.inputPattern
+            ? new RegExp("(?:" + control.inputPattern.source + ")|(?:"
+                         + control.arithmeticLexeme.source + ")", control.inputPattern.flags)
+            : control.arithmeticLexeme
     }
     property var valueFormatter: null
     readonly property bool scrubbable: true
@@ -72,7 +85,7 @@ ThemeControls.ThemedTextField {
     // whole where a whole number is needed) is shown as stored, so what the
     // search refuses is what is seen.
     function displayValue() {
-        const raw = control.value.toString()
+        const raw = control.pendingText.length ? control.pendingText : control.value
         if (raw.trim().length === 0)
             return raw
         if (control.isExactLargeInteger(raw))
@@ -86,13 +99,55 @@ ThemeControls.ThemedTextField {
         return control.formatNumber(numeric)
     }
 
-    // What a typed number is stored as: as shown (in range, rounded as the
-    // field rounds); text that is no number is stored as typed (and refused).
-    function committedText(text) {
-        if (control.isExactLargeInteger(text.trim()))
-            return text.trim()
-        const numeric = parseNumber(text)
-        return Number.isFinite(numeric) && text.trim().length > 0 ? control.formatNumber(numeric) : text
+    function committedText(candidate) {
+        const trimmed = candidate.trim()
+        // (a field with its own grammar reads a comma itself)
+        const typed = control.inputPattern && control.inputPattern.test(trimmed)
+                    ? trimmed : NumberDisplay.withDecimalPoint(trimmed)
+        if (typed.length === 0)
+            return null
+        if (control.isExactLargeInteger(typed))
+            return typed
+        const ordinary = control.ordinaryLexeme.test(typed)
+        if (ordinary || (control.valueParser && !control.inputPattern)) {
+            const numeric = parseNumber(typed)
+            if (Number.isFinite(numeric))
+                return control.formatNumber(numeric)
+            // An ordinary clock value outside tick alignment is still
+            // reported by its normal validator, not reinterpreted as math.
+            if (ordinary && control.inputPattern)
+                return candidate
+        }
+
+        const calculation = NumberDisplay.calculate(typed)
+        if (!calculation.valid)
+            return null
+        const value = expressionValueParser ? expressionValueParser(calculation.value)
+                     : control.valueParser ? control.valueParser(String(calculation.value))
+                     : calculation.value
+        return Number.isFinite(value) ? control.formatNumber(value) : null
+    }
+
+    function commitDraft() {
+        if (!control.enabled || control.scrubbing || control.text === control.syncedText)
+            return
+        const committed = control.committedText(control.text)
+        const before = control.displayValue()
+        if (committed === null) {
+            control.validationFailed = true
+            control.text = control.shown(before)
+            control.syncedText = control.text
+            return
+        }
+        control.validationFailed = false
+        if (committed !== before) {
+            // Keep the accepted value visible across focus/width changes
+            // until the settings owner acknowledges it.
+            control.pendingText = committed
+            control.edited(committed)
+        }
+        control.text = control.shown(control.displayValue())
+        control.syncedText = control.text
     }
 
     function parseNumber(text) {
@@ -111,6 +166,7 @@ ThemeControls.ThemedTextField {
     // the one shown, the value follows even during typing, so an owner that
     // stores an edit a moment later (a pass's settings) shows it then.
     property string syncedText: ""
+    property string pendingText: ""
 
     function synchronizeText() {
         const displayed = control.shown(control.displayValue())
@@ -118,6 +174,7 @@ ThemeControls.ThemedTextField {
             return
         if (!control.activeFocus) {
             control.text = displayed
+            control.syncedText = control.text
         } else if (control.text === control.syncedText) {
             control.text = control.displayValue()
             control.syncedText = control.text
@@ -139,6 +196,10 @@ ThemeControls.ThemedTextField {
         let proposed = scrubArea.startValue + stepCount * step
         if (control.integer)
             proposed = Math.round(proposed)
+        const span = control.maximum - control.minimum
+        if (control.wrapScrub && span > 0 && Number.isFinite(span))
+            proposed = control.minimum
+                + (((proposed - control.minimum) % span) + span) % span
         const formatted = control.formatNumber(proposed)
         if (formatted === control.scrubText)
             return
@@ -159,41 +220,67 @@ ThemeControls.ThemedTextField {
         control.synchronizeText()
     }
 
-    onValueChanged: synchronizeText()
+    onValueChanged: {
+        control.pendingText = ""
+        control.synchronizeText()
+    }
+    onEnabledChanged: {
+        if (!control.enabled) {
+            control.pendingText = ""
+            control.validationFailed = false
+            control.text = control.shown(control.displayValue())
+            control.syncedText = control.text
+        }
+    }
     onWidthChanged: synchronizeText()
-    // typing: the whole number
+    // Do not reformat the draft until an actual commit. Qt may report focus
+    // loss before editingFinished, so we commit before fitting the text.
     onActiveFocusChanged: {
         if (control.activeFocus && !control.scrubbing) {
             control.text = control.displayValue()
             control.syncedText = control.text
-        } else {
+        } else if (control.text === control.syncedText) {
             control.synchronizeText()
+        } else {
+            control.commitDraft()
         }
     }
-    Component.onCompleted: synchronizeText()
-
-    // Qt suppresses editingFinished on an incomplete number (such as a
-    // lone sign). On Enter discard that draft rather than showing it as saved.
-    function discardIncomplete(event) {
-        if (!acceptableInput) {
-            text = displayValue()
-            syncedText = text
+    Component.onCompleted: {
+        control.synchronizeText()
+        control.syncedText = control.text
+    }
+    onTextEdited: control.validationFailed = false
+    onEditingFinished: control.commitDraft()
+    Keys.onReturnPressed: event => {
+        control.commitDraft()
+        event.accepted = true
+    }
+    Keys.onEnterPressed: event => {
+        control.commitDraft()
+        event.accepted = true
+    }
+    Keys.onEscapePressed: event => {
+        if (control.text !== control.syncedText || control.validationFailed) {
+            control.validationFailed = false
+            control.text = control.shown(control.displayValue())
+            control.syncedText = control.text
+            event.accepted = true
         } else {
             event.accepted = false
         }
     }
-    Keys.onReturnPressed: event => discardIncomplete(event)
-    Keys.onEnterPressed: event => discardIncomplete(event)
-    onEditingFinished: {
-        const committed = committedText(text)
-        const before = displayValue()
-        if (committed !== before) edited(committed)
-        // The owner validates the edit and is the source of truth. One that
-        // stores it later (not yet changed here) shows the edit until then:
-        // showing the old value would send it back when the field loses focus.
-        const after = displayValue()
-        text = after === before && committed !== before ? committed : after
-        syncedText = text
+
+    readonly property string validationHint: qsTr("Enter a valid number or calculation.")
+    ToolTip.visible: control.validationFailed
+    ToolTip.text: control.validationHint
+    background: ThemeControls.ThemedFieldSurface {
+        control: inputRoot
+        implicitWidth: 200
+        implicitHeight: Density.compact ? 26 : 34
+        border.color: inputRoot.validationFailed && inputRoot.enabled
+                      ? ThemeControls.AppTheme.error
+                      : !inputRoot.enabled ? ThemeControls.AppTheme.border
+                      : inputRoot.activeFocus ? ThemeControls.AppTheme.focus : ThemeControls.AppTheme.fieldBorder
     }
 
     readonly property color axisColor: axis === "x" ? "#e06c6c" : axis === "y" ? "#7ccf6a" : axis === "z" ? "#5aa0e6"

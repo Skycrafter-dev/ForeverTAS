@@ -1,10 +1,12 @@
 #include "viewer/whiteboard_model.h"
 #include "app/app_settings.h"
+#include "diagnostics/diagnostics_log.h"
 
 #include "viewer/map_identity.h"
 #include "viewer/whiteboard_canvas_item.h"
 
 #include <QBuffer>
+#include <QCryptographicHash>
 #include <QFile>
 #include <QFileInfo>
 #include <QImage>
@@ -31,8 +33,17 @@ constexpr qint64 kMaximumImportBytes = 16 * 1024 * 1024;
 constexpr double kMinimumExtent = 0.01;
 constexpr double kMinimumGestureExtent = 0.002;
 constexpr double kMinimumSize = 1.0;
+constexpr double kMinimumErasureRadius = 0.002;
+constexpr double kMaximumErasureRadius = 0.2;
+constexpr double kMinimumFontSize = 0.001;
+constexpr double kMaximumFontSize = 10.0;
+// Moving and resizing an item takes its erasures past the board's edges and
+// the eraser's sizes, at most this far.
+constexpr double kFarthestErasure = 1000.0;
 constexpr int kMaximumMapNameLength = 512;
 constexpr char kPersistedBoardsKey[] = "whiteboards/boardsV2";
+// a stored set with something in it that could not be read, as it was
+constexpr char kUnreadableBoardsKey[] = "whiteboards/unreadable-";
 constexpr char kFileFormat[] = "ForeverTAS whiteboard set";
 constexpr int kFileVersion = 3;
 constexpr int kLegacyFileVersion = 2;
@@ -582,9 +593,11 @@ bool WhiteboardModel::moveSelected(double deltaX, double deltaY) {
     }
     Item &item = items_[static_cast<std::size_t>(selectedIndex_)];
     const double clampedX = std::clamp(
-            deltaX, -item.bounds.left(), 1.0 - item.bounds.right());
+            deltaX, -item.bounds.left(),
+            std::max(-item.bounds.left(), 1.0 - item.bounds.right()));
     const double clampedY = std::clamp(
-            deltaY, -item.bounds.top(), 1.0 - item.bounds.bottom());
+            deltaY, -item.bounds.top(),
+            std::max(-item.bounds.top(), 1.0 - item.bounds.bottom()));
     if (qFuzzyIsNull(clampedX) && qFuzzyIsNull(clampedY)) {
         return false;
     }
@@ -606,11 +619,11 @@ bool WhiteboardModel::resizeSelected(double deltaWidth,
     const double width = std::clamp(
             oldBounds.width() + deltaWidth,
             kMinimumExtent,
-            1.0 - oldBounds.left());
+            std::max(kMinimumExtent, 1.0 - oldBounds.left()));
     const double height = std::clamp(
             oldBounds.height() + deltaHeight,
             kMinimumExtent,
-            1.0 - oldBounds.top());
+            std::max(kMinimumExtent, 1.0 - oldBounds.top()));
     if (qFuzzyCompare(width + 1.0, oldBounds.width() + 1.0) &&
         qFuzzyCompare(height + 1.0, oldBounds.height() + 1.0)) {
         return false;
@@ -1235,15 +1248,31 @@ QByteArray WhiteboardModel::serializeBoards(
         for (const Item &item : board.items) {
             QJsonArray points;
             for (const QPointF &point : item.points) {
+                // (a move's rounding can put one a hair past the edge)
                 points.push_back(QJsonArray{
-                        point.x(), point.y()});
+                        ClampUnit(point.x()), ClampUnit(point.y())});
             }
             QJsonArray erasures;
             for (const Erasure &erasure : item.erasures) {
-                erasures.push_back(QJsonObject{
-                        {QStringLiteral("x"), erasure.point.x()},
-                        {QStringLiteral("y"), erasure.point.y()},
-                        {QStringLiteral("radius"), erasure.radius}});
+                // x, y and radius as every version reads them; "exact" is
+                // where it is when that is past them
+                const double x = ClampUnit(erasure.point.x());
+                const double y = ClampUnit(erasure.point.y());
+                const double radius = std::clamp(erasure.radius,
+                                                 kMinimumErasureRadius,
+                                                 kMaximumErasureRadius);
+                QJsonObject serialized{
+                        {QStringLiteral("x"), x},
+                        {QStringLiteral("y"), y},
+                        {QStringLiteral("radius"), radius}};
+                if (x != erasure.point.x() || y != erasure.point.y() ||
+                    radius != erasure.radius) {
+                    serialized.insert(QStringLiteral("exact"),
+                                      QJsonArray{erasure.point.x(),
+                                                 erasure.point.y(),
+                                                 erasure.radius});
+                }
+                erasures.push_back(serialized);
             }
             serializedItems.push_back(QJsonObject{
                     {QStringLiteral("type"), item.type},
@@ -1254,7 +1283,9 @@ QByteArray WhiteboardModel::serializeBoards(
                     {QStringLiteral("color"), item.color.name(
                                                        QColor::HexArgb)},
                     {QStringLiteral("strokeWidth"), item.strokeWidth},
-                    {QStringLiteral("fontSize"), item.fontSize},
+                    {QStringLiteral("fontSize"),
+                     std::clamp(item.fontSize, kMinimumFontSize,
+                                kMaximumFontSize)},
                     {QStringLiteral("text"), item.text},
                     {QStringLiteral("points"), points},
                     {QStringLiteral("erasures"), erasures}});
@@ -1313,7 +1344,8 @@ QByteArray WhiteboardModel::serializeBoards(
 bool WhiteboardModel::deserializeBoards(
         const QByteArray &data,
         std::vector<Board> *boards,
-        QString *error) {
+        QString *error,
+        int *skipped) {
     if (boards == nullptr || error == nullptr) {
         return false;
     }
@@ -1341,8 +1373,9 @@ bool WhiteboardModel::deserializeBoards(
     }
     const QJsonArray serializedBoards =
             root.value(QStringLiteral("boards")).toArray();
-    if (serializedBoards.isEmpty() ||
-        serializedBoards.size() > kMaximumBoards) {
+    if (skipped == nullptr &&
+        (serializedBoards.isEmpty() ||
+         serializedBoards.size() > kMaximumBoards)) {
         *error = QStringLiteral(
                 "The whiteboard set has an invalid drawing count.");
         return false;
@@ -1382,7 +1415,7 @@ bool WhiteboardModel::deserializeBoards(
     std::vector<Board> parsedBoards;
     parsedBoards.reserve(
             static_cast<std::size_t>(serializedBoards.size()));
-    for (const QJsonValue &boardValue : serializedBoards) {
+    const auto parseBoard = [&](const QJsonValue &boardValue) {
         if (!boardValue.isObject()) {
             *error = QStringLiteral(
                     "A drawing entry is malformed.");
@@ -1534,7 +1567,7 @@ bool WhiteboardModel::deserializeBoards(
         }
         board.items.reserve(
                 static_cast<std::size_t>(serializedItems.size()));
-        for (const QJsonValue &itemValue : serializedItems) {
+        const auto parseItem = [&](const QJsonValue &itemValue) {
             if (!itemValue.isObject()) {
                 *error = QStringLiteral(
                         "A whiteboard item is malformed.");
@@ -1570,11 +1603,14 @@ bool WhiteboardModel::deserializeBoards(
                 x + width > 1.000001 ||
                 y + height > 1.000001 ||
                 item.strokeWidth < kMinimumSize ||
-                item.fontSize < 0.001 || item.fontSize > 10.0) {
+                item.fontSize <= 0.0) {
                 *error = QStringLiteral(
                         "A whiteboard item has invalid geometry.");
                 return false;
             }
+            // (resizing scales it, whatever the item is)
+            item.fontSize = std::clamp(
+                    item.fontSize, kMinimumFontSize, kMaximumFontSize);
             item.bounds = QRectF(x, y, width, height);
             item.color = QColor(
                     itemObject.value(
@@ -1611,17 +1647,17 @@ bool WhiteboardModel::deserializeBoards(
                     !values[1].isDouble() ||
                     !IsFinite(values[0].toDouble()) ||
                     !IsFinite(values[1].toDouble()) ||
-                    values[0].toDouble() < 0.0 ||
-                    values[0].toDouble() > 1.0 ||
-                    values[1].toDouble() < 0.0 ||
-                    values[1].toDouble() > 1.0) {
+                    values[0].toDouble() < -0.000001 ||
+                    values[0].toDouble() > 1.000001 ||
+                    values[1].toDouble() < -0.000001 ||
+                    values[1].toDouble() > 1.000001) {
                     *error = QStringLiteral(
                             "A whiteboard point is invalid.");
                     return false;
                 }
                 item.points.emplace_back(
-                        values[0].toDouble(),
-                        values[1].toDouble());
+                        ClampUnit(values[0].toDouble()),
+                        ClampUnit(values[1].toDouble()));
             }
             if ((item.type == QStringLiteral("line") &&
                  item.points.size() != 2u) ||
@@ -1664,23 +1700,50 @@ bool WhiteboardModel::deserializeBoards(
                     !finiteNumber(erasureObject,
                                   QStringLiteral("radius"),
                                   &erasure.radius) ||
-                    erasureX < 0.0 || erasureX > 1.0 ||
-                    erasureY < 0.0 || erasureY > 1.0 ||
-                    erasure.radius < 0.002 ||
-                    erasure.radius > 0.2) {
+                    std::abs(erasureX) > kFarthestErasure ||
+                    std::abs(erasureY) > kFarthestErasure ||
+                    erasure.radius <= 0.0 ||
+                    erasure.radius > kFarthestErasure) {
                     *error = QStringLiteral(
                             "A whiteboard erasure is invalid.");
                     return false;
                 }
                 erasure.point = QPointF(erasureX, erasureY);
+                const QJsonArray exact = erasureObject
+                        .value(QStringLiteral("exact")).toArray();
+                if (exact.size() == 3 && exact[0].isDouble() &&
+                    exact[1].isDouble() && exact[2].isDouble() &&
+                    std::abs(exact[0].toDouble()) <= kFarthestErasure &&
+                    std::abs(exact[1].toDouble()) <= kFarthestErasure &&
+                    exact[2].toDouble() > 0.0 &&
+                    exact[2].toDouble() <= kFarthestErasure) {
+                    erasure.point = QPointF(exact[0].toDouble(),
+                                            exact[1].toDouble());
+                    erasure.radius = exact[2].toDouble();
+                }
                 item.erasures.push_back(erasure);
             }
             board.items.push_back(std::move(item));
+            return true;
+        };
+        for (const QJsonValue &itemValue : serializedItems) {
+            if (parseItem(itemValue)) continue;
+            if (skipped == nullptr) return false;
+            ++*skipped;
         }
+        // (every item was skipped)
+        if (board.items.empty()) return false;
         parsedBoards.push_back(std::move(board));
+        return true;
+    };
+    for (const QJsonValue &boardValue : serializedBoards) {
+        if (parseBoard(boardValue)) continue;
+        if (skipped == nullptr) return false;
+        ++*skipped;
     }
     *boards = std::move(parsedBoards);
-    error->clear();
+    // (what was skipped keeps its reason)
+    if (skipped == nullptr || *skipped == 0) error->clear();
     return true;
 }
 
@@ -1762,21 +1825,37 @@ void WhiteboardModel::loadPersistedBoards() {
     }
     std::vector<Board> restored;
     QString error;
-    if (!deserializeBoards(data, &restored, &error)) {
-        setOperationMessage(QStringLiteral(
-                "Saved whiteboards could not be restored: %1")
-                                    .arg(error));
-        return;
+    int skipped = 0;
+    const bool read = deserializeBoards(data, &restored, &error, &skipped);
+    if (!read || skipped > 0) {
+        // the next change saves over them: what they were stays in the settings
+        const QString kept = QString::fromLatin1(kUnreadableBoardsKey) +
+                QString::fromLatin1(QCryptographicHash::hash(
+                                            data, QCryptographicHash::Sha256)
+                                            .toHex().left(16));
+        if (!app::AppSettings::Instance().contains(kept)) {
+            app::AppSettings::Instance().setValue(kept, data);
+        }
+        diagnostics::Log("whiteboards: %s not read (%s), kept as %s",
+                         read ? "a part" : "the saved set",
+                         qUtf8Printable(error), qUtf8Printable(kept));
+        setOperationMessage(
+                read ? QStringLiteral("Some saved drawings could not be restored: %1").arg(error)
+                     : QStringLiteral("Saved whiteboards could not be restored: %1").arg(error));
     }
     boards_ = std::move(restored);
 }
 
 bool WhiteboardModel::persistBoards() {
     app::AppSettings &settings = app::AppSettings::Instance();
-    settings.setValue(
-            QString::fromLatin1(kPersistedBoardsKey),
-            serializeBoards(
-                    boards_, QStringLiteral("Persistent whiteboards")));
+    if (boards_.empty()) {
+        settings.setShared(QString::fromLatin1(kPersistedBoardsKey), {});
+    } else {
+        settings.setShared(
+                QString::fromLatin1(kPersistedBoardsKey),
+                serializeBoards(
+                        boards_, QStringLiteral("Persistent whiteboards")));
+    }
     // saved a moment later off this thread: this is the last save's outcome
     if (settings.status() != QSettings::NoError) {
         setOperationMessage(QStringLiteral(

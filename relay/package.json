@@ -3,7 +3,8 @@
   "private": true,
   "scripts": {
     "deploy": "wrangler deploy",
-    "check": "tsc --noEmit"
+    "check": "tsc --noEmit",
+    "check:lifecycle": "node lifecycle_check.mjs"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "4.20260702.1",

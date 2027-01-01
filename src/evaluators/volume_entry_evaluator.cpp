@@ -1,5 +1,6 @@
 #include "evaluators/volume_entry_evaluator.h"
 
+#include "evaluators/box_axes.h"
 #include "evaluators/evaluator_utils.h"
 #include "searches/option_settings_utils.h"
 
@@ -11,10 +12,38 @@
 namespace forevertas {
 namespace {
 
+// A turned box is straight in its own axes, from its center: the car's place
+// goes there (PlaceIn). One that isn't turned stays in the map's.
 struct Box {
     EvaluationVector3 minimum;
     EvaluationVector3 maximum;
+    bool turned = false;
+    EvaluationVector3 center{};
+    BoxAxes axes{};
 };
+
+EvaluationVector3 PlaceIn(const Box &box, const EvaluationVector3 &point) {
+    if (!box.turned) return point;
+    const double x = point.x - box.center.x;
+    const double y = point.y - box.center.y;
+    const double z = point.z - box.center.z;
+    return {AlongAxis(box.axes[0], x, y, z),
+            AlongAxis(box.axes[1], x, y, z),
+            AlongAxis(box.axes[2], x, y, z)};
+}
+
+// The map's box around a turned one (a little larger: its edges are rounded); one that isn't turned is its own.
+Box OuterBox(const Box &box) {
+    if (!box.turned) return box;
+    const auto edge = [&](std::size_t axis, double center) {
+        const double reach = std::abs(box.axes[0][axis]) * box.maximum.x + std::abs(box.axes[1][axis]) * box.maximum.y +
+                             std::abs(box.axes[2][axis]) * box.maximum.z;
+        return reach + (reach + std::abs(center)) * 1e-9;
+    };
+    const EvaluationVector3 reach{edge(0u, box.center.x), edge(1u, box.center.y), edge(2u, box.center.z)};
+    return Box{{box.center.x - reach.x, box.center.y - reach.y, box.center.z - reach.z},
+               {box.center.x + reach.x, box.center.y + reach.y, box.center.z + reach.z}};
+}
 
 bool Contains(const Box &box, const EvaluationVector3 &point) {
     return point.x >= box.minimum.x && point.x <= box.maximum.x &&
@@ -67,7 +96,7 @@ public:
     }
 
     VolumeEntrySession(Box box, bool entrySpeed)
-        : box_(box), entrySpeed_(entrySpeed) {}
+        : box_(box), entrySpeed_(entrySpeed), outer_(OuterBox(box)) {}
     bool IsComplete() const override { return reported_; }
 
     std::optional<EvaluationSample> Observe(
@@ -77,7 +106,8 @@ public:
             const forevervalidator::experimental::PhysicsSandboxStateView
                     &current) override {
         if (reported_) return std::nullopt;
-        const EvaluationVector3 currentPosition = PositionOf(current);
+        const EvaluationVector3 currentPosition =
+                PlaceIn(box_, PositionOf(current));
         if (!previous) {
             // Entry speed needs the car seen entering: one already inside
             // when the window starts (a restored state) has not entered.
@@ -92,7 +122,8 @@ public:
                     TimeMetricDescription("Volume entry time", time)};
         }
 
-        const EvaluationVector3 previousPosition = PositionOf(*previous);
+        const EvaluationVector3 previousPosition =
+                PlaceIn(box_, PositionOf(*previous));
         if (Contains(box_, previousPosition)) return std::nullopt;
         const auto fraction = SegmentEntryFraction(
                 box_, previousPosition, currentPosition);
@@ -115,9 +146,17 @@ public:
                 TimeMetricDescription("Volume entry time", time)};
     }
 
+    // The car on the same outer side of the box, or of the one around a turned box, before and after a tick.
+    std::size_t WorseTicks(const forevervalidator::experimental::PhysicsSandboxTicks &ticks,
+                           std::size_t first, std::size_t last,
+                           const EvaluationSample &) const override {
+        return CountTicksBeyondBox(ticks, first, last, outer_.minimum, outer_.maximum);
+    }
+
 private:
     Box box_;
     bool entrySpeed_ = false;
+    Box outer_;
     bool reported_ = false;
 };
 
@@ -132,6 +171,8 @@ public:
         static_cast<void>(tickDurationMs);
         return {earliestMutationTimeMs, simulationHorizonMs};
     }
+
+    bool ReadsDriveOnly() const override { return true; }
 
     std::unique_ptr<IterationEvaluationSession> CreateSession()
             const override {
@@ -161,13 +202,21 @@ std::optional<Box> ParseBox(const OptionSettings &settings) {
             settings, "centerX", "centerY", "centerZ");
     const auto size = ReadVector3Settings(
             settings, "sizeX", "sizeY", "sizeZ");
-    if (!center || !size || size->x <= 0.0 || size->y <= 0.0 ||
+    const auto angles = ReadBoxAngles(settings);
+    if (!center || !size || !angles || size->x <= 0.0 || size->y <= 0.0 ||
         size->z <= 0.0) {
         return std::nullopt;
     }
     const EvaluationVector3 half{size->x * 0.5,
                                  size->y * 0.5,
                                  size->z * 0.5};
+    if (angles->turned()) {
+        return Box{{-half.x, -half.y, -half.z},
+                   half,
+                   true,
+                   *center,
+                   BoxAxesFromDegrees(angles->yaw, angles->pitch, angles->roll)};
+    }
     return Box{{center->x - half.x,
                 center->y - half.y,
                 center->z - half.z},
@@ -185,17 +234,37 @@ OptionSettings DefaultVolumeEntryOptionSettings() {
             {"sizeX", "10"},
             {"sizeY", "10"},
             {"sizeZ", "10"},
+            {"yawDegrees", "0"},
+            {"pitchDegrees", "0"},
+            {"rollDegrees", "0"},
             {"measure", "time"}};
+}
+
+std::optional<BoxAngles> ReadBoxAngles(const OptionSettings &settings) {
+    BoxAngles angles;
+    for (const auto &[key, angle] : {std::pair{"yawDegrees", &angles.yaw},
+                                     std::pair{"pitchDegrees", &angles.pitch},
+                                     std::pair{"rollDegrees", &angles.roll}}) {
+        if (settings.find(key) == settings.end()) continue;
+        const auto value = ReadDoubleSetting(settings, key);
+        if (!value) return std::nullopt;
+        *angle = *value;
+    }
+    return angles;
 }
 
 std::optional<std::string> ValidateVolumeEntryOptionSettings(
         const OptionSettings &settings,
         std::uint32_t tickDurationMs) {
     static_cast<void>(tickDurationMs);
-    if (const auto error = ValidateOptionSettingKeys(
-                settings, DefaultVolumeEntryOptionSettings())) {
+    OptionSettings known = DefaultVolumeEntryOptionSettings();
+    for (const char *const angle : {"yawDegrees", "pitchDegrees", "rollDegrees"}) {
+        if (settings.find(angle) == settings.end()) known.erase(angle);
+    }
+    if (const auto error = ValidateOptionSettingKeys(settings, known)) {
         return error;
     }
+    if (!ReadBoxAngles(settings)) return "the box's angles must be numbers, in degrees";
     if (!ParseBox(settings)) {
         return "the box needs a center and sizes above 0";
     }

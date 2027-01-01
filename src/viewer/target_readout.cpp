@@ -103,10 +103,15 @@ PoseError PoseErrorOf(const QVariantMap &settings, const QVariantMap &pose, cons
     return error;
 }
 
-// Where along a -> b the car enters a box (0 to 1; -1: it does not).
-double CuboidEntry(const QVector3D &a, const QVector3D &b, const QVariantMap &box) {
+// Where along from -> to the car enters a box (0 to 1; -1: it does not).
+double CuboidEntry(const QVector3D &from, const QVector3D &to, const QVariantMap &box) {
     if (!box.contains(QStringLiteral("center")) || !box.contains(QStringLiteral("size"))) return -1.0;
     const QVector3D center = box.value(QStringLiteral("center")).value<QVector3D>();
+    // a turned box's own axes
+    const QQuaternion turn = box.value(QStringLiteral("rotation"), QQuaternion()).value<QQuaternion>().conjugated();
+    const bool turned = !turn.isIdentity();
+    const QVector3D a = turned ? center + turn.rotatedVector(from - center) : from;
+    const QVector3D b = turned ? center + turn.rotatedVector(to - center) : to;
     const QVector3D size = box.value(QStringLiteral("size")).value<QVector3D>();
     double enter = 0.0;
     double leave = 1.0;
@@ -277,8 +282,8 @@ QVariantMap TargetReadout::summary(const QVariantMap &request) const {
         const QVariantMap pose = request.value(QStringLiteral("pose")).toMap();
         const QVector3D target = id == QStringLiteral("point-target") ? point(settings) : QVector3D();
         const QString mode = Text(settings, QStringLiteral("mode"));
-        const bool aligned = mode == QStringLiteral("projected") ||
-                             Text(settings, QStringLiteral("alignmentEnabled")) == QStringLiteral("true");
+        const bool aligned =
+                Text(settings, QStringLiteral("alignmentEnabled")) == QStringLiteral("true");
         const double minimumAlignment = Number(settings, QStringLiteral("minAlignmentPercent")) / 100.0;
         const RaceViewerFrame *best = nullptr;
         double score = velocity ? -std::numeric_limits<double>::infinity() : std::numeric_limits<double>::infinity();
@@ -328,20 +333,59 @@ QVariantMap TargetReadout::summary(const QVariantMap &request) const {
                 ? QStringLiteral("finish") : QStringLiteral("checkpoint");
         const double slot = settings.contains(QStringLiteral("checkpointSlot"))
                 ? Number(settings, QStringLiteral("checkpointSlot")) : -1.0;
+        // As the search judges it: the run is at the target once it has taken every checkpoint (and finished every
+        // lap) before it; until then, the fewer are missing the better, and then the nearer.
+        const auto whole = [&](const char *key, std::uint64_t otherwise) {
+            bool okay = false;
+            const qulonglong value = Text(settings, QString::fromLatin1(key)).toULongLong(&okay);
+            return okay ? static_cast<std::uint64_t>(value) : otherwise;
+        };
+        const bool finish = kind == QStringLiteral("finish");
+        const std::uint64_t index = whole("checkpointIndex", 1u), lap = whole("lap", 1u), passage = whole("eventIndex", 0u);
         const RaceViewerFrame *closest = nullptr;
         double gap = std::numeric_limits<double>::infinity();
-        inWindow([&](const RaceViewerFrame &frame) {
-            const double distance =
-                    viewer_->distanceToTrigger(kind, static_cast<int>(slot), frame.position, frame.rotation);
-            if (distance < gap) {
+        std::uint64_t missing = std::numeric_limits<std::uint64_t>::max();
+        std::vector<std::uint32_t> taken;   // this lap's
+        std::uint64_t doneBefore = 0u;
+        std::uint32_t collected = 0u, laps = 0u;
+        for (const RaceViewerFrame &frame : frames) {
+            if (static_cast<double>(frame.timeMs) > maximum) break;
+            const std::uint64_t perLap = std::uint64_t{frame.checkpointsTotal} + 1u;
+            const std::uint64_t target = (std::max<std::uint64_t>(lap, 1u) - 1u) * perLap +
+                    (finish ? frame.checkpointsTotal : std::max<std::uint64_t>(index, 1u) - 1u);
+            const std::uint64_t ofLaps = std::uint64_t{frame.completedLaps} * frame.checkpointsTotal;
+            const std::uint64_t done = std::uint64_t{frame.completedLaps} * perLap +
+                    (frame.checkpointsCollected > ofLaps ? frame.checkpointsCollected - ofLaps : 0u);
+            bool slotTaken = slot < 0.0;
+            for (; collected < frame.checkpointsCollected; ++collected) {
+                std::uint32_t nearest = 0u;
+                if (!std::isfinite(viewer_->distanceToTrigger(QStringLiteral("checkpoint"), -1, frame, taken, &nearest))) continue;
+                taken.push_back(nearest);
+                slotTaken |= static_cast<double>(nearest) == slot;
+            }
+            if (frame.completedLaps > laps) {
+                laps = frame.completedLaps;
+                if (!frame.raceCompleted) taken.clear();
+            }
+            const bool reached = doneBefore <= target && done > target && (finish || slotTaken) &&
+                    (passage == 0u || passage == target + 1u);
+            doneBefore = done;
+            if (!(static_cast<double>(frame.timeMs) >= minimum)) continue;
+            if (reached) return result(tr("Reached at %1").arg(Time(static_cast<double>(frame.timeMs))), event(frame));
+            const std::uint64_t before = target > done ? target - done : 0u;
+            if (before > missing) continue;
+            const double distance = viewer_->distanceToTrigger(kind, static_cast<int>(slot), frame, taken);
+            if (before < missing || distance < gap) {
                 gap = distance;
+                missing = before;
                 closest = &frame;
             }
-            return gap > 0.0;
-        });
-        if (closest == nullptr) return result(tr("No eligible sample"));
-        if (gap <= 0.0) return result(tr("Reached at %1").arg(Time(static_cast<double>(closest->timeMs))), event(*closest));
-        QVariantMap found = result(tr("Closest: %1 m at %2").arg(Fixed(gap, 2), Time(static_cast<double>(closest->timeMs))),
+        }
+        if (closest == nullptr || !std::isfinite(gap)) return result(tr("No eligible sample"));
+        const QString at = Time(static_cast<double>(closest->timeMs)), metres = Fixed(gap, 2);
+        QVariantMap found = result(missing == 0u ? tr("Closest: %1 m at %2").arg(metres, at)
+                                   : missing == 1u ? tr("Closest: %1 m at %2 (1 checkpoint before it)").arg(metres, at)
+                                   : tr("Closest: %1 m at %2 (%3 checkpoints before it)").arg(metres, at, QString::number(missing)),
                                    event(*closest));
         found.insert(QStringLiteral("score"), gap);
         return found;
@@ -401,9 +445,9 @@ QString TargetReadout::now(const QVariantMap &request, const QVector3D &position
         const double alignment = speed > 1e-12 ? 100.0 * projected / speed : 0.0;
         const QString mode = Text(settings, QStringLiteral("mode"));
         const bool projectedMode = mode == QStringLiteral("projected");
-        const bool below = (projectedMode ||
-                            Text(settings, QStringLiteral("alignmentEnabled")) == QStringLiteral("true")) &&
-                           alignment < Number(settings, QStringLiteral("minAlignmentPercent"));
+        const bool below =
+                Text(settings, QStringLiteral("alignmentEnabled")) == QStringLiteral("true") &&
+                alignment < Number(settings, QStringLiteral("minAlignmentPercent"));
         return tr("Now: %1%2 · %3% aligned%4")
                 .arg(Speed(projectedMode ? projected : speed),
                      projectedMode ? tr(" projected") : QString(), Fixed(alignment, 0),

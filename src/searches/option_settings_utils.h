@@ -129,10 +129,35 @@ ParseNormalizedAnalogInput(const std::string &value) {
     return static_cast<forevervalidator::AnalogInputState>(scaled);
 }
 
+// A change added to the steering, up to from full lock to full lock (the result stays within full lock).
+inline std::optional<forevervalidator::AnalogInputState>
+ParseSteeringChange(const std::string &value) {
+    const std::optional<double> parsed = ParseFiniteDouble(value);
+    if (!parsed || *parsed < -2.0 || *parsed > 2.0) {
+        return std::nullopt;
+    }
+    return static_cast<forevervalidator::AnalogInputState>(
+            std::llround(*parsed * forevervalidator::kAnalogInputScale));
+}
+
 inline std::optional<bool> ParseBoolean(const std::string &value) {
     if (value == "true" || value == "1") return true;
     if (value == "false" || value == "0") return false;
     return std::nullopt;
+}
+
+// The searches' "Attempts before building on the best" (attempt_collections.h).
+inline constexpr std::uint64_t kMaximumCollectAttempts = 2000000000u;
+
+inline std::optional<std::uint64_t> ParseCollectAttempts(const OptionSettings &settings) {
+    const std::optional<std::uint64_t> parsed = ParseUnsignedDecimal64(settings.at("collectAttempts"));
+    if (!parsed || *parsed > kMaximumCollectAttempts) return std::nullopt;
+    return parsed;
+}
+
+inline std::string CollectAttemptsError() {
+    return "\"Attempts before building on the best\" must be 0 (at once) or a whole number up to " +
+            std::to_string(kMaximumCollectAttempts);
 }
 
 inline std::optional<std::string> ValidateTimeWindow(

@@ -16,26 +16,31 @@ refuses it).
 
 ## The In-game render mode
 
-Every release ships it: a private module (ForeverViewer's renderer) beside the
-app, never in this repository. `release.py` builds it from its own repository,
-at the commit this computer's `packaging/release/release.local.json` pins
-(untracked):
+Every release ships it: the module in `src/render_module`, a library beside
+the app that draws with ForeverViewer's renderer, built from source like the
+rest. It is built against ForeverViewer at the commit `cmake/RenderModule.cmake`
+pins, the same pin a build from source uses (`release.py` reads it there;
+`check` refuses an app that ships another). `release.py` fetches that commit
+from the pin's repository; for a build without the network,
+`packaging/release/release.local.json` (untracked) may name a local
+ForeverViewer repository that has it:
 
 ```json
-{"render_module": {"repository": "~/path/to/ForeverViewer", "commit": "<full commit>"}}
+{"viewer": {"repository": "~/path/to/ForeverViewer"}}
 ```
 
-It is built once per pinned commit (`release.py render-module` builds it
-alone), into the release cache (`render-module/`), each system in its own
-image: Linux in `render-module-linux.Dockerfile` (the app's Ubuntu 22.04, so
-no newer glibc; the module brings the libraries the AppImage does not have),
-Windows in `render-module-windows.Dockerfile` (MinGW GCC 13). Its build also
-writes the licenses of everything it includes (`licenses/`); the app installs
-them with its own, under `licenses/render-module`. A computer without Docker
-or Podman (the Windows half run elsewhere) takes the module from its cache:
-copy `render-module/` from the computer that built it. `check` has the
-shipped app load it (`--check-render-module`) in the same clean systems as
-the GPU modules, and looks for its licenses.
+It is built with `src/render_module/build-module.sh` once per ForeverViewer
+commit and module source (`release.py render-module` builds it alone), into
+the release cache (`render-module/`), each system in its own image: Linux in
+`render-module-linux.Dockerfile` (the app's Ubuntu 22.04, so no newer glibc;
+the module brings the libraries the AppImage does not have), Windows in
+`render-module-windows.Dockerfile` (MinGW GCC 13). Its build also writes the
+licenses of everything it includes (`licenses/`); the app installs them with
+its own, under `licenses/render-module`. A computer without Docker or Podman
+(the Windows half run elsewhere) takes the module from its cache: copy
+`render-module/` from the computer that built it. `check` has the shipped app
+load it (`--check-render-module`) in the same clean systems as the GPU
+modules, and looks for its licenses.
 
 ## What gets built
 
@@ -66,9 +71,10 @@ get them.
   its contents. `publish` uploads only modules the `compute-modules` release
   does not have yet.
 - Linux and Windows build at the same time.
-- **It fits the computer's memory.** ptxas takes up to ~3.7 GB per
-  generation on the twin's kernels: nvcc compiles as many generations side by
-  side as there are 5 GB of memory (all cores when it can), one CUDA file at
+- **It fits the computer's memory.** ptxas can take gigabytes per
+  generation: nvcc compiles as many generations side by
+  side as there are 6 GB of memory after 3 GB kept for the computer (16 GB: 2,
+  24 GB: 3; all cores when it can), one CUDA file at
   a time (`cmake/compile_slots.py`), while C++ files build next to it.
   Override with `-DFOREVERTAS_CUDA_GENERATIONS_AT_ONCE=` /
   `-DFOREVERTAS_CUDA_FILES_AT_ONCE=` (on Linux, changing it costs no
@@ -132,7 +138,7 @@ squashfs-root/AppRun --check-compute-module forevertas-compute-linux-hip-*.tar.z
 
 - `release.py`: the driver (build, check, publish).
 - `release.json`: repository, GPU generations, AMD targets, the Windows builder's folder and vcpkg.
-- `release.local.json` (untracked): the render module's repository and commit, the Windows builder.
+- `release.local.json` (untracked): the Windows builder, and a local ForeverViewer repository for builds without the network.
 - `build-linux.sh`, `linux.Dockerfile`, `linux-check.Dockerfile`: Linux.
 - `build-windows.ps1`, `ensure-windows-cuda.ps1`: Windows.
 - `compute_modules.py`: modules from a GPU build (split, bundle, name).

@@ -1,6 +1,8 @@
 // Voice modules on this computer: signed index, download, self-test verdict,
 // Latest compatible, pin and rollback, fallback, offline start, tampering.
-// The network and the voice host are fakes; the key pair is a test key.
+// The voice host is a fake and the key pair is a test key. The network is a
+// fake too, but for the last test: a server on this computer, reached by the
+// downloader the app uses.
 #include "app/voice_modules.h"
 #include "app/voice_wasm_host.h"
 
@@ -17,7 +19,12 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
 #include <QSaveFile>
+#include <QTcpServer>
+#include <QTcpSocket>
 #include <QTemporaryDir>
 
 #include <iostream>
@@ -83,6 +90,95 @@ void Settle(VoiceModules &m) {
     t.start();
     while (m.checking() && t.elapsed() < 10000) QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
     QCoreApplication::processEvents();
+}
+
+// Answers GET with the file of the path's last part; counts what was asked.
+class LocalServer final : public QTcpServer {
+public:
+    QHash<QString, QByteArray> files;
+    QHash<QString, int> asked;
+    LocalServer() {
+        QObject::connect(this, &QTcpServer::newConnection, this, [this] {
+            while (QTcpSocket *const socket = nextPendingConnection()) {
+                QObject::connect(socket, &QTcpSocket::readyRead, socket, [this, socket] {
+                    if (!socket->peek(8192).contains("\r\n\r\n")) return;
+                    const QByteArray path = socket->readAll().split(' ').value(1);
+                    const QString name = QString::fromUtf8(path.mid(path.lastIndexOf('/') + 1));
+                    ++asked[name];
+                    const bool found = files.contains(name);
+                    const QByteArray body = files.value(name);
+                    socket->write((found ? "HTTP/1.1 200 OK" : "HTTP/1.1 404 Not Found") + QByteArray("\r\nContent-Length: ") +
+                                  QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+                    socket->disconnectFromHost();
+                });
+                QObject::connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+            }
+        });
+    }
+};
+
+// Every address leads to the local server: the index and the modules keep
+// their real ones, which are all the app accepts.
+class LocalNetwork final : public QNetworkAccessManager {
+public:
+    explicit LocalNetwork(quint16 port) : port_(port) {}
+
+protected:
+    QNetworkReply *createRequest(Operation operation, const QNetworkRequest &request, QIODevice *data) override {
+        QNetworkRequest local(request);
+        QUrl url = request.url();
+        url.setScheme(QStringLiteral("http"));
+        url.setHost(QStringLiteral("127.0.0.1"));
+        url.setPort(port_);
+        local.setUrl(url);
+        return QNetworkAccessManager::createRequest(operation, local, data);
+    }
+
+private:
+    quint16 port_;
+};
+
+// The app's own index request and download (VerifiedDownload), nothing faked between them and the server.
+void TestRealDownload(const Keys &keys, VoiceModules::Options o) {
+    LocalServer http;
+    Check(http.listen(QHostAddress::LocalHost), "real download: the local server listens");
+    o.fetch = {};
+    o.get = {};
+    o.network = [port = http.serverPort()] { return std::make_unique<LocalNetwork>(port); };
+    const auto publish = [&](qint64 serial, const QString &version, const QByteArray &listed, const QByteArray &served) {
+        Server names;
+        const auto index = Index(serial, {names.entry(version, listed)});
+        http.files.insert("voice-index.json", index);
+        http.files.insert("voice-index.json.sig", keys.sign(index));
+        http.files.insert(QStringLiteral("m-%1.wasm").arg(version), served);
+    };
+    const auto update = [](VoiceModules &m) {
+        m.checkForUpdates();
+        QElapsedTimer t;
+        t.start();
+        while ((m.busy() || m.checking()) && t.elapsed() < 10000) QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+        QCoreApplication::processEvents();
+    };
+    // (larger than one read of the downloader, and not all text)
+    QByteArray module;
+    for (int i = 0; i < 300000; ++i) module.append(static_cast<char>(i * 7 + i / 251));
+
+    VoiceModules m(o);
+    Settle(m);
+    publish(1, "0.5.1", module, module);
+    update(m);
+    QFile installed(QDir(o.directory).filePath("0.5.1/module.wasm"));
+    Check(m.activeVersion() == "0.5.1" && installed.open(QIODevice::ReadOnly) && installed.readAll() == module,
+          "real download: the newer version is installed and used: " + m.status());
+    Check(http.asked.value("m-0.5.1.wasm") == 1, "real download: downloaded once");
+
+    QByteArray changed = module;
+    changed[1234] = static_cast<char>(changed[1234] ^ 1);
+    publish(2, "0.5.2", module + "2", changed + "2");
+    update(m);
+    Check(http.asked.value("m-0.5.2.wasm") == 1 && m.activeVersion() != "0.5.2" &&
+                  !QFile::exists(QDir(o.directory).filePath("0.5.2/module.wasm")),
+          "real download: a file that is not the signed one is refused");
 }
 
 int main(int argc, char **argv) {
@@ -302,6 +398,173 @@ int main(int argc, char **argv) {
         Check(requests==3 && !again.retryAvailable() && again.activeVersion()=="0.5.2", "Retry cleared offline status without losing the installed module");
         server.online=false;
     }
+    // Another version picked while one downloads, is checked, or while the list is fetched: the last pick wins.
+    server.online = true;
+    const auto held = [&](const QString &dir) {
+        // A store with 0.5.1 in use whose next download waits until `finish` is called.
+        struct Held {
+            std::shared_ptr<std::function<void()>> finish = std::make_shared<std::function<void()>>();
+            std::shared_ptr<bool> hold = std::make_shared<bool>(false);
+            VoiceModules::Options options;
+        } h;
+        h.options = options(dir, keys.publicKey());
+        const auto fetch = h.options.fetch;
+        h.options.fetch = [fetch, finish = h.finish, hold = h.hold](const QUrl &url, qint64 size, const QByteArray &sha,
+                                                                   const QString &dest, std::function<void(const QString &)> done) {
+            if (!*hold) return fetch(url, size, sha, dest, done);
+            *finish = [=]() { fetch(url, size, sha, dest, done); };
+        };
+        return h;
+    };
+    const auto one = Index(10, {server.entry("0.5.1", v051)});
+    const auto two = Index(11, {server.entry("0.5.1", v051), server.entry("0.5.2", v052)});
+    {
+        auto h = held("pick-download");
+        VoiceModules m(h.options);
+        Settle(m);
+        Check(Accepted(m, one, keys.sign(one)) && m.activeVersion() == "0.5.1", "pick: 0.5.1 in use");
+        *h.hold = true;
+        Check(m.acceptIndex(two, keys.sign(two)) && m.busy(), "pick: 0.5.2 downloading");
+        m.setChoice("0.5.1");
+        (*h.finish)();
+        Settle(m);
+        Check(m.activeVersion() == "0.5.1" && !m.busy(), "a version picked during a download is the one in use: " + m.activeVersion());
+        *h.hold = false;
+        m.setChoice({});
+        Settle(m);
+        Check(m.activeVersion() == "0.5.2", "Latest compatible again after that");
+    }
+    {
+        auto o = options("pick-check", keys.publicKey());
+        std::atomic<bool> release{true};
+        o.check = [&](const QByteArray &) {
+            while (!release) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            return QString();
+        };
+        VoiceModules m(o);
+        Settle(m);
+        Check(Accepted(m, one, keys.sign(one)) && m.activeVersion() == "0.5.1", "pick: 0.5.1 in use before the check");
+        release = false;
+        Check(m.acceptIndex(two, keys.sign(two)) && m.checking(), "pick: 0.5.2 in its check");
+        m.setChoice("0.5.1");
+        release = true;
+        Settle(m);
+        Check(m.activeVersion() == "0.5.1", "a version picked during a check is the one in use: " + m.activeVersion());
+    }
+    {
+        auto o = options("pick-update", keys.publicKey());
+        std::function<void(const QByteArray &, const QString &)> answer;
+        o.get = [&](const QUrl &, std::function<void(const QByteArray &, const QString &)> done) { answer = done; };
+        VoiceModules m(o);
+        Settle(m);
+        Check(Accepted(m, two, keys.sign(two)) && m.activeVersion() == "0.5.2", "pick: 0.5.2 in use before the update check");
+        m.checkForUpdates();
+        Check(m.busy(), "pick: update check running");
+        m.setChoice("0.5.1");
+        answer({}, "offline");
+        Settle(m);
+        Check(m.activeVersion() == "0.5.1" && m.retryAvailable() && !m.busy(),
+              "a version picked during an update check that fails is the one in use: " + m.activeVersion());
+    }
+
+    // A download that failed says so whatever is in use, and is tried again when the user asks.
+    {
+        auto o = options("retry", keys.publicKey());
+        QByteArray list = one;
+        o.get = [&](const QUrl &url, std::function<void(const QByteArray &, const QString &)> done) {
+            done(url.path().endsWith(".sig") ? keys.sign(list) : list, {});
+        };
+        VoiceModules m(o);
+        Settle(m);
+        m.checkForUpdates();
+        Settle(m);
+        Check(m.activeVersion() == "0.5.1", "retry: 0.5.1 in use");
+        list = two;
+        server.online = false;
+        m.checkForUpdates();
+        Settle(m);
+        Check(m.activeVersion() == "0.5.1" && m.status().contains("Couldn’t download voice version 0.5.2"),
+              "a failed download is reported while another version is in use: " + m.status());
+        const int tries = server.downloads;
+        m.setChoice("0.5.2");
+        Settle(m);
+        Check(server.downloads == tries + 1 && m.activeVersion() == "0.5.1" && m.status().contains("Couldn’t download"),
+              "picking the version tries its download again and reports the failure");
+        server.online = true;
+        m.setChoice("0.5.2");
+        Settle(m);
+        Check(m.activeVersion() == "0.5.2" && m.status().isEmpty(), "picking it once more, online, installs it: " + m.status());
+        m.setChoice({});
+        list = Index(12, {server.entry("0.5.1", v051), server.entry("0.5.2", v052), server.entry("0.5.5", "module-0.5.5")});
+        server.online = false;
+        m.checkForUpdates();
+        Settle(m);
+        Check(m.activeVersion() == "0.5.2" && m.status().contains("0.5.5"), "retry: 0.5.5 did not download");
+        server.online = true;
+        m.checkForUpdates();
+        Settle(m);
+        Check(m.activeVersion() == "0.5.5" && !m.status().contains("Couldn’t"),
+              "Check for updates tries a failed download again: " + m.activeVersion() + ' ' + m.status());
+    }
+
+    // An installed update whose check fails at start: the bundled version was and stays in use, and the app
+    // (which waits for activeChanged while a check runs) is told once that it can load its modules.
+    {
+        auto o = options("start-fails", keys.publicKey());
+        o.verdictKey = "surface:host";
+        { VoiceModules first(o); Settle(first); }
+        const auto dir = QDir(o.directory);
+        Write(dir.filePath("voice-index.json"), two);
+        Write(dir.filePath("voice-index.json.sig"), keys.sign(two));
+        Write(dir.filePath("0.5.2/module.wasm"), v052);
+        auto state = [&]() {
+            QFile f(dir.filePath("state.json"));
+            f.open(QIODevice::ReadOnly);
+            return QJsonDocument::fromJson(f.readAll()).object();
+        }();
+        state["serial"] = 11;
+        state["choice"] = "0.5.2";
+        Write(dir.filePath("state.json"), QJsonDocument(state).toJson());
+        server.online = false;
+        failSelfTest.insert(v052);
+        VoiceModules m(o);
+        int told = 0;
+        QStringList loaded;
+        QObject::connect(&m, &VoiceModules::activeChanged, &m, [&]() { ++told; if (!m.checking()) loaded = m.chain(); });
+        Check(m.checking() && m.activeVersion() == "0.5.0-preview.1", "start: the installed 0.5.2 is being checked");
+        Settle(m);
+        Check(told >= 1 && loaded == QStringList{bundledPath} && m.activeVersion() == "0.5.0-preview.1",
+              QStringLiteral("a check that fails at start still lets the app load its modules (%1)").arg(told));
+        failSelfTest.remove(v052);
+        server.online = true;
+    }
+
+    // The version to go back to answers only when it passed its checks with this host and action surface.
+    {
+        auto o = options("previous", keys.publicKey());
+        o.verdictKey = "surface:host";
+        const QString old = tmp.filePath("previous/0.5.1/module.wasm");
+        {
+            VoiceModules m(o);
+            Settle(m);
+            Accepted(m, one, keys.sign(one));
+            Accepted(m, two, keys.sign(two));
+            Check(m.activeVersion() == "0.5.2" && m.chain().size() == 3 && m.chain()[1] == old, "previous: 0.5.1 kept");
+            Check(m.chainFiles()[1].sha256 == Sha(v051) && m.chainFiles()[2].sha256 == Sha(bundledBytes),
+                  "the loader gets the SHA-256 each module file must have");
+        }
+        {
+            VoiceModules m(o);
+            Settle(m);
+            Check(m.chain().size() == 3, "previous: still trusted at the next start");
+        }
+        o.verdictKey = "surface2:host";
+        VoiceModules m(o);
+        Settle(m);
+        Check(m.activeVersion() == "0.5.2" && m.chain().size() == 2 && !m.chain().contains(old),
+              "a previous version not checked with this ForeverTAS does not answer");
+    }
+
     // A changed module file on disk is downloaded again (online) instead of used.
     Write(tmp.filePath("store/0.5.2/module.wasm"), "changed on disk");
     server.online = true;
@@ -323,6 +586,8 @@ int main(int argc, char **argv) {
         Settle(again);
         Check(again.activeVersion() == "0.5.0-preview.1", "a changed saved index is not trusted");
     }
+
+    TestRealDownload(keys, options("download", keys.publicKey()));
 
     std::cout << "voice modules " << (failures ? "FAILED" : "passed") << "\n";
     return failures ? 1 : 0;

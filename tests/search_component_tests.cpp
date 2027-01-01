@@ -10,6 +10,7 @@
 #include "mutations/modifier_utils.h"
 #include "replay_file_io.h"
 #include "mutations/input_insertion_mutator.h"
+#include "mutations/smooth_steering_mutator.h"
 #include "searches/setting_labels.h"
 #include "searches/algorithm_registry.h"
 #include "searches/basic_brute_force_search.h"
@@ -17,6 +18,7 @@
 #include "searches/cuda_calibration_safety.h"
 #include "searches/cuda_search_configuration.h"
 #include "searches/option_settings_utils.h"
+#include "searches/parity_score.h"
 #include "searches/search_runner.h"
 #include "searches/result_input_script.h"
 #include "searches/tree_search.h"
@@ -28,6 +30,7 @@
 #include <algorithm>
 #include <array>
 #include "numeric_locale_guard.h"
+#include "turkish_locale_guard.h"
 
 #include <clocale>
 #include <chrono>
@@ -429,10 +432,114 @@ bool TestEvaluationTargets() {
         state.car.linearSpeed = {3.0f, 4.0f, 12.0f};
         const auto sample = session->Observe(std::nullopt, state);
         okay &= Check(sample && std::abs(sample->score - 13.0) < 1e-9 &&
-                              sample->description.find("46.8 km/h (13 m/s)") != std::string::npos &&
+                              sample->description.Text().find("46.8 km/h (13 m/s)") != std::string::npos &&
                               forevertas::FormatDisplaySpeed(-10.0) == "-36 km/h (-10 m/s)" &&
                               forevertas::FormatDisplaySpeed(0.0) == "0 km/h (0 m/s)",
                       "velocity target returned the wrong total speed");
+    }
+
+    {
+        const auto *const velocity = forevertas::FindEvaluationTarget(forevertas::kVelocityEvaluationId);
+        auto settings = velocity->defaultSettings;
+        settings.erase("holdTicks");
+        settings.erase("holdDropPercent");
+        const auto observe = [](auto &session, std::uint64_t time, float kmh) {
+            PhysicsSandboxStateView state;
+            state.timeMs = time;
+            state.car.linearSpeed = {kmh / 3.6f, 0.0f, 0.0f};
+            return session->Observe(std::nullopt, state);
+        };
+        auto legacy = velocity->create(settings, 10u)->CreateSession();
+        const auto legacyPeak = observe(legacy, 1010u, 600.0f);
+        okay &= Check(legacyPeak && std::abs(legacyPeak->score * 3.6 - 600.0) < 1e-4,
+                      "old settings stopped accepting an instant velocity peak");
+
+        settings["holdTicks"] = "2";
+        for (const char *const drop : {"0", "10"}) {
+            settings["holdDropPercent"] = drop;
+            auto held = velocity->create(settings, 10u)->CreateSession();
+            okay &= Check(!observe(held, 1000u, 250.0f), "one tick confirmed a hold");
+            const auto peak = observe(held, 1010u, 600.0f);
+            okay &= Check(peak && std::abs(peak->score * 3.6 - 250.0) < 1e-4 &&
+                                  peak->timeMs == 1010.0,
+                          "a one-tick 250 -> 600 -> 250 spike inflated the score");
+            okay &= Check(!observe(held, 1020u, 250.0f),
+                          "a one-tick uber confirmed on its collapse");
+            okay &= Check(observe(held, 1030u, 480.0f).has_value(), "a new window did not reopen");
+            auto restored = held->Clone();
+            const auto sustained = observe(restored, 1040u, 480.0f);
+            okay &= Check(sustained && std::abs(sustained->score * 3.6 - 480.0) < 1e-4 &&
+                                  sustained->description.Text().find("Sustained velocity") != std::string::npos,
+                          "a genuine adjacent event lost its restored prefix");
+            okay &= Check(!observe(held, 1050u, 470.0f),
+                          "a condition-rejected tick was bridged across branches");
+        }
+
+        settings["holdTicks"] = "3";
+        auto tolerant = velocity->create(settings, 10u)->CreateSession();
+        okay &= Check(!observe(tolerant, 1000u, 300.0f) &&
+                      !observe(tolerant, 1010u, 292.0f),
+                      "an unfinished hold at the horizon produced a score");
+        const auto minimum = observe(tolerant, 1020u, 275.0f);
+        okay &= Check(minimum && std::abs(minimum->score * 3.6 - 275.0) < 1e-4 &&
+                                  minimum->timeMs == 1020.0,
+                      "the 10% hold should rank the real minimum on its confirmation tick");
+        const auto gpuConfig = forevertas::BuildCudaEvaluator({velocity->id, settings}, 10u);
+        const auto *packed = gpuConfig
+                ? std::get_if<forevervalidator::experimental::PhysicsSandboxCudaVelocityEvaluator>(&*gpuConfig)
+                : nullptr;
+        okay &= Check(packed && packed->holdTicks == 3u && packed->holdAllowedDrop == 0.1,
+                      "GPU velocity hold settings did not pack correctly");
+
+        settings["holdTicks"] = "16";
+        auto maximum = velocity->create(settings, 10u)->CreateSession();
+        for (unsigned tick = 0u; tick < 40u; ++tick) {
+            const auto sample = observe(maximum, 1000u + tick * 10u, 200.0f);
+            okay &= Check(sample.has_value() == (tick >= 15u),
+                          "velocity hold ring wrap lost or duplicated a sample");
+        }
+        settings["holdTicks"] = "17";
+        okay &= Check(velocity->validateSettings(settings, 10u).has_value(),
+                      "overlong velocity hold was accepted");
+        settings["holdTicks"] = "2";
+        settings["holdDropPercent"] = "100.01";
+        okay &= Check(velocity->validateSettings(settings, 10u).has_value(),
+                      "out-of-range velocity hold drop was accepted");
+
+        settings["holdDropPercent"] = "10";
+        settings["mode"] = "projected";
+        auto projected = velocity->create(settings, 10u)->CreateSession();
+        okay &= Check(!observe(projected, 1000u, -100.0f), "projected hold confirmed early");
+        const auto reverse = observe(projected, 1010u, -105.0f);
+        okay &= Check(reverse && std::abs(reverse->score * 3.6 + 105.0) < 1e-4,
+                      "negative projected hold was not filtered/ranked by a magnitude tolerance");
+
+        settings["directionMode"] = "point";
+        settings["x"] = "10";
+        settings["alignmentEnabled"] = "true";
+        settings["minAlignmentPercent"] = "87";  // about 30 degrees
+        settings["holdDropPercent"] = "0";
+        auto towardsPoint = velocity->create(settings, 10u)->CreateSession();
+        PhysicsSandboxStateView aimed;
+        aimed.timeMs = 1000u;
+        aimed.car.position = {0.0f, 0.0f, 0.0f};
+        aimed.car.linearSpeed = {15.0f, 0.0f, 0.0f};
+        okay &= Check(!towardsPoint->Observe(std::nullopt, aimed),
+                      "aligned towards-point peak confirmed before its second tick");
+        aimed.timeMs = 1010u;
+        aimed.car.linearSpeed = {20.0f, 0.0f, 20.0f};  // 45 degrees from +X
+        okay &= Check(!towardsPoint->Observe(std::nullopt, aimed),
+                      "a fast but misaligned tick confirmed the aligned peak");
+        aimed.timeMs = 1020u;
+        aimed.car.position = {10.0f, 0.0f, 5.0f};  // point is now along -Z
+        aimed.car.linearSpeed = {0.0f, 0.0f, -14.0f};
+        okay &= Check(!towardsPoint->Observe(std::nullopt, aimed),
+                      "a towards-point hold bridged a misaligned tick");
+        aimed.timeMs = 1030u;
+        aimed.car.linearSpeed.z = -16.0f;
+        const auto towards = towardsPoint->Observe(std::nullopt, aimed);
+        okay &= Check(towards && towards->score == 14.0 && towards->timeMs == 1030.0,
+                      "towards-point hold did not use the updated travel direction");
     }
 
     {
@@ -458,6 +565,24 @@ bool TestEvaluationTargets() {
                       "projected velocity was incorrect");
         okay &= Check(!rejected,
                       "velocity alignment threshold did not reject a sample");
+
+        // Projection and its optional eligibility filter must be independent.
+        settings["alignmentEnabled"] = "false";
+        const auto unrestricted = Evaluator(forevertas::kVelocityEvaluationId, &settings);
+        const auto offAxis = unrestricted->CreateSession()->Observe(std::nullopt, state);
+        state.car.linearSpeed = {-10.0f, 0.0f, 0.0f};
+        const auto reverse = unrestricted->CreateSession()->Observe(std::nullopt, state);
+        okay &= Check(offAxis && offAxis->score == 1.0 && reverse && reverse->score == -10.0,
+                      "disabled alignment still rejected projected velocity samples");
+
+        const auto cuda = forevertas::BuildCudaEvaluator(
+                {forevertas::kVelocityEvaluationId, settings}, 10u);
+        const auto *const packed = cuda
+                ? std::get_if<forevervalidator::experimental::PhysicsSandboxCudaVelocityEvaluator>(&*cuda)
+                : nullptr;
+        okay &= Check(packed && packed->projected && !packed->alignmentEnabled &&
+                              packed->minimumAlignment < -1.0,
+                      "GPU descriptor retained a disabled velocity cutoff");
     }
 
     {
@@ -778,7 +903,7 @@ bool TestEvaluationTargets() {
         okay &= Check(
                 sample && sample->score == 250.0 &&
                         sample->timeMs == 2500.0 &&
-                        sample->description.find("Stunt points: 250") == 0u,
+                        sample->description.Text().find("Stunt points: 250") == 0u,
                 "stunt target did not use the deadline's monotonic score");
         okay &= Check(
                 sample && evaluator->IsBetter(*sample, incumbent) &&
@@ -789,7 +914,7 @@ bool TestEvaluationTargets() {
                 previous, current);
         okay &= Check(
                 noPoints && noPoints->score == 0.0 &&
-                        noPoints->description.find("Stunt points: 0") == 0u,
+                        noPoints->description.Text().find("Stunt points: 0") == 0u,
                 "an absent stunt score was not treated as zero points");
         settings["targetTimeMs"] = "2501";
         const auto *const registration =
@@ -893,6 +1018,49 @@ bool TestModifierDeterminism() {
                           forevertas::SameInputEvent(first.inputs.back(),
                                                      baseline.back()),
                   "modifier changed events outside its window");
+    return okay;
+}
+
+// A change can take the steering from full left to full right (reported: it went up to 65536 only); the result stays
+// within full lock, and a larger change, or a value set beyond full lock, is refused.
+bool TestSteeringChangeAcrossFullLock() {
+    struct Case { const char *id, *low, *high, *setLow, *setHigh; OptionSettings settings; };
+    const std::vector<Case> cases{
+            {forevertas::kExistingEventPerturbationModifierId, "steerDeltaMin", "steerDeltaMax", "steerAbsoluteMin", "steerAbsoluteMax",
+             {{"minCount", "1"}, {"maxCount", "1"}, {"maxTimeShiftMs", "0"}}},
+            {forevertas::kSmoothSteeringModifierId, "amplitudeMin", "amplitudeMax", nullptr, nullptr,
+             {{"deformationCount", "1"}, {"radiusMs", "0"}}},
+            {forevertas::kInputInsertionModifierId, "steerOffsetMin", "steerOffsetMax", "steerAbsoluteMin", "steerAbsoluteMax",
+             {{"steerMinCount", "1"}, {"steerMaxCount", "1"}, {"accelerateEnabled", "false"}, {"brakeEnabled", "false"}}}};
+    const std::vector<SandboxInputEvent> baseline{Steering(500, -65536)};
+    bool okay = true;
+    for (const Case &pass : cases) {
+        const auto *const registration = forevertas::FindModifier(pass.id);
+        if (registration == nullptr) return Check(false, "a steering pass is not registered");
+        OptionSettings settings = registration->defaultSettings;
+        settings["minTimeMs"] = "100";
+        settings["maxTimeMs"] = "1000";
+        for (const auto &[key, value] : pass.settings) settings[key] = value;
+        settings[pass.low] = settings[pass.high] = "2";
+        okay &= Check(!registration->validateSettings(settings, 10u), "a change of twice full lock was refused");
+        const auto modifier = registration->create(settings, 10u);
+        for (std::uint64_t iteration = 0u; iteration < 32u; ++iteration) {
+            const MutationResult result = modifier->Mutate({baseline, iteration, 0u, 10u, 100, false});
+            okay &= Check(std::any_of(result.inputs.begin(), result.inputs.end(), [](const SandboxInputEvent &event) {
+                              return event.action == SandboxInputAction::Steer && event.value.analog == 65536; }),
+                          "a change of twice full lock did not take full left to full right");
+            okay &= Check(std::all_of(result.inputs.begin(), result.inputs.end(), [](const SandboxInputEvent &event) {
+                              return event.value.analog >= -65536 && event.value.analog <= 65536; }),
+                          "a change left full lock");
+        }
+        settings[pass.high] = "2.01";
+        okay &= Check(registration->validateSettings(settings, 10u).has_value(), "a change past twice full lock was taken");
+        settings[pass.high] = "2";
+        if (pass.setHigh != nullptr) {
+            settings[pass.setHigh] = "1.01";
+            okay &= Check(registration->validateSettings(settings, 10u).has_value(), "a steering value past full lock was taken");
+        }
+    }
     return okay;
 }
 
@@ -1455,6 +1623,43 @@ bool TestInputScriptFormatting() {
             "input script formatting was incorrect or locale-sensitive");
 }
 
+bool TestScriptKeysAreCommands() {
+    const std::vector<SandboxInputEvent> inputs{
+        Switch(100, SandboxInputAction::RaceRunning, true),
+        Switch(110, SandboxInputAction::Horn, true),
+        Switch(120, SandboxInputAction::Horn, false),
+        Switch(130, SandboxInputAction::TMUnlimiterKey1, true),
+        Switch(140, SandboxInputAction::TMUnlimiterKey2, true),
+        Switch(150, SandboxInputAction::Unmapped, true),
+    };
+    const std::string script = "0.00 press horn\n0.01 rel horn\n0.02 press key1\n0.03 press key2";
+    const auto parsed = forevertas::ParseInputScript(script);
+    return Check(forevertas::FormatInputScript(inputs) == script, "the keys of map scripts are not in the text") &&
+           Check(parsed && parsed.commands.size() == 4u &&
+                         parsed.commands[0].action == SandboxInputAction::Horn &&
+                         parsed.commands[3].action == SandboxInputAction::TMUnlimiterKey2,
+                 "the keys of map scripts are not read from the text");
+}
+
+bool TestReleasedFinishMarkerDoesNotEndExport() {
+    using namespace forevervalidator::experimental;
+    auto nonCanonical = Switch(145, SandboxInputAction::FinishLine, true);
+    nonCanonical.value.switchState = PhysicsSandboxSwitchState::NonCanonicalActive;
+    const std::vector<SandboxInputEvent> inputs{
+        Switch(100, SandboxInputAction::RaceRunning, true),
+        Switch(100, SandboxInputAction::FinishLine, false),
+        Switch(110, SandboxInputAction::Accelerate, true),
+        nonCanonical,
+        Steering(160, 2500),
+        Switch(210, SandboxInputAction::FinishLine, true),
+        Switch(230, SandboxInputAction::Accelerate, false),
+    };
+    return Check(forevertas::FormatInputScript(inputs) == "0.00 press up\n0.05 steer 2500",
+                 "inactive finish markers truncated valid recorded inputs") &&
+           Check(forevertas::FormatInputScript(inputs, 250u) == "0.00 press up\n0.05 steer 2500\n0.12 rel up",
+                 "an explicit final simulation boundary no longer overrides the recorded finish");
+}
+
 // TMI goes back to the last "steer" when the keys are released; the newest
 // input wins here, so the script says "steer 0" where that differs.
 bool TestKeyReleaseScriptForTmi() {
@@ -1971,6 +2176,31 @@ bool TestRegistries() {
     return okay;
 }
 
+// Under a Turkish locale the C library's tolower leaves 'I' as it is: words
+// written in capitals must read as they do anywhere else.
+bool TestKeywordsUnderTurkishLocale() {
+    TurkishLocaleGuard locale;
+    if (!locale.Activate()) {
+        std::cerr << "no Turkish locale can be used here: keyword test skipped\n";
+        return true;
+    }
+    const forevertas::InputScriptParseResult script =
+            forevertas::ParseInputScript("1.00 PRESS RIGHT");
+    bool okay = Check(
+            script && script.commands.size() == 1u &&
+                    script.commands[0].action ==
+                            forevertas::SandboxInputAction::SteerRight,
+            "input script keywords followed the Turkish locale");
+    OptionSettings settings = forevertas::DefaultScriptedTargetOptionSettings();
+    settings["script"] = "MIN car.y";
+    okay &= Check(!forevertas::ValidateScriptedTargetOptionSettings(settings, 10u),
+                  "custom target keywords followed the Turkish locale");
+    okay &= Check(forevertas::CompileConditionScript(
+                          "let limit = 300\nKMH(CAR.SPEED) > LIMIT").program.has_value(),
+                  "condition names followed the Turkish locale");
+    return okay;
+}
+
 bool TestLocaleIndependentFloatingPointSettings() {
     NumericLocaleGuard locale;
     if (!locale.ActivateCommaDecimalLocale()) {
@@ -2070,9 +2300,17 @@ bool TestSearchControl() {
             "an unexpected Basic search setting was accepted");
     okay &= Check(
             forevertas::ValidateBasicBruteForceOptionSettings(
-                    {{"autoPromoteBest", "yes"}}, 10u)
+                    {{"autoPromoteBest", "yes"}, {"collectAttempts", "0"}}, 10u)
                     .has_value(),
             "an invalid auto-promote setting was accepted");
+    okay &= Check(defaults.at("collectAttempts") == "0", "a new best is not built on at once by default");
+    for (const char *invalid : {"-1", "", "many", "2000000001"}) {
+        okay &= Check(
+                forevertas::ValidateBasicBruteForceOptionSettings(
+                        {{"autoPromoteBest", "true"}, {"collectAttempts", invalid}}, 10u)
+                        .has_value(),
+                "an invalid number of attempts to collect was accepted");
+    }
     okay &= Check(
             forevertas::ValidateBasicBruteForceOptionSettings(
                     defaults, 0u)
@@ -2194,6 +2432,11 @@ bool TestCudaBatchCalibrationStrategy() {
     okay &= Check(noisy.Complete() && noisy.BestBatchSize() == 4096u,
                   "GPU calibration followed an isolated fast pass");
 
+    // A doubling that surely pays takes one batch.
+    Calibrator quick(Calibrator::Settings{1024u, 0.05, 10.0, 10.0});
+    for (double rate : {20000.0, 20000.0, 20000.0, 32000.0}) observeRate(&quick, rate);
+    okay &= Check(quick.CurrentBatchSize() == 4096u, "GPU calibration measured a clear gain again");
+
     // A disturbed short batch is measured again.
     Calibrator disturbed(Calibrator::Settings{1024u, 0.05, 10.0, 10.0});
     disturbed.Observe(1024u, std::chrono::milliseconds(500), Calibrator::Disturbance::Possible);
@@ -2258,7 +2501,7 @@ bool TestCudaCalibrationSafety() {
     planner.Observe(second);
 
     CudaCalibrationDeviceLimits memoryLimited = limits;
-    // (about 1 GB for 100 candidates; the headroom is 512 MB on 8 GB)
+    // (about 1 GB for 100 candidates; a quarter of what is free stays so)
     memoryLimited.freeMemoryBytes = 1u * gib;
     const auto memoryDecision =
             planner.Evaluate(100u, 2u, memoryLimited);
@@ -2266,7 +2509,7 @@ bool TestCudaCalibrationSafety() {
             !memoryDecision.safe &&
                     memoryDecision.requiredTransientBytes > 0u &&
                     memoryDecision.reservedMemoryHeadroomBytes >=
-                            512u * 1024u * 1024u,
+                            256u * 1024u * 1024u,
             "CUDA calibration crossed the reserved memory headroom");
 
     CudaCalibrationDeviceLimits launchLimited = limits;
@@ -2341,9 +2584,25 @@ bool TestCudaCalibrationSafety() {
     CudaCalibrationDeviceLimits localLimited = limits;
     localLimited.freeMemoryBytes = 1400u * 1024u * 1024u;
     okay &= Check(
-            !localMemory.Evaluate(512u, 512u, localLimited).safe,
-            "CUDA calibration ignored the kernel local-memory "
-            "working set");
+            localMemory.Evaluate(512u, 512u, localLimited).safe,
+            "CUDA calibration counted the kernels' stacks a second time: "
+            "they are taken since the first launch");
+
+    // Another program took what was free: a size that ran in the session as
+    // it is takes nothing more, any other still has to fit.
+    CudaCalibrationSafetyPlanner heldSession;
+    CudaCalibrationBatchProfile ran = first;
+    ran.batchSize = ran.batchCapacity = 1024u;
+    heldSession.Observe(ran);
+    for (const std::uint64_t left : {std::uint64_t{0u}, std::uint64_t{60u} * 1024u * 1024u}) {
+        CudaCalibrationDeviceLimits taken = limits;
+        taken.freeMemoryBytes = left;
+        okay &= Check(heldSession.Evaluate(1024u, 1024u, taken).safe &&
+                              heldSession.Evaluate(100u, 1024u, taken).safe &&
+                              !heldSession.Evaluate(1025u, 1025u, taken).safe &&
+                              !heldSession.Evaluate(2048u, 1024u, taken).safe,
+                      "a batch the session already ran was refused, or a larger one was not");
+    }
     return okay;
 }
 
@@ -2384,17 +2643,6 @@ bool TestCudaConfigurationCoverage() {
     }
     for (const auto &registration :
          forevertas::EvaluationTargetRegistry()) {
-        // Gates run on the CPU backends only: CUDA refuses them.
-        if (registration.id == forevertas::kGateEntryEvaluationId) {
-            try {
-                static_cast<void>(forevertas::BuildCudaEvaluator(
-                        {registration.id, registration.defaultSettings},
-                        10u));
-                okay &= Check(false, "CUDA accepted the CPU-only Gates target");
-            } catch (const std::invalid_argument &) {
-            }
-            continue;
-        }
         try {
             const auto evaluator = forevertas::BuildCudaEvaluator(
                     {registration.id,
@@ -2544,7 +2792,7 @@ bool TestConditionLanguageParity() {
             "car.tbf = 1.5\n"
             "car.burnout = 1\n"
             "car.burnout_phase = 2\n"
-            "car.cps = 2\n"
+            "car.cps = 3\n"  // two checkpoints and the lap line
             "car.completed_laps = 1\n"
             "car.laps = 1\n"
             "car.wheels.frontleft.groundcontact = 1\n"
@@ -2593,6 +2841,7 @@ bool TestConditionLanguageParity() {
                     {17u, 100.0, 90.0, 104.0}),
             "compiled condition rejected an eligible tick");
     current.completedLaps = 0u;
+    current.checkpointsCollected = 3u;  // car.cps stays 3
     okay &= Check(!compiled.program->Evaluate(previous, current, {17u, 100.0, 90.0, 104.0}),
                   "compiled condition ignored completed laps");
     current.completedLaps = 1u;
@@ -2615,6 +2864,176 @@ bool TestConditionLanguageParity() {
             !invalid.program && invalid.error &&
                     invalid.error->find("line 2") != std::string::npos,
             "condition compile error did not identify its source line");
+    return okay;
+}
+
+// A box turned by yaw, pitch and roll: where it is entered, inside() and
+// distance() against the car's place turned back into the box, the
+// anti-triggers, and the turned volume a graphics card gets.
+bool TestTurnedBoxes() {
+    using Point = std::array<double, 3>;
+    struct Turn { double yaw, pitch, roll; };
+    const Point center{3.0, 2.0, -4.0};
+    const Point half{2.0, 1.0, 3.0};
+    // the yaw undone about y, then the pitch about x, then the roll about z
+    const auto inBox = [&](const Turn &turn, Point p) {
+        const auto undo = [](double degrees, double *a, double *b) {
+            const double angle = -degrees * 3.14159265358979323846 / 180.0;
+            const double c = std::cos(angle), s = std::sin(angle);
+            const double first = c * *a - s * *b;
+            *b = s * *a + c * *b;
+            *a = first;
+        };
+        for (int axis = 0; axis < 3; ++axis) p[axis] -= center[axis];
+        undo(turn.yaw, &p[2], &p[0]);
+        undo(turn.pitch, &p[1], &p[2]);
+        undo(turn.roll, &p[0], &p[1]);
+        return p;
+    };
+    const auto inside = [&](const Turn &turn, const Point &p) {
+        const Point local = inBox(turn, p);
+        return std::abs(local[0]) <= half[0] && std::abs(local[1]) <= half[1] && std::abs(local[2]) <= half[2];
+    };
+    const auto distance = [&](const Turn &turn, const Point &p) {
+        const Point local = inBox(turn, p);
+        return std::hypot(std::max(std::abs(local[0]) - half[0], 0.0), std::max(std::abs(local[1]) - half[1], 0.0),
+                          std::max(std::abs(local[2]) - half[2], 0.0));
+    };
+    const auto settingsOf = [&](const Turn &turn) {
+        OptionSettings settings =
+                forevertas::FindEvaluationTarget(forevertas::kVolumeEntryEvaluationId)->defaultSettings;
+        settings["centerX"] = "3"; settings["centerY"] = "2"; settings["centerZ"] = "-4";
+        settings["sizeX"] = "4"; settings["sizeY"] = "2"; settings["sizeZ"] = "6";
+        settings["yawDegrees"] = std::to_string(turn.yaw);
+        settings["pitchDegrees"] = std::to_string(turn.pitch);
+        settings["rollDegrees"] = std::to_string(turn.roll);
+        return settings;
+    };
+    bool okay = true;
+
+    {
+        // 2 m wide and turned 45 degrees, its corner is met sqrt(2) m before its center
+        OptionSettings settings =
+                forevertas::FindEvaluationTarget(forevertas::kVolumeEntryEvaluationId)->defaultSettings;
+        settings["sizeX"] = settings["sizeY"] = settings["sizeZ"] = "2";
+        settings["yawDegrees"] = "45";
+        auto session = Evaluator(forevertas::kVolumeEntryEvaluationId, &settings)->CreateSession();
+        PhysicsSandboxStateView previous;
+        previous.timeMs = 100u;
+        previous.car.position = {-10.0f, 0.0f, 0.0f};
+        PhysicsSandboxStateView current = previous;
+        current.timeMs = 110u;
+        current.car.position = {0.0f, 0.0f, 0.0f};
+        const auto sample = session->Observe(previous, current);
+        okay &= Check(sample && std::abs(sample->timeMs - (110.0 - std::sqrt(2.0))) < 1e-6,
+                      "a box turned 45 degrees was not entered at its corner");
+        // settings from before boxes could turn
+        for (const char *key : {"yawDegrees", "pitchDegrees", "rollDegrees"}) settings.erase(key);
+        okay &= Check(!forevertas::FindEvaluationTarget(forevertas::kVolumeEntryEvaluationId)
+                               ->validateSettings(settings, 10u),
+                      "a box without angles was refused");
+        settings["yawDegrees"] = "much";
+        okay &= Check(forevertas::FindEvaluationTarget(forevertas::kVolumeEntryEvaluationId)
+                              ->validateSettings(settings, 10u).has_value(),
+                      "a box's angle that is no number was accepted");
+    }
+
+    const auto near = [](std::optional<double> value, double expected) {
+        return value && std::abs(*value - expected) < 1e-6;
+    };
+    std::mt19937 random(11u);
+    std::uniform_real_distribution<float> offset(-5.0f, 5.0f);
+    const auto somewhere = [&] {
+        PhysicsSandboxStateView state;
+        state.car.position = {3.0f + offset(random), 2.0f + offset(random), -4.0f + offset(random)};
+        return state;
+    };
+    const auto pointOf = [](const PhysicsSandboxStateView &state) {
+        return Point{state.car.position.x, state.car.position.y, state.car.position.z};
+    };
+    for (const Turn &turn : {Turn{30, 0, 0}, Turn{0, -50, 0}, Turn{0, 0, 75}, Turn{90, 30, 0}, Turn{20, 35, -60}}) {
+        const std::string name = std::to_string(turn.yaw) + " " + std::to_string(turn.pitch) + " " + std::to_string(turn.roll);
+        forevertas::ConditionTrigger box;
+        box.name = "Box 1";
+        box.x = center[0]; box.y = center[1]; box.z = center[2];
+        box.sizeX = 4.0; box.sizeY = 2.0; box.sizeZ = 6.0;
+        box.yawDegrees = turn.yaw; box.pitchDegrees = turn.pitch; box.rollDegrees = turn.roll;
+        // (through their text, as a custom target gets them)
+        const auto triggers = forevertas::DecodeConditionTriggers(forevertas::EncodeConditionTriggers({box}));
+        const auto in = forevertas::CompileConditionScript("inside(box1)", {}, triggers);
+        const auto to = forevertas::CompileScalarExpression("distance(car.position, box1)", {}, triggers);
+        if (!Check(in.program && to.program, "conditions on a turned box did not compile")) return false;
+        OptionSettings settings = settingsOf(turn);
+        const auto evaluator = Evaluator(forevertas::kVolumeEntryEvaluationId, &settings);
+        int mismatches = 0, insides = 0;
+        for (int sample = 0; sample < 1000; ++sample) {
+            const PhysicsSandboxStateView state = somewhere();
+            const Point p = pointOf(state);
+            const bool expected = inside(turn, p);
+            insides += expected;
+            if (in.program->Evaluate(state, state, {}) != expected || !near(to.program->Evaluate(state, state, {}), distance(turn, p)) ||
+                evaluator->CreateSession()->Observe(std::nullopt, state).has_value() != expected)
+                ++mismatches;
+        }
+        okay &= Check(mismatches == 0 && insides > 10,
+                      ("a turned box disagrees with its geometry at " + std::to_string(mismatches) + " of 1000 places: " + name).c_str());
+
+        // on a graphics card
+        const forevertas::OptionConfiguration target{forevertas::kVolumeEntryEvaluationId, settings};
+        const auto gpu = forevertas::BuildCudaEvaluator(target, 10u);
+        const auto *volume = gpu ? std::get_if<forevervalidator::experimental::PhysicsSandboxCudaCustomVolumeEntryEvaluator>(&*gpu) : nullptr;
+        if (!Check(volume != nullptr && volume->turned && volume->polygon.size() == 4u && !volume->entrySpeed,
+                   "a turned box is no turned volume on a graphics card")) return false;
+        // the same volume as a shape on the CPU, with the car's places along
+        // the volume's axes from its origin, checked against the box
+        OptionSettings shape =
+                forevertas::FindEvaluationTarget(forevertas::kCustomVolumeEntryEvaluationId)->defaultSettings;
+        const auto text = [](double value) { std::ostringstream out; out.precision(17); out << value; return out.str(); };
+        shape["plane"] = volume->plane == decltype(volume->plane)::XY ? "xy" : volume->plane == decltype(volume->plane)::XZ ? "xz" : "yz";
+        shape["originX"] = shape["originY"] = shape["originZ"] = "0";
+        shape["depth"] = text(volume->depth);
+        shape["polygon"].clear();
+        for (const auto &corner : volume->polygon)
+            shape["polygon"] += (shape["polygon"].empty() ? "" : ";") + text(corner.x) + "," + text(corner.y);
+        const auto prismEvaluator = Evaluator(forevertas::kCustomVolumeEntryEvaluationId, &shape);
+        const auto along = [&](PhysicsSandboxStateView state) {
+            const double x = state.car.position.x - volume->origin.x, y = state.car.position.y - volume->origin.y,
+                         z = state.car.position.z - volume->origin.z;
+            const auto on = [&](std::size_t axis) {
+                return static_cast<float>(x * volume->axes[axis].x + y * volume->axes[axis].y + z * volume->axes[axis].z);
+            };
+            state.car.position = {on(0u), on(1u), on(2u)};
+            return state;
+        };
+        const auto outside = forevertas::CompileConditionScript("outside(box1)", {}, triggers);
+        const auto avoids = forevertas::CompileConditionScript("avoids(box1)", {}, triggers);
+        if (!Check(outside.program && avoids.program, "an anti-trigger on a turned box did not compile")) return false;
+        int wrongAnti = 0;
+        int different = 0, crossings = 0;
+        for (int sample = 0; sample < 1000; ++sample) {
+            PhysicsSandboxStateView from = somewhere(), into = somewhere();
+            from.timeMs = 100u; into.timeMs = 110u;
+            const auto a = evaluator->CreateSession()->Observe(from, into);
+            const auto b = prismEvaluator->CreateSession()->Observe(along(from), along(into));
+            crossings += a.has_value();
+            if (a.has_value() != b.has_value() || (a && std::abs(a->timeMs - b->timeMs) > 1e-4)) ++different;
+            const bool touched = a.has_value() || inside(turn, pointOf(from));
+            if (outside.program->Evaluate(from, into, {}) == inside(turn, pointOf(into)) ||
+                avoids.program->Evaluate(from, into, {}) == touched) ++wrongAnti;
+        }
+        okay &= Check(wrongAnti == 0, ("an anti-trigger on a turned box is wrong at " + std::to_string(wrongAnti) +
+                                       " of 1000 moves: " + name).c_str());
+        okay &= Check(different == 0 && crossings > 10,
+                      ("a graphics card's volume is not the box at " + std::to_string(different) + " of 1000 moves: " + name).c_str());
+    }
+    // a box that isn't turned stays what it was, on a graphics card and as text
+    const auto plain = forevertas::BuildCudaEvaluator({forevertas::kVolumeEntryEvaluationId, settingsOf({0, 0, 0})}, 10u);
+    okay &= Check(plain && std::holds_alternative<forevervalidator::experimental::PhysicsSandboxCudaVolumeEntryEvaluator>(*plain),
+                  "a box that isn't turned became a prism");
+    forevertas::ConditionTrigger straight;
+    straight.name = "b"; straight.sizeX = straight.sizeY = straight.sizeZ = 1.0;
+    okay &= Check(forevertas::EncodeConditionTriggers({straight}) == "box\tb\t0 0 0 1 1 1\n",
+                  "a box that isn't turned is written differently");
     return okay;
 }
 
@@ -2990,6 +3409,105 @@ bool TestScriptedTarget() {
     return okay;
 }
 
+bool TestSteeringInsertionHoldRange() {
+    using namespace forevertas;
+    auto settings = DefaultInputInsertionSettings();
+    ApplyOverrides(&settings, {{"minTimeMs", "100"}, {"maxTimeMs", "150"},
+                              {"steerMode", "absolute"}, {"steerAbsoluteMin", "0.5"},
+                              {"steerAbsoluteMax", "0.5"}, {"steerMinCount", "1"},
+                              {"steerMaxCount", "1"}, {"steerMinHoldMs", "30"},
+                              {"steerMaxHoldMs", "50"}});
+    if (const auto error = ValidateInputInsertionSettings(settings, 10u)) {
+        std::cerr << "valid steering insertion range 30..50 ms refused: " << *error << '\n';
+        return false;
+    }
+
+    const auto gpu = BuildCudaModifiers({{kInputInsertionModifierId, settings}}, 10u);
+    const auto *const insertion =
+            std::get_if<forevervalidator::experimental::PhysicsSandboxCudaInputInsertionModifier>(&gpu.front());
+    if (!insertion || insertion->steeringMinimumHoldMs != 30 || insertion->steering.maximumHoldMs != 50)
+        return Check(false, "device bridge shifted or lost the steering hold bounds");
+
+    auto mutator = CreateInputInsertionMutator(settings, 10u);
+    const std::vector<SandboxInputEvent> baseline{Steering(0, -8192)};
+    bool okay = true;
+    bool starts[3]{};
+    bool lengths[3]{};
+    for (std::uint64_t draw = 0u; draw < 256u; ++draw) {
+        const auto result = mutator->Mutate({baseline, draw});
+        const auto &events = result.inputs;
+        if (events.size() != 3u) return Check(false, "positive hold did not have a restore edge");
+        const auto start = events[1].timeMs;
+        const auto end = events[2].timeMs;
+        const auto length = end - start;
+        if (start < 100 || start > 120 || end > 150 || length < 30 ||
+            length > 50 || start % 10 || end % 10)
+            return Check(false, "positive hold sampled outside inclusive tick/length range");
+        starts[(start - 100) / 10] = true;
+        lengths[(length - 30) / 10] = true;
+        okay &= Check(events[1].value.analog == 32768 && events[2].value.analog == -8192,
+                      "positive hold did not restore the original steering");
+    }
+    for (bool sample : starts) okay &= Check(sample, "eligible start tick not sampled");
+    for (bool sample : lengths) okay &= Check(sample, "eligible duration not sampled");
+
+    const std::vector<std::vector<std::uint32_t>> allocations{{1u, 0u, 0u}};
+    const MutationSegment beyondLastStart{{130, 150}, &allocations};
+    const MutationSegment atLastStart{{120, 120}, &allocations};
+    MutationRequest segmented{baseline};
+    segmented.segment = &beyondLastStart;
+    okay &= Check(SameEvents(mutator->Mutate(segmented).inputs, baseline),
+                  "Tree inserted before its anchor range or shorter than requested");
+    segmented.segment = &atLastStart;
+    const auto atEdge = mutator->Mutate(segmented).inputs;
+    okay &= Check(atEdge.size() == 3u && atEdge[1].timeMs == 120 && atEdge[2].timeMs == 150,
+                  "Tree cannot start in its anchor segment and hold to the pass boundary");
+
+    for (const char *minimum : {"35", "60", "-10"}) {
+        auto wrong = settings;
+        wrong["steerMinHoldMs"] = minimum;
+        okay &= Check(ValidateInputInsertionSettings(wrong, 10u).has_value(),
+                      "invalid steering minimum was accepted");
+    }
+    auto tooShort = settings;
+    tooShort["maxTimeMs"] = "120";
+    // more changes than an attempt can make while Stop waits for it
+    for (const char *const channel : {"steer", "accelerate", "brake"}) {
+        auto many = settings;
+        many[std::string(channel) + "Enabled"] = "true";
+        many[std::string(channel) + "MaxCount"] = "10000";
+        okay &= Check(!ValidateInputInsertionSettings(many, 10u), "10000 added inputs were refused");
+        many[std::string(channel) + "MaxCount"] = "4000000000";
+        okay &= Check(ValidateInputInsertionSettings(many, 10u).has_value(), "4000000000 added inputs were accepted");
+    }
+    {
+        auto bends = DefaultSmoothSteeringSettings();
+        bends["deformationCount"] = "10000";
+        okay &= Check(!ValidateSmoothSteeringSettings(bends, 10u), "10000 bends were refused");
+        bends["deformationCount"] = "4000000000";
+        okay &= Check(ValidateSmoothSteeringSettings(bends, 10u).has_value(), "4000000000 bends were accepted");
+    }
+    okay &= Check(ValidateInputInsertionSettings(tooShort, 10u).has_value(),
+                  "hold does not fit the active pass window");
+    tooShort["steerEnabled"] = "false";
+    okay &= Check(!ValidateInputInsertionSettings(tooShort, 10u),
+                  "disabled steering refuses an impossible hold window");
+
+    settings["steerMinHoldMs"] = "0";
+    settings["accelerateEnabled"] = settings["brakeEnabled"] = "true";
+    const auto explicitDefault = CreateInputInsertionMutator(settings, 10u);
+    settings.erase("steerMinHoldMs");
+    const auto legacy = CreateInputInsertionMutator(settings, 10u);
+    for (std::uint64_t draw = 0u; draw < 256u; ++draw) {
+        okay &= Check(SameEvents(explicitDefault->Mutate({baseline, draw}).inputs,
+                                 legacy->Mutate({baseline, draw}).inputs),
+                      "explicit zero minimum changed an old setup's draw");
+    }
+    if (okay) std::cout << "steering hold: 256 bounded draws, 256 legacy comparisons, "
+                           "two segment edges and five validation cases\n";
+    return okay;
+}
+
 bool TestRedundantSteeringInsertion() {
     const auto *registration = forevertas::FindModifier(forevertas::kInputInsertionModifierId);
     auto settings = registration->defaultSettings;
@@ -3326,6 +3844,7 @@ bool TestTreeSearchConfiguration() {
                                {"escalateAfterTrees", "often"},
                                {"migrationSeconds", "-1"},
                                {"autoPromoteBest", "sometimes"},
+                               {"collectAttempts", "2000000001"},
                                {"unbranchedSegments", "keep"}};
     for (const auto &[key, invalid] : invalidEscalations) {
         OptionSettings settings = escalation;
@@ -3521,7 +4040,28 @@ bool TestSettingLabels() {
     return okay;
 }
 
+// A distance's metres and a missed gate's penalty are compared by themselves,
+// not beside the large numbers they are added to.
+bool TestParityScores() {
+    using namespace forevertas;
+    const double far = 1e12 + 1e6;   // one checkpoint before it
+    return Check(DistanceParityAgrees(far + 12.5, far + 12.5) && DistanceParityAgrees(13640.0, 13640.0) &&
+                         DistanceParityAgrees(far + 400.0, far + 400.0 + 1e-3),
+                 "the same distances were told apart") &&
+            Check(!DistanceParityAgrees(1e12 + 1.33683, 1e12 + 1.46703) && !DistanceParityAgrees(far + 12.5, 1e12 + 12.5) &&
+                          !DistanceParityAgrees(1e12 + 1.0, 13640.0) && !DistanceParityAgrees(13640.0, 13650.0) &&
+                          !DistanceParityAgrees(std::nan(""), 1e12),
+                  "other distances were taken for the same") &&
+            Check(GateParityAgrees(1e7 + 1e6 + 502283.5, 1e7 + 1e6 + 502283.5) && !GateParityAgrees(1e7 + 1e6 + 283.5, 1e7 + 1e6 + 290.0) &&
+                          !GateParityAgrees(1e7 + 2e6 + 283.5, 1e7 + 1e6 + 283.5) && !GateParityAgrees(1e7 + 1.0, 13640.0),
+                  "a missed gate's penalty was not compared by itself") &&
+            Check(ParityAgrees(100.0, 100.0005) && !ParityAgrees(100.0, 100.01), "the plain comparison changed");
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && std::string(argv[1]) == "--steering-hold-only") {
+        return TestSteeringInsertionHoldRange() ? 0 : 1;
+    }
     if (argc == 2 && std::string(argv[1]) == "--gpu-targets-only") {
         return TestEvaluationTargets() && TestCudaConfigurationCoverage() ? 0 : 1;
     }
@@ -3529,11 +4069,13 @@ int main(int argc, char **argv) {
             TestInputOnlyTimelineTimeOrigin() &&
             TestHumanDurationFormatting() &&
             TestDenseNormalization() &&
+            TestSteeringInsertionHoldRange() &&
             TestRedundantSteeringInsertion() &&
             TestMutableSuffixNormalization() &&
             TestEvaluationTargets() &&
             TestModifierComposition() &&
             TestModifierDeterminism() &&
+            TestSteeringChangeAcrossFullLock() &&
             TestExistingEventWindowPatchParity() &&
             TestSmoothIndexedParity() &&
             TestAllModifierWindowPatchParity() &&
@@ -3542,6 +4084,8 @@ int main(int argc, char **argv) {
             TestNonCanonicalModifierWindowFallback() &&
             TestModifierWindowBaselineGeneration() &&
             TestInputScriptFormatting() &&
+            TestScriptKeysAreCommands() &&
+            TestReleasedFinishMarkerDoesNotEndExport() &&
             TestKeyReleaseScriptForTmi() &&
             TestInputAdmissionLimit() &&
             TestFinishedResultInputExport() &&
@@ -3554,15 +4098,18 @@ int main(int argc, char **argv) {
             TestModifierAnchorsAndSegments() &&
             TestTreeSearchConfiguration() &&
             TestEvaluationSessionClones() &&
+            TestKeywordsUnderTurkishLocale() &&
             TestLocaleIndependentFloatingPointSettings() &&
             TestSearchControl() &&
             TestRollingThroughput() &&
             TestCudaBatchCalibrationStrategy() &&
             TestCudaCalibrationSafety() &&
+            TestParityScores() &&
             TestCudaConfigurationCoverage() &&
             TestConditionLanguageParity() &&
             TestBooleanConditions() &&
             TestTriggerConditions() &&
+            TestTurnedBoxes() &&
             TestScriptedTarget() &&
             TestReplayPathRobustness();
     return okay ? 0 : 1;

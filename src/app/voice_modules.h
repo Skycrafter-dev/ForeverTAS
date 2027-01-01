@@ -57,7 +57,7 @@ public:
     // The voice host's verdict on a module file: "" = loads and passes its
     // self-test with this app's capabilities; else why not.
     using HostCheck = std::function<QString(const QByteArray &wasm)>;
-    // Downloads url to dest, checked against sha256 and size; done("") or done(problem).
+    // Downloads url to dest, checked against sha256 (in hex, as the index has it) and size; done("") or done(problem).
     using Fetch = std::function<void(const QUrl &url, qint64 size, const QByteArray &sha256, const QString &dest,
                                      std::function<void(const QString &)> done)>;
     // Gets a small file (the index and its signature).
@@ -72,13 +72,18 @@ public:
         Bundled bundled;
         HostCheck check;
         // The host's verdict is deterministic for (module, capabilities, host):
-        // a module that passed with this key is not checked again. Empty: always check.
+        // a module that passed with this key is not checked again. Empty: checked again in every session.
         QString verdictKey;
         Fetch fetch;              // default: VerifiedDownload
         Get get;                  // default: QNetworkAccessManager
+        // The network of the default fetch and get; empty: Qt's own.
+        std::function<std::unique_ptr<QNetworkAccessManager>()> network;
     };
     explicit VoiceModules(Options options, QObject *parent = nullptr);
     ~VoiceModules() override;
+    // What must be over before the process ends (the destructor's work, once): for an app that ends without
+    // destroying this (main.cpp).
+    void shutDown();
 
     static QUrl IndexUrl();
 
@@ -88,7 +93,7 @@ public:
     QString activeVersion() const { return active_; }
     QString status() const;
     bool retryAvailable() const { return updateUnavailable_; }
-    bool busy() const { return busy_; }
+    bool busy() const { return updating_ || downloading_; }  // fetching the index or a module
     bool checking() const { return checking_; }  // a module check runs on a worker thread
     bool updatesAvailable() const { return options_.publicKey.size() == 32; }
 
@@ -99,12 +104,15 @@ public:
     bool acceptIndex(const QByteArray &index, const QByteArray &signature);
 
     // The module files to ask, in order: the one in use, the previous one,
-    // the bundled one (each already checked).
-    QStringList chain() const;
+    // the bundled one. Each passed its checks here with this host and action
+    // surface; the loader refuses a file whose bytes are not the ones that passed.
+    QList<VoiceModuleFile> chainFiles() const;
+    QStringList chain() const;  // their paths
     QString activePath() const;
 
 signals:
     void changed();
+    // The chain to load may have changed: another version is active, or a check ended.
     void activeChanged();
 
 private:
@@ -114,14 +122,19 @@ private:
     bool tryInstalled(const VoiceModuleEntry &entry);
     void download(const VoiceModuleEntry &entry);
     void reject(const VoiceModuleEntry &entry, const QString &why);
+    void announceActive();
+    void retryDownloads();
     void activate(const QString &version);
     void useBundled(const QString &why);
     void prune();
     void setStatus(const QString &status);
+    QString currentStatus() const;  // status() without a failed download
     // The module host's checks (load + self-test, seconds in the interpreter) run on a worker thread: a module
     // that already passed here with this host and action surface is accepted at once, any other is checked
     // while the window stays responsive and `done` gets the verdict (empty: passed) on this object's thread.
     bool passedBefore(const QString &sha256) const;
+    // This version may answer: listed, compatible, not rejected, passed its checks (the bundled one: passed them).
+    bool trusted(const QString &version) const;
     void verdictLater(const QByteArray &wasm, const QString &sha256, std::function<void(const QString &)> done);
     QString moduleDir(const QString &version) const;
     QString modulePath(const QString &version) const;
@@ -133,15 +146,19 @@ private:
     QString active_;
     QString previous_;
     QSet<QString> rejected_;
-    QSet<QString> skipped_;
-    QSet<QString> passed_;   // "<sha256>:<verdictKey>" of modules that passed here  // failed to download in this session: tried again at the next start
+    QSet<QString> skipped_;  // failed to download: tried again when the user asks, or at the next start
+    QString downloadProblem_;  // why, said until the user asks again
+    QSet<QString> passed_;   // "<sha256>:<verdictKey>" of modules that passed here
+    QSet<QString> verified_; // SHA-256 of modules that passed in this session
     QHash<QString, QString> failures_;
     qint64 serial_ = 0;
     QString status_;
     bool updateUnavailable_ = false;  // failed to fetch update information; offline use is independent
-    bool busy_ = false;
+    bool updating_ = false;     // fetching the index
+    bool downloading_ = false;  // fetching a module: no reselection meanwhile, its end reselects
     bool bundledOk_ = false;
-    bool checking_ = false;  // a verdict is being computed: no reselection meanwhile
+    bool checking_ = false;  // a verdict is being computed: no reselection meanwhile, its end reselects
+    bool announced_ = false; // activeChanged was emitted since the last check ended
     std::future<void> check_;  // the running check (stopped and waited for when this object goes away)
     // set when this object goes away: the running check stops at its next self-test case and its verdict is dropped
     std::shared_ptr<std::atomic<bool>> stop_ = std::make_shared<std::atomic<bool>>(false);

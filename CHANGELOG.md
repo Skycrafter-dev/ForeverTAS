@@ -1,5 +1,419 @@
 # Changelog
 
+## 0.5.2
+
+### Searches on graphics cards
+
+- **Exact physics on graphics cards is many times faster**, with the same
+  results as on the processor. In a plain search on a Stadium map an RTX 5060
+  makes about 430,000 attempts a second. Every target, condition and pass gains.
+  A search with a simple condition is about as fast as one without.
+- **Approximate search is gone:** every search now runs on the game's exact
+  physics, on the processor and on graphics cards, so what a search finds is
+  what the game does. Tabs, setups and searches saved for approximate search
+  open as before and search on exact physics; ForeverTAS says so once. Results
+  found with it stay in History: they were always checked on exact physics.
+- **Gates on every device:** the Gates target now searches on NVIDIA and AMD
+  graphics cards, too.
+- **Longer custom targets and conditions on graphics cards:** up to 2,048
+  operations instead of 256, as many lines as you like instead of 16, and up to
+  32 different `car.prev` values instead of 8.
+- **Searches start sooner:** a search uses the map that the race view has open
+  instead of loading it again, large maps load faster, and a map with scripts
+  opens at once when you come back to it.
+- **Graphics cards start fast:** Calibrate is on at first, so a card tries
+  larger batches in its first search and keeps the fastest size. Before, a new
+  install searched 256 attempts at once, far below what a card can do. A number
+  you set yourself stays in use.
+- **Little free memory on a graphics card:** a search takes the largest batch
+  that fits, waits while another program holds the memory, and goes on with
+  larger batches once it is free. Stop ends the wait. An 8 GB card with 1 GB
+  free searches steadily, in smaller batches and so more slowly. With too little
+  free a search says so at its start; how little that is depends on the map and
+  the search (on a Stadium map 0.7 GB was still enough, maps with stunts or
+  scripts need more).
+- **The screen stays responsive:** a search on a graphics card gives the card
+  back every few hundredths of a second, also when it runs a whole race. Before,
+  a long race kept the card busy until it was over, and the screen could freeze.
+
+### New targets and search options
+
+- **Entry time + speed target:** scores the first time the car enters a box or a
+  shape, by how early and how fast it gets in, with a slider between the two.
+  While no run gets in, the one that comes closest wins. Its tile is next to the
+  other targets on every map; choose the box or shape in it.
+- **Anti-triggers:** boxes and shapes the car must not touch. An attempt that
+  touches one during its time window is rejected. Add them in the new
+  **Conditions** panel, where you can also switch one off, change its time
+  window or remove it. They work with every search and engine, and in rooms.
+- **Car pose** can switch to the fastest speed or the earliest time once the car
+  is within your pose tolerance.
+- **Speed** can require the speed to hold for several ticks within an allowed
+  drop, so a one-tick spike (an uber) does not win.
+- **Added inputs** can set a shortest and longest steering hold.
+- **Collect improvements before building on the best:** with **Build on each new
+  best** on, **Attempts before building on the best** lets the search make that
+  many attempts from the same run, then go on from the best one it found. 0
+  builds on every new best at once, as before.
+- **TMUnlimiter:** replays driven with this mod and maps built with it now run
+  as in the game, on every engine: blocks that were moved, turned, resized or
+  come from other environments, blocks made by players (from the Blocks folder
+  of your TrackMania documents, with their textures), blocks that move during
+  the race (also checkpoints and the finish), magnets, clips and triggers that
+  change the car, its size or its model, and the scripts of TMUnlimiter 2.0
+  maps, also when a script ends the run. Maps opened without a replay are built
+  as the mod builds them. The In-game and Simplified views show the same map.
+  When a map uses something of the mod that ForeverTAS cannot simulate yet, or a
+  block is missing, the race view says what it is.
+- **Replay verdicts as the game gives them:** a replay is **valid** only when
+  the game itself accepts it. When it repeats only with something the game's own
+  check doesn't have (another countdown length, the map as TMUnlimiter builds
+  it, your own map file, a script's random numbers...), it is valid with that
+  listed. An invalid replay says why when the file shows it, for example that a
+  saved state was loaded during the run. The race view, the Base panel and MCP
+  give the same verdict, and `ForeverTAS --validate FILE --packs DIR` gives it
+  from the command line.
+- **Headless search:** run a local search from the command line, with the same
+  settings as the app, and save the result without opening a window (with a
+  container example).
+- **Windows: the physics runs about a third faster** (the engine is now
+  optimized across files, as on Linux).
+- **Headless searches on CUDA or HIP** (`--search`) say when the GPU support is
+  not installed and how to get it, instead of "sandbox simulation could not
+  start".
+
+### Conditions and Custom targets
+
+- **The Conditions panel:** your rules and the anti-triggers now have their own
+  panel (**View > Conditions**, next to Target). The Triggers panel only places
+  boxes, shapes and car poses; which one a target uses is chosen in the Target
+  panel.
+- **Look back over the last ticks:** `ticks_at_least`, `ticks_ago`, `sum_ticks`
+  and `max_ticks` read up to the last 0.32 s of the run, for example "a wheel on
+  the ground for 0.2 s". They can also go inside each other, for example
+  `max_ticks(20, sum_ticks(8, car.speed))`, which reaches further back.
+- **The car's spin about its own axes:** `car.velocity.localpitch`, `localyaw`
+  and `localroll`.
+- **`car.pitch` goes on to 180 degrees:** when the car goes past vertical, its
+  pitch keeps counting (100, 120, up to 180 on its roof) and `car.yaw` and
+  `car.roll` stay as they were. Before, the pitch turned back at 90 and yaw and
+  roll jumped by 180. Up to a pitch of 90 all three are as before. Rules made
+  for a car on its roof or lying past its side must be looked at again:
+  `car.roll` now stays within 90 degrees.
+- **`car.cps` counts laps too:** every pass of the lap line and the finish is a
+  checkpoint. On a map with 2 checkpoints, `car.cps = 3` is the finish, or the
+  end of the first lap. Saved rules that waited for a checkpoint of a later lap
+  need a higher number. `car.completed_laps` still counts laps alone. In a room,
+  searches that read the car's angles or `car.cps` go only to computers with
+  0.5.2 or newer.
+- **Surfaces have names:** `car.wheels.frontleft.surface = surface.ice` instead
+  of the number 3. The Properties and functions panel lists them under
+  `surface`. (From an idea in jakubschenk's condition builder.)
+- **Compare with the last improvement:** for example, require every new best to
+  gain height. It works with every search (Basic, Tree and Adaptive), on the
+  processor, on graphics cards and on several devices at once, and in rooms and
+  groups. The same setup accepts the same attempts on a processor and on a
+  graphics card.
+- **Stunt points** in Conditions and Custom targets on Stunts maps, on the
+  processor and on NVIDIA and AMD cards.
+- **Distance from the car to a checkpoint or the finish**, measured on the car's
+  real collision shape. `checkpoint(0)` is the first checkpoint: they are
+  numbered from 0, as in the race view.
+- **For your own Custom targets:** `first`, `entry_time` and `entry_speed`, the
+  parts the Entry time + speed target is made of.
+- **Tree and Adaptive** respect condition windows: a temporary best can't win if
+  it breaks an Always rule later in the window. Always and Once rules that read
+  the search clock or the attempt number now work in Tree and Adaptive too.
+
+### Interface
+
+- **Handles of a box in the race view:** all at its center, the same size on
+  screen near and far, and never behind the map or the box: arrows move it, the
+  squares between two arrows slide it in their plane, the cubes on the arrows
+  resize it (the white one in the middle, all sides at once). The handle under
+  the pointer lights up, and a drag follows the pointer exactly.
+- **Boxes turn:** drag a circle around a box's handles to turn it about one of
+  its axes (hold Ctrl for steps of 15 degrees; the white circle turns it about
+  the line of sight), or type its **Rotation** in the Triggers panel. The box
+  target, `inside(box1)`, `distance(car.position, box1)` and settings codes use
+  the turned box, on every device. While a circle is dragged, the angle turned
+  so far is written beside it.
+- **A car pose has the same handles as a box:** arrows and squares move it,
+  circles turn it (Ctrl for steps of 15 degrees). They replace its bars and
+  balls, and show for the trigger being edited.
+- **Boxes are easier to see:** more solid, with their edges drawn.
+- **Search controls panel:** Start and Stop have their own panel, so they stay
+  visible while History is open.
+- **Compare with inputs:** the comparison car can come from pasted inputs, the
+  current Base, a History result or a saved TAS of the same map, not only from a
+  replay. Its timing can be moved earlier or later in **Graphics > Runs**
+  without changing its splits or inputs, also by part of a second such as -0.35
+  (with a point or a comma).
+- **Number fields accept arithmetic** such as `65536/2` when you press Enter; an
+  invalid expression keeps the last value.
+- **Splits** show when the run enters your search triggers, next to the
+  checkpoints.
+- **Current Best and History** keep their result columns readable in narrow
+  panels; choose the columns, and Copy stays visible in Current Best.
+- **History** shows the recorded time first, lists the newest restarts first,
+  remembers how you sorted it, shows the car's speed at the scoring tick (Point,
+  Box entry, Pose), and how many metres a missed Distance result had left.
+- **Trajectory trail:** show only the part of the path just before the playhead
+  (0 shows the whole path).
+- **Wheel lock** can take its anchor from a collision corner you pick in
+  Wireframe.
+- **Help for Custom targets** with examples for weighting several goals and for
+  a pose with its approach direction.
+- **Small windows:** in a window smaller than 1420 × 820 pixels, the panels,
+  menus and text are drawn smaller, so your layout still fits and keeps its
+  shape. They grow back with the window, up to the zoom you chose in the View
+  menu, and never get smaller than 70 %. The same window size always shows the
+  same layout, after a restart too.
+
+### Graphics
+
+- **Wireframe over textures:** the collision lines on top of In-game and
+  Simplified graphics, without switching modes. Over In-game they are the
+  Wireframe view's own: each edge coloured by how many triangles meet at its
+  ends, and the edges of moving blocks move with them.
+- **The real car in Simplified:** **Graphics > Use the real car model** shows
+  the Stadium car instead of the simple shape.
+- **Large In-game maps** need less processor time per frame, with the same
+  image.
+- **Simplified** no longer shows the editor helper next to booster ramps, holes
+  and grey strips in dirt hills, or spikes on dirt. Wire nets are see-through
+  instead of solid, dirt roads are brown instead of grey, and other cars show
+  above the water on Bay, Coast, Island and some Rally maps, also where the map
+  has glass or roofs.
+- **Race view, Neutral** no longer shows what only the map editor shows of a
+  block, such as a checkpoint's arrow and frame. The game does not draw them.
+- **Building from source includes the In-game view:** its module is now part of
+  ForeverTAS and is built against ForeverViewer at a pinned commit, the same way
+  releases build it (`-DFOREVERTAS_BUILD_RENDER_MODULE=OFF` leaves it out).
+
+### Voice (experimental)
+
+- **Voice module 0.5.0-preview.70 is bundled.** It understands more ways to say
+  steering holds, speed holds, pose goals and the other new settings, and sets
+  them without starting a search.
+- **New by voice:** the Entry time + speed target and its slider; anti-triggers
+  go to the Conditions panel; conditions can ask for the car's spin or the last
+  ticks; graphics options, comparing with inputs and the Search controls can be
+  set by voice too.
+- **Checkpoints:** a command can use the loaded run's real checkpoint time; you
+  don't have to read it out. Checkpoints are numbered from 0, as in the race
+  view.
+- **Comparison timing:** "delay the comparison by two seconds" moves it from
+  where it is now, and Undo puts it back.
+- **Parakeet** recognizes more search words, and a plan can set a Distance
+  target with an exact time.
+- **Guided actions** open the right panel, and Review stays open when you click
+  Apply or press Ctrl+Enter.
+- **Questions and unclear readings** are less likely to change something or
+  start a search by mistake.
+- **Voice updates now install.** Until now (0.5.0 and 0.5.1), every downloaded
+  voice version was refused and the bundled one stayed in use.
+
+### Fixed: closing, saving and crashes
+
+- **Linux with an NVIDIA card on Wayland:** closing the window could hang for
+  good. It now always closes.
+- **Windows:** closing now finishes the last save before the app ends. Before,
+  it could leave a temporary file (`tabs.json.XXXXXX`) in the results folder;
+  leftover ones are deleted at the next start.
+- **Damaged files** (maps, replays, packs, car and block files) are refused with
+  a message instead of crashing the app or filling the memory.
+- **Crashes leave a crash report in more cases:** a stack overflow, an abort,
+  and a failure on any thread on Windows. A Windows report keeps every line,
+  whatever your user name is.
+- **A search no longer stops when its results can't be saved** (a full disk, a
+  disconnected drive): ForeverTAS keeps trying, tells you once, and a failed or
+  stopped search keeps its best in History.
+- **After a crash, History brings back the last saved best**, marked as
+  recovered.
+- **Open tabs that can't be saved** are reported and saved later. Tabs on a
+  results drive that comes back after the app started are kept, and draft inputs
+  in a tab without a map are saved when the app closes.
+- **Two windows** no longer save over each other's setups and settings; only one
+  window opens per results folder, and an open window is no longer reported as a
+  session that crashed.
+- **Typed values are kept** when you switch tabs or close the window, and Undo
+  keeps linked input windows, the automatic device choice and the base shown.
+  New random seeds are no longer an undo step.
+- **Closing a tab or the app** never cuts off a background task or waits on it.
+- **Linux:** the memory used to load a map is given back once the map is in, so
+  memory use no longer grows with each map you open.
+
+### Fixed: searches and results
+
+- **An attempt ends with its finish on every device.** On a graphics card,
+  searches for speed, a point, a car pose, the distance to a checkpoint or the
+  finish, a box, a shape or gates went on scoring the car while it rolled on
+  after the finish, when their time window reached past it. On a processor they
+  always stopped at the finish. Such a search can now give another result on a
+  graphics card than before, and a best that you saved from after the finish is
+  not reached again.
+- **Several checkpoints at the same moment:** a Checkpoint time or Distance
+  target set to any of them now finds it on a graphics card too. The search
+  ended there without a result.
+- **Finish time on a graphics card:** of two runs with the very same time, the
+  one with fewer inputs now wins, as on the processor.
+- **Checkpoint distance:** when the car had touched the trigger without the game
+  counting it, a search on the processor no longer looked for deeper touches
+  later in the run, and History showed that result as a time.
+- **The countdown:** some replays left their recording at the start on maps
+  where the car already rolls during the countdown. Each replay now uses the
+  countdown it was recorded with.
+- **Exact GPU searches on Stadium maps** match the processor there (the
+  collision flags were missing).
+- **AMD, Distance around walls** measures along the route again instead of
+  straight through walls.
+- **GPU searches no longer insert Gas** on segments that only use digital
+  inputs, and Race exports keep the same control timing, including inputs
+  between ticks.
+- **More replays open:** United's own medal replays and replays from before
+  Forever give their inputs. A replay that holds no inputs now says so.
+- **A pass can change the steering by up to 131072** (2), from full left to full
+  right. It stopped at 65536 (1).
+- **Results of searches in segments** (Adaptive escalation, Tree) no longer show
+  `rel left` and `rel right` lines that do nothing.
+- **Telemetry and the Conditions preview** show the burnout (`car.burnout`,
+  `car.burnout_phase`) and the distance to a wheel's shape. Searches always read
+  them right.
+- **Basic** shows the car's state at the tick that earned the score, not at a
+  later tick.
+- **A Custom target's result** keeps the time and car state of the first tick
+  that reached the score, on every engine.
+- **Tree search** keeps its shared segments on physics ticks even when your
+  window starts between two ticks.
+- **Tree search and Adaptive escalation** on a graphics card could put back the
+  wrong steering or gas after a changed part, when the run had used the keyboard
+  or an analog input before it.
+- **Exact physics on the processor** could miss a light touch with a very thin
+  part of a block.
+- **Exact physics on the processor** could find a contact the game doesn't have,
+  or miss one, when the car only just touched an edge. This was very rare: none
+  of the replays we checked had it.
+- **When a map's script makes the Stadium car larger,** exact physics on the
+  processor now uses the larger car for its contacts too.
+- **Building from source with GCC 13.3** no longer stops at an error in the
+  exact physics for the processor, and ForeverValidator builds with GCC for
+  Windows (MinGW) again.
+- **Searches keep the right map loaded,** Tree and Adaptive keep the car at a
+  Custom target's best tick, and GPU searches recover when a buffer did not fit.
+  Stunts searches on the GPU re-run lost attempts with their points.
+- **Distance around walls** uses a bounded amount of memory.
+- **Input exports** are no longer empty when an inactive finish marker is
+  present. Extra analog steering is only removed from Race results when playback
+  stays the same.
+- **Replay extraction** no longer overwrites Base edits you made while it ran.
+- **A file that can't be opened** says why in plain words, for example that
+  blocks of its map are missing.
+- **Run and settings codes:** run codes over 3 hours are refused before
+  simulating; settings codes keep the defaults they were made with; replays keep
+  their controls when key and analog input share a tick.
+- **Conditions and Custom targets** accept more valid scripts (a `let` vector in
+  `distance()`, a `let` as the target value, values missing on some ticks) and
+  refuse scripts that would grow without limit.
+- **CPU speed searches** skip simulating attempts that would drive exactly like
+  Base, with the same attempt counting and stop rules.
+- **GPU modules** are replaced when their contents change, and a GPU fault names
+  the device that needs a restart without marking the others unavailable.
+- **Distance and Checkpoint time** list every checkpoint of the map to pick,
+  also when the shown run reaches none. The number of checkpoints still before
+  the target was one too low in the results, and the line under the target said
+  "Reached" for any checkpoint the run touched.
+
+### Fixed: interface and graphics
+
+- **Floating panels** no longer jump when clicked, are always in the same places
+  in a window of the same size (also after a restart), and their header buttons
+  bring them to the front. Long menus reach their last row at any zoom, and the
+  guided cursor opens panels whose tab or section is hidden.
+- **History** no longer jumps to its top when a restart comes in while newest or
+  best is sorted first.
+- **Up and Down** go to the right column after typing or deleting a character in
+  the telemetry, a custom target's script and other text boxes.
+- **Menus** (tabs, History rows) act on the item they were opened for, the close
+  question names the tab it closes, and Ctrl+Q quits on Windows.
+- **Triggers:** the fields edit the trigger you are editing, a shape's outline
+  stays on its own shape while you draw it, and a trigger another tab's target
+  uses is not removed.
+- **Keyboard layouts:** number fields accept a decimal comma, camera and race
+  keys work on every layout, and trigger names with accents work in Conditions.
+- **Pose editing** keeps the orientation when copying a nearly vertical pose,
+  and dragging yaw wraps smoothly past 180°. See-through pose targets no longer
+  show dark bands where the car's rails cross.
+- **Panel tabs** that don't fit in their group's header go on to a second row,
+  so every name stays whole, also in a collapsed floating group, and a panel
+  alone in a group is never narrower than its name. Panels shown as side tabs
+  keep their full width next to the tabs, so their text is no longer cut.
+- **Graphics** scrolls when its panel is short, so the trail setting and the
+  list of overlays can always be reached, and a slider's label goes above it in
+  a narrow panel instead of a word per line.
+- **Playback** tips name the key that is bound (Faster showed empty brackets),
+  and follow a key you change.
+- **Custom targets** without an end time show "search end" instead of 0.00 s and
+  draw their window to the search's end in the race view, and Scripted telemetry
+  names the target in use (Entry time + speed, or your own) instead of "Custom".
+  Its panel is as tall as its lines.
+- **Speed overlays** hide the alignment arrow and cone when alignment is off.
+- **Inputs** keeps your scroll position and line when the Base inputs change in
+  the same tab.
+- **The Conditions caret** stays in the right column when you move down after an
+  edit, and dock headers no longer disappear when you click their edge.
+- **Graphics:** switching maps, closing during a load and low graphics memory no
+  longer leave a half-loaded map. Savestates stay with their map, a rewind
+  always ends, and shader and light-map caches are written whole and kept to a
+  bounded size.
+- **Video export** asks before it replaces a video, and closing the app ends an
+  export cleanly.
+- **Video export on a computer where Vulkan can't start** (for example Windows
+  without a graphics card) says so in plain words instead of showing a Vulkan
+  error code.
+- **Windows paths** with letters outside your Windows code page (Packs, replays,
+  caches, workers) open correctly, and a result file never gets a reserved
+  Windows name.
+- **A12 Guided First Run** finds more Steam installations, including the
+  original TrackMania United folder.
+- **Code panel:** when the debugger itself (LLDB) stops, it says so and that the
+  simulation was not at fault. A pause where the engine has many variables shows
+  their values at once; it took about 10 seconds, and the next step waited for
+  it.
+- **Splits** update only the rows that change, much faster with many boxes.
+- **Voice:** the microphone's "Ready", "Loading" or "Muted" no longer lies over
+  the buttons beside it.
+- **Conditions:** the anti-triggers are below the rules.
+- Panels such as Target could be open in the View menu and nowhere to be seen:
+  in older versions a click on the top edge of the panel in front hid the tabs
+  of its whole group. Tabs hidden that way come back; View > (the panel) >
+  Header still hides a header.
+
+### Fixed: updates, rooms and connected apps
+
+- **Updates:** the app always comes back after an AppImage update, a Windows
+  update goes through while an AI assistant is connected, old installers are
+  deleted, and a GPU module that can't be loaded says so instead of downloading
+  again at every start.
+- **Voice control:** holding the talk key no longer cancels a guided visit; text
+  that is too long or a request that is too complex is refused with the reason
+  instead of turning the voice module off; a busy window keeps always-listening
+  on; and only a checked module version is loaded.
+- **Rooms, groups and TAS together:** searches end when they should and only
+  then, a lending computer survives malformed messages, a computer that drops
+  out keeps its best, other people's names and settings are shown as plain text
+  and never move your own triggers, and a computer lent to several groups is
+  judged per connection. The new targets and conditions work in rooms with
+  computers on 0.5.2.
+- **Stop in a room** ends within 3 s when a computer no longer answers; the
+  search stayed on "Stopping". After Stop, the status no longer goes back to a
+  stage such as "Applying baseline inputs".
+- **Remote Stop** cancels a slow worker and gives control back instead of
+  leaving either side waiting.
+- **AI assistants (MCP)** see when ForeverTAS closed and find it again when it
+  runs, and two requests with the same number each get their own answer.
+- **Long voice sessions** reuse their temporary memory.
+
 ## 0.5.1
 
 ### Fixed

@@ -7,6 +7,7 @@
 // with FTAS_REMOTE_CPU=1).
 #include "app/compute_modules.h"
 #include "app/remote/remote_codec.h"
+#include "searches/release_search_features.h"
 #include "app/app_settings.h"
 #include "app/remote/remote_groups.h"
 #include "app/remote/remote_search.h"
@@ -19,13 +20,19 @@
 #include <QCoreApplication>
 #include <QEventLoop>
 #include <QJsonArray>
+#include <QJsonDocument>
 #include <QNetworkAccessManager>
 #include <QTimer>
+#include <QHostAddress>
+#include <QWebSocket>
+#include <QWebSocketServer>
 #include <QStandardPaths>
 #include <QUuid>
 #include <QElapsedTimer>
 #include <QProcess>
 #include <QTemporaryDir>
+#include <QDir>
+#include <QTcpServer>
 #include <QFile>
 #include <QThread>
 #include <QUrl>
@@ -33,6 +40,7 @@
 #include <atomic>
 #include <functional>
 #include <iostream>
+#include <memory>
 #include <thread>
 
 namespace {
@@ -48,6 +56,10 @@ void Process(int milliseconds) {
         QThread::msleep(1);
     }
 }
+
+// What is waited for comes as soon as it can: the time only ends a wait for what never comes (a busy computer may
+// need many times longer than a free one).
+constexpr int kNeverComesMs = 60000;
 
 SearchRequest Request(const char *packs, const char *replay) {
     SearchRequest request{packs, replay};
@@ -67,6 +79,203 @@ SearchRequest Request(const char *packs, const char *replay) {
     request.searchAlgorithm.settings["autoPromoteBest"] = "false";
     request.simulationHorizonMs = 5000u;
     return request;
+}
+
+// A machine lending to several groups at once: what one connection's end
+// means follows from that connection alone, whatever the others' state.
+int LendToSeveral() {
+    int failures = 0;
+    const auto check = [&failures](bool ok, const char *what) {
+        std::cout << (ok ? "ok   " : "FAIL ") << what << std::endl;
+        if (!ok) ++failures;
+    };
+    const auto wait = [](const std::function<bool()> &done) {
+        QElapsedTimer clock;
+        clock.start();
+        while (!done() && clock.elapsed() < kNeverComesMs) Process(5);
+        return done();
+    };
+    // a relay's group that lets everyone in
+    struct Group {
+        QWebSocketServer server{QStringLiteral("group fixture"), QWebSocketServer::NonSecureMode};
+        std::unique_ptr<QWebSocket> machine;
+        int joined = 0;
+    };
+    const auto open = [](Group &group) {
+        QObject::connect(&group.server, &QWebSocketServer::newConnection, &group.server, [&group] {
+            group.machine.reset(group.server.nextPendingConnection());
+            ++group.joined;
+        });
+        return group.server.listen(QHostAddress::LocalHost, 0);
+    };
+    const auto closed = [](Group &group, int code) {
+        group.machine->close(static_cast<QWebSocketProtocol::CloseCode>(code));
+    };
+    const auto lend = [](const QUrl &address) {
+        LentConnection connection;
+        connection.address = address;
+        connection.label = QStringLiteral("a group");
+        connection.lending = true;
+        connection.worker = std::make_unique<RemoteWorker>(
+                QDir::tempPath(),
+                [](const SearchRequest &, const SearchRunControl *) -> SearchResult {
+                    throw std::runtime_error("the fixture gives no search");
+                },
+                QJsonObject{{"cpu", QJsonObject{{"name", "fixture"}, {"threads", 1}}}});
+        connection.worker->setGroup(true);
+        return connection;
+    };
+    const auto addressOf = [](const QTcpServer &server) {
+        return QUrl(QStringLiteral("ws://127.0.0.1:%1").arg(server.serverPort()));
+    };
+    const auto addressOfGroup = [](const Group &group) {
+        return QUrl(QStringLiteral("ws://127.0.0.1:%1").arg(group.server.serverPort()));
+    };
+    {
+        // the last group has not let the machine in (it takes the connection and never answers)
+        Group first;
+        QTcpServer silent;
+        if (!open(first) || !silent.listen(QHostAddress::LocalHost, 0)) return 1;
+        std::vector<LentConnection> connections;
+        connections.push_back(lend(addressOfGroup(first)));
+        connections.push_back(lend(addressOf(silent)));
+        QObject context;
+        KeepLending(connections, &context, [](bool) {}, 20);
+        check(wait([&] { return first.joined == 1 && connections[0].worker->joined(); }) &&
+                      !connections[1].worker->joined(), "the first group let it in, the last did not yet");
+        closed(first, 1001);
+        check(wait([&] { return first.joined == 2 || connections[0].over; }) && first.joined == 2 && !connections[0].over,
+              "a drop of the first is connected again");
+    }
+    {
+        // the machine leaves the first group while it lends to the last
+        Group first, last;
+        if (!open(first) || !open(last)) return 1;
+        std::vector<LentConnection> connections;
+        connections.push_back(lend(addressOfGroup(first)));
+        connections.push_back(lend(addressOfGroup(last)));
+        QObject context;
+        int ended = 0;
+        bool anyJoined = false;
+        KeepLending(connections, &context, [&](bool any) { ++ended; anyJoined = any; }, 20);
+        check(wait([&] { return connections[0].worker->joined() && connections[1].worker->joined(); }),
+              "both groups let it in");
+        closed(first, 4003);
+        check(wait([&] { return first.joined == 2 || connections[0].over; }) && first.joined == 1 &&
+                      connections[0].over && !connections[1].over && ended == 0,
+              "a group left is not connected again, the other goes on");
+        closed(last, 1001);
+        check(wait([&] { return last.joined == 2 || connections[1].over; }) && last.joined == 2 && ended == 0,
+              "a drop of the other is connected again");
+        check(wait([&] { return connections[1].worker->lastCloseCode() == 1001 && last.machine; }), "and it is back");
+        Process(50);
+        closed(last, 4003);
+        check(wait([&] { return ended == 1; }) && anyJoined && connections[1].over,
+              "lending ends with the last group left");
+    }
+    return failures == 0 ? 0 : 1;
+}
+
+// Exercise actual hub and lender state machines but hold the lender's
+// iteration claim in an isolated loopback transport, simulating a delayed
+// round trip during Stop. The injected search waits for the grant and never
+// runs a simulation, driver, or real relay.
+int StopWithDelayedGrant(const char *packs, const char *replay) {
+    // (how soon the deadline comes: remote_stop_drain_tests, on a clock of its own)
+    const auto wait = [](const auto &done) {
+        QElapsedTimer clock;
+        clock.start();
+        while (!done() && clock.elapsed() < kNeverComesMs) Process(5);
+        return done();
+    };
+    RemoteHub hub;
+    const auto port = hub.listen();
+    if (!port) return 1;
+    QWebSocketServer wire(QStringLiteral("private delayed grant fixture"), QWebSocketServer::NonSecureMode);
+    if (!wire.listen(QHostAddress::LocalHost, 0)) return 1;
+    QWebSocket toHub;
+    toHub.open(QUrl(QStringLiteral("ws://127.0.0.1:%1").arg(port)));
+    if (!wait([&] { return toHub.state() == QAbstractSocket::ConnectedState; })) return 1;
+
+    std::unique_ptr<QWebSocket> toWorker;
+    QString heldClaim;
+    bool lenderCancelled = false, lenderFinished = false;
+    int stops = 0, cancels = 0;
+    QObject::connect(&wire, &QWebSocketServer::newConnection, &wire, [&] {
+        toWorker.reset(wire.nextPendingConnection());
+        QObject::connect(toWorker.get(), &QWebSocket::textMessageReceived, &wire, [&](const QString &text) {
+            const auto message = QJsonDocument::fromJson(text.toUtf8()).object();
+            const auto type = message.value(QStringLiteral("type")).toString();
+            if (type == QStringLiteral("claim")) {
+                heldClaim = text;
+                return;
+            }
+            if (type == QStringLiteral("error")) {
+                lenderFinished = true;
+                lenderCancelled = message.value(QStringLiteral("kind")).toString() == QStringLiteral("cancelled");
+            }
+            toHub.sendTextMessage(text);
+        });
+    });
+    QObject::connect(&toHub, &QWebSocket::textMessageReceived, &wire, [&](const QString &text) {
+        const auto type = QJsonDocument::fromJson(text.toUtf8()).object().value(QStringLiteral("type")).toString();
+        if (type == QStringLiteral("stop")) ++stops;
+        if (type == QStringLiteral("cancel")) ++cancels;
+        if (toWorker) toWorker->sendTextMessage(text);
+    });
+    const auto wireAddress = QStringLiteral("ws://127.0.0.1:%1").arg(wire.serverPort());
+    RemoteWorker worker(QString::fromLocal8Bit(packs),
+            [](const SearchRequest &, const SearchRunControl *control) -> SearchResult {
+                control->claimIterations(1u);
+                throw std::runtime_error("the fixture unexpectedly granted the attempt");
+            }, QJsonObject{{"cpu", QJsonObject{{"name", "fixture"}, {"threads", 1}}}});
+    worker.connectTo(QUrl(wireAddress));
+    if (!wait([&] { return !hub.workers().isEmpty(); })) return 1;
+    const auto workerId = hub.workers().front();
+    auto request = Request(packs, replay);
+    request.backend = PhysicsBackend::OptimizedCpu;
+    request.parallelSampleCount = 1u;
+    std::atomic<bool> stop{false}, returned{false};
+    SearchRunControl control;
+    control.stopRequested = [&] { return stop.load(); };
+    std::string failure;
+    std::thread search([&] {
+        try {
+            hub.runOnWorker(workerId, request, &control);
+        } catch (const std::exception &error) {
+            failure = error.what();
+        }
+        returned = true;
+    });
+    const bool waitingForGrant = wait([&] { return !heldClaim.isEmpty(); });
+    stop = true;
+    const bool deadlineReturned = wait([&] { return returned.load(); });
+    const bool released = wait([&] { return lenderFinished; });
+    // Always drain or disconnect the fixture even on red; no job is left
+    // running. Do not count this teardown signal as the deadline Cancel.
+    const int cancelCount = cancels;
+    if (!released && toWorker) {
+        const auto claim = QJsonDocument::fromJson(heldClaim.toUtf8()).object();
+        if (claim.contains(QStringLiteral("job"))) {
+            const QJsonObject cleanup{{"type", "cancel"}, {"job", claim.value(QStringLiteral("job"))}};
+            toWorker->sendTextMessage(QString::fromUtf8(QJsonDocument(cleanup).toJson(QJsonDocument::Compact)));
+            wait([&] { return lenderFinished; });
+        }
+    }
+    if (!deadlineReturned) {
+        toHub.abort();
+        wait([&] { return returned.load(); });
+    }
+    search.join();
+    if (!waitingForGrant || !deadlineReturned || !released || !lenderCancelled || stops != 1 || cancelCount != 1 ||
+        failure.find("did not finish in time after stopping") == std::string::npos) {
+        std::cerr << "remote Stop with delayed grant: claim " << waitingForGrant << " timeout " << deadlineReturned
+                  << " lender finished " << released << " cancelled " << lenderCancelled
+                  << " Stop " << stops << " Cancel " << cancelCount << ": " << failure << '\n';
+        return 1;
+    }
+    std::cout << "remote Stop with delayed grant: one Stop, one deadline Cancel, lender claim released\n";
+    return 0;
 }
 
 // FTAS_REMOTE_GROUP=1 (with the app as the 3rd argument): ForeverTAS@home on the relay. Two lent machines (one
@@ -157,9 +366,6 @@ int GroupTest(const char *packs, const char *replay, const QString &app) {
         return 1;
     }
     SearchRequest request = Request(packs, replay);
-    // FTAS_REMOTE_APPROXIMATE: the group's searches on approximate physics (the machines' twin), promoting
-    request.approximatePhysics = qEnvironmentVariableIsSet("FTAS_REMOTE_APPROXIMATE");
-    if (request.approximatePhysics) request.searchAlgorithm.settings["autoPromoteBest"] = "true";
     std::atomic_bool stopAlice{false};
     std::atomic<std::size_t> sharedAt{0u};   // how often both searches held a machine at once
     const auto search = [&](const std::string &who, std::uint64_t limit, std::size_t *mostMachines) {
@@ -567,16 +773,58 @@ int RoomLendingTest(const char *packs, const char *replay, const QString &app) {
     return failures == 0 ? 0 : 1;
 }
 
+
+int TestReleaseHolds() {
+    using namespace release_search;
+    const auto rejects = [](const auto &call, const char *notice) {
+        try {
+            call();
+        } catch (const std::invalid_argument &error) {
+            if (std::string_view(error.what()) == notice) return;
+            throw;
+        }
+        throw std::runtime_error("a held feature passed the remote request codec");
+    };
+    try {
+        SearchRequest ordinary{"unused", "unused"};
+        const QJsonObject wire = EncodeRequest(ordinary);
+        (void)DecodeRequest(wire, "unused", "unused");
+        if (!kLastImprovementCar) {
+            auto held = ordinary;
+            held.condition = CompileConditionScript("car.y > last_improvement.y").program;
+            if (!held.condition) throw std::runtime_error("held condition no longer parses");
+            rejects([&] { (void)EncodeRequest(held); }, kLastCarNotice);
+            QJsonArray rows;
+            for (const auto &op : held.condition->cuda.instructions)
+                rows.append(QJsonArray{static_cast<int>(op.opcode), static_cast<int>(op.value), op.x, op.y, op.z});
+            auto received = wire;
+            received.insert("condition", QJsonObject{{"instructions", rows}});
+            rejects([&] { (void)DecodeRequest(received, "unused", "unused"); }, kLastCarNotice);
+        }
+        std::cout << "Remote codec preserved ordinary requests and refused held features\n";
+        return 0;
+    } catch (const std::exception &error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
     QCoreApplication application(argc, argv);
     QCoreApplication::setApplicationVersion(QStringLiteral(FOREVERTAS_VERSION));   // as the app's
+    std::cout << std::unitbuf;   // (a run that is ended for its time shows how far it came)
+    if (argc == 2 && QString::fromLocal8Bit(argv[1]) == QStringLiteral("--release-holdouts"))
+        return TestReleaseHolds();
+    if (argc == 2 && QString::fromLocal8Bit(argv[1]) == QStringLiteral("--lend-several")) return LendToSeveral();
     if (argc != 3 && argc != 4) {
         std::cerr << "usage: forevertas-remote-tests PACKS REPLAY [FOREVERTAS (the worker as its own process)]\n";
         return 2;
     }
     const char *packs = argv[1], *replay = argv[2];
+    if (argc == 4 && QString::fromLocal8Bit(argv[3]) == QStringLiteral("--stop-delayed-grant"))
+        return StopWithDelayedGrant(packs, replay);
     app::ComputeModules &modules = app::ComputeModules::Instance();
     // with no GPU here (FTAS_REMOTE_AS_APP: as a window on a computer with none) only the CPU parts run
     const bool localGpu = modules.Status(PhysicsBackend::Cuda).ready;
@@ -693,7 +941,7 @@ int main(int argc, char **argv) {
         std::cout << "waiting for a worker: ForeverTAS --worker " << joinAt.toStdString() << std::endl;
     QElapsedTimer waiting;
     waiting.start();
-    while (hub.workers().isEmpty() && waiting.elapsed() < (external ? 40000 : 10000)) Process(20);
+    while (hub.workers().isEmpty() && waiting.elapsed() < (external ? 40000 : kNeverComesMs)) Process(20);
     if (hub.workers().isEmpty()) {
         std::cerr << "the worker did not join\n";
         thread.quit();
@@ -732,19 +980,21 @@ int main(int argc, char **argv) {
         };
         std::optional<SearchResult> result;
         std::string failure;
+        std::atomic<bool> over{false};
         std::thread running([&] {
             try {
                 result = modules.RunSearch(request, devices, &control);
             } catch (const std::exception &error) {
                 failure = error.what();
             }
+            over = true;
         });
-        while (!result && failure.empty()) Process(20);   // the hub answers the worker meanwhile
+        while (!over) Process(20);   // the hub answers the worker meanwhile
         running.join();
         if (qEnvironmentVariableIsSet("FTAS_REMOTE_AS_APP"))
             std::cout << "first live " << firstLive << " ms, first statistics " << firstStatistics << " ms, done "
                       << sinceStart.elapsed() << " ms\n";
-        if (!failure.empty()) throw std::runtime_error(failure);
+        if (!result) throw std::runtime_error(failure);
         return *result;
     };
     int failures = 0;
@@ -753,7 +1003,6 @@ int main(int argc, char **argv) {
         SearchRequest asApp = request;
         asApp.parallelSampleCount = 1u;
         asApp.calibrateCudaParallelSampleCount = true;
-        asApp.approximatePhysics = qEnvironmentVariableIsSet("FTAS_REMOTE_APPROXIMATE");
         asApp.searchAlgorithm.settings["autoPromoteBest"] = "true";
         QElapsedTimer timing;
         timing.start();
@@ -767,7 +1016,7 @@ int main(int argc, char **argv) {
     }
     // CPU devices (FTAS_REMOTE_CPU=1, or no GPU here; each part fits a minute): one thread here and one on the
     // worker try the same candidates (the same result); the worker's CPU on four threads beside this computer's
-    // on two, promoting, runs to its end; approximate physics on a worker's CPU runs
+    // on two, promoting, runs to its end
     // (FTAS_REMOTE_CPU=0: not even without a GPU here, for the parts below)
     const bool cpuParts = qEnvironmentVariableIsSet("FTAS_REMOTE_CPU") ? qEnvironmentVariable("FTAS_REMOTE_CPU") != "0"
                                                                        : !localGpu;
@@ -824,14 +1073,6 @@ int main(int argc, char **argv) {
             std::cerr << "the custom-target search on both CPUs found no improvement\n";
             ++failures;
         }
-#if FOREVERVALIDATOR_HAS_TWIN
-        SearchRequest approximate = promoting;
-        approximate.approximatePhysics = true;
-        const SearchResult twin = search({SearchDevice{PhysicsBackend::MultiThreadedCpu, 4u, false, remote.toStdString()}},
-                                         approximate, kCpuAttempts);
-        std::cout << "(" << part.restart() << " ms) ";
-        std::cout << "approximate on the worker's CPU: " << twin.iterations << " attempts, best " << twin.bestScore << '\n';
-#endif
     } catch (const std::exception &error) {
         std::cerr << "remote CPU search failed: " << error.what() << '\n';
         ++failures;
@@ -865,10 +1106,9 @@ int main(int argc, char **argv) {
     } else try {
         SearchDevice local{PhysicsBackend::Cuda, 4096u, false, {}};
         SearchDevice onWorker{PhysicsBackend::Cuda, 4096u, false, remote.toStdString()};
-        // one device each, exact and approximate: the same id blocks, the same result
-        for (const bool approximate : {false, true}) {
-            SearchRequest each = request;
-            each.approximatePhysics = approximate;
+        // one device each: the same id blocks, the same result
+        {
+            const SearchRequest &each = request;
             SearchRunControl hereControl;
             hereControl.iterationLimit = 3u * 4096u;
             QElapsedTimer timing;
@@ -886,12 +1126,11 @@ int main(int argc, char **argv) {
                               here.winningIterationIndex == there.winningIterationIndex &&
                               EncodeEvents(here.bestInputs) == EncodeEvents(there.bestInputs) &&
                               there.bestState.timeMs == here.bestState.timeMs;
-            std::cout << (approximate ? "approximate" : "exact") << ": local " << here.iterations
+            std::cout << "local " << here.iterations
                       << " attempts, best " << here.bestScore << "; remote " << there.iterations << " attempts, best "
                       << there.bestScore << '\n';
             if (!same) {
-                std::cerr << "the remote worker's " << (approximate ? "approximate" : "exact")
-                          << " search differs from the same search here\n";
+                std::cerr << "the remote worker's search differs from the same search here\n";
                 ++failures;
             }
         }
@@ -924,7 +1163,7 @@ int main(int argc, char **argv) {
                                       Qt::QueuedConnection);
             QElapsedTimer joining;
             joining.start();
-            while (hub.workers().size() == before.size() && joining.elapsed() < 10000) Process(20);
+            while (hub.workers().size() == before.size() && joining.elapsed() < kNeverComesMs) Process(20);
             QString strangerId;
             for (const QString &id : hub.workers())
                 if (!before.contains(id)) strangerId = id;

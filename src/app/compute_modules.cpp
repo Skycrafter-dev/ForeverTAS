@@ -8,12 +8,14 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLibrary>
 #include <QStandardPaths>
 
 #include <algorithm>
+#include <atomic>
 #include <stdexcept>
 
 #if defined(_WIN32)
@@ -23,13 +25,26 @@
 namespace forevertas::app {
 
 struct ComputeModules::Loaded {
+    explicit Loaded(bool unloadOnDestruction) : unloadOnDestruction(unloadOnDestruction) {}
+    ~Loaded() {
+        // QLibrary's destructor alone does not unload the library.
+        if (unloadOnDestruction && library.isLoaded()) {
+            if (releaseSearchCaches != nullptr) releaseSearchCaches();
+            library.unload();
+        }
+    }
+
+    bool unloadOnDestruction;
     QLibrary library;
     const compute::ModuleApi *api = nullptr;
+    void (*releaseSearchCaches)() = nullptr;
     QString id;
     compute::GpuStatus status;
 };
 
 namespace {
+
+std::atomic<ComputeModules *> usedModules{nullptr};
 
 #if defined(Q_OS_LINUX)
 // A GPU search on an AMD card runs each batch as one GPU job of seconds; on a card that also draws (the screen, this
@@ -83,6 +98,12 @@ void HoldBackComputeUnitsForDrawing() {
 }
 #endif
 
+// The module UpdateController last installed for a backend ("" when it installed none).
+QString ActiveModule(const QDir &directory, const QString &backend) {
+    QFile file(directory.filePath(QStringLiteral("active-") + backend));
+    return file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.readAll()).trimmed() : QString();
+}
+
 QStringList SearchDirectories() {
     QStringList directories;
     const QString override = qEnvironmentVariable("FOREVERTAS_COMPUTE_DIR");
@@ -94,9 +115,39 @@ QStringList SearchDirectories() {
 
 }  // namespace
 
+QStringList LeftoverModuleFolders(const QDir &installed, const QStringList &loaded, const QDateTime &now) {
+    QStringList leftover;
+    for (const QFileInfo &folder :
+         installed.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks, QDir::Name)) {
+        if (loaded.contains(folder.fileName()) || folder.lastModified().secsTo(now) < 3600) continue;
+        QFile file(folder.filePath() + QStringLiteral("/module.json"));
+        // (its manifest goes first, or never came)
+        bool unused = !file.exists() || folder.fileName().endsWith(QStringLiteral(".new"));
+        if (!unused && file.open(QIODevice::ReadOnly)) {
+            const QString backend = QJsonDocument::fromJson(file.readAll()).object().value(QStringLiteral("backend")).toString();
+            const QString active = ActiveModule(installed, backend);
+            unused = !active.isEmpty() && folder.fileName() != active;
+        }
+        if (unused) leftover << folder.fileName();
+    }
+    return leftover;
+}
+
 ComputeModules &ComputeModules::Instance() {
     static ComputeModules modules;
+    usedModules.store(&modules, std::memory_order_release);
     return modules;
+}
+
+void ComputeModules::ReleaseSearchCachesAtExit() {
+    // Each loaded compute library owns its own copy of the search core.
+    DropCachedGpuSandboxes(PhysicsBackend::Cuda);
+    DropCachedGpuSandboxes(PhysicsBackend::Hip);
+    if (const auto *modules = usedModules.load(std::memory_order_acquire)) {
+        for (const auto *slot : {modules->cuda_.get(), modules->hip_.get()}) {
+            if (slot != nullptr && slot->releaseSearchCaches != nullptr) slot->releaseSearchCaches();
+        }
+    }
 }
 
 ComputeModules::ComputeModules() {
@@ -111,16 +162,31 @@ QString ComputeModules::InstallDirectory() {
             QStringLiteral("/compute");
 }
 
+ComputeModules::ComputeModules(const QString &checkDirectory) {
+    LoadDirectories({checkDirectory}, true);
+}
+
+ComputeModules::~ComputeModules() = default;
+
 void ComputeModules::Reload() {
-    for (const QString &root : SearchDirectories()) {
+    LoadDirectories(SearchDirectories(), false);
+}
+
+void ComputeModules::LoadDirectories(const QStringList &directories, bool unloadOnDestruction) {
+    for (const QString &root : directories) {
         const QDir directory(root);
         // installed modules: only each backend's active one (UpdateController
         // installs a new one beside the old, then names it here); the others go
-        const auto activeFor = [&](const QString &backend) {
-            QFile activeFile(directory.filePath(QStringLiteral("active-") + backend));
-            return activeFile.open(QIODevice::ReadOnly) ? QString::fromUtf8(activeFile.readAll()).trimmed()
-                                                        : QString();
-        };
+        if (root == InstallDirectory()) {
+            QStringList loaded;
+            for (const Loaded *const slot : {cuda_.get(), hip_.get()}) {
+                if (slot != nullptr) loaded << QFileInfo(slot->library.fileName()).dir().dirName();
+            }
+            for (const QString &name : LeftoverModuleFolders(directory, loaded, QDateTime::currentDateTime())) {
+                diagnostics::Log("GPU module %s is not used any more: deleted", qUtf8Printable(name));
+                QDir(directory.filePath(name)).removeRecursively();
+            }
+        }
         for (const QString &name : directory.entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name)) {
             const QString folder = directory.filePath(name);
             QFile file(folder + QStringLiteral("/module.json"));
@@ -129,11 +195,8 @@ void ComputeModules::Reload() {
             file.close();
             const QString backend = manifest.value(QStringLiteral("backend")).toString();
             const QString id = manifest.value(QStringLiteral("id")).toString();
-            const QString active = activeFor(backend);
-            if (!active.isEmpty() && name != active) {
-                if (root == InstallDirectory()) QDir(folder).removeRecursively();
-                continue;
-            }
+            const QString active = ActiveModule(directory, backend);
+            if (!active.isEmpty() && name != active) continue;
             std::unique_ptr<Loaded> &slot = backend == QStringLiteral("cuda") ? cuda_ : hip_;
             if ((backend != QStringLiteral("cuda") && backend != QStringLiteral("hip")) || slot ||
                 compute::LocalHas(backend == QStringLiteral("cuda") ? PhysicsBackend::Cuda : PhysicsBackend::Hip)) {
@@ -145,7 +208,8 @@ void ComputeModules::Reload() {
                                  qUtf8Printable(manifest.value(QStringLiteral("abi")).toString()), kComputeAbi);
                 continue;
             }
-            auto loaded = std::make_unique<Loaded>();
+            QString &loadError = backend == QStringLiteral("cuda") ? cudaLoadError_ : hipLoadError_;
+            auto loaded = std::make_unique<Loaded>(unloadOnDestruction);
             loaded->id = id;
             loaded->library.setFileName(folder + QLatin1Char('/') +
                                         manifest.value(QStringLiteral("file")).toString());
@@ -178,11 +242,15 @@ void ComputeModules::Reload() {
             loaded->api = entry != nullptr ? entry() : nullptr;
             if (loaded->api == nullptr || QLatin1String(loaded->api->abi) != QLatin1String(kComputeAbi) ||
                 QLatin1String(loaded->api->backend) != backend) {
-                diagnostics::Log("GPU module %s could not be loaded: %s", qUtf8Printable(id),
-                                 qUtf8Printable(opened ? QStringLiteral("not a matching module")
-                                                       : loaded->library.errorString()));
+                loadError = opened ? QStringLiteral("not a matching module") : loaded->library.errorString();
+                diagnostics::Log("GPU module %s could not be loaded: %s", qUtf8Printable(id), qUtf8Printable(loadError));
                 continue;
             }
+            loadError.clear();
+            // Optional control symbol: older modules retain their present
+            // behavior and ABI layouts do not change.
+            loaded->releaseSearchCaches = reinterpret_cast<void (*)()>(
+                    loaded->library.resolve("ForeverTasReleaseGpuCaches"));
             loaded->api->useLog(diagnostics::LogFile());
             loaded->api->status(&loaded->status);
             diagnostics::Log("GPU module %s: %s%s", qUtf8Printable(id),
@@ -205,9 +273,16 @@ bool ComputeModules::Has(PhysicsBackend backend) const {
 }
 
 compute::GpuStatus ComputeModules::Status(PhysicsBackend backend) const {
-    if (const Loaded *module = ModuleFor(backend)) return module->status;
     compute::GpuStatus status;
-    compute::LocalStatus(backend, &status);
+    if (const auto failed = restartState_.Failure(backend)) {
+        if (const Loaded *module = ModuleFor(backend)) status = module->status;
+        status.ready = false;
+        status.diagnostic = *failed;
+    } else if (const Loaded *module = ModuleFor(backend)) {
+        status = module->status;
+    } else {
+        compute::LocalStatus(backend, &status);
+    }
     return status;
 }
 
@@ -216,22 +291,55 @@ QString ComputeModules::InstalledId(PhysicsBackend backend) const {
     return module != nullptr ? module->id : QString();
 }
 
+QString ComputeModules::LoadError(PhysicsBackend backend) const {
+    if (Has(backend)) return {};
+    return backend == PhysicsBackend::Cuda ? cudaLoadError_ : backend == PhysicsBackend::Hip ? hipLoadError_ : QString();
+}
+
+QString ComputeModules::UnavailableText(PhysicsBackend backend) const {
+    if (backend != PhysicsBackend::Cuda && backend != PhysicsBackend::Hip) return {};
+    const bool cuda = backend == PhysicsBackend::Cuda;
+    const QString name = cuda ? QStringLiteral("CUDA") : QStringLiteral("HIP");
+    if (const QString error = LoadError(backend); !error.isEmpty())
+        return QStringLiteral("%1 is installed but could not be loaded. Search on the CPU meanwhile. (Message: %2)")
+                .arg(name, error);
+    if (!Has(backend))
+        return QStringLiteral("%1 is not installed. ForeverTAS installs it when it finds %2. Meanwhile, search on the CPU.")
+                .arg(name, cuda ? QStringLiteral("an NVIDIA graphics card")
+                                : QStringLiteral("an AMD Radeon graphics card, RX 5000 or later"));
+    const compute::GpuStatus status = Status(backend);
+    if (compute::IsGpuRestartDiagnostic(status.diagnostic))
+        return QStringLiteral("Restart ForeverTAS to use %1 again. You can search on the CPU now.").arg(name);
+    if (status.ready) return {};
+    return QStringLiteral("%1 cannot run on this computer. It needs %2 graphics card with an up-to-date driver. "
+                          "Search on the CPU, or update the driver and restart ForeverTAS. (Driver message: %3)")
+            .arg(name, cuda ? QStringLiteral("an NVIDIA") : QStringLiteral("a compatible"),
+                 QString::fromStdString(status.diagnostic));
+}
+
 SearchResult ComputeModules::RunSearch(const SearchRequest &request,
                                        const SearchRunControl *control) const {
-    const Loaded *module = compute::LocalHas(request.backend) ? nullptr : ModuleFor(request.backend);
-    if (module == nullptr) return forevertas::RunSearch(request, control);
+    if (const auto *reason = HeldSearchFeature(request)) throw std::invalid_argument(reason);
+    if (!IsGpuBackend(request.backend)) return forevertas::RunSearch(request, control);
+    if (const auto failed = restartState_.Failure(request.backend))
+        throw std::runtime_error(*failed);
+    const bool local = compute::LocalHas(request.backend);
+    const Loaded *module = local ? nullptr : ModuleFor(request.backend);
+    if (!local && module == nullptr) throw std::runtime_error(UnavailableText(request.backend).toStdString());
     compute::SearchOutcome outcome;
-    module->api->runSearch(request, control, &outcome);
+    if (local) compute::LocalRunSearch(request, control, &outcome);
+    else module->api->runSearch(request, control, &outcome);
     switch (outcome.kind) {
     case compute::SearchOutcome::Kind::Done:
         return std::move(*outcome.result);
     case compute::SearchOutcome::Kind::NoEligibleEvaluation:
-        throw NoEligibleEvaluation();
+        throw NoEligibleEvaluation(outcome.attemptWindow);
     case compute::SearchOutcome::Kind::Cancelled:
         throw SearchCancelled();
     case compute::SearchOutcome::Kind::Failed:
         break;
     }
+    restartState_.Record(request.backend, outcome.message);
     throw std::runtime_error(outcome.message);
 }
 

@@ -979,7 +979,7 @@ Item {
                 selectByMouse: true
                 onAccepted: {
                     root.model.color = text
-                    text = root.model.color.toString()
+                    text = Qt.binding(() => root.model.color.toString())
                     colorPopup.close()
                 }
             }

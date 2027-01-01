@@ -254,17 +254,6 @@ QVariantList HistoryFormat::figures(const QVariantMap &row) {
             value == QStringLiteral("—") || unit.isEmpty() ? value : value + QLatin1Char(' ') + unit,
             column.value(QStringLiteral("tooltip")).toString());
     }
-    const QVariantMap approximate = record.value(QStringLiteral("approximate")).toMap();
-    if (!approximate.isEmpty() && !columns.isEmpty()) {
-        const QVariantMap first = columns.front().toMap();
-        const QString kind = first.value(QStringLiteral("kind")).toString();
-        add(tr("Approximate"), ResultFormat::format(kind, approximate.value(QStringLiteral("score")), ColumnDecimals(first)),
-            tr("What the approximate physics expected for this result"));
-        const QVariant drift = approximate.value(QStringLiteral("driftMm"));
-        if (ResultFormat::isValue(drift))
-            add(tr("Drift"), ResultFormat::format(QStringLiteral("drift"), drift, 2) + QStringLiteral(" mm"),
-                tr("How far the exact run strayed from the approximate one"));
-    }
     add(tr("Attempts"), row.value(QStringLiteral("attemptsText")).toString(),
         TextOf(row.value(QStringLiteral("attemptsExactText"))));
     add(tr("Time spent"), elapsed(row.value(QStringLiteral("elapsedMs"))));
@@ -491,13 +480,22 @@ void ResultTableModel::buildColumns() {
     QVariantList all = rows_;
     if (live) all.push_back(liveRow_);
     const QVariantList result = source.value(QStringLiteral("columns")).toList();
-    columns_.push_back(Column{QStringLiteral("copy"), {}, {}, {}, {}, 0, {}, {}, {}, {}});
+    columns_.push_back(Column{QStringLiteral("copy"), {}, {}, {}, {}, 0, {}, {}, {}, {}, {}});
     for (qsizetype i = 0; i < result.size(); ++i) {
         const QVariantMap c = result.at(i).toMap();
         Column column;
         column.id = QStringLiteral("m%1").arg(i);
         column.kind = c.value(QStringLiteral("kind")).toString();
-        column.label = ResultFormat::header(c.value(QStringLiteral("label")).toString(), column.kind);
+        const QString label = c.value(QStringLiteral("label")).toString();
+        column.label = ResultFormat::header(label, column.kind);
+        // Keep a layout independent of positional metric IDs and displayed
+        // units. The duplicate ordinal handles repeated target objectives.
+        const QString key = QStringLiteral("metric:%1:%2:%3").arg(column.kind).arg(label.size()).arg(label);
+        int duplicate = 0;
+        for (const Column &previous : columns_) {
+            if (previous.layoutKey.startsWith(key + QLatin1Char(':'))) ++duplicate;
+        }
+        column.layoutKey = key + QLatin1Char(':') + QString::number(duplicate);
         column.better = c.value(QStringLiteral("better")).toString();
         column.tooltip = c.value(QStringLiteral("tooltip")).toString();
         column.decimals = HistoryFormat::ColumnDecimals(c);
@@ -511,35 +509,6 @@ void ResultTableModel::buildColumns() {
             };
         }
         columns_.push_back(std::move(column));
-    }
-    const bool approximate = std::any_of(all.begin(), all.end(), [](const QVariant &r) {
-        return r.toMap().contains(QStringLiteral("approximate"));
-    });
-    if (approximate) {
-        const QVariantMap first = result.isEmpty()
-                ? QVariantMap{{QStringLiteral("kind"), QStringLiteral("number")}} : result.front().toMap();
-        const QString kind = first.value(QStringLiteral("kind")).toString();
-        const auto approximateOf = [](const QVariantMap &r, const char *key) {
-            const QVariant approximation = r.value(QStringLiteral("approximate"));
-            return approximation.isValid() && !approximation.isNull()
-                    ? approximation.toMap().value(QString::fromLatin1(key)) : QVariant::fromValue(nullptr);
-        };
-        Column estimate;
-        estimate.id = QStringLiteral("approximate");
-        estimate.label = ResultFormat::header(tr("Approximate"), kind);
-        estimate.kind = kind;
-        estimate.better = first.value(QStringLiteral("better")).toString();
-        estimate.tooltip = tr("What the approximate physics expected for this result");
-        estimate.value = [approximateOf](const QVariantMap &r) { return approximateOf(r, "score"); };
-        columns_.push_back(std::move(estimate));
-        Column drift;
-        drift.id = QStringLiteral("drift");
-        drift.label = ResultFormat::header(tr("Drift"), QStringLiteral("drift"));
-        drift.kind = QStringLiteral("drift");
-        drift.better = QStringLiteral("lower");
-        drift.tooltip = tr("How far the exact run strayed from the approximate one");
-        drift.value = [approximateOf](const QVariantMap &r) { return approximateOf(r, "driftMm"); };
-        columns_.push_back(std::move(drift));
     }
     Column attempts;
     attempts.id = QStringLiteral("attempts");
@@ -588,6 +557,7 @@ void ResultTableModel::buildColumns() {
         if (!column.kind.isEmpty() && column.decimals < 0)
             column.decimals = ResultFormat::bounds(column.kind).at(1).toInt();
         columnList_.push_back(QVariantMap{{QStringLiteral("id"), column.id},
+                                          {QStringLiteral("key"), column.layoutKey.isEmpty() ? column.id : column.layoutKey},
                                           {QStringLiteral("label"), column.label},
                                           {QStringLiteral("kind"), column.kind},
                                           {QStringLiteral("better"), column.better},

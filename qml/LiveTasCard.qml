@@ -54,6 +54,7 @@ Popup {
 
         Label {
             Layout.fillWidth: true
+            textFormat: Text.PlainText
             text: card.row ? card.row.name : ""
             font.bold: true
             font.pixelSize: 13
@@ -62,6 +63,7 @@ Popup {
         }
         Label {
             Layout.fillWidth: true
+            textFormat: Text.PlainText
             text: card.row ? qsTr("%1's TAS").arg(card.row.personName) : ""
             color: AppTheme.textMuted
             font.pixelSize: 11

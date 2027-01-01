@@ -3,6 +3,9 @@
 #include "evaluators/evaluator_utils.h"
 #include "searches/option_settings_utils.h"
 
+#include <forevervalidator/experimental/velocity_hold.h>
+
+#include <cmath>
 #include <stdexcept>
 
 namespace forevertas {
@@ -18,6 +21,9 @@ struct VelocitySettings {
     // The direction is from the car towards this point, every tick.
     bool towardsPoint = false;
     EvaluationVector3 point;
+    std::uint32_t holdTicks = 1u;
+    double holdAllowedDrop = 0.0;
+    std::uint32_t tickDurationMs = 10u;
 };
 
 class VelocitySession final : public IterationEvaluationSession {
@@ -38,37 +44,68 @@ public:
         static_cast<void>(previous);
         const EvaluationVector3 velocity = VelocityOf(current);
         const double speed = Length(velocity);
-        const EvaluationVector3 direction = settings_.towardsPoint
-                ? Normalize(Difference(settings_.point, PositionOf(current)))
-                : settings_.direction;
-        double alignment = 1.0;
-        if (settings_.projected || settings_.alignmentEnabled) {
-            if (speed <= 1e-12) alignment = 0.0;
-            else alignment = Dot(Normalize(velocity), direction);
+        const EvaluationVector3 direction = DirectionAt(PositionOf(current));
+        if (settings_.alignmentEnabled) {
+            const double alignment = speed <= 1e-12
+                    ? 0.0 : Dot(Normalize(velocity), direction);
             if (alignment < settings_.minimumAlignment) return std::nullopt;
         }
-        const double objective = settings_.projected
-                ? Dot(velocity, direction)
-                : speed;
+        double objective = settings_.projected ? Dot(velocity, direction) : speed;
+        if (settings_.holdTicks > 1u &&
+            !hold_.Observe(current.timeMs / settings_.tickDurationMs,
+                           settings_.holdTicks, settings_.holdAllowedDrop, objective)) {
+            return std::nullopt;
+        }
+        const char *label = settings_.holdTicks > 1u
+                ? (settings_.projected ? "Sustained projected velocity" : "Sustained velocity")
+                : (settings_.projected ? "Projected velocity" : "Velocity");
+        const double timeMs = static_cast<double>(current.timeMs);
         return EvaluationSample{
-                objective,
-                static_cast<double>(current.timeMs),
-                MetricDescription(settings_.projected
-                                          ? "Projected velocity"
-                                          : "Velocity",
-                                  objective,
-                                  "m/s",
-                                  static_cast<double>(current.timeMs))};
+                objective, timeMs,
+                EvaluationDescription::Later([label, objective, timeMs] {
+                    return MetricDescription(label, objective, "m/s", timeMs);
+                })};
+    }
+
+    bool IsWorse(const forevervalidator::experimental::PhysicsSandboxStateView &current,
+                 const EvaluationSample &incumbent) const override {
+        return settings_.holdTicks <= 1u && IsWorseAt(PositionOf(current), VelocityOf(current), incumbent);
+    }
+
+    std::size_t WorseTicks(const forevervalidator::experimental::PhysicsSandboxTicks &ticks,
+                           std::size_t first, std::size_t last,
+                           const EvaluationSample &incumbent) const override {
+        if (settings_.holdTicks > 1u) return 0u;
+        return CountWorseTicks(ticks, first, last,
+                               [&](const EvaluationVector3 &position, const EvaluationVector3 &velocity) {
+                                   return IsWorseAt(position, velocity, incumbent);
+                               });
     }
 
 private:
+    bool IsWorseAt(const EvaluationVector3 &position, const EvaluationVector3 &velocity,
+                   const EvaluationSample &incumbent) const {
+        const double objective = settings_.projected
+                ? Dot(velocity, DirectionAt(position)) : Length(velocity);
+        return objective < incumbent.score && std::isfinite(objective);
+    }
+
+    EvaluationVector3 DirectionAt(const EvaluationVector3 &position) const {
+        return settings_.towardsPoint
+                ? Normalize(Difference(settings_.point, position))
+                : settings_.direction;
+    }
+
     VelocitySettings settings_;
+    forevervalidator::experimental::VelocityHold hold_;
 };
 
 class VelocityEvaluator final : public IterationEvaluator {
 public:
     explicit VelocityEvaluator(VelocitySettings settings)
         : settings_(settings) {}
+
+    bool CanReusePointwiseScore() const { return settings_.holdTicks <= 1u; }
 
     EvaluationPlan Plan(std::int64_t simulationHorizonMs,
                         std::int64_t earliestMutationTimeMs,
@@ -78,6 +115,8 @@ public:
         return {std::max(settings_.minimumTimeMs, earliestMutationTimeMs),
                 settings_.maximumTimeMs};
     }
+
+    bool ReadsDriveOnly() const override { return true; }
 
     std::unique_ptr<IterationEvaluationSession> CreateSession()
             const override {
@@ -95,6 +134,7 @@ private:
 
 std::optional<VelocitySettings> ParseSettings(
         const OptionSettings &settings,
+        std::uint32_t tickDurationMs,
         std::string *error) {
     const auto minimum = ReadTimeSetting(settings, "minTimeMs");
     const auto maximum = ReadTimeSetting(settings, "maxTimeMs");
@@ -124,6 +164,19 @@ std::optional<VelocitySettings> ParseSettings(
         if (error) *error = "the minimum alignment must be between -100 and 100";
         return std::nullopt;
     }
+    const auto ticks = ParseUnsignedDecimal64(
+            settings.find("holdTicks") != settings.end() ? settings.at("holdTicks") : "1");
+    const auto allowedDrop = settings.find("holdDropPercent") != settings.end()
+            ? ReadDoubleSetting(settings, "holdDropPercent") : std::optional<double>{0.0};
+    if (!ticks || *ticks < 1u ||
+        *ticks > forevervalidator::experimental::kMaxVelocityHoldTicks) {
+        if (error) *error = "speed must hold for 1 to 16 ticks";
+        return std::nullopt;
+    }
+    if (!allowedDrop || !std::isfinite(*allowedDrop) || *allowedDrop < 0.0 || *allowedDrop > 100.0) {
+        if (error) *error = "the allowed speed drop must be between 0 and 100 percent";
+        return std::nullopt;
+    }
     return VelocitySettings{*minimum,
                             *maximum,
                             projected,
@@ -131,10 +184,18 @@ std::optional<VelocitySettings> ParseSettings(
                             normalized,
                             *alignment / 100.0,
                             towardsPoint,
-                            *point};
+                            *point,
+                            static_cast<std::uint32_t>(*ticks),
+                            *allowedDrop / 100.0,
+                            tickDurationMs};
 }
 
 }  // namespace
+
+bool CanReuseVelocityScore(const IterationEvaluator &evaluator) {
+    const auto *velocity = dynamic_cast<const VelocityEvaluator *>(&evaluator);
+    return velocity != nullptr && velocity->CanReusePointwiseScore();
+}
 
 OptionSettings DefaultVelocityOptionSettings() {
     return {{"minTimeMs", "1000"},
@@ -148,18 +209,23 @@ OptionSettings DefaultVelocityOptionSettings() {
             {"directionMode", "fixed"},
             {"x", "0"},
             {"y", "0"},
-            {"z", "0"}};
+            {"z", "0"},
+            {"holdTicks", "1"},
+            {"holdDropPercent", "0"}};
 }
 
 std::optional<std::string> ValidateVelocityOptionSettings(
         const OptionSettings &settings,
         std::uint32_t tickDurationMs) {
-    if (const auto keyError = ValidateOptionSettingKeys(
-                settings, DefaultVelocityOptionSettings())) {
+    auto expected = DefaultVelocityOptionSettings();
+    for (const char *optional : {"holdTicks", "holdDropPercent"}) {
+        if (settings.find(optional) == settings.end()) expected.erase(optional);
+    }
+    if (const auto keyError = ValidateOptionSettingKeys(settings, expected)) {
         return keyError;
     }
     std::string parseError;
-    const auto parsed = ParseSettings(settings, &parseError);
+    const auto parsed = ParseSettings(settings, tickDurationMs, &parseError);
     if (!parsed) return parseError;
     return ValidateTimeWindow(parsed->minimumTimeMs,
                               parsed->maximumTimeMs,
@@ -175,7 +241,7 @@ std::unique_ptr<IterationEvaluator> CreateVelocityEvaluator(
                 ValidateVelocityOptionSettings(settings, tickDurationMs)) {
         throw std::invalid_argument(*error);
     }
-    return std::make_unique<VelocityEvaluator>(*ParseSettings(settings, nullptr));
+    return std::make_unique<VelocityEvaluator>(*ParseSettings(settings, tickDurationMs, nullptr));
 }
 
 }  // namespace forevertas

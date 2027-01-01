@@ -1,3 +1,4 @@
+#include "searches/release_search_features.h"
 // The action surface: one table, complete, and the exported document is the
 // one a voice module reads (docs/VOICE_MODULES.md).
 #include "app/action_surface.h"
@@ -57,6 +58,19 @@ int main(int argc, char **argv) {
     for (const char *setup : {"setup.box_target", "setup.box_place", "setup.box_size", "setup.input_window", "setup.condition"})
         Check(FindCapability(QString::fromLatin1(setup)) != nullptr, QStringLiteral("missing ") + QString::fromLatin1(setup));
 
+    for (const auto *name : {"setup.velocity_hold_v1", "setup.steering_hold_v1", "setup.trigger_weight_v1",
+             "setup.anti_trigger_v1", "setup.pose_secondary_v1", "setup.last_improvement_condition_v1",
+             "setup.trajectory_tail_v1", "setup.comparison_offset_v1", "setup.comparison_shift_v1"}) {
+        const auto *c = FindCapability(QString::fromLatin1(name));
+        const auto id = QLatin1String(name);
+        if (id == QLatin1String("setup.last_improvement_condition_v1") && !forevertas::release_search::kLastImprovementCar) {
+            Check(c == nullptr, QStringLiteral("held setting published a capability: ") + QString::fromLatin1(name));
+            continue;
+        }
+        Check(c && c->kind == CapabilityKind::Setup && c->safety == LocalEffect::Undoable && c->undo == QLatin1String("step"),
+              QStringLiteral("new setting must be a typed undoable setup: ") + QString::fromLatin1(name));
+    }
+
     // The document.
     const auto doc = CapabilitiesDocument(QStringLiteral("9.9.9"));
     Check(doc.value(QStringLiteral("schema")).toString() == QLatin1String("forevertas.capabilities/1"), QStringLiteral("schema"));
@@ -68,6 +82,11 @@ int main(int argc, char **argv) {
     static const QRegularExpression hex(QStringLiteral("^[0-9a-f]{64}$"));
     Check(hex.match(SurfaceHash()).hasMatch(), QStringLiteral("surface hash"));
     Check(doc.value(QStringLiteral("surface")).toString() == SurfaceHash(), QStringLiteral("surface in document"));
+    bool installerExplained = false;
+    for (const auto &value : doc.value(QStringLiteral("excluded")).toArray())
+        if (value.toObject().value(QStringLiteral("what")).toString() == QLatin1String("VoiceModelInstaller"))
+            installerExplained = true;
+    Check(installerExplained, QStringLiteral("optional speech installer absent from this test surface needs an exclusion"));
     // Whether commands run without a card is the user's own choice: no voice module or MCP client may change it.
     for (const auto &c : surface)
         Check(!c.name.contains(QStringLiteral("run_clear_commands"), Qt::CaseInsensitive) &&

@@ -196,10 +196,13 @@ private:
     static QByteArray serializeBoards(
             const std::vector<Board> &boards,
             const QString &setName);
+    // skipped: the drawings and items that cannot be read are left out and
+    // counted; without it one of them refuses the whole set.
     static bool deserializeBoards(
             const QByteArray &data,
             std::vector<Board> *boards,
-            QString *error);
+            QString *error,
+            int *skipped = nullptr);
     void updateDraftBounds(Item *item);
     void removeDraft();
     void notifyItemsChanged(bool selectionMayHaveChanged = false);

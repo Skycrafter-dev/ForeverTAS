@@ -14,6 +14,53 @@ Item {
     readonly property alias commandSlot: commandDock
     function tabItem(index) { return tabs && index >= 0 ? tabRow.itemAt(index) : null }
     function activeTabItem() { return tabs ? tabItem(tabs.currentIndex) : null }
+
+    property bool currentRevealPending: false
+    property var currentRevealSample: null
+    function requestCurrentReveal() {
+        currentRevealSample = null
+        currentRevealPending = true
+    }
+    function revealCurrentTab() {
+        const tab = activeTabItem()
+        if (!currentRevealPending || !tab || flick.width <= 0 || flick.moving)
+            return
+        const first = tab.x
+        const last = first + tab.width
+        if (tab.width <= 0 || (tab.index > 0 && first <= 0) || flick.contentWidth < last - 0.5)
+            return
+
+        // The newly inserted delegate can initially have its placeholder
+        // width. Wait for one full frame with the same laid-out geometry.
+        // Do not arm this on ordinary width changes to attempt badges.
+        const sample = [tab, first, last, flick.width, flick.contentWidth]
+        if (!currentRevealSample || sample.some((v, i) => v !== currentRevealSample[i])) {
+            currentRevealSample = sample
+            return
+        }
+        let scroll = flick.contentX
+        if (first < scroll || tab.width >= flick.width)
+            scroll = first
+        else if (last > scroll + flick.width)
+            scroll = last - flick.width
+        currentRevealPending = false
+        currentRevealSample = null
+        if (scroll !== flick.contentX)
+            flick.contentX = Math.max(0, Math.min(scroll, flick.contentWidth - flick.width))
+    }
+    FrameAnimation {
+        running: strip.currentRevealPending && strip.visible && repeater.count > 0 && !flick.moving
+        onTriggered: strip.revealCurrentTab()
+    }
+
+    // A selected tab should be in view, including when it was selected
+    // before the app opened. Don't snap back during deliberate scrolling
+    // or when a background search changes the width of its attempt count.
+    Component.onCompleted: requestCurrentReveal()
+    Connections {
+        target: strip.tabs
+        function onCurrentChanged() { strip.requestCurrentReveal() }
+    }
     // Where this strip's top-left sits over the race view (race view px).
     property point backdropOrigin: Qt.point(0, 0)
     // The tab whose card shows, the tab under the pointer (-1: none).
@@ -50,6 +97,7 @@ Item {
 
     Flickable {
         id: flick
+        objectName: "tasTabViewport"
         anchors.left: parent.left
         anchors.leftMargin: 6
         anchors.right: commandDock.left
@@ -62,6 +110,24 @@ Item {
         boundsBehavior: Flickable.StopAtBounds
         clip: true
         interactive: contentWidth > width
+        onWidthChanged: strip.requestCurrentReveal()
+        // An ordinary mouse wheel should reach clipped tabs, too. Leave
+        // horizontal trackpad gestures to the Flickable.
+        WheelHandler {
+            target: null
+            acceptedDevices: PointerDevice.Mouse
+            onWheel: event => {
+                if (!flick.interactive)
+                    return
+                const delta = event.pixelDelta.y || event.angleDelta.y / 120 * 60
+                if (delta === 0)
+                    return
+                strip.currentRevealPending = false
+                strip.currentRevealSample = null
+                flick.contentX = Math.max(0, Math.min(flick.contentX - delta, flick.contentWidth - flick.width))
+                event.accepted = true
+            }
+        }
 
         Row {
             id: tabRow
@@ -78,6 +144,9 @@ Item {
                     required property var session
                     required property string name
                     readonly property bool current: index === strip.tabs.currentIndex
+                    // A replay's name can arrive after the initial delegate
+                    // was already shown with its placeholder title.
+                    onNameChanged: if (current) strip.requestCurrentReveal()
                     readonly property bool searching: session && session.controller.running
                     property bool renaming: false
                     objectName: "tab_" + index
@@ -338,68 +407,66 @@ Item {
 
     GlassMenu {
         id: tabMenu
-        property int index: -1
+        objectName: "tabMenu"
+        // The tab clicked, wherever it is by the time of the choice.
+        property QtObject session: null
+        readonly property bool stored: session !== null && session.tas !== null && session.tas.stored
         function popupFor(tabIndex) {
-            index = tabIndex
+            session = strip.tabs.tabAt(tabIndex)
             popup()
+        }
+        function tabIndex() {
+            return session ? strip.tabs.indexOf(session.id) : -1
         }
         ThemedMenuItem {
             text: qsTr("Rename")
-            onTriggered: strip.startRename(tabMenu.index)
+            onTriggered: strip.startRename(tabMenu.tabIndex())
         }
         ThemedMenuItem {
             objectName: "duplicateTabMenuItem"
             text: qsTr("Duplicate")
-            onTriggered: strip.tabs.duplicateTab(tabMenu.index)
+            onTriggered: strip.tabs.duplicateTab(tabMenu.tabIndex())
         }
         ThemedMenuItem {
             objectName: "saveSetupToTasMenuItem"
             text: qsTr("Save setup to TAS")
-            enabled: {
-                const session = strip.tabs.tabAt(tabMenu.index)
-                return session !== null && session.tas !== null && session.tas.stored
-                       && session.setupDiffersFromTas
-            }
-            onTriggered: strip.tabs.saveSetupToTas(tabMenu.index)
+            enabled: tabMenu.stored && tabMenu.session.setupDiffersFromTas
+            onTriggered: strip.tabs.saveSetupToTas(tabMenu.tabIndex())
         }
         MenuSeparator {}
         ThemedMenuItem {
             objectName: "copyTabRunCodeMenuItem"
-            readonly property var session: strip.tabs.tabAt(tabMenu.index)
             text: qsTr("Share run")
-            enabled: session !== null && session.tas !== null && session.tas.stored
-            onTriggered: strip.tabs.shareCodes.copyRunCodeOfTas(session.tas.id)
+            enabled: tabMenu.stored
+            onTriggered: strip.tabs.shareCodes.copyRunCodeOfTas(tabMenu.session.tas.id)
         }
         ThemedMenuItem {
             objectName: "copyTabSettingsCodeMenuItem"
             text: qsTr("Copy settings code")
-            onTriggered: strip.tabs.shareCodes.copySettingsCodeOfTab(tabMenu.index)
+            onTriggered: strip.tabs.shareCodes.copySettingsCodeOfTab(tabMenu.tabIndex())
         }
         MenuSeparator {}
         // new TASes from this tab's: in a new tab
         ThemedMenuItem {
             objectName: "branchHereMenuItem"
-            readonly property var session: strip.tabs.tabAt(tabMenu.index)
-            readonly property bool usable: session !== null && session.tas !== null && session.tas.stored
-            text: usable ? qsTr("New TAS with the inputs up to %1").arg(strip.raceTime(session.viewer.timeMs))
+            text: tabMenu.stored ? qsTr("New TAS with the inputs up to %1").arg(strip.raceTime(tabMenu.session.viewer.timeMs))
                          : qsTr("New TAS with the inputs up to here")
-            enabled: usable
-            onTriggered: strip.tabs.branchTas(session.tas.id, session.viewer.timeMs,
-                                              qsTr("%1 from %2").arg(session.tas.name)
-                                                  .arg(strip.raceTime(session.viewer.timeMs)), true)
+            enabled: tabMenu.stored
+            onTriggered: strip.tabs.branchTas(tabMenu.session.tas.id, tabMenu.session.viewer.timeMs,
+                                              qsTr("%1 from %2").arg(tabMenu.session.tas.name)
+                                                  .arg(strip.raceTime(tabMenu.session.viewer.timeMs)), true)
         }
         ThemedMenuItem {
             objectName: "newTasFromStartMenuItem"
-            readonly property var session: strip.tabs.tabAt(tabMenu.index)
             text: qsTr("New TAS from the start of the map")
-            enabled: session !== null && session.tas !== null && session.tas.stored
-            onTriggered: strip.tabs.newTasFromStart(session.tas.id, "", true)
+            enabled: tabMenu.stored
+            onTriggered: strip.tabs.newTasFromStart(tabMenu.session.tas.id, "", true)
         }
         MenuSeparator {}
         ThemedMenuItem {
             text: qsTr("Close")
             shortcutText: "Ctrl+W"
-            onTriggered: strip.closeRequested(tabMenu.index)
+            onTriggered: strip.closeRequested(tabMenu.tabIndex())
         }
     }
 }

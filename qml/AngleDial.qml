@@ -53,6 +53,7 @@ ColumnLayout {
         integer: false
         decimals: 1
         dragStep: 1
+        wrapScrub: root.kind === "yaw"
         minimum: -180
         maximum: 180
         font.pixelSize: 12

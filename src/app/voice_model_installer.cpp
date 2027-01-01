@@ -188,6 +188,7 @@ void VoiceModelInstaller::cancel() {
     d->cancelled = true;
     if (d->download) d->download->abort();
 }
+void VoiceModelInstaller::dropUnfinished() { d->download.reset(); d->tmp.reset(); d->lock.reset(); }
 void VoiceModelInstaller::next() {
     if (d->cancelled) { end(tr("Download cancelled. You can retry whenever you like.")); return; }
     if (d->index == d->p.files.size()) {

@@ -92,6 +92,10 @@ public:
     void setMap(const QString &scenarioPath, const QString &mapKey, const QString &mapName);
     QString baseScript() const;
     const std::optional<QString> &residentBase() const { return baseScript_; }
+    // Voice candidates contain only this native revision/stamp, never a
+    // file name or script. Read the one chosen payload only, with a hard cap.
+    QString comparisonBaseStamp() const;
+    QString boundedComparisonBase(const QString &expectedStamp) const;
     void pinPayload();
     void unpinPayload();
     quint64 editSerial() const { return editSerial_; }

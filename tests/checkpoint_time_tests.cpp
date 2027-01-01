@@ -1,6 +1,8 @@
+#include "searches/release_search_features.h"
 #include "conditions/condition_program.h"
 #include "evaluators/checkpoint_time_evaluator.h"
 #include "evaluators/distance_target_evaluator.h"
+#include "evaluators/scripted_target_evaluator.h"
 #include "mutations/random_steering_mutator.h"
 #include "mutations/replay_input_script.h"
 #include "replay_file_io.h"
@@ -8,6 +10,7 @@
 #include "searches/search_runner.h"
 #include "time_format.h"
 
+#include <set>
 #include <forevervalidator/native.h>
 
 #include <algorithm>
@@ -188,6 +191,7 @@ void TestDistanceToTriggers(const char *packs, const char *path) {
     std::uint64_t secondEventMs = 0u;
     std::size_t checkpointEvents = 0u;
     const auto initial = Require(sandbox.CaptureState());
+    std::set<std::uint32_t> missing;
     for (int tick = 0; tick < 60000 && !secondReachedMs; ++tick) {
         const auto view = Require(sandbox.AdvanceTicks(1));
         for (const auto &event : view.acceptedCheckpointEvents) {
@@ -196,14 +200,30 @@ void TestDistanceToTriggers(const char *packs, const char *path) {
         if (const auto sample = secondSession->Observe(std::nullopt, view);
             sample && sample->score < 1e12) {
             secondReachedMs = sample->timeMs;
+        } else if (sample) {
+            // not there yet: first one checkpoint is missing before it, then none
+            const auto miss = DistanceTargetMissOf(sample->score);
+            Check(miss && miss->before == (checkpointEvents == 0u ? 1u : 0u) && miss->metres > -1.0 && miss->metres < 1e5,
+                  "the distance score miscounts the checkpoints still to take");
+            const std::string text = sample->description;
+            Check((text.find("(1 checkpoint before it)") != std::string::npos) == (miss->before == 1u),
+                  "the distance's description miscounts the checkpoints still to take");
+            missing.insert(miss->before);
         }
         if (view.raceCompleted) break;
     }
     Check(secondReachedMs && secondEventMs != 0u &&
                   *secondReachedMs == static_cast<double>(secondEventMs),
           "the distance target did not reach the second checkpoint when the run took it");
+    Check(missing == std::set<std::uint32_t>{0u, 1u}, "the run was not told nearer after its first checkpoint");
+    Check(!DistanceTargetMissOf(13640.0) && DistanceTargetMissOf(1e12 + 3e6 - 0.01)->before == 3u &&
+                  std::abs(DistanceTargetMissOf(1e12 + 3e6 - 0.01)->metres + 0.01) < 1e-3,
+          "a distance score is not split into what it is made of");
     Require(sandbox.RestoreState(initial));
     std::vector<PhysicsSandboxCarState> history;
+    const auto carTriggerGeometry = CarTriggerDistances::Prepare(scene);
+    std::optional<PhysicsSandboxStateView> oneTickEarlier;
+    std::uint64_t finishTickMs = 0u;
     std::size_t checked = 0u;
     for (int tick = 0; tick < 60000; ++tick) {
         auto view = Require(sandbox.AdvanceTicks(1));
@@ -219,11 +239,54 @@ void TestDistanceToTriggers(const char *packs, const char *path) {
                       << " m (1 s before: " << before << " m)\n";
             Check(touching <= 0.05, "the car was away from the trigger it passed");
             Check(before > 1.0, "the car was already at a trigger a second before passing it");
+            const int slot = event.finish ? CarTriggerDistances::kFinish : static_cast<int>(event.checkpointSlot);
+            auto expr = CompileScalarExpression(event.finish ? "distance(car, finish)"
+                    : "distance(car, checkpoint(" + std::to_string(event.checkpointSlot) + "))");
+            Check(expr.program.has_value(), "native trigger-distance expression did not compile");
+            expr.program->BindCarTriggerDistances(carTriggerGeometry);
+            const auto exprGap = expr.program->Evaluate(view, view, {});
+            Check(exprGap == carTriggerGeometry->Measure(slot, view),
+                  "the expression did not use the exact event's physical map slot");
+            const auto previousGap = oneTickEarlier ? carTriggerGeometry->Measure(slot, *oneTickEarlier)
+                                                     : std::nullopt;
+            const double closest = std::min(exprGap.value_or(1e18), previousGap.value_or(1e18));
+            std::cerr << "scored pose gap around " << event.timeMs << " ms: " << closest << " m\n";
+            Check(closest < 0.4, "the two exact tick poses straddle an event but are away from its trigger");
+            if (event.finish) finishTickMs = event.timeMs;
             ++checked;
         }
         if (view.raceCompleted) break;
+        oneTickEarlier = std::move(view);
     }
-    Check(checked != 0u, "the replay passed no trigger");
+    Check(checked != 0u && finishTickMs >= 1000u, "the replay passed no trigger or no finish");
+    if (release_search::kCarTriggerDistance) {
+        SearchRequest expressionSearch{packs,path};
+        expressionSearch.simulationHorizonMs = static_cast<std::uint32_t>(finishTickMs);
+        expressionSearch.baseInputCommands = parsed.commands;
+        expressionSearch.evaluationTarget = {kScriptedTargetEvaluationId, DefaultScriptedTargetOptionSettings()};
+        expressionSearch.evaluationTarget.settings["script"] = "min distance(car, finish)";
+        expressionSearch.evaluationTarget.settings["minTimeMs"] = std::to_string(finishTickMs - 1000u);
+        expressionSearch.evaluationTarget.settings["maxTimeMs"] = std::to_string(finishTickMs);
+        expressionSearch.condition = CompileConditionScript("distance(car, finish) < 0.05").program;
+        const auto scored = EvaluateBaseline(expressionSearch);
+        Check(scored && scored->bestScore >= -0.05 && scored->bestScore <= 0.0 &&
+              scored->bestEvaluationTimeMs >= finishTickMs - 1000u,
+              "native Custom + Condition did not agree near the actual finish");
+        const auto preview = PreviewAttempts(expressionSearch, 0u);
+        Check(preview.base.sample && preview.base.sample->score == scored->bestScore &&
+              preview.base.sample->timeMs == scored->bestEvaluationTimeMs,
+              "preview and native search did not share the same collision geometry");
+        expressionSearch.condition = CompileConditionScript("distance(car, checkpoint(1023)) < 0.1").program;
+        bool refused = false;
+        try {
+            static_cast<void>(EvaluateBaseline(expressionSearch));
+        } catch (const std::invalid_argument &error) {
+            refused = std::string(error.what()).find("checkpoint(1023)") != std::string::npos;
+        }
+        Check(refused, "native search must refuse an unknown physical slot");
+        std::cerr << "bound Custom + Condition + Preview agree at " << scored->bestEvaluationTimeMs
+                  << " ms, gap " << -scored->bestScore << " m; missing slot refused\n";
+    }
     // What one tick of the Distance target costs, over the whole run.
     auto evaluator = CreateDistanceTargetEvaluator(
             {{"minTimeMs", "0"}, {"maxTimeMs", "600000"}, {"eventType", "finish"},

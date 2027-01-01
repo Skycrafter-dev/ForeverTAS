@@ -38,6 +38,8 @@ public:
         int openWindowGraceMs = 2500;
         // Whether a ForeverTAS window is open.
         std::function<bool()> appRunning;
+        // Whether ForeverTAS is being updated: no window is started then.
+        std::function<bool()> updating;
     };
     using Writer = std::function<void(const QByteArray &line)>;
 

@@ -5,6 +5,7 @@
 #include <QDateTime>
 #include <QStandardPaths>
 
+#include <algorithm>
 #include <thread>
 
 #include "app/app_settings.h"
@@ -50,6 +51,8 @@ constexpr char kVoiceConfirmConsequencesKey[] = "voice/confirmConsequences";
 constexpr char kVoiceRunClearCommandsKey[] = "voice/runClearCommands";
 constexpr char kTabGhostsKey[] = "viewer/tabGhosts";
 constexpr char kCheckpointNumbersKey[] = "viewer/checkpointNumbers";
+constexpr char kTrajectoryTailMsKey[] = "viewer/trajectoryTailMs";
+constexpr std::array kGraphicsViewKeys{"texturedWireframe", "simplifiedGameCar"};
 constexpr char kPanelsLockedKey[] = "ui/panelsLocked";
 constexpr char kPanelGapsKey[] = "ui/panelGaps";
 constexpr char kStadiumSphereKey[] = "viewer/stadiumSphere";
@@ -68,6 +71,14 @@ QString Stored(const char *key, const QString &fallback) {
 
 bool StoredBool(const char *key, bool fallback) {
     return AppSettings::Instance().value(QLatin1String(key), fallback).toBool();
+}
+
+// Calibration is on until the user turns it off, or has set the number of
+// attempts at once without ever touching calibration (older versions had it
+// off at first: that number stays in use, unless it is their default, 256).
+bool StoredCalibration(const char *key, const char *countKey) {
+    const QString count = Stored(countKey, QStringLiteral("256"));
+    return StoredBool(key, count == QLatin1String("256"));
 }
 
 void ApplyApplicationPalette() {
@@ -139,8 +150,8 @@ void AppPreferences::reload() {
             Stored(kCudaParallelSampleCountKey, QString::number(kDefaultCudaParallelSampleCount));
     hipParallelSampleCount_ =
             Stored(kHipParallelSampleCountKey, QString::number(kDefaultCudaParallelSampleCount));
-    cudaCalibrationEnabled_ = StoredBool(kCudaCalibrationEnabledKey, false);
-    hipCalibrationEnabled_ = StoredBool(kHipCalibrationEnabledKey, false);
+    cudaCalibrationEnabled_ = StoredCalibration(kCudaCalibrationEnabledKey, kCudaParallelSampleCountKey);
+    hipCalibrationEnabled_ = StoredCalibration(kHipCalibrationEnabledKey, kHipParallelSampleCountKey);
     improvementSound_ = Stored(kImprovementSoundKey, QStringLiteral("off"));
     if (improvementSound_ != QLatin1String("first") && improvementSound_ != QLatin1String("every"))
         improvementSound_ = QStringLiteral("off");
@@ -150,6 +161,13 @@ void AppPreferences::reload() {
     voiceRunClearCommands_ = StoredBool(kVoiceRunClearCommandsKey, false);
     tabGhosts_ = StoredBool(kTabGhostsKey, false);
     checkpointNumbers_ = StoredBool(kCheckpointNumbersKey, true);
+    trajectoryTailMs_ = std::clamp(Stored(kTrajectoryTailMsKey, {}).toInt(), 0, kMaxTrajectoryTailMs);
+    for (size_t i = 0; i < graphicsView_.size(); ++i) {
+        auto &state = graphicsView_[i];
+        const bool enabled = uiSetting(QLatin1String(kGraphicsViewKeys[i]), false).toString() == QLatin1String("true");
+        if (enabled == state.enabled) continue;
+        state = {enabled, state.revision + 1, state.externalRevision + 1};
+    }
     panelsLocked_ = StoredBool(kPanelsLockedKey, false);
     panelGaps_ = StoredBool(kPanelGapsKey, true);
     stadiumSphere_ = StoredBool(kStadiumSphereKey, false);
@@ -171,6 +189,8 @@ void AppPreferences::reload() {
     emit voiceConfirmConsequencesChanged();
     emit tabGhostsChanged();
     emit checkpointNumbersChanged();
+    emit trajectoryTailMsChanged();
+    emit graphicsViewChanged();
     emit panelsLockedChanged();
     emit panelGapsChanged();
     emit stadiumSphereChanged();
@@ -180,6 +200,7 @@ void AppPreferences::reload() {
     emit codesShownChanged();
     emit targetMouseEditingLockedChanged();
     emit resultsSavingChanged();
+    emit resultFileNameChanged();
 }
 
 AppPreferences::~AppPreferences() {
@@ -204,42 +225,17 @@ void AppPreferences::readComputeBackends() {
     ComputeModules &modules = ComputeModules::Instance();
     const compute::GpuStatus cuda = modules.Status(PhysicsBackend::Cuda);
     cudaAvailable_ = modules.Has(PhysicsBackend::Cuda) && cuda.ready;
-    cudaApproximate_ = cudaAvailable_ && cuda.approximate;
-    if (!modules.Has(PhysicsBackend::Cuda)) {
-        cudaStatusText_ = QStringLiteral(
-                "CUDA is not installed. ForeverTAS installs it when it finds "
-                "an NVIDIA graphics card. Meanwhile, search on the CPU.");
-    } else if (cuda.ready) {
+    cudaStatusText_ = modules.UnavailableText(PhysicsBackend::Cuda);
+    if (cudaStatusText_.isEmpty()) {
         cudaStatusText_ = QStringLiteral("CUDA ready: %1 (compute capability %2.%3).")
                                   .arg(QString::fromStdString(cuda.deviceName))
                                   .arg(cuda.computeMajor)
                                   .arg(cuda.computeMinor);
-    } else {
-        cudaStatusText_ = QStringLiteral(
-                "CUDA cannot run on this computer. It needs an NVIDIA "
-                "graphics card with an up-to-date driver. Search on the "
-                "CPU, or update the driver and restart ForeverTAS. "
-                "(Driver message: %1)")
-                                  .arg(QString::fromStdString(cuda.diagnostic));
     }
     const compute::GpuStatus hip = modules.Status(PhysicsBackend::Hip);
     hipAvailable_ = modules.Has(PhysicsBackend::Hip) && hip.ready;
-    hipApproximate_ = hipAvailable_ && hip.approximate;
-    if (!modules.Has(PhysicsBackend::Hip)) {
-        hipStatusText_ = QStringLiteral(
-                "HIP is not installed. ForeverTAS installs it when it finds "
-                "an AMD Radeon graphics card, RX 5000 or later. Meanwhile, "
-                "search on the CPU.");
-    } else if (hip.ready) {
-        hipStatusText_ = QStringLiteral("HIP ready: %1").arg(QString::fromStdString(hip.deviceName));
-    } else {
-        hipStatusText_ = QStringLiteral(
-                "HIP cannot run on this computer. It needs a "
-                "compatible graphics card with an up-to-date driver. "
-                "Search on the CPU, or update the driver and "
-                "restart ForeverTAS. (Driver message: %1)")
-                                 .arg(QString::fromStdString(hip.diagnostic));
-    }
+    hipStatusText_ = modules.UnavailableText(PhysicsBackend::Hip);
+    if (hipStatusText_.isEmpty()) hipStatusText_ = QStringLiteral("HIP ready: %1").arg(QString::fromStdString(hip.deviceName));
     cudaCardName_ = cuda.ready && !cuda.deviceName.empty() ? QString::fromStdString(cuda.deviceName)
                                                            : QStringLiteral("NVIDIA graphics card");
     hipCardName_ = hip.ready && !hip.deviceName.empty() ? QString::fromStdString(hip.deviceName)
@@ -256,14 +252,6 @@ void AppPreferences::refreshComputeBackends() {
 bool AppPreferences::multipleGpus() const {
     return ComputeModules::Instance().Has(PhysicsBackend::Cuda) &&
             ComputeModules::Instance().Has(PhysicsBackend::Hip);
-}
-
-bool AppPreferences::approximatePhysicsCpuAvailable() const {
-#if FOREVERVALIDATOR_HAS_TWIN
-    return true;
-#else
-    return false;
-#endif
 }
 
 void AppPreferences::setPacksDirectory(const QString &value) {
@@ -370,6 +358,16 @@ void AppPreferences::setHipParallelSampleCount(const QString &value) {
     emit hipParallelSampleCountChanged();
 }
 
+void AppPreferences::noteCalibratedSampleCount(bool hip, const QString &value) {
+    // (stored first: a count alone in the settings is one set by hand)
+    AppSettings::Instance().setValue(QLatin1String(hip ? kHipCalibrationEnabledKey : kCudaCalibrationEnabledKey),
+                                     hip ? hipCalibrationEnabled_ : cudaCalibrationEnabled_);
+    if (hip)
+        setHipParallelSampleCount(value);
+    else
+        setCudaParallelSampleCount(value);
+}
+
 void AppPreferences::setCudaCalibrationEnabled(bool value) {
     if (cudaCalibrationEnabled_ == value) return;
     cudaCalibrationEnabled_ = value;
@@ -410,9 +408,11 @@ VoiceFeedbackLog feedbackFile(){
 }
 // Read, append and clear are ordered by the GUI thread posting to one event
 // queue. No filesystem sync or clipboard aggregation on the recognition path.
+std::atomic<bool> feedbackQueued{false};
 class FeedbackQueue {
 public:
     FeedbackQueue() {
+        feedbackQueued=true;
         target.moveToThread(&worker);
         worker.setObjectName("voice-feedback");
         worker.start();
@@ -432,6 +432,9 @@ FeedbackQueue &feedbackQueue(){static FeedbackQueue queue;return queue;}
 template<class Fn> void queueFeedback(Fn fn){
     QMetaObject::invokeMethod(&feedbackQueue().target,std::move(fn),Qt::QueuedConnection);
 }
+}
+void AppPreferences::FlushVoiceFeedback(){
+    if(feedbackQueued)QMetaObject::invokeMethod(&feedbackQueue().target,[]{},Qt::BlockingQueuedConnection);
 }
 void AppPreferences::feedbackNotice(const QString &text){
     voiceFeedbackNotice_=text;emit voiceFeedbackNoticeChanged();
@@ -528,6 +531,14 @@ void AppPreferences::setCheckpointNumbers(bool value) {
     emit checkpointNumbersChanged();
 }
 
+void AppPreferences::setTrajectoryTailMs(int value) {
+    value = std::clamp(value, 0, kMaxTrajectoryTailMs);
+    if (trajectoryTailMs_ == value) return;
+    trajectoryTailMs_ = value;
+    AppSettings::Instance().setValue(QLatin1String(kTrajectoryTailMsKey), value);
+    emit trajectoryTailMsChanged();
+}
+
 void AppPreferences::setPanelsLocked(bool value) {
     if (panelsLocked_ == value) return;
     panelsLocked_ = value;
@@ -614,7 +625,7 @@ void AppPreferences::setResultsFolder(const QString &value) {
 void AppPreferences::setResultFileName(const QString &value) {
     if (resultFileName() == value) return;
     AppSettings::Instance().setValue(QLatin1String(SearchSessionStore::kResultFileNameKey), value);
-    emit resultsSavingChanged();
+    emit resultFileNameChanged();
 }
 
 void AppPreferences::openResultsFolder() const {
@@ -685,7 +696,32 @@ QVariant AppPreferences::uiSetting(const QString &key, const QVariant &fallback)
 }
 
 void AppPreferences::setUiSetting(const QString &key, const QVariant &value) {
+    for (size_t i = 0; i < kGraphicsViewKeys.size(); ++i) {
+        if (key != QLatin1String(kGraphicsViewKeys[i])) continue;
+        setGraphicsView(static_cast<GraphicsViewOption>(i), value.toString() == QLatin1String("true"), true);
+        return;
+    }
     AppSettings::Instance().setValue(QStringLiteral("ui/") + key, value);
+    emit uiSettingChanged(key);
+}
+
+void AppPreferences::setGraphicsView(GraphicsViewOption option, bool value, bool external) {
+    const auto index = static_cast<size_t>(option);
+    auto &state = graphicsView_[index];
+    if (state.enabled == value) return;
+    state = {value, state.revision + 1, state.externalRevision + (external ? 1 : 0)};
+    const QString key = QLatin1String(kGraphicsViewKeys[index]);
+    AppSettings::Instance().setValue(QStringLiteral("ui/") + key, value);
+    emit graphicsViewChanged();
+    emit uiSettingChanged(key);
+}
+
+bool AppPreferences::applyLocalGraphicsView(GraphicsViewOption option, bool expected, bool wanted, quint64 externalRevision) {
+    const auto before = graphicsViewPreference(option);
+    if (before.enabled != expected || before.externalRevision != externalRevision) return false;
+    setGraphicsView(option, wanted, false);
+    const auto after = graphicsViewPreference(option);
+    return after.enabled == wanted && after.externalRevision == externalRevision;
 }
 
 bool AppPreferences::keyboardIsAzerty() const {

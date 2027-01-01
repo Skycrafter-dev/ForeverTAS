@@ -50,7 +50,6 @@ const std::map<QString, Timing> &Timings() {
             {QStringLiteral("pareto"), {12, 4500}},
             {QStringLiteral("strategies"), {8, 4500}},
             {QStringLiteral("restarts"), {3, 4500}},
-            {QStringLiteral("approximate"), {4, 4200}},
     };
     return timings;
 }
@@ -251,7 +250,6 @@ QString ManualDiagram::caption() const {
             {QStringLiteral("pareto"), tr("A custom target with two lines, both \"max\": each dot is a run.")},
             {QStringLiteral("strategies"), tr("What each attempt changes, segment by segment of the window, for each strategy.")},
             {QStringLiteral("restarts"), tr("The best so far of five searches from the same base, with other seeds.")},
-            {QStringLiteral("approximate"), tr("How a search on approximate physics gives an exact result.")},
             {QStringLiteral("tabs-model"), tr("A map's TASes, the history of their base inputs, and the tabs showing them.")},
     };
     const auto found = captions.find(kind_);
@@ -264,7 +262,6 @@ double ManualDiagram::aspect() const {
     if (kind_ == QStringLiteral("core-loop")) return 0.42;
     if (kind_ == QStringLiteral("strategies")) return 0.46;
     if (kind_ == QStringLiteral("tabs-model")) return 0.36;
-    if (kind_ == QStringLiteral("approximate")) return 0.4;
     if (kind_ == QStringLiteral("improvement-steps")) return 0.36;
     return 0.46;
 }
@@ -357,14 +354,6 @@ QString ManualDiagram::narration() const {
                 "Five searches start from the same base with other seeds. Each climbs fast at first.",
                 "Each settles on what looks best from where it went: they stop improving, at different heights.",
                 "The best of them (highlighted) is far better than the worst: running several is how you find it."};
-        return tr(texts[s]);
-    }
-    if (kind_ == QStringLiteral("approximate")) {
-        static const char *texts[] = {
-                "The approximate physics runs attempts fast.",
-                "One attempt beats the best on the approximate physics: a new best.",
-                "ForeverTAS rebuilds that run on exact physics, as the game runs it.",
-                "The exact run is the result. The drift is how far apart the two runs end: small drift, the approximate physics was right."};
         return tr(texts[s]);
     }
     return {};
@@ -1399,76 +1388,6 @@ void ManualDiagram::drawRestarts(QPainter *p, const QRectF &r) const {
     }
 }
 
-void ManualDiagram::drawApproximate(QPainter *p, const QRectF &r) const {
-    background(p, r);
-    const QStringList titles{tr("Approximate"), tr("New best"), tr("Exact again"), tr("Result")};
-    const QStringList bodies{tr("many attempts, fast, approximate"), tr("on the approximate physics"),
-                             tr("the same inputs, the game's physics"), tr("the exact run, and its drift")};
-    const QColor colors[4] = {infoColor_, warnColor_, accentColor_, accentColor_};
-    const int s = step();
-    const double t = phase();
-    const double w = std::min(170.0, (r.width() - 80) / 4.0), h = 62;
-    std::vector<QRectF> boxes;
-    for (int i = 0; i < 4; ++i)
-        boxes.emplace_back(r.left() + 18 + (r.width() - 36 - w) * i / 3.0, r.top() + 18, w, h);
-    for (int i = 0; i < 3; ++i)
-        arrow(p, QPointF(boxes[static_cast<std::size_t>(i)].right() + 4, boxes[static_cast<std::size_t>(i)].center().y()),
-              QPointF(boxes[static_cast<std::size_t>(i) + 1].left() - 4, boxes[static_cast<std::size_t>(i)].center().y()),
-              Alpha(mutedColor_, i < s ? 0.9 : 0.35), 1.8);
-    for (int i = 0; i < 4; ++i)
-        card(p, boxes[static_cast<std::size_t>(i)], titles[i], bodies[i], colors[i], i == s ? 1.0 : i < s ? 0.25 : 0.0);
-    // a token travelling to the next stage
-    if (s < 3 && t > 0.6) {
-        const double k = Ease(t, 0.6, 1.0);
-        const QPointF from(boxes[static_cast<std::size_t>(s)].right(), boxes[static_cast<std::size_t>(s)].center().y());
-        const QPointF to(boxes[static_cast<std::size_t>(s) + 1].left(), from.y());
-        p->setPen(Qt::NoPen);
-        p->setBrush(Alpha(colors[s + 1], 0.35));
-        p->drawEllipse(from + (to - from) * k, 9, 9);
-        p->setBrush(colors[s + 1]);
-        p->drawEllipse(from + (to - from) * k, 4.5, 4.5);
-    }
-    // the two runs: what the twin expected, what exact physics gave
-    const QRectF below(r.left() + 30, boxes.front().bottom() + 22, r.width() - 60, r.bottom() - boxes.front().bottom() - 34);
-    const double shown = s == 0 ? 0.0 : s == 1 ? Ease(t, 0.1, 0.8) : 1.0;
-    const auto path = [&](bool exact) {
-        QPainterPath line;
-        for (int i = 0; i <= 120; ++i) {
-            const double f = i / 120.0;
-            if (f > shown) break;
-            const double x = below.left() + below.width() * 0.72 * f;
-            const double y = below.center().y() + std::sin(f * 6.0) * below.height() * 0.28 + (exact ? std::pow(f, 3.0) * 9.0 : 0.0);
-            if (i == 0) line.moveTo(x, y);
-            else line.lineTo(x, y);
-        }
-        return line;
-    };
-    if (shown > 0.0) {
-        const QPainterPath twin = path(false);
-        p->setBrush(Qt::NoBrush);
-        p->setPen(QPen(infoColor_, 2, Qt::DashLine));
-        p->drawPath(twin);
-        if (s >= 2) {
-            const QPainterPath exact = path(true);
-            glowLine(p, exact, accentColor_, 2.0);
-            const QPointF a = twin.currentPosition(), b = exact.currentPosition();
-            if (s == 3) {
-                p->setPen(QPen(warnColor_, 2));
-                p->drawLine(a + QPointF(10, 0), b + QPointF(10, 0));
-                QFont small = p->font();
-                small.setPixelSize(11);
-                small.setBold(true);
-                p->save();
-                p->setFont(small);
-                pill(p, QPointF((a.x() + below.right()) / 2 + 30, (a.y() + b.y()) / 2), tr("drift: 9 mm"), warnColor_);
-                p->restore();
-            }
-        }
-        legend(p, QRectF(below.left(), below.bottom() - 4, below.width(), 16),
-               {{infoColor_, tr("the approximate run")}, {accentColor_, tr("the exact run")}});
-    }
-}
-
 void ManualDiagram::drawTabsModel(QPainter *p, const QRectF &r) const {
     background(p, r);
     QFont bold = p->font();
@@ -1541,7 +1460,6 @@ void ManualDiagram::paint(QPainter *p) {
     else if (kind_ == QStringLiteral("pareto")) drawPareto(p, r);
     else if (kind_ == QStringLiteral("strategies")) drawStrategies(p, r);
     else if (kind_ == QStringLiteral("restarts")) drawRestarts(p, r);
-    else if (kind_ == QStringLiteral("approximate")) drawApproximate(p, r);
     else if (kind_ == QStringLiteral("tabs-model")) drawTabsModel(p, r);
 }
 

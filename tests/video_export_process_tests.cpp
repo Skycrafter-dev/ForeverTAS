@@ -4,6 +4,7 @@
 // stop, does not, and the app (this process) goes on.
 #include "viewer/eco_mode.h"
 #include "viewer/module_run_preview.h"
+#include "viewer/race_viewer_controller.h"
 #include "viewer/render_module_library.h"
 #include "viewer/video_export_controller.h"
 #include "viewer/video_export_process.h"
@@ -22,6 +23,7 @@
 #include <functional>
 #include <iostream>
 #include <string>
+#include <utility>
 
 namespace {
 
@@ -77,6 +79,20 @@ bool Export(const QTemporaryDir &folder, const char *ending, bool expectSaved, d
     return okay;
 }
 
+// A computer without a usable Vulkan device: the status says so in plain words, not the module's.
+bool NoVulkanDevice(const QTemporaryDir &folder) {
+    qputenv("FTRM_FAKE", "no-vulkan");
+    const QString output = folder.filePath(QStringLiteral("run-no-vulkan.mp4"));
+    forevertas::viewer::VideoExportController exporter;
+    bool okay = Check(exporter.launch(Request(output)), "no start: no-vulkan");
+    okay &= Check(WaitUntil([&] { return !exporter.running(); }, 20000), "never finished: no-vulkan");
+    okay &= Check(exporter.status() == QStringLiteral("Video export needs Vulkan, which could not start on this computer."),
+                  "without Vulkan it said: " + exporter.status().toStdString());
+    okay &= Check(!QFile::exists(output), "without Vulkan a file was left");
+    qunsetenv("FTRM_FAKE");
+    return okay;
+}
+
 // While it draws, the status says how fast and how long it still takes.
 bool StopsDuringSetup(const QTemporaryDir &folder) {
     const auto dst = folder.filePath(QStringLiteral("keep.mp4"));
@@ -115,6 +131,82 @@ bool LastPathOnly(const QTemporaryDir &folder) {
                  "Show file retained the previous job's path when the next job was stopped");
 }
 
+// Export on a file that exists asks first, and replaces it only when told to.
+bool AsksBeforeReplacing(const QTemporaryDir &folder) {
+    forevertas::viewer::VideoExportController exporter;
+    const QString first = folder.filePath(QStringLiteral("asked.mp4"));
+    qputenv("FTRM_FAKE", "");
+    qputenv("FTRM_FAKE_FRAME_MS", "2");
+    if (!Check(exporter.available(), "no exporter in the fake module")) return false;
+    exporter.setOutputPath(first);
+    // (no replay is loaded here: past the question, start() says so)
+    const QString noReplay = QStringLiteral("Load a replay first.");
+    bool okay = Check(!exporter.start() && !exporter.asksToReplace() && exporter.status() == noReplay,
+                      "a new file needs no question");
+    okay &= Check(exporter.launch(Request(first)) && WaitUntil([&] { return !exporter.running(); }, 20000) &&
+                          exporter.finishedPath() == first, "the first export was not saved");
+    okay &= Check(!exporter.start() && exporter.asksToReplace() && exporter.status().contains(QStringLiteral("already exists")),
+                  "the second export would replace the first one unasked");
+    exporter.setOutputPath(folder.filePath(QStringLiteral("other.mp4")));
+    okay &= Check(!exporter.asksToReplace() && !exporter.start() && exporter.status() == noReplay,
+                  "another file still asked");
+    exporter.setOutputPath(first);
+    okay &= Check(!exporter.replaceAndStart() && !exporter.asksToReplace(), "replaced without the question");
+    okay &= Check(!exporter.start() && exporter.asksToReplace(), "the question did not come back");
+    okay &= Check(!exporter.replaceAndStart() && !exporter.asksToReplace() && exporter.status() == noReplay,
+                  "Replace did not go on to the export");
+    return okay;
+}
+
+// Two tabs with a replay each: the file chosen in one is not the other's, and
+// neither is the word that it may be replaced.
+bool AsksInAnotherTab(const QTemporaryDir &folder, const QString &packs, const QString &replay) {
+    using forevertas::viewer::RaceViewerController;
+    const QString other = folder.filePath(QStringLiteral("other.Replay.Gbx"));
+    if (!Check(QFile::copy(replay, other), "no second replay")) return false;
+    RaceViewerController first, second;
+    bool okay = true;
+    for (const auto &[viewer, path] : {std::pair{&first, replay}, std::pair{&second, other}}) {
+        RaceViewerController &tab = *viewer;
+        tab.loadMap(packs, path);
+        okay &= Check(WaitUntil([&tab] { return tab.loaded() && !tab.loading(); }, 120000), "a tab's map did not load");
+    }
+    if (!okay) return false;
+    const QString output = folder.filePath(QStringLiteral("tab.mp4"));
+    const QByteArray earlier("an earlier video");
+    {
+        QFile file(output);
+        okay &= Check(file.open(QIODevice::WriteOnly) && file.write(earlier) == earlier.size(), "no earlier video");
+    }
+    qputenv("FTRM_FAKE", "");
+    qputenv("FTRM_FAKE_FRAME_MS", "100");
+    forevertas::viewer::VideoExportController exporter;
+    exporter.setViewer(&first);
+    exporter.setOutputPath(output);
+    okay &= Check(!exporter.start() && exporter.asksToReplace(), "an earlier video needs the question");
+    okay &= Check(exporter.replaceAndStart(), "Replace did not start the export");
+    exporter.abort();
+    okay &= Check(WaitUntil([&] { return !exporter.running(); }, 20000) && exporter.outputPath() == output,
+                  "the stopped export lost its file");
+    exporter.setViewer(&second);
+    okay &= Check(exporter.outputPath().isEmpty() && !exporter.asksToReplace(), "the other tab got this tab's file");
+    exporter.setOutputPath(output);
+    okay &= Check(!exporter.start() && !exporter.running() && exporter.asksToReplace(),
+                  "the other tab would replace the video unasked");
+    // Left while it runs: the export keeps its file, and the tab shown then has none.
+    okay &= Check(exporter.replaceAndStart(), "Replace did not start the other tab's export");
+    exporter.setViewer(&first);
+    okay &= Check(exporter.running() && exporter.outputPath() == output, "a running export lost its file");
+    exporter.abort();
+    okay &= Check(WaitUntil([&] { return !exporter.running(); }, 20000) && exporter.outputPath().isEmpty(),
+                  "after the export the first tab got the other's file");
+    QFile kept(output);
+    okay &= Check(kept.open(QIODevice::ReadOnly) && kept.readAll() == earlier, "the earlier video was replaced");
+    for (RaceViewerController *viewer : {&first, &second}) viewer->requestShutdown();
+    okay &= Check(WaitUntil([&] { return first.shutdownReady() && second.shutdownReady(); }, 60000), "a tab stays busy");
+    return okay;
+}
+
 bool ShowsRateAndTimeLeft(const QTemporaryDir &folder) {
     qputenv("FTRM_FAKE", "");
     qputenv("FTRM_FAKE_FRAME_MS", "100");  // its 30 frames in 3 s
@@ -135,7 +227,7 @@ bool ShowsRateAndTimeLeft(const QTemporaryDir &folder) {
 int main(int argc, char **argv) {
     if (argc == 3 && std::string(argv[1]) == forevertas::viewer::kVideoExportArgument) {
         QGuiApplication exporter(argc, argv);
-        return forevertas::viewer::RunVideoExport(QString::fromLocal8Bit(argv[2]));
+        return forevertas::viewer::RunVideoExport(exporter.arguments().at(2));
     }
     if (argc==2 && QString::fromLocal8Bit(argv[1])==QStringLiteral("--preview-failure")) {
         QGuiApplication app(argc,argv);
@@ -156,6 +248,17 @@ int main(int argc, char **argv) {
         return ok?0:1;
     }
     qputenv("FOREVERTAS_RENDER_MODULE", FOREVERTAS_FAKE_RENDER_MODULE);
+    if (argc == 4 && QString::fromLocal8Bit(argv[1]) == QStringLiteral("--tabs")) {
+        QGuiApplication app(argc, argv);
+        QCoreApplication::setOrganizationName(QStringLiteral("ForeverTASTests"));
+        QCoreApplication::setApplicationName(QStringLiteral("VideoExportTabs"));
+        QStandardPaths::setTestModeEnabled(true);
+        QTemporaryDir tabs;
+        const bool passed = Check(tabs.isValid(), "no temporary folder") &&
+                AsksInAnotherTab(tabs, QString::fromLocal8Bit(argv[2]), QString::fromLocal8Bit(argv[3]));
+        std::cout << (passed ? "PASS" : "FAIL") << '\n';
+        return passed ? 0 : 1;
+    }
     QCoreApplication application(argc, argv);
     QCoreApplication::setOrganizationName(QStringLiteral("ForeverTASTests"));
     QCoreApplication::setApplicationName(QStringLiteral("VideoExportProcess"));
@@ -195,6 +298,8 @@ int main(int argc, char **argv) {
     okay &= Export(folder, "crash-after", true);
     okay &= Export(folder, "crash-during", false);
     okay &= Export(folder, "", false, 0.2);
+    okay &= NoVulkanDevice(folder);
+    okay &= AsksBeforeReplacing(folder);
     okay &= ShowsRateAndTimeLeft(folder);
     std::cout << (okay ? "PASS" : "FAIL") << '\n';
     return okay ? 0 : 1;

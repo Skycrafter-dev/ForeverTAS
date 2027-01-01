@@ -4,6 +4,7 @@
 
 #include <QDateTime>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QUuid>
@@ -28,6 +29,29 @@ QString Tas::baseScript() const {
     auto script = QString::fromUtf8(bytes);
     if (readers_) baseScript_ = script;
     return script;
+}
+
+QString Tas::comparisonBaseStamp() const {
+    constexpr qint64 limit=262144;
+    const auto revision=QStringLiteral("%1:%2").arg(baseRevision_).arg(editSerial_);
+    if(baseScript_) return !baseScript_->isEmpty() && baseScript_->size()<=limit ? revision+QStringLiteral(":memory") : QString{};
+    if(baseFile_.isEmpty()) return {};
+    const QFileInfo f(baseFile_);
+    if(f.isSymLink() || !f.isFile() || !f.isReadable() || f.size()<1 || f.size()>limit) return {};
+    return revision+QStringLiteral(":file:%1:%2:%3").arg(f.size())
+            .arg(f.lastModified().toMSecsSinceEpoch()).arg(f.metadataChangeTime().toMSecsSinceEpoch());
+}
+
+QString Tas::boundedComparisonBase(const QString &stamp) const {
+    if(stamp.isEmpty() || stamp!=comparisonBaseStamp()) return {};
+    if(baseScript_) return *baseScript_;
+    QFile f(baseFile_);
+    if(!f.open(QIODevice::ReadOnly))return {};
+    const auto bytes=f.read(262145); // never readAll on a mutable backing file
+    if(bytes.isEmpty() || bytes.size()>262144 || !f.atEnd() || f.error()!=QFileDevice::NoError ||
+       comparisonBaseStamp()!=stamp)return {};
+    const auto script=QString::fromUtf8(bytes);
+    return script.toUtf8()==bytes ? script : QString{}; // reject malformed or lossy bytes
 }
 
 bool Tas::readDetails() const {

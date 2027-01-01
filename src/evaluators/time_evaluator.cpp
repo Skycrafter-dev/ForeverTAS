@@ -56,6 +56,8 @@ public:
         return {std::max<std::int64_t>(settings_.minimumTimeMs, tickDurationMs),
                 settings_.maximumTimeMs};
     }
+    bool ReadsDriveOnly() const override { return true; }
+
     std::unique_ptr<IterationEvaluationSession> CreateSession() const override {
         return std::make_unique<TimeSession>();
     }

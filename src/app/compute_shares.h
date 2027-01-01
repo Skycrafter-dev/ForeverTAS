@@ -26,9 +26,8 @@ namespace forevertas::app {
 //   search's threads run goes round too: each of them runs its own
 //   candidates (and its share of an attempt limit), so each gets the same
 //   time;
-// - a batch (a GPU's, or Approximate physics on the CPU's threads) holds its
-//   device until it ends: the searches take turns, the one that has had the
-//   least device time so far going next.
+// - a graphics card's batch holds the card until it ends: the searches take
+//   turns, the one that has had the least device time so far going next.
 // A search alone uses everything, as without tabs.
 class ComputeShares {
 public:
@@ -45,12 +44,11 @@ public:
     std::uint32_t cpuCapacity() const;
 
     // A search taking part, while the returned object lives. cpuThreads: its
-    // threads that run attempts one at a time (0: none); cpuBatchThreads:
-    // the threads its CPU batches take (Approximate physics on the CPU, 0:
-    // none); devices: the graphics cards it runs batches on.
+    // threads that run attempts one at a time (0: none); devices: the
+    // graphics cards it runs batches on.
     class Participant;
     std::shared_ptr<Participant> join(std::uint64_t searchId, std::uint32_t cpuThreads,
-                                      std::uint32_t cpuBatchThreads, std::vector<Resource> devices);
+                                      std::vector<Resource> devices);
     // The hooks a search's run control takes (cpuTurn, deviceTurn,
     // deviceTurnDone) for a participant.
     static void Install(const std::shared_ptr<Participant> &participant, SearchRunControl &control);

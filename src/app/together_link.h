@@ -52,6 +52,8 @@ class TogetherLink final : public QObject {
     // What it is doing ("" when nothing), and the last thing that failed, in plain words.
     Q_PROPERTY(QString busy READ busy NOTIFY busyChanged)
     Q_PROPERTY(QString problem READ problem NOTIFY busyChanged)
+    // What building the session's map would cost, when that is much: it is built once asked (buildMap). "" else.
+    Q_PROPERTY(QString mapQuestion READ mapQuestion NOTIFY mapQuestionChanged)
     // How many of this window's TASes the others see.
     Q_PROPERTY(int sharedCount READ sharedCount NOTIFY sharedChanged)
     // The person whose place the race view follows ("" none), and their name.
@@ -69,6 +71,7 @@ public:
     bool mapReady() const { return mapReady_; }
     QString busy() const { return busy_; }
     QString problem() const { return problem_; }
+    QString mapQuestion() const { return mapQuestion_; }
     int sharedCount() const { return sharedCount_; }
     QString following() const { return following_; }
     void setFollowing(const QString &person);
@@ -79,6 +82,8 @@ public:
     Q_INVOKABLE void start(const QString &name, const QString &group);
     // Joins by invite; the session's map is rebuilt here and openPlan asks where it opens.
     Q_INVOKABLE void join(const QString &invite);
+    // Builds the session's map although it is large (mapQuestion says what that takes).
+    Q_INVOKABLE void buildMap();
     Q_INVOKABLE void leave();
     Q_INVOKABLE void closeForEveryone();
     // The session's map opened again (openPlan), after the first time was cancelled.
@@ -113,6 +118,7 @@ public:
 signals:
     void mapChanged();
     void busyChanged();
+    void mapQuestionChanged();
     void sharedChanged();
     // A run to open in a TAS and tab of yours: TabManager::openPrepared(plan, ...) after asking (OpenRunDialog).
     // The plan has together: true (a window that is no longer in the session drops it).
@@ -125,7 +131,12 @@ signals:
 
 private:
     void setBusy(const QString &busy, const QString &problem = QString());
+    void setMapQuestion(const QString &question);
+    // The app closes: no map is built and no car simulated any more (the close waits for the one that runs).
+    void requestShutdown();
     void sessionStatusChanged();
+    // The session's map from its run code, on a thread; a large one is asked about first, unless `large`.
+    void rebuildMap(bool large);
     void mapRebuilt(const QString &scenario, std::uint32_t seed, const QString &mapKey, const QString &mapName,
                     const QString &error);
     QVariantMap planOf(const QString &name, const QString &label, const QString &inputs,
@@ -150,13 +161,15 @@ private:
     QPointer<remote::RemoteSearch> remote_;
     remote::TogetherSession session_;
     QTimer publishTimer_, carsTimer_;
-    QString busy_, problem_;
+    QString busy_, problem_, mapQuestion_;
+    bool closing_ = false;
     bool joining_ = false;    // joined: the session's map is built once the session gives it
     bool starting_ = false;   // started here: the map is this window's once connected
     bool mapReady_ = false;
     QString mapKey_, mapName_, scenario_;   // the session's map: its key, name, its file here (a rebuilt map)
     std::uint32_t mapSeed_ = 0u;
     quint64 generation_ = 0;
+    std::shared_ptr<std::atomic<bool>> mapCheckOver_;   // set: nobody waits for the session's map any more
     int sharedCount_ = 0;
     std::map<QString, qint64> seeds_;   // scenario file -> its seed
     QSet<SearchController *> watched_;

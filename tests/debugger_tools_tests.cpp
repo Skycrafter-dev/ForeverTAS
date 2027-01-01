@@ -33,6 +33,50 @@ bool CheckPipeText() {
     return decoder.append("(lldb) ") == QStringLiteral("(lldb) ");
 }
 
+// The values beside the code are those the plain rule gives (one expression per variable, tried on every line), and
+// hundreds of variables on the whole engine take no time a pause would show (it was 9 to 12 s).
+bool CheckInlineValues() {
+    using namespace forevertas::viewer;
+    std::vector<InlineVariable> variables{{"this", "0x1"}, {"", "x"}, {"[0]", "a"}, {"[1]", "b"}, {"body", "{...}"},
+        {"speed", "1"}, {"speed", "2"}, {"speed", "3"}, {"speed", "4"}, {"tick", "7"}, {"_x", "8"}, {"a.b", "9"},
+        {"std::base<int>", "10"}, {"x", "11"}, {"\u00e9", "12"}};
+    QStringList lines{"", "this->body", "speed", "speeds + xspeed", "speed_ = _speed", "(speed)", "tick+body*x", "v[0] = [0]",
+        "[1][0]", "a.b", "xa.b a.bc", "aXb", "std::base<int> t", "std::base<int>t", "_x x", "x_x", "tick, tick, x",
+        "\u00e9speed", "\u00e9 x", "caf\u00e9", "x[1]", " [1] [1]", "a.a.b", "speed\ttick", "x"};
+    const auto plain = [](const std::vector<InlineVariable> &from, const QString &line) {
+        QStringList values;
+        for (const InlineVariable &variable : from) {
+            if (variable.name.isEmpty() || variable.name == "this" || values.size() == 3) continue;
+            const QRegularExpression pattern(QStringLiteral("(^|[^A-Za-z0-9_])%1([^A-Za-z0-9_]|$)")
+                                                     .arg(QRegularExpression::escape(variable.name)));
+            if (pattern.match(line).hasMatch()) values.push_back(variable.name + " = " + variable.value);
+        }
+        return values.join("   ");
+    };
+    // every pair of pieces too, so that each name meets each neighbour
+    const QStringList pieces{"speed", "x", "_x", "[0]", "[1]", "a.b", "tick", "body", " ", ".", "_", "7", "\u00e9", "std::base<int>"};
+    for (const QString &first : pieces)
+        for (const QString &second : pieces)
+            for (const QString &third : pieces) lines.push_back(first + second + third);
+    const QStringList values = InlineValuesByLine(variables, lines);
+    if (values.size() != lines.size()) return false;
+    for (qsizetype line = 0; line < lines.size(); ++line) {
+        if (values[line] == plain(variables, lines[line])) continue;
+        std::cerr << "values beside '" << lines[line].toStdString() << "': " << values[line].toStdString() << "\n";
+        return false;
+    }
+    for (int i = 0; i < 500; ++i) variables.push_back({QStringLiteral("name%1").arg(i), "0"});
+    QStringList many;
+    for (int i = 0; i < 200000; ++i) many.push_back(QStringLiteral("    vehicle->car.Apply(name%1, body, other); // step").arg(i % 1000));
+    QElapsedTimer timer;
+    timer.start();
+    const bool all = InlineValuesByLine(variables, many).size() == many.size();
+    std::cout << "500 variables beside 200000 lines: " << timer.elapsed() << " ms\n";
+    if (all && timer.elapsed() < 2000) return true;
+    std::cerr << "the values beside the code take too long\n";
+    return false;
+}
+
 int main(int argc, char **argv) {
     QCoreApplication app(argc, argv);
     if (qEnvironmentVariableIsSet("FOREVERTAS_TEST_PROBE_HELPER")) {
@@ -95,6 +139,7 @@ int main(int argc, char **argv) {
         okay=(calls==2) && okay;
         if(!deferred)std::cerr<<"a failed or missing-worker interrupt was displayed as delivered\n";
     }
+    okay = CheckInlineValues() && okay;
     DebuggerTools tools{QCoreApplication::applicationFilePath(), QCoreApplication::applicationFilePath(), {}};
     qputenv("FOREVERTAS_TEST_PROBE_HELPER", "ready");
     okay = ProbeDebuggerTools(tools, custom).isEmpty() && okay;

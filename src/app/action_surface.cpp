@@ -1,4 +1,5 @@
 #include "app/action_surface.h"
+#include "searches/release_search_features.h"
 
 #include "app/app_preferences.h"
 #include "app/app_settings.h"
@@ -300,7 +301,7 @@ void AddMembers(const SurfaceObject &object, Built &out) {
         QString why;
         const auto arg = ArgFor(p.metaType(), QByteArray("value"), &why, QByteArray(p.name()));
         if (arg && p.isReadable())
-            out.context.append({contextName, arg->type == QLatin1String("enum") ? QStringLiteral("string") : arg->type, {}});
+            out.context.append(ContextValue{contextName, arg->type == QLatin1String("enum") ? QStringLiteral("string") : arg->type, {}});
         if (!p.isWritable() || p.isConstant()) continue;
         if (denied.contains(QString::fromLatin1(p.name())) || denied.contains(setter)) continue;
         if (!arg) {
@@ -377,6 +378,10 @@ Built Build() {
         c.undo = QStringLiteral("none");
         c.argsEncoding = QStringLiteral("local_voice_codec/1");
         out.capabilities.append(c);
+        // Same typed arguments; unlike the legacy plan this must never
+        // change strategy. The live controller enforces the precondition.
+        c.name = QStringLiteral("search.apply_plan_if_basic_v1");
+        out.capabilities.append(c);
     }
     const auto setup = [&](const char *name, QList<SurfaceArg> args, QStringList context) {
         Capability c;
@@ -414,10 +419,52 @@ Built Build() {
           {SurfaceArg{QStringLiteral("from_ms"), QStringLiteral("time_ms"), true, 0, std::nullopt, {}, {}},
            SurfaceArg{QStringLiteral("to_ms"), QStringLiteral("time_ms"), true, 0, std::nullopt, {}, {}}},
           {QStringLiteral("viewer.duration_ms")});
+    setup("setup.distance_to_finish_v1",
+          {SurfaceArg{QStringLiteral("at_ms"),QStringLiteral("time_ms"),true,10,36000000,{}, {}}},
+          {QStringLiteral("viewer.loaded")});
+    setup("setup.gpu_basic_v1", {enumeration("backend", {"cuda", "hip"})}, {QStringLiteral("local_gpu_setter_v1")});
+    // A Basic strategy step is not itself a launch. The runner requires an
+    // adjacent search.start in the same closed program.
+    setup("setup.basic_start_v1", {}, {QStringLiteral("viewer.loaded")});
+    setup("setup.distance_to_finish_configure_v1",
+          {SurfaceArg{QStringLiteral("at_ms"),QStringLiteral("time_ms"),true,10,36000000,{},{}},
+           SurfaceArg{QStringLiteral("basic"),QStringLiteral("bool"),true,{},{},{},{}}},
+          {QStringLiteral("viewer.loaded")});
     setup("setup.condition", {SurfaceArg{QStringLiteral("expr"), QStringLiteral("expr"), true, {}, {}, {}, {}}}, {});
+    const auto integer = [](const char *name, int min, int max, bool required = true) {
+        return SurfaceArg{QString::fromLatin1(name), QStringLiteral("integer"), required, min, max, {}, {}};
+    };
+    setup("setup.velocity_hold_v1", {enumeration("kind", {"speed"}), integer("ticks", 1, 16)}, {});
+    setup("setup.steering_hold_v1", {integer("pass_number", 1, 128), integer("minimum_ms", 0, 10000, false),
+                                  integer("maximum_ms", 0, 10000, false)}, {});
+    setup("setup.trigger_weight_v1", {integer("speed_percent", 0, 100)}, {});
+    setup("setup.anti_trigger_v1", {integer("box_number", 1, 128), integer("from_ms", 0, 36000000),
+                                  integer("to_ms", 10, 36000000)}, {});
+    setup("setup.pose_secondary_v1", {enumeration("goal", {"speed","time"})}, {});
+    if (release_search::kLastImprovementCar)
+        setup("setup.last_improvement_condition_v1",
+              {SurfaceArg{QStringLiteral("expr"), QStringLiteral("expr"), true, {}, {}, {}, {}}}, {});
+    setup("setup.trajectory_tail_v1", {integer("tail_ms", 0, AppPreferences::kMaxTrajectoryTailMs)}, {});
+    const SurfaceArg graphicsEnabled{QStringLiteral("enabled"), QStringLiteral("bool"), true, {}, {}, {}, {}};
+    setup("setup.ingame_wireframe_v1", {graphicsEnabled}, {QStringLiteral("ingame_wireframe_ready_v1")});
+    setup("setup.simplified_real_car_v1", {graphicsEnabled}, {QStringLiteral("simplified_real_car_ready_v1")});
+    setup("setup.comparison_inputs_v1", {SurfaceArg{QStringLiteral("source_id"), QStringLiteral("ref"), true, {}, {}, {},
+                 QStringLiteral("comparison_input_sources_v1")}}, {QStringLiteral("comparison_input_sources_v1")});
+    setup("setup.comparison_offset_v1", {integer("offset_ms", -36000000, 36000000)}, {QStringLiteral("viewer.loaded")});
+    setup("setup.comparison_shift_v1", {integer("delta_ms", -36000000, 36000000)}, {QStringLiteral("viewer.loaded")});
+    setup("setup.checkpoint_collision_distance_v1",
+          {enumeration("relation", {"lt","lte","gt","gte"}), integer("millimetres", 0, 10000000),
+           integer("checkpoint", 0, 1023, false)}, {QStringLiteral("viewer.loaded")});
+    setup("setup.race_goal_v1", {enumeration("goal", {"stunt-points"})},
+          {QStringLiteral("race_goal_choices_v1")});
+    setup("setup.search_controls_panel_v1", {enumeration("operation", {"show","hide"})},
+          {QStringLiteral("search_controls_panel_ready_v1")});
 
     // Context lists a module resolves names against (voice-interface 4).
     const QList<ContextValue> lists{
+        {QStringLiteral("comparison_input_sources_v1"), QStringLiteral("list"),
+         QJsonObject{{QStringLiteral("id"),QStringLiteral("string")},{QStringLiteral("kind"),QStringLiteral("string")},
+                     {QStringLiteral("name"),QStringLiteral("string")}}},
         {QStringLiteral("tabs"), QStringLiteral("list"),
          QJsonObject{{QStringLiteral("id"), QStringLiteral("string")}, {QStringLiteral("name"), QStringLiteral("string")},
                      {QStringLiteral("index"), QStringLiteral("integer")}, {QStringLiteral("shown"), QStringLiteral("bool")}}},
@@ -428,11 +475,32 @@ Built Build() {
         {QStringLiteral("viewer.loaded"), QStringLiteral("bool"), {}},
         {QStringLiteral("viewer.time_ms"), QStringLiteral("time_ms"), {}},
         {QStringLiteral("viewer.duration_ms"), QStringLiteral("time_ms"), {}},
+        {QStringLiteral("local_gpu_setter_v1"), QStringLiteral("object"),
+         QJsonObject{{QStringLiteral("available"), QStringLiteral("array<string>")},
+                     {QStringLiteral("selected"), QStringLiteral("string|null")},
+                     {QStringLiteral("editable"), QStringLiteral("bool")}}},
+        {QStringLiteral("choice_reply_readings_v1"), QStringLiteral("bool"), {}},
+        {QStringLiteral("search_controls_panel_ready_v1"), QStringLiteral("bool"), {}},
+        {QStringLiteral("ingame_wireframe_ready_v1"), QStringLiteral("bool"), {}},
+        {QStringLiteral("simplified_real_car_ready_v1"), QStringLiteral("bool"), {}},
+        {QStringLiteral("condition_search_windows_v1"), QStringLiteral("bool"), {}},
+        {QStringLiteral("race_goal_choices_v1"), QStringLiteral("object"),
+         QJsonObject{{QStringLiteral("available"), QStringLiteral("array<string>")},
+                     {QStringLiteral("selected"), QStringLiteral("string")},
+                     {QStringLiteral("editable"), QStringLiteral("bool")}}},
     };
     QSet<QString> names;
     for (const auto &v : out.context) names.insert(v.name);
     for (const auto &v : lists)
         if (!names.contains(v.name)) out.context.prepend(v);
+    // Builds without the speech SDK do not register this optional object.
+    // Explain the missing surface in that configuration; don't expose the
+    // installer, and don't mislabel a registered installer as missing.
+    bool hasVoiceModelInstaller = false;
+    for (const auto &object : kObjects)
+        if (ShortClass(object.meta) == QLatin1String("VoiceModelInstaller")) hasVoiceModelInstaller = true;
+    if (!hasVoiceModelInstaller)
+        out.exclusions.append({QStringLiteral("VoiceModelInstaller"), QStringLiteral("local speech installer is not built")});
     for (const auto &d : kDeniedClasses) out.exclusions.prepend(d);
     for (const auto &d : kDeniedMembers) out.exclusions.append(d);
     return out;

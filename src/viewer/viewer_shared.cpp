@@ -53,7 +53,7 @@ QString MigrateTelemetryScript(QString script) {
 }
 
 void SaveStyles(const QVariantMap &styles) {
-    app::AppSettings::Instance().setValue(QLatin1String(kVisualStylesKey),
+    app::AppSettings::Instance().setShared(QLatin1String(kVisualStylesKey),
                                           QJsonDocument::fromVariant(styles).toJson(QJsonDocument::Compact));
 }
 

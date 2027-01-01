@@ -16,6 +16,7 @@
 #include <QImage>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QQuickWindow>
 #include <QSet>
 #include <QSettings>
 #include <QStandardPaths>
@@ -197,6 +198,36 @@ bool TestBasePreviewReturn(const QString &packs, const QString &replay) {
     });
 }
 
+// The telemetry and the Conditions preview read the shown run as a search
+// would: the burnout and the wheels' shapes too (they were left out: always
+// 0, and no value).
+bool TestConditionValues(const QString &packs, const QString &replay) {
+    RaceViewerController viewer;
+    viewer.setSimulationHorizonMs(2000);
+    // throttle and brake from the start: spinning, then fading out
+    viewer.setPreviewInputScript("0.00 press up\n0.00 press down\n0.60 rel down");
+    viewer.loadMap(packs, replay);
+    if (!WaitUntil([&]() { return viewer.loaded() && !viewer.loading() && viewer.runCount() > 0 &&
+            viewer.tickCount() > 190 && viewer.inputSample(5).brake > 0.99f; })) return false;
+    const auto holds = [&](const char *condition) {
+        const QVariantMap preview = viewer.conditionPreview(QString::fromLatin1(condition));
+        if (!preview.value("available").toBool())
+            std::cerr << condition << ": " << preview.value("message").toString().toStdString() << '\n';
+        return preview.value("passed").toBool();
+    };
+    int spinning = 0, fading = 0, shapes = 0, ticks = 0;
+    viewer.jumpToStart();
+    for (; ticks < 190; ++ticks) {
+        spinning += holds("car.burnout = 1 AND car.burnout_phase = 1");
+        fading += holds("car.burnout_phase = 3");
+        shapes += holds("distance(car.wheels.frontleft.geometry, car.position) < 5");
+        viewer.stepTick(1);
+    }
+    std::cout << "condition values: " << spinning << " ticks spinning, " << fading << " fading out, "
+              << shapes << " of " << ticks << " with the wheel's shape\n";
+    return spinning > 20 && fading > 5 && spinning + fading < ticks && shapes >= ticks - 1;
+}
+
 qint64 FindActivityTick(const RaceViewerController &viewer, char channel) {
     for (qint64 tick = 0; tick < viewer.tickCount(); ++tick) {
         const auto sample = viewer.inputSample(tick);
@@ -318,11 +349,55 @@ void DragTimeline(RaceTimelineItem &timeline,
             timeline, QEvent::MouseButtonRelease, button, Qt::NoButton, end);
 }
 
+// The window closed (Alt+F4) with the timeline's arrow held: the hidden pointer is let go and shows again.
+bool TestCloseDuringArrowDrag(const QString &packs, const QString &replay) {
+    RaceViewerController viewer;
+    viewer.loadMap(packs, replay);
+    if (!WaitUntil([&]() { return viewer.loaded() && !viewer.loading() && viewer.runCount() > 0; })) {
+        std::cerr << "the replay did not load\n";
+        return false;
+    }
+    viewer.setTimeMs(1000);
+    QQuickWindow window;
+    window.resize(252, 600);
+    RaceTimelineItem timeline(window.contentItem());
+    timeline.setSize(QSizeF(252, 600));
+    timeline.setViewer(&viewer);
+    window.show();
+    const QPointF arrow(126.0, 300.0);
+    SendTimelineMouseEvent(timeline, QEvent::MouseButtonPress, Qt::LeftButton, Qt::LeftButton, arrow);
+    if (timeline.cursor().shape() != Qt::BlankCursor) {
+        std::cerr << "a press on the arrow did not take the pointer\n";
+        return false;
+    }
+    window.close();
+    if (timeline.cursor().shape() == Qt::BlankCursor) {
+        std::cerr << "the closed window still holds the pointer\n";
+        return false;
+    }
+    const qint64 time = viewer.timeMs();
+    SendTimelineMouseEvent(timeline, QEvent::MouseMove, Qt::NoButton, Qt::LeftButton, arrow + QPointF(0.0, 60.0));
+    SendTimelineMouseEvent(timeline, QEvent::MouseButtonRelease, Qt::LeftButton, Qt::NoButton, arrow);
+    if (viewer.timeMs() != time) {
+        std::cerr << "the arrow still followed the pointer after the close\n";
+        return false;
+    }
+    // and the next drag takes it again
+    window.show();
+    SendTimelineMouseEvent(timeline, QEvent::MouseButtonPress, Qt::LeftButton, Qt::LeftButton, arrow);
+    const bool taken = timeline.cursor().shape() == Qt::BlankCursor;
+    SendTimelineMouseEvent(timeline, QEvent::MouseButtonRelease, Qt::LeftButton, Qt::NoButton, arrow);
+    if (!taken) std::cerr << "the arrow cannot be dragged again\n";
+    return taken;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
     const bool basePreviewOnly = argc == 4 && QString::fromLocal8Bit(argv[1]) == "--base-preview";
-    if (argc != 3 && !basePreviewOnly) {
+    const bool closeDuringDragOnly = argc == 4 && QString::fromLocal8Bit(argv[1]) == "--close-during-drag";
+    const bool conditionValuesOnly = argc == 4 && QString::fromLocal8Bit(argv[1]) == "--condition-values";
+    if (argc != 3 && !basePreviewOnly && !closeDuringDragOnly && !conditionValuesOnly) {
         std::cerr << "usage: forevertas-viewer-smoke <Packs> <replay>\n";
         return 2;
     }
@@ -334,6 +409,17 @@ int main(int argc, char **argv) {
             QStringLiteral("ViewerSmoke"));
     QStandardPaths::setTestModeEnabled(true);
     forevertas::app::AppSettings::Instance().clear();
+    if (closeDuringDragOnly) {
+        const bool okay = TestCloseDuringArrowDrag(QString::fromLocal8Bit(argv[2]), QString::fromLocal8Bit(argv[3]));
+        forevertas::app::AppSettings::Instance().clear();
+        return okay ? 0 : 1;
+    }
+    if (conditionValuesOnly) {
+        const bool okay = TestConditionValues(QString::fromLocal8Bit(argv[2]), QString::fromLocal8Bit(argv[3]));
+        if (!okay) std::cerr << "the race view does not read the run as a search does\n";
+        forevertas::app::AppSettings::Instance().clear();
+        return okay ? 0 : 1;
+    }
     if (basePreviewOnly) {
         const bool okay = TestBasePreviewReturn(QString::fromLocal8Bit(argv[2]), QString::fromLocal8Bit(argv[3]));
         if (!okay) std::cerr << "return to base preview failed\n";

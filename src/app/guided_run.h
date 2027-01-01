@@ -19,6 +19,9 @@ namespace forevertas::app {
 class TabManager;
 class TabSession;
 
+// The guide's installed replay, not an arbitrary file picker input.
+QString InstalledA12GuideReplay(const QString &packsDirectory);
+
 // The guided first run (QML: Guide): A12-Speed's demo run from the game's
 // install opened as a TAS, then, step by step, what to look at and what to do:
 // a demo of two searches, each on its own (the finish: Finish time on the

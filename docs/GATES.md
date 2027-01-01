@@ -78,7 +78,7 @@ result, like the volume-entry targets.
 Leave `condition_script` empty unless something else needs filtering: the
 gate limits replace the hand-written crossing, speed and heading conditions.
 
-The target runs on the CPU backends (reference, optimized and multi-threaded).
+The target runs on every device.
 
 ## Checking scripts with `simulate`
 

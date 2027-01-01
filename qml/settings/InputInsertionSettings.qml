@@ -47,11 +47,22 @@ ColumnLayout {
             highValue: root.settings["steerMaxCount"] ?? ""
             running: root.running
             minimum: 0
+            maximum: 10000
             onLowEdited: value => root.updateSetting("steerMinCount", value)
             onHighEdited: value => root.updateSetting("steerMaxCount", value)
         }
         DurationField {
+            label: qsTr("Held at least")
+            fieldObjectName: "steeringInsertionMinimumHoldField"
+            helpId: "input-insertion.steerMinHoldMs"
+            value: root.settings["steerMinHoldMs"] ?? "0"
+            running: root.running
+            minimum: 0
+            onEdited: value => root.updateSetting("steerMinHoldMs", value)
+        }
+        DurationField {
             label: qsTr("Held up to")
+            fieldObjectName: "steeringInsertionMaximumHoldField"
             helpId: "input-insertion.steerMaxHoldMs"
             value: root.settings["steerMaxHoldMs"] ?? ""
             running: root.running
@@ -81,8 +92,8 @@ ColumnLayout {
             integer: SteeringDisplay.nativeUnits
             decimals: SteeringDisplay.nativeUnits ? 0 : 3
             dragStep: SteeringDisplay.nativeUnits ? 1 : 0.01
-            minimum: SteeringDisplay.nativeUnits ? -65536 : -1
-            maximum: SteeringDisplay.nativeUnits ? 65536 : 1
+            minimum: SteeringDisplay.nativeUnits ? -131072 : -2
+            maximum: SteeringDisplay.nativeUnits ? 131072 : 2
             onLowEdited: value => root.updateSetting("steerOffsetMin", SteeringDisplay.storedValue(value, SteeringDisplay.unit))
             onHighEdited: value => root.updateSetting("steerOffsetMax", SteeringDisplay.storedValue(value, SteeringDisplay.unit))
         }
@@ -120,6 +131,7 @@ ColumnLayout {
             highValue: root.settings["accelerateMaxCount"] ?? ""
             running: root.running
             minimum: 0
+            maximum: 10000
             onLowEdited: value => root.updateSetting("accelerateMinCount", value)
             onHighEdited: value => root.updateSetting("accelerateMaxCount", value)
         }
@@ -149,6 +161,7 @@ ColumnLayout {
             highValue: root.settings["brakeMaxCount"] ?? ""
             running: root.running
             minimum: 0
+            maximum: 10000
             onLowEdited: value => root.updateSetting("brakeMinCount", value)
             onHighEdited: value => root.updateSetting("brakeMaxCount", value)
         }

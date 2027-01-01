@@ -5,16 +5,38 @@ import ".." as ThemeControls
 ComboBox {
     id: control
 
-    // Keep model-owned selections independent of currentIndex, which user picks write.
+    // Keep model-owned selections independent of currentIndex, which user
+    // picks write (and a new model resets): bind one of these, never
+    // currentIndex. selectedIndex is for a list without distinct values.
     property var selectedValue: undefined
+    property var selectedIndex: undefined
+    // set once it is dropped (another settings page takes its place): a call
+    // queued before that must not touch the dropped list
+    property bool dropped: false
+    Component.onDestruction: dropped = true
     function synchronizeSelection() {
+        if (dropped)
+            return
         if (selectedValue !== undefined)
             currentIndex = indexOfValue(selectedValue)
+        else if (selectedIndex !== undefined)
+            currentIndex = selectedIndex
     }
     onSelectedValueChanged: synchronizeSelection()
+    onSelectedIndexChanged: synchronizeSelection()
     onModelChanged: { Qt.callLater(synchronizeSelection); refreshIfOpen() }
     onCountChanged: { Qt.callLater(synchronizeSelection); refreshIfOpen() }
     Component.onCompleted: synchronizeSelection()
+
+    // An option clicked. (Not in the option itself: a new list, or the popup
+    // closed, drops it before its own code is through.)
+    function pick(index) {
+        currentIndex = index
+        activated(index)
+        popup.close()
+        // (a pick its owner refused is not shown)
+        Qt.callLater(synchronizeSelection)
+    }
 
     // Only measure when opening (or when an open model changes); a closed
     // combobox in a busy settings panel should cost nothing per frame.
@@ -110,11 +132,7 @@ ComboBox {
         text: control.textAt(index)
         highlighted: control.highlightedIndex === index
         hoverEnabled: true
-        onClicked: {
-            control.currentIndex = index
-            control.activated(index)
-            control.popup.close()
-        }
+        onClicked: control.pick(index)
 
         contentItem: Text {
             id: optionLabel

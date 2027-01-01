@@ -25,6 +25,7 @@ using A = LocalAction;
 const QString kProposal = QStringLiteral("Not sure I heard that correctly. Check the text before pressing Enter.");
 const QString kNoPlan = QStringLiteral("No clear complete plan. Nothing applied.");
 const QString kApplyPlan = QStringLiteral("search.apply_plan");
+const QString kApplyPlanIfBasic = QStringLiteral("search.apply_plan_if_basic_v1");
 
 QJsonObject intentStep(const LocalIntent &intent)
 {
@@ -129,6 +130,7 @@ QJsonObject decideTyped(const QString &text)
         // A compound request: one program, applied all or nothing.
         QString programProblem;
         if (const auto p = ParseLocalProgram(text, programProblem)) return programAnswer(*p);
+        if (IsLocalProgramOrderProblem(programProblem)) return refuse(programProblem, "blocked");
         if (const auto p = rewrittenProgram(text)) return programAnswer(*p);
         if (const auto question = language::ClarifyCommand(text); !question.isEmpty()) return clarify(question);
         if (problem == QStringLiteral("Give each setting change separately.")) return refuse(problem, "blocked");
@@ -170,6 +172,7 @@ QJsonObject decideSpeech(const LocalVoiceInput &in)
     if (!intent && (calibrated || in.nativeFinal)) {
         QString programProblem;
         if (const auto p = ParseLocalProgram(text, programProblem)) return programAnswer(*p);
+        if (IsLocalProgramOrderProblem(programProblem)) return refuse(programProblem, "blocked");
         if (const auto p = rewrittenProgram(text)) return programAnswer(*p);
         if (const auto question = language::ClarifyCommand(text); !question.isEmpty()) return clarify(question);
     }
@@ -466,11 +469,13 @@ std::optional<LocalVoiceDecision> DecodeLocalVoiceDecision(const QJsonObject &an
         if (steps.isEmpty()) { why = QStringLiteral("a program without steps"); return std::nullopt; }
         const bool uncertain = answer.value(QLatin1String("uncertain")).toBool();
         const QJsonObject first = steps.first().toObject();
-        if (steps.size() == 1 && first.value(QLatin1String("capability")).toString() == kApplyPlan && !uncertain) {
+        const auto capability=first.value(QLatin1String("capability")).toString();
+        if (steps.size() == 1 && (capability == kApplyPlan || capability == kApplyPlanIfBasic) && !uncertain) {
             const QJsonObject args = first.value(QLatin1String("args")).toObject();
             if (first.size() != 2) { why = QStringLiteral("a step is not {capability, args}"); return std::nullopt; }
             d.plan = DecodeLocalSearchPlan(args, &why);
             if (!d.plan) return std::nullopt;
+            d.plan->keepBasicStrategy=capability==kApplyPlanIfBasic;
             d.branch = LocalVoiceDecision::Branch::Plan;
             return d;
         }

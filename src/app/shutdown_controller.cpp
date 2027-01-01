@@ -47,6 +47,15 @@ void ShutdownController::poll() {
     }
 }
 
+bool ShutdownController::finish() {
+    if (!ready_ || !finish_) return false;
+    if (finished_) return true;
+    finished_ = true;
+    persist_();
+    finish_();
+    return true;
+}
+
 void ShutdownController::forceExit() {
     if (!closing_ || !delayed_ || ready_ || forced_) return;
     forced_ = true;

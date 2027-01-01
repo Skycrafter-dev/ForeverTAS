@@ -5,6 +5,7 @@
 
 #include <QGuiApplication>
 #include <QKeyEvent>
+#include <QKeySequence>
 #include <QQuickWindow>
 #include <QQuickItem>
 #include <QJsonDocument>
@@ -78,8 +79,67 @@ QString KeyName(int key) {
     default: break;
     }
     if (key >= Qt::Key_F1 && key <= Qt::Key_F35) return QStringLiteral("F%1").arg(key - Qt::Key_F1 + 1);
-    if (key >= 0x20 && key < 0x7f) return QString(QChar(key));
-    return QStringLiteral("#%1").arg(key);
+    // the accent keys, which type nothing by themselves (^ on an AZERTY keyboard)
+    switch (key) {
+    case Qt::Key_Dead_Grave: return QStringLiteral("`");
+    case Qt::Key_Dead_Acute: return QStringLiteral("´");
+    case Qt::Key_Dead_Circumflex: return QStringLiteral("^");
+    case Qt::Key_Dead_Tilde: return QStringLiteral("~");
+    case Qt::Key_Dead_Diaeresis: return QStringLiteral("¨");
+    default: break;
+    }
+    if (key > 0x20 && key < Qt::Key_Escape && QChar::isPrint(static_cast<char32_t>(key))) {
+        const char32_t character = QChar::toUpper(static_cast<char32_t>(key));
+        return QString::fromUcs4(&character, 1);
+    }
+    // Pause, Menu, Volume Up...: Qt's name, when it has one
+    const QString name = QKeySequence(key).toString(QKeySequence::NativeText);
+    const QKeySequence named = QKeySequence::fromString(name, QKeySequence::NativeText);
+    return !name.isEmpty() && named.count() == 1 && named[0].toCombined() == key ? name
+                                                                               : QStringLiteral("#%1").arg(key);
+}
+
+// Where a key sits, as PC keyboards number their keys (2 to 11: the row of
+// numbers; 16: a US keyboard's Q). 0: not known.
+int KeyPlace(quint32 nativeScanCode) {
+#if defined(Q_OS_WIN)
+    return nativeScanCode < 0x100u ? static_cast<int>(nativeScanCode) : 0;   // (above: the keys beside the main block)
+#elif defined(Q_OS_LINUX)
+    return nativeScanCode > 8u && nativeScanCode < 0x100u ? static_cast<int>(nativeScanCode) - 8 : 0;
+#else
+    Q_UNUSED(nativeScanCode)
+    return 0;
+#endif
+}
+
+// A letter of another script (Russian, Greek...) as the Latin key at its
+// place, which the race's keys are named by; any other key as it is.
+int LatinKey(int key, quint32 nativeScanCode, bool azerty) {
+    if (key < 0x7f || key >= Qt::Key_Escape) return key;
+    const auto character = static_cast<char32_t>(key);
+    const QChar::Script script = QChar::script(character);
+    if (!(QChar::isLetter(character) || QChar::isMark(character)) || script == QChar::Script_Latin ||
+        script == QChar::Script_Common || script == QChar::Script_Inherited) {
+        return key;
+    }
+    const int place = KeyPlace(nativeScanCode);
+    const auto in = [place](int first, const QByteArray &row) {
+        return place >= first && place < first + row.size() ? static_cast<int>(row.at(place - first)) : 0;
+    };
+    int latin = in(16, QByteArrayLiteral("QWERTYUIOP[]"));
+    if (latin == 0) latin = in(30, QByteArrayLiteral("ASDFGHJKL;'`"));
+    if (latin == 0) latin = in(44, QByteArrayLiteral("ZXCVBNM,./"));
+    if (latin == 0) return key;
+    if (azerty) {
+        switch (latin) {
+        case Qt::Key_Q: return Qt::Key_A;
+        case Qt::Key_A: return Qt::Key_Q;
+        case Qt::Key_W: return Qt::Key_Z;
+        case Qt::Key_Z: return Qt::Key_W;
+        default: break;
+        }
+    }
+    return latin;
 }
 
 QString PadName(int button) {
@@ -182,9 +242,10 @@ bool RaceControls::eventFilter(QObject *watched, QEvent *event) {
                || i->inherits("QQuickTextInput") || i->inherits("QQuickTextEdit") || i->inherits("QQuickSpinBox");
     }
     const auto mods = int(key->modifiers()) & kModifierMask;
+    const int pressed = boundKey(key->key(), key->nativeScanCode());
     if (editor && !mods) return false;
     auto bound = [&](const char *id) {
-        return Contains(bindings_.value(QLatin1String(id)).toList(), Key(key->key(), mods));
+        return Contains(bindings_.value(QLatin1String(id)).toList(), Key(pressed, mods));
     };
     const bool cmd = bound("commandPalette") && (!editor || (mods & (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier)));
     const bool talk = voiceKeyEnabled_ && !editor && bound("voiceTalk");
@@ -386,7 +447,36 @@ void RaceControls::resetAll() {
 
 QVariantMap RaceControls::bindingFromEvent(QObject *event) const {
     if (event == nullptr) return {};
-    return Key(event->property("key").toInt(), event->property("modifiers").toInt() & kModifierMask);
+    return Key(latinKey(event), event->property("modifiers").toInt() & kModifierMask);
+}
+
+int RaceControls::latinKey(QObject *event) const {
+    if (event == nullptr) return 0;
+    return LatinKey(event->property("key").toInt(), event->property("nativeScanCode").toUInt(), azerty());
+}
+
+int RaceControls::numberRowKey(QObject *event) const {
+    if (event == nullptr) return 0;
+    const int key = event->property("key").toInt();
+    if (key >= Qt::Key_0 && key <= Qt::Key_9) return key;
+    const int place = KeyPlace(event->property("nativeScanCode").toUInt());
+    if (place < 2 || place > 11 || (event->property("modifiers").toInt() & kModifierMask) != 0 || binds(key)) return key;
+    return place == 11 ? static_cast<int>(Qt::Key_0) : Qt::Key_1 + place - 2;
+}
+
+bool RaceControls::binds(int key) const {
+    return std::any_of(bindings_.cbegin(), bindings_.cend(), [key](const QVariant &action) {
+        const QVariantList list = action.toList();
+        return std::any_of(list.begin(), list.end(), [key](const QVariant &value) {
+            const QVariantMap binding = value.toMap();
+            return !IsPad(binding) && binding.value(QStringLiteral("key")).toInt() == key;
+        });
+    });
+}
+
+int RaceControls::boundKey(int key, quint32 nativeScanCode) const {
+    const int latin = LatinKey(key, nativeScanCode, azerty());
+    return latin == key || binds(key) ? key : latin;
 }
 
 QString RaceControls::bindingText(const QVariant &value) const {
@@ -440,10 +530,13 @@ QString RaceControls::actionForPad(int button) const {
 bool RaceControls::handle(QObject *event, bool pressed) {
     if (event == nullptr) return false;
     const QString action =
-            actionForKey(event->property("key").toInt(), event->property("modifiers").toInt(), pressed);
+            actionForKey(boundKey(event->property("key").toInt(), event->property("nativeScanCode").toUInt()),
+                         event->property("modifiers").toInt(), pressed);
     if (action.isEmpty() || action == "voiceTalk" || action == "commandPalette") return false;
     event->setProperty("accepted", true);
-    run(action, pressed, event->property("isAutoRepeat").toBool());
+    const bool autoRepeat = event->property("isAutoRepeat").toBool();
+    run(action, pressed, autoRepeat);
+    if (action == QStringLiteral("rewind") && !autoRepeat) keyRewind_ = pressed ? viewer_ : nullptr;
     return true;
 }
 
@@ -452,6 +545,11 @@ bool RaceControls::handleKey(int key, int modifiers, bool pressed, bool autoRepe
     if (action.isEmpty()) return false;
     run(action, pressed, autoRepeat);
     return true;
+}
+
+void RaceControls::releaseKeys() {
+    if (keyRewind_ != nullptr) keyRewind_->cancelRewind();
+    keyRewind_ = nullptr;
 }
 
 bool RaceControls::handlePad(int button, bool pressed) {

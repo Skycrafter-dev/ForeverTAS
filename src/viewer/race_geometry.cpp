@@ -1,5 +1,7 @@
 #include "viewer/race_geometry.h"
 
+#include <cstddef>
+
 namespace forevertas::viewer {
 
 RaceGeometry::RaceGeometry()
@@ -102,6 +104,22 @@ void RaceGeometry::setIndexedMesh(
                   boundsMax,
                   QStringLiteral("material_%1").arg(index));
     }
+    update();
+}
+
+void RaceGeometry::setTrajectoryMesh(TrajectoryMeshBuffers mesh, PrimitiveType primitiveType) {
+    clear();
+    setPrimitiveType(primitiveType);
+    setStride(static_cast<int>(sizeof(TrajectoryVertex)));
+    setVertexData(mesh.vertices);
+    setBounds(mesh.boundsMin, mesh.boundsMax);
+    if (!mesh.indices.isEmpty()) {
+        setIndexData(mesh.indices);
+        addAttribute(Attribute::IndexSemantic, 0, Attribute::U32Type);
+    }
+    addAttribute(Attribute::PositionSemantic, 0, Attribute::F32Type);
+    addAttribute(Attribute::ColorSemantic, static_cast<int>(offsetof(TrajectoryVertex, r)), Attribute::F32Type);
+    addAttribute(Attribute::TexCoord0Semantic, static_cast<int>(offsetof(TrajectoryVertex, seconds)), Attribute::F32Type);
     update();
 }
 

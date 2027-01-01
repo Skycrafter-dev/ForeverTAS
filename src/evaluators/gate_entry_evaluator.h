@@ -92,6 +92,10 @@ double GateApproachDistance(
 double CarYawDegrees(
         const forevervalidator::experimental::PhysicsSandboxStateView &state);
 
+// The same target for a graphics card (the engine judges its own ticks).
+forevervalidator::experimental::PhysicsSandboxCudaGateEntryEvaluator BuildCudaGateEntryEvaluator(
+        const OptionSettings &settings);
+
 OptionSettings DefaultGateEntryOptionSettings();
 std::optional<std::string> ValidateGateEntryOptionSettings(
         const OptionSettings &settings,

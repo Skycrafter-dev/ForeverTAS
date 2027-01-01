@@ -44,7 +44,7 @@ int main(int argc, char **argv) {
     // the exporter process the controller starts (this program, see below)
     if (argc == 3 && std::string(argv[1]) == forevertas::viewer::kVideoExportArgument) {
         QGuiApplication exporter(argc, argv);
-        return forevertas::viewer::RunVideoExport(QString::fromLocal8Bit(argv[2]));
+        return forevertas::viewer::RunVideoExport(exporter.arguments().at(2));
     }
     if (argc < 4) {
         std::cerr << "usage: forevertas-video-export PACKS REPLAY OUT.mp4 [WIDTH HEIGHT FPS]\n";

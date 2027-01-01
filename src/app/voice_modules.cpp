@@ -53,7 +53,8 @@ QUrl VoiceModules::IndexUrl() {
 }
 
 VoiceModules::VoiceModules(Options options, QObject *parent) : QObject(parent), options_(std::move(options)) {
-    if (!options_.get || !options_.fetch) network_ = std::make_unique<QNetworkAccessManager>();
+    if (!options_.get || !options_.fetch)
+        network_ = options_.network ? options_.network() : std::make_unique<QNetworkAccessManager>();
     if (!options_.get) {
         options_.get = [this](const QUrl &url, std::function<void(const QByteArray &, const QString &)> done) {
             QNetworkRequest request(url);
@@ -73,7 +74,7 @@ VoiceModules::VoiceModules(Options options, QObject *parent) : QObject(parent), 
                                 std::function<void(const QString &)> done) {
             auto holder = std::make_shared<std::unique_ptr<VerifiedDownload>>();
             *holder = std::make_unique<VerifiedDownload>(
-                    *network_, url, dest, sha256, [](int) {},
+                    *network_, url, dest, QByteArray::fromHex(sha256), [](int) {},
                     [holder, done](const QString &error) {
                         done(error);
                         QMetaObject::invokeMethod(QCoreApplication::instance(), [holder]() { holder->reset(); },
@@ -96,17 +97,16 @@ VoiceModules::VoiceModules(Options options, QObject *parent) : QObject(parent), 
         verdictLater(bundled, options_.bundled.sha256, [this](const QString &why) {
             bundledOk_ = why.isEmpty();
             if (!bundledOk_) failures_.insert(options_.bundled.version, why);
-            const QString was = active_;
             reselect();
-            // (a new active version already said so; the same one now holds the checked module: say it once)
-            if (active_ == was) emit activeChanged();
         });
         return;
     }
     reselect();
 }
 
-VoiceModules::~VoiceModules() {
+VoiceModules::~VoiceModules() { shutDown(); }
+
+void VoiceModules::shutDown() {
     // Closing: the running check stops before its next self-test case (not seconds later) and nothing uses its
     // verdict; waiting for it here is then short.
     stop_->store(true);
@@ -199,41 +199,48 @@ bool VoiceModules::acceptIndex(const QByteArray &bytes, const QByteArray &signat
 }
 
 void VoiceModules::checkForUpdates() {
-    if (!updatesAvailable() || busy_) return;
-    busy_ = true;
+    if (!updatesAvailable() || busy()) return;
+    updating_ = true;
     updateUnavailable_ = false;
+    retryDownloads();
     setStatus(tr("Checking for a newer voice version…"));
     const QUrl sigUrl(IndexUrl().toString() + QStringLiteral(".sig"));
     options_.get(IndexUrl(), [this, sigUrl](const QByteArray &index, const QString &error) {
-        if (!error.isEmpty()) {
-            busy_ = false;
+        // (a version picked meanwhile may be downloading or in its check: its status stays)
+        const auto failed = [this]() {
+            updating_ = false;
             updateUnavailable_ = true;
-            setStatus({});
-            return;
-        }
-        options_.get(sigUrl, [this, index](const QByteArray &signature, const QString &error) {
-            busy_ = false;
-            if (!error.isEmpty()) {
-                updateUnavailable_ = true;
-                setStatus({});
-                return;
-            }
-            if (acceptIndex(index, signature) && !busy_ && !checking_ && !activePath().isEmpty())
+            setStatus(downloading_ || checking_ ? status_ : QString());
+        };
+        if (!error.isEmpty()) return failed();
+        options_.get(sigUrl, [this, index, failed](const QByteArray &signature, const QString &error) {
+            if (!error.isEmpty()) return failed();
+            updating_ = false;
+            if (acceptIndex(index, signature) && !busy() && !checking_ && !activePath().isEmpty())
                 setStatus(tr("Update check complete. Voice is using version %1.").arg(active_));
         });
     });
 }
 
 void VoiceModules::setChoice(const QString &version) {
-    if (version == choice_) return;
+    // The same version again: only a download that failed is worth another try.
+    if (version == choice_ && skipped_.isEmpty()) return;
     choice_ = version;
+    retryDownloads();
     save();
-    reselect();
+    reselect();  // while a module downloads or is checked, the end of that looks at the choice again
+    emit changed();
+}
+
+void VoiceModules::retryDownloads() {
+    skipped_.clear();
+    downloadProblem_.clear();
 }
 
 void VoiceModules::reject(const VoiceModuleEntry &e, const QString &why) {
     rejected_.insert(e.sha256);
     failures_.insert(e.version, why);
+    if (active_ == e.version) active_.clear();  // it answers nothing any more, and is no version to go back to
     QDir(moduleDir(e.version)).removeRecursively();
     save();
 }
@@ -247,39 +254,33 @@ bool VoiceModules::tryInstalled(const VoiceModuleEntry &e) {
     }
     const VoiceModuleEntry copy = e;
     verdictLater(bytes, e.sha256, [this, copy](const QString &why) {
-        if (!why.isEmpty()) {
-            reject(copy, why);
-            reselect();
-            return;
-        }
-        const QString was = active_;
-        activate(copy.version);
-        if (active_ == was) emit activeChanged();  // checked now: the chain loads it (once) even if it already was active
+        if (!why.isEmpty()) reject(copy, why);
+        reselect();  // uses it, unless another version was picked meanwhile
     });
     return true;
 }
 
 void VoiceModules::download(const VoiceModuleEntry &e) {
-    busy_ = true;
+    downloading_ = true;
     setStatus(tr("Downloading voice version %1…").arg(e.version));
     QDir().mkpath(moduleDir(e.version));
     const VoiceModuleEntry copy = e;
     options_.fetch(QUrl(e.url), e.size, e.sha256.toLatin1(), modulePath(e.version), [this, copy](const QString &error) {
-        busy_ = false;
+        downloading_ = false;
         if (!error.isEmpty()) {
             QDir(moduleDir(copy.version)).removeRecursively();
             skipped_.insert(copy.sha256);
-            const auto why = tr("Couldn’t download voice version %1 (%2).").arg(copy.version, error);
-            reselect();
-            if (active_.isEmpty() || active_ == options_.bundled.version) setStatus(why);
-            return;
+            if (downloadProblem_.isEmpty())
+                downloadProblem_ = tr("Couldn’t download voice version %1 (%2).").arg(copy.version, error);
+        } else if (Sha256(ReadAll(modulePath(copy.version), kVoiceModuleMaxSize)) != copy.sha256) {
+            reject(copy, tr("The downloaded file does not match the list."));
         }
-        if (!tryInstalled(copy)) reject(copy, tr("The downloaded file does not match the list."));
+        reselect();  // uses it, unless another version was picked meanwhile
     });
 }
 
 void VoiceModules::reselect() {
-    if (busy_ || checking_) return;
+    if (downloading_ || checking_) return;
     const VoiceModuleEntry *want = index_ ? ChooseVoiceModule(*index_, choice_, options_.appVersion, options_.interfaceVersion,
                                                               options_.capabilities, rejected_ | skipped_)
                                           : nullptr;
@@ -301,16 +302,21 @@ void VoiceModules::activate(const QString &version) {
         active_ = version;
         save();
         prune();
-        emit activeChanged();
+        announceActive();
     }
     setStatus({});
+}
+
+void VoiceModules::announceActive() {
+    announced_ = true;
+    emit activeChanged();
 }
 
 void VoiceModules::useBundled(const QString &why) {
     if (!bundledOk_) {
         active_.clear();
         save();
-        emit activeChanged();
+        announceActive();
         // Off, and says so: no fallback answers in its place (the in-app
         // reference is for tests only).
         QString off = tr("Voice control is off because the included version didn’t pass its checks (%1). "
@@ -331,7 +337,15 @@ void VoiceModules::prune() {
         if (name != active_ && name != previous_ && name != choice_) QDir(dir.filePath(name)).removeRecursively();
 }
 
+bool VoiceModules::trusted(const QString &version) const {
+    if (version == options_.bundled.version && bundledOk_) return true;
+    const auto *e = entry(version);
+    return e && !rejected_.contains(e->sha256) && passedBefore(e->sha256) &&
+           CheckVoiceCompatibility(*e, options_.appVersion, options_.interfaceVersion, options_.capabilities).compatible;
+}
+
 bool VoiceModules::passedBefore(const QString &sha256) const {
+    if (verified_.contains(sha256)) return true;
     return !options_.verdictKey.isEmpty() && passed_.contains(sha256 + u':' + options_.verdictKey);
 }
 
@@ -350,17 +364,32 @@ void VoiceModules::verdictLater(const QByteArray &wasm, const QString &sha256, s
         QMetaObject::invokeMethod(self, [self, why, sha256, done]() {
             if (!self) return;
             self->checking_ = false;
-            if (why.isEmpty() && !self->options_.verdictKey.isEmpty()) {
-                self->passed_.insert(sha256 + u':' + self->options_.verdictKey);
-                self->save();
+            if (why.isEmpty()) {
+                self->verified_.insert(sha256);
+                if (!self->options_.verdictKey.isEmpty()) {
+                    self->passed_.insert(sha256 + u':' + self->options_.verdictKey);
+                    self->save();
+                }
             }
-            if (!self->busy_) self->setStatus({});
+            if (!self->busy()) self->setStatus({});
+            self->announced_ = false;
             done(why);
+            // Whoever loads the chain waits while a check runs: a check that ends without another active version
+            // (it already was the active one, or it failed) says so too, once.
+            if (self && !self->announced_ && !self->checking_) self->announceActive();
         }, Qt::QueuedConnection);
     });
 }
 
 QString VoiceModules::status() const {
+    if (!downloadProblem_.isEmpty()) {
+        const QString now = currentStatus();
+        return now.isEmpty() ? downloadProblem_ : downloadProblem_ + u' ' + now;
+    }
+    return currentStatus();
+}
+
+QString VoiceModules::currentStatus() const {
     if (!updateUnavailable_) return status_;
     const QString failed = tr("Couldn’t check for a newer voice version. Check your internet connection and try again.");
     if (!activePath().isEmpty())
@@ -375,20 +404,30 @@ void VoiceModules::setStatus(const QString &status) {
 }
 
 QString VoiceModules::activePath() const {
-    if (active_.isEmpty()) return {};
-    if (checking_ && active_ == options_.bundled.version && !bundledOk_) return {};  // the bundled one, not checked yet
+    if (active_.isEmpty() || !trusted(active_)) return {};  // none, or not checked yet
     return active_ == options_.bundled.version && bundledOk_ ? options_.bundled.path : modulePath(active_);
 }
 
-QStringList VoiceModules::chain() const {
-    QStringList out;
-    if (const QString path = activePath(); !path.isEmpty()) out << path;
-    if (!previous_.isEmpty() && previous_ != active_ && previous_ != options_.bundled.version) {
-        const auto *e = entry(previous_);
-        if (e && !rejected_.contains(e->sha256) && QFile::exists(modulePath(previous_))) out << modulePath(previous_);
-    }
-    if (bundledOk_ && !out.contains(options_.bundled.path)) out << options_.bundled.path;
+QList<VoiceModuleFile> VoiceModules::chainFiles() const {
+    QList<VoiceModuleFile> out;
+    const auto add = [&](const QString &version) {
+        if (version.isEmpty() || !trusted(version)) return;
+        if (version == options_.bundled.version && bundledOk_) return;  // always the last one, below
+        if (QFile::exists(modulePath(version))) out.append({modulePath(version), entry(version)->sha256});
+    };
+    const VoiceModuleFile bundled{options_.bundled.path, options_.bundled.sha256};
+    const bool bundledFirst = bundledOk_ && active_ == options_.bundled.version;
+    if (bundledFirst) out.append(bundled);
+    else add(active_);
+    if (previous_ != active_) add(previous_);
+    if (bundledOk_ && !bundledFirst) out.append(bundled);
     return out;
+}
+
+QStringList VoiceModules::chain() const {
+    QStringList paths;
+    for (const auto &file : chainFiles()) paths << file.path;
+    return paths;
 }
 
 QVariantList VoiceModules::versions() const {

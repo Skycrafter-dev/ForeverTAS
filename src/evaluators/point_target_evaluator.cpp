@@ -3,6 +3,7 @@
 #include "evaluators/evaluator_utils.h"
 #include "searches/option_settings_utils.h"
 
+#include <cmath>
 #include <stdexcept>
 
 namespace forevertas {
@@ -30,16 +31,34 @@ public:
                     &current) override {
         static_cast<void>(previous);
         const double distance = Distance(PositionOf(current), target_);
+        const double timeMs = static_cast<double>(current.timeMs);
         return EvaluationSample{
-                distance,
-                static_cast<double>(current.timeMs),
-                MetricDescription("Point distance",
-                                  distance,
-                                  "m",
-                                  static_cast<double>(current.timeMs))};
+                distance, timeMs,
+                EvaluationDescription::Later([distance, timeMs] {
+                    return MetricDescription("Point distance", distance, "m", timeMs);
+                })};
+    }
+
+    bool IsWorse(const forevervalidator::experimental::PhysicsSandboxStateView &current,
+                 const EvaluationSample &incumbent) const override {
+        return IsWorseAt(PositionOf(current), incumbent);
+    }
+
+    std::size_t WorseTicks(const forevervalidator::experimental::PhysicsSandboxTicks &ticks,
+                           std::size_t first, std::size_t last,
+                           const EvaluationSample &incumbent) const override {
+        return CountWorseTicks(ticks, first, last,
+                               [&](const EvaluationVector3 &position, const EvaluationVector3 &) {
+                                   return IsWorseAt(position, incumbent);
+                               });
     }
 
 private:
+    bool IsWorseAt(const EvaluationVector3 &position, const EvaluationSample &incumbent) const {
+        const double distance = Distance(position, target_);
+        return distance > incumbent.score && std::isfinite(distance);
+    }
+
     EvaluationVector3 target_;
 };
 
@@ -55,6 +74,8 @@ public:
         return {std::max(settings_.minimumTimeMs, earliestMutationTimeMs),
                 settings_.maximumTimeMs};
     }
+    bool ReadsDriveOnly() const override { return true; }
+
     std::unique_ptr<IterationEvaluationSession> CreateSession()
             const override {
         return std::make_unique<PointSession>(settings_.target);

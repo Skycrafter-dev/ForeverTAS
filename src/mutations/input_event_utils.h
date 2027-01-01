@@ -1,8 +1,10 @@
 #ifndef FOREVERTAS_MUTATIONS_INPUT_EVENT_UTILS_H
 #define FOREVERTAS_MUTATIONS_INPUT_EVENT_UTILS_H
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 #include <forevervalidator/experimental/physics_sandbox.h>
@@ -36,6 +38,11 @@ bool SameInputEvent(const SandboxInputEvent &left,
 std::vector<SandboxInputEvent> MergeInputEvents(
         std::vector<SandboxInputEvent> fixed,
         std::vector<SandboxInputEvent> others);
+// The events from that time on: those a search may change.
+std::vector<SandboxInputEvent> MutableInputEvents(
+        const std::vector<SandboxInputEvent> &events,
+        std::int64_t mutableFromTimeMs);
+
 void NormalizeInputEvents(std::vector<SandboxInputEvent> &events,
                           std::uint32_t tickDurationMs);
 void ConvertKeyboardSteeringToAnalog(
@@ -60,6 +67,44 @@ std::vector<SandboxInputEvent> ApplyInputWindowPatch(
 bool InputEventsAreCanonical(
         const std::vector<SandboxInputEvent> &events,
         std::uint32_t tickDurationMs);
+
+// Race result presentation only (never Stunts). Remove repeated held
+// values, preserving timestamps when digital pedals compete with analog gas,
+// or analog steering competes with keyboard steering.
+void DropRepeatedRaceControls(std::vector<SandboxInputEvent> &events,
+                               std::uint32_t tickDurationMs);
+
+// Race result presentation only (never Stunts). Remove left and right key events
+// that repeat what the key already does when a newer steer in the same tick
+// decides the steering: the keys a segmented search puts back after a changed
+// part, in a run that may never have used them. `events` are in time order.
+void DropOverriddenSteeringKeys(std::vector<SandboxInputEvent> &events,
+                                std::uint32_t tickDurationMs);
+
+// Conservative proof of identical held driving controls and identical
+// opaque / trigger events. Callers establish deterministic race playback
+// and cache this for the base of a fixed search window.
+class DrivingInputTrace {
+public:
+    DrivingInputTrace(const std::vector<SandboxInputEvent> &baseline,
+                      std::uint32_t tickDurationMs);
+    bool Same(const std::vector<SandboxInputEvent> &candidate) const;
+    bool Same(const MutationWindowPatch &candidate) const;
+
+private:
+    const std::vector<SandboxInputEvent> &baseline_;
+    std::uint32_t tickDurationMs_;
+    bool valid_;
+    bool digitalDrive_;
+    bool analogSteering_;
+    struct WindowStart {
+        std::int64_t timeMs;
+        std::size_t offset;
+        std::array<std::int32_t, 3> held;
+        bool steeringClockArmed;
+    };
+    mutable std::optional<WindowStart> windowStart_;
+};
 
 AnalogInputState SteeringStateAt(
         const std::vector<SandboxInputEvent> &events,

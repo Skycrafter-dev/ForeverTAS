@@ -1,3 +1,7 @@
+#include "anti_trigger_search_cases.h"
+#include "calibration_runs.h"
+#include "condition_value_search_cases.h"
+#include "finish_tie_search_cases.h"
 #include "mutations/input_event_utils.h"
 #include "mutations/replay_input_script.h"
 #include "physics_backend.h"
@@ -365,7 +369,8 @@ bool CheckPreciseFinish(const char *packs, const char *replay) {
     return okay;
 }
 
-bool CheckCalibration(const char *packs, const char *replay) {
+// One search calibrating its batch size with this many configured.
+forevertas_tests::CalibrationRun Calibrate(const char *packs, const char *replay, std::uint32_t configured) {
     OptionConfiguration insertion = Modifier(
             forevertas::kInputInsertionModifierId);
     insertion.settings["minTimeMs"] = "1000";
@@ -379,25 +384,20 @@ bool CheckCalibration(const char *packs, const char *replay) {
             forevertas::kVelocityEvaluationId);
     velocity.settings["minTimeMs"] = "1010";
     velocity.settings["maxTimeMs"] = "1010";
-    std::vector<std::uint32_t> updates;
-    bool completed = false;
-    const SearchResult hip = Run(
-            packs, replay, PhysicsBackend::Hip, 100000000u, 64u,
-            insertion, velocity, 6000u, false, true, &updates, &completed);
-    const bool grew = std::any_of(updates.begin(), updates.end(),
-            [](std::uint32_t value) { return value > 1u; });
-    if (!completed || updates.size() < 3u || updates.front() != 1u ||
-        !grew || hip.iterations == 0u || hip.evaluatorCalls == 0u) {
-        std::cerr << "HIP calibration failed: complete=" << completed
-                  << " iterations=" << hip.iterations << " updates=";
-        for (const auto update : updates) std::cerr << update << ',';
-        std::cerr << '\n';
-        return false;
-    }
-    std::cout << "HIP calibration updates=";
-    for (const auto update : updates) std::cout << update << ',';
-    std::cout << '\n';
-    return true;
+    forevertas_tests::CalibrationRun run;
+    const SearchResult hip = Run(packs, replay, PhysicsBackend::Hip, 100000000u, configured,
+                                 insertion, velocity, 6000u, false, true, &run.updates, &run.completed);
+    run.searched = hip.iterations != 0u && hip.evaluatorCalls != 0u;
+    return run;
+}
+
+// The rule both vendors' tests check (calibration_runs.h).
+bool CheckCalibration(const char *self, const char *packs, const char *replay) {
+    const auto first = Calibrate(packs, replay, 64u);
+    const auto fresh64 = forevertas_tests::CalibrateInFreshProcess(self, 64u, packs, replay);
+    const auto fresh16384 = forevertas_tests::CalibrateInFreshProcess(self, 16384u, packs, replay);
+    const auto later = Calibrate(packs, replay, 16384u);
+    return forevertas_tests::CheckCalibrationRule("HIP", first, fresh64, fresh16384, later);
 }
 
 bool CheckCancellation(const char *packs, const char *replay) {
@@ -431,9 +431,25 @@ bool CheckCancellation(const char *packs, const char *replay) {
 }  // namespace
 
 int main(int argc, char **argv) {
+    // (CheckCalibration runs itself: one calibration in a process of its own)
+    if (argc == 5 && std::string_view(argv[1]) == "--calibration-run") {
+        try {
+            const auto run = Calibrate(argv[3], argv[4], static_cast<std::uint32_t>(std::stoul(argv[2])));
+            std::cout << forevertas_tests::FormatCalibrationRun(run) << std::endl;
+            return 0;
+        } catch (const std::exception &error) {
+            std::cerr << error.what() << '\n';
+            return 1;
+        }
+    }
     const bool focused = argc == 4;
     if ((!focused && argc != 3) ||
         (focused && std::string_view(argv[1]) != "--precise-finish-only" &&
+                    std::string_view(argv[1]) != "--anti-triggers" &&
+                    std::string_view(argv[1]) != "--condition-values" &&
+                    std::string_view(argv[1]) != "--condition-times" &&
+                    std::string_view(argv[1]) != "--angles-laps" &&
+                    std::string_view(argv[1]) != "--finish-ties" &&
                     std::string_view(argv[1]) != "--calibration-only")) {
         std::cerr << "expected [mode] Packs directory and replay path\n";
         return 2;
@@ -443,7 +459,16 @@ int main(int argc, char **argv) {
     try {
         if (focused && std::string_view(argv[1]) == "--precise-finish-only")
             return CheckPreciseFinish(packs, replay) ? 0 : 1;
-        if (focused) return CheckCalibration(packs, replay) ? 0 : 1;
+        if (focused && std::string_view(argv[1]) == "--anti-triggers")
+            return forevertas_tests::CheckAntiTriggerSearches(packs, replay, PhysicsBackend::Hip, 32u) ? 0 : 1;
+        if (focused && std::string_view(argv[1]).rfind("--condition-", 0) == 0)
+            return forevertas_tests::CheckConditionValues(packs, replay, PhysicsBackend::Hip,
+                                                          std::string_view(argv[1]) == "--condition-times") ? 0 : 1;
+        if (focused && std::string_view(argv[1]) == "--finish-ties")
+            return forevertas_tests::CheckFinishTieSearches(packs, replay, PhysicsBackend::Hip) ? 0 : 1;
+        if (focused && std::string_view(argv[1]) == "--angles-laps")
+            return forevertas_tests::CheckAnglesAndLaps(packs, replay, PhysicsBackend::Hip) ? 0 : 1;
+        if (focused) return CheckCalibration(argv[0], packs, replay) ? 0 : 1;
         return CheckReplayTimeline(packs, replay) &&
                        CheckSearch(packs, replay) &&
                        CheckCancellation(packs, replay)

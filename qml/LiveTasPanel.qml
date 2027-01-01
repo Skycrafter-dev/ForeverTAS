@@ -51,6 +51,7 @@ Item {
     }
     component Note: Label {
         Layout.fillWidth: true
+        textFormat: Text.PlainText
         wrapMode: Text.WordWrap
         font.pixelSize: 12
         color: AppTheme.textMuted
@@ -487,6 +488,7 @@ Item {
                                 spacing: 2
                                 Label {
                                     Layout.fillWidth: true
+                                    textFormat: Text.PlainText
                                     text: modelData.name
                                     color: AppTheme.text
                                     font.weight: Font.DemiBold
@@ -494,6 +496,7 @@ Item {
                                 }
                                 Label {
                                     Layout.fillWidth: true
+                                    textFormat: Text.PlainText
                                     text: [modelData.map.name, modelData.groupName,
                                            (modelData.people ?? []).map(p => p.name + (p.away ? qsTr(" (away)") : "")).join(", ")]
                                           .filter(part => part.length > 0).join("  ·  ")
@@ -548,7 +551,27 @@ Item {
                     wrapMode: Text.WordWrap
                     font.pixelSize: 12
                     color: AppTheme.text
+                    textFormat: Text.PlainText
                     text: root.together.problem
+                }
+            }
+
+            // ---- a large map: built when asked ----
+            ColumnLayout {
+                Layout.fillWidth: true
+                Layout.leftMargin: 12
+                Layout.rightMargin: 12
+                visible: root.together.mapQuestion.length > 0
+                spacing: 6
+                Note {
+                    objectName: "togetherMapQuestion"
+                    text: root.together.mapQuestion
+                }
+                ThemedButton {
+                    objectName: "togetherBuildMap"
+                    text: qsTr("Build the map")
+                    highlighted: true
+                    onClicked: root.together.buildMap()
                 }
             }
 
@@ -574,6 +597,7 @@ Item {
                         Label {
                             objectName: "togetherSessionTitle"
                             Layout.fillWidth: true
+                            textFormat: Text.PlainText
                             text: root.session ? root.session.name : ""
                             color: AppTheme.text
                             font.pixelSize: 14
@@ -583,6 +607,7 @@ Item {
                         Label {
                             objectName: "togetherSessionWhere"
                             Layout.fillWidth: true
+                            textFormat: Text.PlainText
                             text: root.session ? [root.session.mapName,
                                                   root.groupName.length > 0 ? qsTr("shown to %1").arg(root.groupName)
                                                                             : qsTr("invite only")].join("  ·  ") : ""
@@ -655,6 +680,7 @@ Item {
                                 }
                                 Label {
                                     Layout.fillWidth: true
+                                    textFormat: Text.PlainText
                                     text: modelData.text
                                     wrapMode: Text.WordWrap
                                     font.pixelSize: 12
@@ -715,6 +741,7 @@ Item {
                                 spacing: 8
                                 Dot { on: !personCard.away; onColor: AppTheme.success }
                                 Label {
+                                    textFormat: Text.PlainText
                                     text: personCard.isYou ? (personCard.name.length > 0 ? qsTr("%1 (you)").arg(personCard.name) : qsTr("You"))
                                                            : personCard.name
                                     color: personCard.away ? AppTheme.textMuted : AppTheme.text
@@ -749,6 +776,7 @@ Item {
                             // where they are (as last heard, when away)
                             Label {
                                 objectName: "personWhere_" + personCard.name
+                                textFormat: Text.PlainText
                                 Layout.fillWidth: true
                                 visible: !personCard.isYou
                                 text: {
@@ -804,12 +832,14 @@ Item {
                                             spacing: 0
                                             Label {
                                                 Layout.fillWidth: true
+                                                textFormat: Text.PlainText
                                                 text: tasRow.model.name
                                                 color: AppTheme.text
                                                 elide: Text.ElideRight
                                             }
                                             Label {
                                                 objectName: "tasBest_" + personCard.name + "_" + tasRow.model.name
+                                                textFormat: Text.PlainText
                                                 Layout.fillWidth: true
                                                 text: root.tasLine(tasRow.model)
                                                 color: tasRow.model.searching && !tasRow.model.away ? AppTheme.success : AppTheme.textMuted
@@ -867,6 +897,7 @@ Item {
                                     Layout.fillWidth: true
                                     spacing: 6
                                     Label {
+                                        textFormat: Text.PlainText
                                         text: historyRow.model.result.length > 0 ? historyRow.model.result : qsTr("No result")
                                         color: AppTheme.text
                                         font.pixelSize: 12
@@ -886,6 +917,7 @@ Item {
                                 }
                                 Label {
                                     Layout.fillWidth: true
+                                    textFormat: Text.PlainText
                                     text: [historyRow.model.personName,
                                            historyRow.model.tasName.length > 0 ? qsTr("TAS %1").arg(historyRow.model.tasName) : "",
                                            historyRow.model.source,

@@ -5,10 +5,10 @@ import ".." as ThemeControls
 import ForeverTAS.Viewer 1.0
 
 // Which checkpoint (or the finish) a target is about, shared by Checkpoint
-// time and Distance: the shown run's checkpoints and the finish as one
-// click each, with the time the run reaches them; the checkpoint's number
-// and lap for one the run doesn't reach yet; the map slot and which passage
-// under More (any, unless set).
+// time and Distance: the map's checkpoints and the finish as one click
+// each, with the time the shown run reaches them (the ones it doesn't reach
+// too, to the end of the lap it is in); the checkpoint's number and lap; the
+// map slot and which passage under More (any, unless set).
 ColumnLayout {
     id: root
 
@@ -59,9 +59,11 @@ ColumnLayout {
                       : modelData.label
                 highlighted: chosen
                 enabled: !root.running
-                ToolTip.visible: hovered && modelData.timeMs >= 0
+                ToolTip.visible: hovered
                 ToolTip.delay: 500
-                ToolTip.text: qsTr("The shown run reaches it at %1").arg(DurationDisplay.text(modelData.timeMs, DurationDisplay.unit))
+                ToolTip.text: modelData.timeMs >= 0
+                              ? qsTr("The shown run reaches it at %1").arg(DurationDisplay.text(modelData.timeMs, DurationDisplay.unit))
+                              : qsTr("The shown run doesn't reach it")
                 onClicked: {
                     root.controller.setEvaluationTargetSetting("eventType", modelData.finish ? "finish" : "checkpoint")
                     if (!modelData.finish) {
@@ -75,7 +77,9 @@ ColumnLayout {
     Label {
         Layout.fillWidth: true
         visible: root.choices.length === 1 && !Density.compact
-        text: qsTr("The shown run reaches no checkpoint: type the one to aim for below.")
+        text: root.viewer && root.viewer.loaded
+              ? qsTr("This map has no checkpoints.")
+              : qsTr("Load a map to pick one of its checkpoints, or type its number below.")
         color: ThemeControls.AppTheme.textFaint
         wrapMode: Text.WordWrap
         font.pixelSize: 11

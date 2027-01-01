@@ -24,12 +24,13 @@ public:
         static_cast<void>(previous);
         const std::uint32_t points = current.stuntsScore.value_or(0u);
         const double score = static_cast<double>(points);
+        const double timeMs = static_cast<double>(current.timeMs);
         return EvaluationSample{
-                score,
-                static_cast<double>(current.timeMs),
-                "Stunt points: " + std::to_string(points) + " at " +
-                        FormatRaceTimeMilliseconds(
-                                static_cast<double>(current.timeMs))};
+                score, timeMs,
+                EvaluationDescription::Later([points, timeMs] {
+                    return "Stunt points: " + std::to_string(points) + " at " +
+                            FormatRaceTimeMilliseconds(timeMs);
+                })};
     }
 };
 

@@ -1,0 +1,44 @@
+{
+    "approximate": true,
+    "backend": "multi-threaded-cpu",
+    "changesFromMs": 1010,
+    "createdUtc": "2026-12-31T12:13:05.297Z",
+    "format": 1,
+    "horizonMs": 7000,
+    "mapKey": "00112233445566778899aabbccddeeff",
+    "mapName": "Test map",
+    "packsDirectory": "/packs",
+    "passes": [
+        "Removed inputs"
+    ],
+    "replayPath": "/maps/test.Challenge.Gbx",
+    "searchId": 1,
+    "searchName": "Basic bruteforce",
+    "sessionId": "20261231-121305-297-365edbd4-f503-4406-915b-4e0027f7d725",
+    "setup": {
+        "autorestart": {
+            "attempts": "1000",
+            "attemptsEnabled": false,
+            "duration": "00:05:00",
+            "fromFirstValid": false,
+            "goal": "",
+            "goalColumn": 0,
+            "goalEnabled": false,
+            "stall": "00:01:00",
+            "stallEnabled": false,
+            "timeEnabled": false
+        },
+        "code": "FT丽簄堈併尮燨詵订䚡冇幑侶吏坒鉟破䄾咙慔惦一市斶藠熅䘓楬張斕嗠億㤍饖榶躢",
+        "physics": {
+            "approximate": true,
+            "tolerance": 5
+        }
+    },
+    "tabId": "83056d5e-688f-477f-8897-fb59b4b2dbf1",
+    "tabName": "Main",
+    "targetId": "velocity",
+    "targetLabel": "Speed",
+    "targetName": "Speed",
+    "tasId": "7dced1a7-383f-4493-801e-ad68efd7f9d4",
+    "tasName": "Main"
+}

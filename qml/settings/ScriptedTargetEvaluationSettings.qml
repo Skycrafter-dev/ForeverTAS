@@ -16,6 +16,8 @@ ColumnLayout {
     readonly property string savedName: ScriptBank.headerName(script)
     readonly property var saved: savedName.length > 0 ? ScriptBank.item("target", savedName) : ({})
     readonly property bool isSaved: saved.name !== undefined
+    // one that comes with the app
+    readonly property bool isBuiltIn: saved.builtIn !== undefined
     property bool showScript: false
 
     Layout.fillWidth: true
@@ -24,10 +26,33 @@ ColumnLayout {
     TimeWindowSettings {
         chainController: root.controller
         chainKey: "target"
+        zeroEndIsSearchEnd: true
         settings: root.settings
         updateSetting: (key, value) => root.controller.setEvaluationTargetSetting(key, value)
         running: root.controller.running
         viewer: root.viewer
+    }
+
+    // one that comes with the app: what it finds, and its kinds
+    Label {
+        objectName: "builtInTargetDescription"
+        Layout.fillWidth: true
+        visible: root.isBuiltIn
+        text: root.saved.description ?? ""
+        color: ThemeControls.AppTheme.textMuted
+        wrapMode: Text.WordWrap
+        font.pixelSize: 11
+    }
+    ChoiceStrip {
+        visible: root.isBuiltIn && options.length > 1
+        stripObjectName: "builtInTargetKind"
+        helpId: "builtInTargetKind"
+        options: root.saved.kinds ?? []
+        value: root.saved.name ?? ""
+        running: root.controller.running
+        wrapChoices: true
+        onSelected: value => root.controller.setEvaluationTargetSetting(
+                        "script", ScriptBank.withBuiltInKind(root.script, value))
     }
 
     // a saved target: its inputs, its script one click away
@@ -36,6 +61,7 @@ ColumnLayout {
         visible: root.isSaved
         script: root.script
         inputs: root.saved.inputs ?? []
+        controller: root.controller
         running: root.controller.running
         onScriptEdited: script => root.controller.setEvaluationTargetSetting("script", script)
     }
@@ -57,7 +83,7 @@ ColumnLayout {
         Item { Layout.fillWidth: true }
         ThemeControls.ThemedButton {
             objectName: "saveTargetButton"
-            text: root.isSaved ? qsTr("Save changes…") : qsTr("Save as a target…")
+            text: root.isSaved && !root.isBuiltIn ? qsTr("Save changes…") : qsTr("Save as a target…")
             enabled: !root.controller.running && root.script.trim().length > 0
             onClicked: saveDialog.openFor("target", root.script, root.savedName)
         }
@@ -75,6 +101,15 @@ ColumnLayout {
             Layout.fillWidth: true
             text: qsTr("Target script")
             font.weight: Font.Medium
+        }
+
+        ThemeControls.ThemedToolButton {
+            objectName: "weightedTargetHelpButton"
+            text: qsTr("Weights")
+            Accessible.name: qsTr("How to weight several target measures")
+            ToolTip.visible: hovered
+            ToolTip.text: Accessible.name
+            onClicked: Manual.open("targets#weighted-combinations")
         }
 
         ThemeControls.ThemedToolButton {

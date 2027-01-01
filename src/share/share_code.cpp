@@ -1,5 +1,6 @@
 #include "share/share_code.h"
 
+#include "conditions/anti_trigger_rules.h"
 #include "mutations/input_event_formatter.h"
 #include "searches/algorithm_registry.h"
 #include "share/share_coder.h"
@@ -221,8 +222,13 @@ struct BlockModels {
     std::array<std::array<BitModel, 2>, 4> flagBits{};
 };
 
+// The actions the first codes had. Any later one is this symbol and its
+// number behind it, which leaves the codes without one as they were.
+constexpr std::uint32_t kFirstShareInputActionCount = 7u;
+
 struct InputModels {
-    std::array<TreeModel<3>, kShareInputActionCount + 1u> action{};
+    std::array<TreeModel<3>, kFirstShareInputActionCount + 1u> action{};
+    TreeModel<2> laterAction{};
     std::array<std::array<BitModel, 3>, kShareInputActionCount> pressed{};
     std::array<std::array<TreeModel<2>, 5>, kShareInputActionCount> analogClass{};
     std::array<SIntModel, kShareInputActionCount> analogDelta{};
@@ -247,6 +253,7 @@ public:
         RunResult &result = run.result;
         result.finished = B(finished_, result.finished);
         result.timeMs = U(resultTime_, result.timeMs);
+        if (result.timeMs > kMaximumRunCodeTimeMs) return TooLarge("a run of over 3 hours");
         result.checkpoints = U(checkpoints_, result.checkpoints);
         result.stateHash = coder_.Direct(result.stateHash, 32u);
         Sink(nullptr);
@@ -646,8 +653,13 @@ private:
         std::array<std::uint32_t, kShareInputActionCount> lastClass{};
         lastClass.fill(4u);
         for (ShareInput &input : inputs) {
-            const auto action = static_cast<std::size_t>(
-                    m.action[previousAction].Code(coder_, static_cast<std::uint32_t>(input.action)));
+            const auto wanted = static_cast<std::uint32_t>(input.action);
+            std::size_t action =
+                    m.action[std::min<std::size_t>(previousAction, kFirstShareInputActionCount)]
+                            .Code(coder_, std::min(wanted, kFirstShareInputActionCount));
+            if (action == kFirstShareInputActionCount) {
+                action += m.laterAction.Code(coder_, wanted - std::min(wanted, kFirstShareInputActionCount));
+            }
             if (action >= kShareInputActionCount) {
                 return Fail(ShareCodeError::Malformed, "input");
             }
@@ -756,10 +768,10 @@ private:
 // Settings codes.
 //
 // An option (search, pass or target) is its id and its settings relative to
-// the registration's defaults: the settings whose value differs or that the
-// defaults lack, then the default settings it lacks. Ids and known keys are
-// 12-bit hashes of their names, so a code never depends on the order of a
-// registry; anything else is spelled out.
+// the format's defaults (SettingsCodeDefaults): the settings whose value
+// differs or that the defaults lack, then the default settings it lacks.
+// Ids and known keys are 12-bit hashes of their names, so a code never
+// depends on the order of a registry; anything else is spelled out.
 
 constexpr unsigned kNameHashBits = 12u;
 
@@ -1034,7 +1046,7 @@ private:
         if (registration == nullptr) {
             return Fail(ShareCodeError::UnknownSetting, std::string(what) + " (\"" + option.id + "\")");
         }
-        const OptionSettings defaults = registration->defaults;
+        const OptionSettings defaults = SettingsCodeDefaults(what, option.id, registration->defaults);
         const std::vector<std::string> known = KnownKeys(defaults);
 
         std::vector<std::pair<std::string, std::string>> changed;
@@ -1437,6 +1449,28 @@ ShareEncodeResult Finished(Encoder &encoder) {
 
 }  // namespace
 
+std::optional<std::string_view> SettingsCodeDefault(std::string_view category, std::string_view id,
+                                                    std::string_view key) {
+    struct Entry {
+        std::string_view category, id, key, value;
+    };
+    static constexpr Entry kDefaults[] = {
+#include "share/share_code_defaults.inc"
+    };
+    for (const Entry &entry : kDefaults) {
+        if (entry.key == key && entry.id == id && entry.category == category) return entry.value;
+    }
+    return std::nullopt;
+}
+
+OptionSettings SettingsCodeDefaults(std::string_view category, std::string_view id,
+                                    OptionSettings registryDefaults) {
+    for (auto &entry : registryDefaults) {
+        if (const auto value = SettingsCodeDefault(category, id, entry.first)) entry.second = std::string(*value);
+    }
+    return registryDefaults;
+}
+
 ShareEncodeResult EncodeRunCode(const RunCode &run) {
     Encoder encoder;
     Coder coder(&encoder);
@@ -1531,16 +1565,7 @@ ParsedShareText ParseShareText(std::string_view text) {
             lines.push_back(line);
         }
         if (settings.conditionScript) {
-            std::size_t count = 0u;
-            for (std::size_t start = 0u; start < settings.conditionScript->size();) {
-                const std::size_t end = std::min(settings.conditionScript->find('\n', start),
-                                                 settings.conditionScript->size());
-                if (settings.conditionScript->find_first_not_of(" \t\r", start) < end) ++count;
-                start = end + 1u;
-            }
-            lines.push_back(count == 0u ? "Conditions: none"
-                                        : "Conditions: " + std::to_string(count) +
-                                                  (count == 1u ? " line" : " lines"));
+            lines.push_back("Conditions: " + DescribeConditionScript(*settings.conditionScript));
         }
         if (settings.simulationHorizonMs) {
             lines.push_back("Search end: " + Seconds(*settings.simulationHorizonMs));
@@ -1628,6 +1653,9 @@ std::optional<std::vector<ShareInput>> ShareInputsFromScript(std::string_view sc
         case A::SteerLeft: input.action = ShareInputAction::Left; break;
         case A::SteerRight: input.action = ShareInputAction::Right; break;
         case A::Respawn: input.action = ShareInputAction::Enter; break;
+        case A::Horn: input.action = ShareInputAction::Horn; break;
+        case A::TMUnlimiterKey1: input.action = ShareInputAction::Key1; break;
+        case A::TMUnlimiterKey2: input.action = ShareInputAction::Key2; break;
         case A::Steer: input.action = ShareInputAction::Steer; break;
         case A::Gas: input.action = ShareInputAction::Gas; break;
         default:
@@ -1645,7 +1673,8 @@ std::optional<std::vector<ShareInput>> ShareInputsFromScript(std::string_view sc
 }
 
 std::string ShareInputsToScript(const std::vector<ShareInput> &inputs) {
-    static const char *const switchNames[] = {"up", "down", "left", "right", "enter"};
+    static const char *const switchNames[] = {"up",    "down", "left", "right", "enter",
+                                              "steer", "gas",  "horn", "key1",  "key2"};
     std::string script;
     char line[96];
     for (const ShareInput &input : inputs) {

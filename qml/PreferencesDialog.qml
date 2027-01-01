@@ -41,6 +41,8 @@ GlassDialog {
     leftPadding: 16
     rightPadding: 16
     bottomPadding: 14
+    // Keep the tabs and Close on screen; the page area gives up height.
+    height: parent ? Math.min(implicitHeight, Math.max(0, parent.height - 24)) : implicitHeight
     modal: true
     dim: false
     closePolicy: capturing ? Popup.NoAutoClose : Popup.CloseOnEscape
@@ -77,6 +79,8 @@ GlassDialog {
 
         StackLayout {
             Layout.fillWidth: true
+            Layout.fillHeight: true
+            Layout.minimumHeight: 0
             currentIndex: sections.currentIndex
 
         ColumnLayout {
@@ -122,6 +126,8 @@ GlassDialog {
 
         ScrollView {
             Layout.fillWidth: true
+            Layout.fillHeight: true
+            Layout.minimumHeight: 0
             Layout.preferredHeight: Math.min(440, dialog.parent ? dialog.parent.height - 220 : 440)
             clip: true
             contentWidth: availableWidth
@@ -218,7 +224,7 @@ GlassDialog {
                 textRole: "name"
                 valueRole: "choice"
                 // Once the list is there.
-                currentIndex: {
+                selectedIndex: {
                     count
                     const choice = dialog.gamepad.choice
                     let index = indexOfValue(choice)

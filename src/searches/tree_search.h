@@ -62,6 +62,9 @@ struct TreeSearchSettings {
     // After an improving tree, this many trees branch the same segments
     // again, refining where the last gain came from. 0 is off.
     std::uint32_t repeatImprovedSegments = 0u;
+    // With autoPromoteBest: this many attempts start from one base before
+    // the best found becomes the next (attempt_collections.h). 0: at once.
+    std::uint64_t collectAttempts = 0u;
 };
 
 OptionSettings DefaultTreeSearchOptionSettings();

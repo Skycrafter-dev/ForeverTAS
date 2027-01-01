@@ -10,6 +10,7 @@
 #include "app/app_preferences.h"
 #include "app/app_settings.h"
 #include "app/file_writer.h"
+#include "app/finish_saves.h"
 #include "app/gbx_file.h"
 #include "app/search_session_store.h"
 #include "app/setup_store.h"
@@ -19,22 +20,33 @@
 #include "app/tab_manager.h"
 #include "app/tas.h"
 #include "app/tas_library.h"
+#include "app/together_link.h"
+#include "app/voice_understanding.h"
 #include "viewer/map_identity.h"
 #include "viewer/race_viewer_controller.h"
+#include "thread_latch.h"
 
+#include <QDateTime>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QStandardPaths>
 #include <QSemaphore>
+#include <QSet>
+#include <QSettings>
 #include <atomic>
+#include <chrono>
+#include <thread>
 #include <QTemporaryDir>
+#include <QThreadPool>
 #include <QTimer>
+#include <QVector3D>
 
 #include <cstdio>
 #include <functional>
@@ -142,6 +154,12 @@ void TestCutInputScript() {
     Check(cut == QStringLiteral("# comment\n0.00 press up\n0.50 press left\n"),
           "branching at a moment keeps the inputs before it (a range: its start)");
     Check(CutInputScript(script, 0) == QStringLiteral("# comment\n"), "branching at the start keeps no input");
+    Check(CutInputScript(QStringLiteral("0.50-1.50\tpress left\n"), 1000) == QStringLiteral("0.50\tpress left\n") &&
+                  CutInputScript(QStringLiteral("0.50-1.50\tsteer\t-200\n"), 1000) ==
+                          QStringLiteral("0.50\tsteer\t-200\n") &&
+                  CutInputScript(QStringLiteral("\t0.50-1.50 \t press\tleft\n"), 1000) ==
+                          QStringLiteral("0.50 \t press\tleft\n"),
+          "a range written with tabs keeps its start and its command");
 }
 
 void TestDebouncedSaveNeverJoins() {
@@ -301,6 +319,63 @@ void TestLibraryPersistence(const QString &root) {
     Check(removed && !QDir(removedFolder).exists(), "a deleted TAS's files go");
 }
 
+// A new map's folder is named after it, though its TASes are looked for (by its key alone) before the first is made.
+void TestMapFolderNamed(const QString &root) {
+    TasLibrary library;
+    TasLibrary::NewTas values;
+    values.mapKey = QStringLiteral("b0b1b2b3b4b5b6b7b8b9babbbcbdbebf");
+    values.mapName = QStringLiteral("Orange Map");
+    values.name = QStringLiteral("First");
+    values.baseScript = QStringLiteral("0.00 press up\n");
+    Check(library.tasesForMap(values.mapKey).isEmpty(), "a new map has no TASes");
+    Tas *const tas = library.create(values);
+    library.flush();
+    const QString folder = SearchSessionStore::MapDirectory(values.mapKey, values.mapName);
+    Check(QFileInfo(folder).fileName().startsWith(QStringLiteral("Orange")) &&
+                  library.directory(tas).startsWith(folder + '/') && QFile::exists(library.directory(tas) + QStringLiteral("/tas.json")),
+          "a new map's folder is named after the map");
+    // a folder made without its name stays the map's: never two folders for one map
+    const QString unnamedKey = QStringLiteral("c0c1c2c3c4c5c6c7c8c9cacbcccdcecf");
+    const QString unnamed = SearchSessionStore::MapDirectory(unnamedKey, {});
+    Check(unnamed.startsWith(root) && QDir().mkpath(unnamed) &&
+                  SearchSessionStore::MapDirectory(unnamedKey, QStringLiteral("Late Name")) == unnamed,
+          "a map's folder already on the disk is used whatever its name");
+}
+
+// Typing the result files' name pattern saves no TAS again (each key rewrote them all, the window waiting).
+void TestResultFileNameSavesNoTas() {
+    TasLibrary library;
+    TasLibrary::NewTas values;
+    values.mapKey = QStringLiteral("d0d1d2d3d4d5d6d7d8d9dadbdcdddedf");
+    values.mapName = QStringLiteral("Typing Map");
+    values.name = QStringLiteral("Untouched");
+    values.baseScript = QStringLiteral("0.00 press up\n");
+    Tas *const tas = library.create(values);
+    library.flush();
+    QCoreApplication::processEvents();
+    // (blank lines at its end: a TAS saved again is written without them)
+    const QString record = library.directory(tas) + QStringLiteral("/tas.json");
+    const auto marked = [&record] {
+        QFile file(record);
+        return file.open(QIODevice::ReadOnly) && file.readAll().endsWith("\n\n\n\n");
+    };
+    {
+        QFile file(record);
+        Check(file.open(QIODevice::Append) && file.write("\n\n\n\n") == 4, "the TAS was saved");
+    }
+    int announced = 0;
+    QObject context;
+    QObject::connect(&AppPreferences::Instance(), &AppPreferences::resultFileNameChanged, &context, [&announced] { ++announced; });
+    AppPreferences::Instance().setResultFileName(QStringLiteral("{map}-{restart}"));
+    AppPreferences::Instance().setResultFileName({});
+    library.flush();   // (a save asked waits a moment for others)
+    Check(announced == 2 && marked(), "typing the result file name saves no TAS again");
+    // the marks do tell: an edit is saved
+    tas->setName(QStringLiteral("Touched"));
+    library.flush();
+    Check(!marked(), "a TAS changed is saved again");
+}
+
 // Every base revision a TAS's lineage names can be read back: also two
 // made at once (before the TAS is saved), and in another results folder.
 void TestBaseRevisionsKept(const QString &root) {
@@ -352,6 +427,278 @@ void TestBaseRevisionsKept(const QString &root) {
     }
     qputenv("FOREVERTAS_AUTORESTARTS_ROOT", root.toUtf8());
     AppPreferences::Instance().setResultsFolder({});
+}
+
+// The drive of the results folder connected after the start: the tabs saved on it stay, and the user is told.
+void TestLateResultsFolder() {
+    QTemporaryDir place;
+    const QByteArray environmentRoot = qgetenv("FOREVERTAS_AUTORESTARTS_ROOT");
+    qunsetenv("FOREVERTAS_AUTORESTARTS_ROOT");
+    const QString folder = place.filePath(QStringLiteral("drive/Results"));
+    AppPreferences::Instance().setResultsFolder(folder);
+    const QString file = folder + QStringLiteral("/tabs.json");
+    const auto savedIds = [&file] {
+        QStringList ids;
+        QFile saved(file);
+        if (!saved.open(QIODevice::ReadOnly)) return ids;
+        const QJsonObject tabs = QJsonDocument::fromJson(saved.readAll()).object();
+        for (const QJsonValue &tab : tabs.value(QStringLiteral("tabs")).toArray())
+            ids << tab.toObject().value(QStringLiteral("id")).toString();
+        ids << tabs.value(QStringLiteral("activeTab")).toString();
+        return ids;
+    };
+    QStringList old;
+    {
+        TasLibrary library;
+        TabManager tabs(library);
+        tabs.restore();
+        tabs.renameTab(0, QStringLiteral("Saved before"));
+        tabs.newTab();
+        tabs.renameTab(1, QStringLiteral("Saved before too"));
+        tabs.setCurrentIndex(0);
+        tabs.flush();
+        old = savedIds();
+        Check(old.size() == 3 && old.at(2) == old.at(0), "the fixture's tabs are saved in the chosen folder");
+    }
+    // the drive is away at the start
+    Check(QDir(place.path()).rename(QStringLiteral("drive"), QStringLiteral("away")), "the drive goes");
+    // (a plain file in its place: nothing can be saved there)
+    QFile blocker(place.filePath(QStringLiteral("drive")));
+    Check(blocker.open(QIODevice::WriteOnly), "nothing can be saved there");
+    blocker.close();
+    QString own;
+    {
+        TasLibrary library;
+        TabManager tabs(library);
+        QStringList told;
+        QObject::connect(&tabs, &TabManager::refused, &tabs, [&told](const QString &reason) { told << reason; });
+        tabs.restore();
+        tabs.tellStartNotice();
+        tabs.tellStartNotice();
+        Check(tabs.count() == 1 && told.size() == 1 && told.first().contains(QStringLiteral("was not found")),
+              "a results folder that is not there is said, once");
+        tabs.flush();
+        // and comes back
+        Check(blocker.remove() && QDir(place.path()).rename(QStringLiteral("away"), QStringLiteral("drive")), "the drive is back");
+        tabs.flush();
+        Check(savedIds() == old, "one untouched new tab changes nothing of the tabs found on the drive");
+        tabs.renameTab(0, QStringLiteral("Made meanwhile"));
+        own = tabs.tabAt(0)->id();
+        tabs.flush();
+        Check(savedIds() == QStringList({own, old.at(0), old.at(1), own}),
+              "the tabs found on the drive are saved after the window's own");
+        tabs.flush();
+        Check(savedIds().size() == 4, "and once only");
+    }
+    {
+        TasLibrary library;
+        TabManager tabs(library);
+        tabs.restore();
+        Check(tabs.count() == 3 && tabs.tabAt(1)->name() == QStringLiteral("Saved before") && tabs.currentIndex() == 0,
+              "the next start opens them all");
+        tabs.closeTab(1);
+        tabs.flush();
+        Check(savedIds() == QStringList({own, old.at(1), own}), "a tab closed is gone: only tabs never shown are kept");
+    }
+    // a file that is not readable as tabs is kept beside
+    {
+        QFile broken(file);
+        Check(broken.open(QIODevice::WriteOnly) && broken.write("{\"tabs\": [{\"id") > 0, "a broken file");
+        broken.close();
+        TasLibrary library;
+        TabManager tabs(library);
+        QStringList told;
+        QObject::connect(&tabs, &TabManager::refused, &tabs, [&told](const QString &reason) { told << reason; });
+        tabs.restore();
+        tabs.tellStartNotice();
+        tabs.flush();
+        const QStringList kept = QDir(folder).entryList({QStringLiteral("tabs.json.unreadable-*")});
+        Check(tabs.count() == 1 && told.size() == 1 && kept.size() == 1 && told.first().contains(kept.first()) &&
+                      savedIds().size() == 2,
+              "tabs that cannot be read are kept beside, and said");
+    }
+    AppPreferences::Instance().setResultsFolder({});
+    qputenv("FOREVERTAS_AUTORESTARTS_ROOT", environmentRoot);
+}
+
+// A run's map still being read when the tabs go (the window closed at once): nothing comes back to them.
+void TestClosedWhileARunIsRead() {
+    QThreadPool *const pool = QThreadPool::globalInstance();
+    QSemaphore release;
+    const int threads = pool->maxThreadCount();
+    // every worker busy: the read cannot be over before the tabs are gone
+    for (int index = 0; index < threads; ++index) pool->start([&release] { release.acquire(); });
+    std::atomic_bool answered{false};
+    {
+        TasLibrary library;
+        TabManager tabs(library);
+        tabs.restore();
+        tabs.planRun({QStringLiteral("/nowhere/run.Challenge.Gbx"), {}, std::nullopt, {}},
+                     [&answered](const QVariantMap &, const QString &) { answered = true; });
+        Settle(20);
+        Check(!answered && pool->activeThreadCount() >= threads,
+              "closing waits for a run being read (a background task)");
+    }
+    release.release(threads);
+    Check(pool->waitForDone(10000), "the read ends by itself");
+    Settle(50);
+    Check(!answered, "a run read after the tabs are gone answers nobody");
+}
+
+// A base revision that is gone (deleted by hand, left on a drive that went
+// away) never stops the TAS's later saves.
+void TestMissingRevisions(const QString &root) {
+    const QString mapKey = QStringLiteral("b0b1b2b3b4b5b6b7b8b9babbbcbdbebf");
+    QTemporaryDir places;
+    const QString first = places.filePath(QStringLiteral("first"));
+    const QString second = places.filePath(QStringLiteral("second"));
+    QDir().mkpath(first);
+    QDir().mkpath(second);
+    const auto choose = [](const QString &folder) {
+        qputenv("FOREVERTAS_AUTORESTARTS_ROOT", folder.toUtf8());
+        AppPreferences::Instance().setResultsFolder(folder);
+    };
+    const auto baseFile = [](const QString &folder, int revision) {
+        return folder + QStringLiteral("/base-%1.txt").arg(revision, 6, 10, QLatin1Char('0'));
+    };
+    choose(first);
+    const Tas::BaseChange keep{QStringLiteral("keep"), QStringLiteral("a"), {}, {}, {}};
+    QString id;
+    {
+        TasLibrary library;
+        QStringList problems;
+        QObject::connect(&library, &TasLibrary::saveFailed, &library, [&](const QString &text) { problems.append(text); });
+        TasLibrary::NewTas values;
+        values.mapKey = mapKey;
+        values.mapName = QStringLiteral("Grey Map");
+        values.name = QStringLiteral("Gone");
+        values.baseScript = QStringLiteral("0.00 press up\n");
+        Tas *const tas = library.create(values);
+        id = tas->id();
+        SearchController tab;   // (open in a tab: its base stays in memory)
+        tab.setTas(tas);
+        tas->setBase(QStringLiteral("0.10 press up\n"), keep);
+        tas->setBase(QStringLiteral("0.20 press up\n"), keep);
+        library.flush();
+        Settle(20);
+        Check(problems.isEmpty() && QFile::remove(baseFile(library.directory(tas), 1)), "a revision deleted by hand");
+        tas->setBase(QStringLiteral("0.30 press up\n"), keep);
+        library.flush();
+        Settle(20);
+        TasLibrary fresh;
+        const Tas *const read = fresh.load(mapKey, id);
+        Check(problems.isEmpty() && read != nullptr && read->baseScript() == QStringLiteral("0.30 press up\n"),
+              "with an older revision's file gone, the TAS is still saved");
+
+        // the drive goes away, another folder is chosen
+        Check(QDir().rename(first, first + QStringLiteral("-away")), "the first results folder goes away");
+        choose(second);
+        Settle(20);
+        Check(problems.size() == 1 && problems.first().contains(QStringLiteral("Gone")),
+              "the revisions that could not come along are told once");
+        tas->setBase(QStringLiteral("0.40 press up\n"), keep);
+        library.flush();
+        Settle(20);
+        Check(problems.size() == 1 && library.directory(tas).startsWith(second), "and later edits are saved");
+    }
+    {
+        TasLibrary library;
+        const Tas *const tas = library.load(mapKey, id);
+        Check(tas != nullptr && tas->baseScript() == QStringLiteral("0.40 press up\n") && tas->lineage().size() == 5,
+              "in the new results folder the TAS reads back with its last edit");
+    }
+    qputenv("FOREVERTAS_AUTORESTARTS_ROOT", root.toUtf8());
+    AppPreferences::Instance().setResultsFolder({});
+}
+
+// Tabs that cannot be saved: told once, and saved when they can be.
+void TestFailedTabsSave() {
+    QTemporaryDir place;
+    const QByteArray before = qgetenv("FOREVERTAS_AUTORESTARTS_ROOT");
+    qputenv("FOREVERTAS_AUTORESTARTS_ROOT", place.path().toUtf8());
+    {
+        TasLibrary library;
+        TabManager tabs(library);
+        tabs.restore();
+        tabs.flush();
+        Settle(20);
+        const QString file = place.filePath(QStringLiteral("tabs.json"));
+        Check(QFileInfo(file).isFile(), "the open tabs are saved");
+        QStringList problems;
+        QObject::connect(&tabs, &TabManager::refused, &tabs, [&](const QString &text) { problems.append(text); });
+        // (a folder in the file's place refuses it everywhere)
+        Check(QFile::remove(file) && QDir().mkpath(file + QStringLiteral("/in the way")), "the tabs' file cannot be written");
+        tabs.flush();
+        Settle(20);
+        tabs.flush();
+        Settle(20);
+        Check(problems.size() == 1, "tabs that cannot be saved are told, once");
+        Check(QDir(file).removeRecursively(), "the tabs' file can be written again");
+        Check(WaitFor([&] { return QFileInfo(file).isFile(); }, 9000), "and they are saved without another change");
+    }
+    qputenv("FOREVERTAS_AUTORESTARTS_ROOT", before);
+}
+
+// A save that a killed process left unfinished is deleted at the next start;
+// nothing else beside the tabs' file is.
+void TestUnfinishedTabsSaves() {
+    QTemporaryDir place;
+    const QByteArray before = qgetenv("FOREVERTAS_AUTORESTARTS_ROOT");
+    qputenv("FOREVERTAS_AUTORESTARTS_ROOT", place.path().toUtf8());
+    const auto put = [&](const char *name, const QByteArray &bytes, int secondsOld) {
+        QFile file(place.filePath(QString::fromLatin1(name)));
+        return file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size() && file.flush() &&
+                file.setFileTime(QDateTime::currentDateTime().addSecs(-secondsOld), QFileDevice::FileModificationTime);
+    };
+    Check(put("tabs.json.YlvNhl", "{}", 60) && put("tabs.json.aBcdef", {}, 60) && put("tabs.json.QwErTy", "{}", 0) &&
+          put("tabs.json.backup", "{}", 60) && put("tabs.json.Broken", "{}", 60) && put("tabs.json.BEFORE", "{}", 60) &&
+          put("tabs.json.unreadable-20261224-073349", "{}", 60) && put("other.json.YlvNhl", "{}", 60),
+          "the files beside the tabs' one are there");
+    {
+        TasLibrary library;
+        TabManager tabs(library);
+        tabs.restore();
+        tabs.flush();
+        const QStringList left = QDir(place.path()).entryList(QDir::Files, QDir::Name);
+        const QSet<QString> names(left.begin(), left.end());
+        Check(!names.contains(QStringLiteral("tabs.json.YlvNhl")) && !names.contains(QStringLiteral("tabs.json.aBcdef")),
+              "saves an earlier session did not finish are deleted");
+        Check(names.contains(QStringLiteral("tabs.json.QwErTy")), "a save that can be under way stays");
+        Check(names.contains(QStringLiteral("tabs.json.backup")) && names.contains(QStringLiteral("tabs.json.Broken")) &&
+              names.contains(QStringLiteral("tabs.json.BEFORE")) &&
+              names.contains(QStringLiteral("tabs.json.unreadable-20261224-073349")) &&
+              names.contains(QStringLiteral("other.json.YlvNhl")) && names.contains(QStringLiteral("tabs.json")),
+              "copies and other files stay");
+    }
+    qputenv("FOREVERTAS_AUTORESTARTS_ROOT", before);
+}
+
+// What the close saves last is on the disk when FinishSaves returns: Windows
+// ends the process right after. (Run last: it ends the writers.)
+void TestSavesFinishedBeforeTheExit() {
+    QTemporaryDir place;
+    const QByteArray before = qgetenv("FOREVERTAS_AUTORESTARTS_ROOT");
+    qputenv("FOREVERTAS_AUTORESTARTS_ROOT", place.path().toUtf8());
+    const QString file = place.filePath(QStringLiteral("tabs.json"));
+    {
+        TasLibrary library;
+        TabManager tabs(library);
+        tabs.restore();
+        // as ShutdownController::requestClose: save and wait, then begin the close
+        tabs.flush();
+        // (so that the file found below is the one the close saved)
+        Check(QFile::remove(file), "the tabs were saved before the close");
+        FileWriter::Instance().run([] { std::this_thread::sleep_for(std::chrono::milliseconds(300)); });   // a slow disk
+        tabs.requestShutdown();
+        AppSettings::Instance().setValue(QStringLiteral("tests/lastSetting"), 13);
+        FinishSaves(tabs);
+        Check(QFileInfo(file).isFile(), "the tabs saved as the close began are written before the exit");
+        Check(QDir(place.path()).entryList({QStringLiteral("tabs.json.*")}, QDir::Files | QDir::Hidden).isEmpty(),
+              "no unfinished save is left");
+        Check(QSettings().value(QStringLiteral("tests/lastSetting")).toInt() == 13, "the last setting is saved too");
+        AppSettings::Instance().remove(QStringLiteral("tests/lastSetting"));
+    }
+    qputenv("FOREVERTAS_AUTORESTARTS_ROOT", before);
 }
 
 void TestTabs(const QString &root) {
@@ -423,6 +770,53 @@ void TestTabs(const QString &root) {
         Check(tabs.count() == 3 && third == 2 && !tabs.current()->tas()->stored() &&
                       tabs.current()->controller()->conditionScript() == QStringLiteral("speed > 7"),
               "a new tab has no map and starts from the shown tab's setup");
+        const QString draftId = tabs.current()->id();
+        const QString tabsPath = TabManager::TabsFile();
+        const auto savedDraft = [tabsPath, draftId] {
+            QFile file(tabsPath);
+            if (!file.open(QIODevice::ReadOnly)) return QVariantMap();
+            const auto records = QJsonDocument::fromJson(file.readAll()).object()
+                    .value(QStringLiteral("tabs")).toArray();
+            for (const auto &row : records) {
+                const auto record = row.toObject();
+                if (record.value(QStringLiteral("id")).toString() == draftId)
+                    return record.value(QStringLiteral("draft")).toObject().toVariantMap();
+            }
+            return QVariantMap();
+        };
+        const auto waitForDraft = [&](const QString &field, const QString &value) {
+            // Observe the actual autosave, without forcing a save or opening
+            // the file during the writer's atomic replacement on Windows.
+            // At most one read is queued at once, behind earlier writes.
+            struct Observation {
+                std::atomic_bool reading{false};
+                std::atomic_bool matched{false};
+            };
+            const auto observation = std::make_shared<Observation>();
+            QElapsedTimer sinceProbe;
+            return WaitFor([&] {
+                if (observation->matched.load()) return true;
+                if ((!sinceProbe.isValid() || sinceProbe.elapsed() >= 25) &&
+                    !observation->reading.exchange(true)) {
+                    sinceProbe.start();
+                    FileWriter::Instance().run([observation, savedDraft, field, value] {
+                        if (savedDraft().value(field).toString() == value)
+                            observation->matched.store(true);
+                        observation->reading.store(false);
+                    });
+                }
+                return observation->matched.load();
+            }, 15000);  // Watchdog, not a latency requirement for a loaded CI worker.
+        };
+        tabs.flush();  // Leave no other pending edit to mask a missing autosave.
+        const QString draftScript = QStringLiteral("0.00 press up\n0.10 press left\n");
+        tabs.current()->controller()->setBaseInputScript(draftScript);
+        Check(waitForDraft(QStringLiteral("baseScript"), draftScript),
+              "a draft Base edit reaches the tab autosave without closing");
+        const QString draftPath = QStringLiteral("/maps/not-yet-identified.Challenge.Gbx");
+        tabs.current()->controller()->setReplayPath(draftPath);
+        Check(waitForDraft(QStringLiteral("scenarioPath"), draftPath),
+              "a draft scenario path reaches the tab autosave before map identification");
         tabs.openTas(sharedTasId, true);
         Check(tabs.count() == 4 && tabs.current()->controller()->conditionScript() == QStringLiteral("speed > 7"),
               "a TAS opened in a new tab starts from the TAS's default setup");
@@ -554,6 +948,17 @@ void TestWithMap(const QString &packs, const QString &replay) {
         tabs.prepareOpen(inputs);
         Check(WaitFor([&] { return !failed.isEmpty(); }, 5000) && failed.contains(QStringLiteral("is an input script")),
               ("opening an input script says what it is: " + failed).toStdString().c_str());
+        // a replay cut short: in plain words too
+        QFile whole(replay);
+        QFile broken(folder.filePath(QStringLiteral("broken.Replay.Gbx")));
+        Check(whole.open(QIODevice::ReadOnly) && broken.open(QIODevice::WriteOnly) && broken.write(whole.read(2000)) == 2000,
+              "write broken.Replay.Gbx");
+        broken.close();
+        failed.clear();
+        tabs.prepareOpen(broken.fileName());
+        Check(WaitFor([&] { return !failed.isEmpty(); }, 30000) &&
+                      failed.startsWith(QStringLiteral("The replay or map file could not be read.")),
+              ("opening a broken replay says so plainly: " + failed).toStdString().c_str());
         QObject::disconnect(connection);
     }
     const int index = tabs.openPrepared(plan, QStringLiteral("new"), true);
@@ -827,7 +1232,202 @@ void TestCloseDuringPreview(const QString &packs, const QString &replay) {
     Check(!tabs.historySessions(mapKey, tasId).isEmpty(), "search history survives confirmed tab close");
 }
 
+using forevertas::tests::ThreadLatch;
+
+// A thread no tab owns (History being read, a voice module being loaded):
+// closing the app names it and waits for it.
+template <typename Modules>
+void InstallNoModule(void (*install)(const Modules &, const QString &, std::function<void(bool)>)) {
+    Modules modules;
+    modules.resize(1);   // (a file that is not there)
+    install(modules, QStringLiteral("0.5.2"), {});
+}
+
+void TestCloseWaitsForBackgroundThreads() {
+    const auto held = [](const char *what, const std::function<void(TabManager &)> &begin) {
+        QTemporaryDir root;
+        qputenv("FOREVERTAS_AUTORESTARTS_ROOT", root.path().toUtf8());
+        ThreadLatch latch({what});
+        TasLibrary library;
+        TabManager tabs(library);
+        tabs.restore();
+        begin(tabs);
+        const bool reached = WaitFor([&] { return latch.reached(what); }, 10000);
+        tabs.requestShutdown();
+        Check(reached && !tabs.shutdownReady() && tabs.shutdownPending().contains(QLatin1String(what)), what);
+        latch.release();
+        Check(WaitFor([&] { return tabs.shutdownReady(); }, 10000) && !latch.gaveUp(), "and closing is ready after it");
+    };
+    held("reading History", [](TabManager &tabs) {
+        tabs.history()->setMapKey(QStringLiteral("no-such-map"));
+        tabs.history()->prepareLocalListing();
+    });
+    held("loading the voice module", [](TabManager &) { InstallNoModule(&InstallVoiceModuleChain); });
+    SetVoiceUnderstanding({});
+}
+
+// A tab closed while its work is held in flight: the window's thread goes on,
+// and the tab is destroyed once the work is over.
+void TestCloseWhileLoading(const QString &packs, const QString &replay) {
+    QTemporaryDir root;
+    qputenv("FOREVERTAS_AUTORESTARTS_ROOT", root.path().toUtf8());
+    AppPreferences::Instance().setPacksDirectory(packs);
+    TasLibrary library;
+    TabManager tabs(library);
+    tabs.restore();
+    QVariantMap plan;
+    QObject::connect(&tabs, &TabManager::openReady, [&plan](const QVariantMap &v) { plan = v; });
+    tabs.prepareOpen(replay);
+    if (!WaitFor([&] { return !plan.isEmpty(); }, 30000)) {
+        Check(false, "the replay opens");
+        return;
+    }
+    const auto closed = [&](const char *point, const char *pending, const std::function<bool(TabSession &)> &begin) {
+        ThreadLatch latch({point});
+        const int target = tabs.openPrepared(plan, QStringLiteral("new"), true);
+        QPointer<TabSession> closing = tabs.tabAt(target);
+        const bool began = closing && begin(*closing) && WaitFor([&] { return latch.reached(point); }, 30000);
+        Check(began, point);
+        if (!began) return;
+        tabs.closeTab(target);
+        Settle(100);   // (a session deleted now would wait here for what is held)
+        Check(!latch.gaveUp() && closing, "closing the tab does not wait for it on the window's thread");
+        Check(!tabs.shutdownReady() && tabs.shutdownPending().contains(QLatin1String(pending)),
+              "closing the app then still waits for it");
+        latch.release();
+        Check(WaitFor([&] { return closing.isNull(); }, 60000), "the tab goes once it is over");
+    };
+    const auto loaded = [](TabSession &session) {
+        return WaitFor([&] { return session.viewer()->loaded() && !session.viewer()->loading(); }, 60000);
+    };
+    closed("loading the map", "loading the map", [](TabSession &) { return true; });
+    closed("extracting inputs", "extracting inputs", [&](TabSession &session) {
+        if (!loaded(session)) return false;
+        session.controller()->extractReplayInputs();
+        return session.controller()->extractingReplayInputs();
+    });
+    closed("evaluating the base", "evaluating the base", [&](TabSession &session) {
+        if (!loaded(session) || !session.controller()->canEvaluateBase()) return false;
+        session.controller()->evaluateBase();
+        return session.controller()->evaluatingBase();
+    });
+
+    // The TAS deleted with the tab that still loads its map: the tab uses it
+    // until it is gone itself, and nothing brings its files back.
+    {
+        ThreadLatch latch({"loading the map"});
+        const int target = tabs.openPrepared(plan, QStringLiteral("new"), true);
+        const QPointer<TabSession> closing = tabs.tabAt(target);
+        const QPointer<Tas> tas = closing ? closing->tas() : nullptr;
+        const bool began = tas && WaitFor([&] { return latch.reached("loading the map"); }, 30000);
+        Check(began, "the deleted TAS's tab is loading its map");
+        if (began) {
+            library.flush();
+            const QString folder = library.directory(tas);
+            const QString id = tas->id();
+            Check(QFileInfo::exists(folder) && tabs.deleteTas(id) && library.find(id) == nullptr,
+                  "a TAS whose tab still loads its map can be deleted");
+            Settle(100);
+            Check(closing && tas, "the TAS stays as long as the closing tab uses it");
+            if (tas) tas->setName(QStringLiteral("Changed by the closing tab"));
+            latch.release();
+            Check(WaitFor([&] { return closing.isNull() && tas.isNull(); }, 60000) && !latch.gaveUp(),
+                  "both go once the load is over");
+            library.flush();
+            Check(!QFileInfo::exists(folder), "the deleted TAS does not come back");
+        }
+    }
+
+    // A closed tab whose work goes on keeps no trigger from being removed.
+    {
+        ThreadLatch latch({"evaluating the base"});
+        const int target = tabs.openPrepared(plan, QStringLiteral("new"), true);
+        const QPointer<TabSession> closing = tabs.tabAt(target);
+        const bool closingLoaded = closing && loaded(*closing);
+        const int other = tabs.openPrepared(plan, QStringLiteral("new"), true);
+        TabSession *const stays = tabs.tabAt(other);
+        Check(closingLoaded && stays != nullptr && loaded(*stays), "two tabs on the map");
+        if (closingLoaded && stays != nullptr) {
+            SearchController &controller = *closing->controller();
+            const int box = controller.addTrigger(QStringLiteral("box"), QVector3D(1.0F, 2.0F, 3.0F));
+            controller.setEvaluationTargetId(QString::fromLatin1(forevertas::kVolumeEntryEvaluationId));
+            controller.cuboidTargets()->selectTarget(box);
+            const QString id = controller.cuboidTargets()->selectedTarget().value(QStringLiteral("id")).toString();
+            const auto there = [&] {
+                const QVariantList boxes = stays->controller()->cuboidTargets()->targets();
+                for (int index = 0; index < boxes.size(); ++index)
+                    if (boxes.at(index).toMap().value(QStringLiteral("id")).toString() == id) return index;
+                return -1;
+            };
+            Check(box >= 0 && WaitFor([&] { return there() >= 0; }, 5000), "the box is in both tabs");
+            Check(!stays->controller()->removeTrigger(QStringLiteral("box"), there()), "the open tab's target keeps it");
+            const bool can = WaitFor([&] { return controller.canEvaluateBase(); }, 10000);
+            if (can) controller.evaluateBase();
+            Check(can && WaitFor([&] { return latch.reached("evaluating the base"); }, 30000), "its base is evaluated");
+            tabs.closeTab(tabs.indexOf(closing->id()));
+            Check(closing && stays->controller()->removeTrigger(QStringLiteral("box"), there()),
+                  "closed, it keeps it no more");
+            latch.release();
+            Check(WaitFor([&] { return closing.isNull(); }, 60000), "the closed tab goes once it is over");
+        }
+    }
+
+    // A TAS together session left, and its owner gone, while its map's code is
+    // made: the thread answers nobody, and the app's close waits for it.
+    const int shown = tabs.openPrepared(plan, QStringLiteral("new"), true);
+    tabs.setCurrentIndex(shown);
+    ThreadLatch latch({"making the session's map code"});
+    auto link = std::make_unique<TogetherLink>(tabs, nullptr);
+    link->start(QStringLiteral("Closing"), QString());
+    Check(WaitFor([&] { return latch.reached("making the session's map code"); }, 30000), "a session's map code is being made");
+    link.reset();
+    tabs.requestShutdown();
+    WaitFor([&] { return tabs.shutdownPending() == QLatin1String("making the session's map code"); }, 60000);
+    Check(!tabs.shutdownReady() && tabs.shutdownPending() == QLatin1String("making the session's map code"),
+          "the app's close waits for it, its owner gone");
+    latch.release();
+    Check(WaitFor([&] { return tabs.shutdownReady(); }, 60000) && !latch.gaveUp(), "and is ready after it");
+}
+
 }  // namespace
+
+// Tabs share a loaded map. One whose blocks were not all found is read again when its file is opened again (the
+// player may have added them), in the same tab and in a new one; another map is not.
+void TestMapWithMissingBlocks(const QString &packs, const QString &lacking, const QString &whole) {
+    AppPreferences::Instance().setPacksDirectory(packs);
+    TasLibrary library;
+    TabManager tabs(library);
+    tabs.restore();
+    const auto open = [&tabs](const QString &path, bool newTab) {
+        QVariantMap plan;
+        QString problem;
+        tabs.planFileOpen(path, [&](const QVariantMap &value, const QString &reason) {
+            plan = value;
+            problem = reason;
+        });
+        Check(WaitFor([&] { return !plan.isEmpty() || !problem.isEmpty(); }, 30000) && problem.isEmpty(),
+              ("the replay opens: " + problem).toStdString().c_str());
+        return tabs.tabAt(tabs.openPrepared(plan, QStringLiteral("new"), newTab));
+    };
+    const auto loaded = [&packs](TabSession *tab, const QString &path) {
+        return tab != nullptr && WaitFor([&] { return tab->viewer()->isMapLoaded(packs, path); }, 30000);
+    };
+    const QString note = QStringLiteral("did not find these blocks of the map");
+    TabSession *const first = open(lacking, false);
+    Check(loaded(first, lacking) && first->viewer()->mapNote().contains(note), "the race view names the missing block");
+    Check(open(lacking, false) == first && !first->viewer()->isMapLoaded(packs, lacking),
+          "opened again in its tab, a map with missing blocks is read again");
+    Check(loaded(first, lacking), "the map is loaded again");
+    TabSession *const second = open(lacking, true);
+    Check(second != first && !first->viewer()->isMapLoaded(packs, lacking),
+          "opened in a new tab, the map is not the first tab's copy");
+    Check(loaded(second, lacking), "the new tab loads it");
+
+    TabSession *const ordinary = open(whole, true);
+    Check(loaded(ordinary, whole) && !ordinary->viewer()->mapNote().contains(note), "an ordinary map loads");
+    Check(open(whole, false) == ordinary && ordinary->viewer()->isMapLoaded(packs, whole),
+          "opened again, an ordinary map stays loaded");
+}
 
 int main(int argc, char **argv) {
     QGuiApplication application(argc, argv);
@@ -842,8 +1442,18 @@ int main(int argc, char **argv) {
         TestCloseDuringPreview(QString::fromLocal8Bit(argv[2]), QString::fromLocal8Bit(argv[3]));
         return failures == 0 ? 0 : 1;
     }
+    if (argc == 4 && QString::fromLocal8Bit(argv[1]) == QStringLiteral("--close-loading")) {
+        TestCloseWhileLoading(QString::fromLocal8Bit(argv[2]), QString::fromLocal8Bit(argv[3]));
+        return failures == 0 ? 0 : 1;
+    }
     if (argc == 4 && QString::fromLocal8Bit(argv[1]) == QStringLiteral("--downloaded-inputs")) {
         TestDownloadedReplayInputs(QString::fromLocal8Bit(argv[2]), QString::fromLocal8Bit(argv[3]));
+        return failures == 0 ? 0 : 1;
+    }
+    if (argc == 5 && QString::fromLocal8Bit(argv[1]) == QStringLiteral("--missing-blocks")) {
+        TestMapWithMissingBlocks(QString::fromLocal8Bit(argv[2]), QString::fromLocal8Bit(argv[3]),
+                                 QString::fromLocal8Bit(argv[4]));
+        Settle(50);
         return failures == 0 ? 0 : 1;
     }
     TestReplayClasses();
@@ -854,7 +1464,16 @@ int main(int argc, char **argv) {
     TestLazyLibraryBases();
     TestFailedBaseSave();
     TestLibraryPersistence(root.path());
+    TestMapFolderNamed(root.path());
+    TestResultFileNameSavesNoTas();
     TestBaseRevisionsKept(root.path());
+    TestLateResultsFolder();
+    TestClosedWhileARunIsRead();
+    TestCloseWaitsForBackgroundThreads();
+    TestMissingRevisions(root.path());
+    TestFailedTabsSave();
+    TestUnfinishedTabsSaves();
+    qputenv("FOREVERTAS_AUTORESTARTS_ROOT", root.path().toUtf8());
     TestTabs(root.path());
     if (argc == 3) {
         QTemporaryDir mapRoot;
@@ -862,6 +1481,7 @@ int main(int argc, char **argv) {
         TestWithMap(QString::fromLocal8Bit(argv[1]), QString::fromLocal8Bit(argv[2]));
     }
     Settle(50);
+    TestSavesFinishedBeforeTheExit();
     std::printf("%s\n", failures == 0 ? "PASS" : "FAILED");
     return failures == 0 ? 0 : 1;
 }

@@ -11,6 +11,8 @@
 #include <stdexcept>
 #include <utility>
 
+#include <forevervalidator/experimental/search_angle.h>
+
 namespace forevertas {
 namespace {
 
@@ -43,10 +45,18 @@ struct GateFrame {
     double height = 0.0;
 };
 
-GateFrame FrameOf(const GateSpec &gate, double x, double y, double z) {
-    const double radians = gate.headingDeg / kDegrees;
-    const double dx = std::sin(radians);
-    const double dz = std::cos(radians);
+// Which way the gate's direction points on the map.
+struct GateHeading {
+    explicit GateHeading(const GateSpec &gate)
+        : dx(std::sin(gate.headingDeg / kDegrees)), dz(std::cos(gate.headingDeg / kDegrees)) {}
+
+    double dx;
+    double dz;
+};
+
+GateFrame FrameOf(const GateSpec &gate, const GateHeading &heading, double x, double y, double z) {
+    const double dx = heading.dx;
+    const double dz = heading.dz;
     const double ox = x - gate.x;
     const double oz = z - gate.z;
     // Left of travel is (dz, -dx): facing +Z, left is +X.
@@ -96,6 +106,7 @@ std::optional<bool> ParseBool(const std::string &text) {
 
 struct GateConfig {
     std::vector<GateSpec> gates;
+    std::vector<GateHeading> headings;   // of the gates
     GateScoring scoring;
     bool soft = true;
 };
@@ -111,6 +122,7 @@ std::optional<GateConfig> ParseConfig(const OptionSettings &settings,
     auto parsed = ParseGateList(gates->second, error);
     if (!parsed) return std::nullopt;
     config.gates = std::move(*parsed);
+    for (const GateSpec &gate : config.gates) config.headings.emplace_back(gate);
     if (const auto soft = settings.find("soft"); soft != settings.end()) {
         const auto value = ParseBool(soft->second);
         if (!value) {
@@ -134,21 +146,27 @@ std::optional<GateConfig> ParseConfig(const OptionSettings &settings,
     return config;
 }
 
-EvaluationSample MissSample(const GateConfig &config,
-                            std::size_t passed,
-                            double penalty,
-                            double timeMs,
-                            const std::string &detail) {
-    const std::size_t remaining = config.gates.size() - passed;
-    const double clamped = std::min(penalty, kMaximumPenalty);
-    const double score = kGateMissScoreBase +
-            1.0e6 * static_cast<double>(remaining) + 100.0 * clamped;
-    std::string description = "Gate miss: " + std::to_string(passed) + "/" +
-            std::to_string(config.gates.size()) + " passed, gate " +
-            std::to_string(passed + 1u) + " " + detail + " (penalty " +
-            Fixed(clamped, 2) + ")";
-    return EvaluationSample{score, timeMs, std::move(description)};
+double ClampedPenalty(double penalty) { return std::min(penalty, kMaximumPenalty); }
+
+double MissScore(std::size_t gates, std::size_t passed, double penalty) {
+    const std::size_t remaining = gates - passed;
+    return kGateMissScoreBase +
+            1.0e6 * static_cast<double>(remaining) + 100.0 * ClampedPenalty(penalty);
 }
+
+std::string DescribeMiss(std::size_t gates, std::size_t passed, double penalty, const std::string &detail) {
+    return "Gate miss: " + std::to_string(passed) + "/" +
+            std::to_string(gates) + " passed, gate " +
+            std::to_string(passed + 1u) + " " + detail + " (penalty " +
+            Fixed(ClampedPenalty(penalty), 2) + ")";
+}
+
+std::optional<GateCrossing> TestCrossing(const GateSpec &gate, const GateHeading &heading,
+                                         const GateScoring &scoring,
+                                         const PhysicsSandboxStateView &previous,
+                                         const PhysicsSandboxStateView &current);
+double ApproachDistance(const GateSpec &gate, const GateHeading &heading,
+                        const PhysicsSandboxStateView &state);
 
 class GateSession final : public IterationEvaluationSession {
 public:
@@ -164,12 +182,27 @@ public:
     std::optional<EvaluationSample> Observe(
             const std::optional<PhysicsSandboxStateView> &previous,
             const PhysicsSandboxStateView &current) override {
+        return ObserveWithin(previous, current, std::numeric_limits<double>::infinity());
+    }
+
+    std::optional<EvaluationSample> ObserveForImprovement(
+            const std::optional<PhysicsSandboxStateView> &previous,
+            const PhysicsSandboxStateView &current,
+            const EvaluationSample &incumbent) override {
+        return ObserveWithin(previous, current, incumbent.score);
+    }
+
+private:
+    // Without the approaches that score worse than the limit.
+    std::optional<EvaluationSample> ObserveWithin(
+            const std::optional<PhysicsSandboxStateView> &previous,
+            const PhysicsSandboxStateView &current, double limit) {
         if (complete_) return std::nullopt;
         const GateConfig &config = *config_;
         if (previous) {
             const GateSpec &gate = config.gates[index_];
-            if (auto crossing = TestGateCrossing(gate, config.scoring,
-                                                 *previous, current)) {
+            if (auto crossing = TestCrossing(gate, config.headings[index_], config.scoring,
+                                             *previous, current)) {
                 if (crossing->valid) {
                     if (index_ + 1u == config.gates.size()) {
                         complete_ = true;
@@ -188,27 +221,31 @@ public:
                 } else {
                     complete_ = true;
                     if (!config.soft) return std::nullopt;
-                    return MissSample(config, index_,
-                                      std::min(crossing->penalty, kViolationPenaltyCap),
-                                      crossing->timeMs,
-                                      "crossed outside its limits: " +
-                                              crossing->violations);
+                    const double penalty = std::min(crossing->penalty, kViolationPenaltyCap);
+                    return EvaluationSample{
+                            MissScore(config.gates.size(), index_, penalty), crossing->timeMs,
+                            DescribeMiss(config.gates.size(), index_, penalty,
+                                         "crossed outside its limits: " + crossing->violations)};
                 }
             }
         }
         if (current.raceCompleted) complete_ = true;
         if (!config.soft) return std::nullopt;
         const double distance =
-                GateApproachDistance(config.gates[index_], current);
+                ApproachDistance(config.gates[index_], config.headings[index_], current);
         if (!(distance < bestApproach_ - 1e-4)) return std::nullopt;
         bestApproach_ = distance;
-        return MissSample(config, index_, kApproachPenaltyBase + distance,
-                          static_cast<double>(current.timeMs),
-                          "not crossed, closest approach " +
-                                  Fixed(distance, 2) + " m");
+        const double penalty = kApproachPenaltyBase + distance;
+        const double score = MissScore(config.gates.size(), index_, penalty);
+        if (score > limit) return std::nullopt;
+        return EvaluationSample{
+                score, static_cast<double>(current.timeMs),
+                EvaluationDescription::Later([gates = config.gates.size(), passed = index_, penalty, distance] {
+                    return DescribeMiss(gates, passed, penalty,
+                                        "not crossed, closest approach " + Fixed(distance, 2) + " m");
+                })};
     }
 
-private:
     std::shared_ptr<const GateConfig> config_;
     std::size_t index_ = 0u;
     bool complete_ = false;
@@ -225,6 +262,14 @@ public:
                         std::uint32_t tickDurationMs) const override {
         static_cast<void>(tickDurationMs);
         return {earliestMutationTimeMs, simulationHorizonMs};
+    }
+
+    bool ReadsDriveOnly() const override { return true; }
+
+    // (only a gate that asks for wheels on the ground reads those)
+    bool ReadsCarCondition() const override {
+        return std::any_of(config_->gates.begin(), config_->gates.end(),
+                           [](const GateSpec &gate) { return gate.minimumWheels > 0; });
     }
 
     std::unique_ptr<IterationEvaluationSession> CreateSession()
@@ -262,7 +307,9 @@ double CarYawDegrees(const PhysicsSandboxStateView &state) {
     const double y = state.car.rotationY;
     const double z = state.car.rotationZ;
     const double w = state.car.rotationW;
-    return std::atan2(2.0 * (x * z + w * y), 1.0 - 2.0 * (x * x + y * y)) *
+    // (one arctangent for the processor and the graphics cards, which score alike)
+    return forevervalidator::experimental::SearchAtan2(
+                   2.0 * (x * z + w * y), 1.0 - 2.0 * (x * x + y * y)) *
             kDegrees;
 }
 
@@ -361,15 +408,18 @@ std::string FormatGateList(const std::vector<GateSpec> &gates) {
     return stream.str();
 }
 
-std::optional<GateCrossing> TestGateCrossing(
+namespace {
+
+std::optional<GateCrossing> TestCrossing(
         const GateSpec &gate,
+        const GateHeading &heading,
         const GateScoring &scoring,
         const PhysicsSandboxStateView &previous,
         const PhysicsSandboxStateView &current) {
     const auto before = PositionOf(previous);
     const auto after = PositionOf(current);
-    const GateFrame a = FrameOf(gate, before.x, before.y, before.z);
-    const GateFrame b = FrameOf(gate, after.x, after.y, after.z);
+    const GateFrame a = FrameOf(gate, heading, before.x, before.y, before.z);
+    const GateFrame b = FrameOf(gate, heading, after.x, after.y, after.z);
     if (!(a.along < 0.0 && b.along >= 0.0)) return std::nullopt;
     const double fraction = -a.along / (b.along - a.along);
     GateCrossing crossing;
@@ -413,14 +463,56 @@ std::optional<GateCrossing> TestGateCrossing(
     return crossing;
 }
 
-double GateApproachDistance(const GateSpec &gate,
-                            const PhysicsSandboxStateView &state) {
+double ApproachDistance(const GateSpec &gate, const GateHeading &heading,
+                        const PhysicsSandboxStateView &state) {
     const auto position = PositionOf(state);
-    const GateFrame frame = FrameOf(gate, position.x, position.y, position.z);
+    const GateFrame frame = FrameOf(gate, heading, position.x, position.y, position.z);
     const double lateral = Excess(frame.lateral, gate.lateralMin, gate.lateralMax);
     const double height = Excess(frame.height, gate.heightMin, gate.heightMax);
     return std::sqrt(frame.along * frame.along + lateral * lateral +
                      height * height);
+}
+
+}  // namespace
+
+std::optional<GateCrossing> TestGateCrossing(
+        const GateSpec &gate,
+        const GateScoring &scoring,
+        const PhysicsSandboxStateView &previous,
+        const PhysicsSandboxStateView &current) {
+    return TestCrossing(gate, GateHeading(gate), scoring, previous, current);
+}
+
+double GateApproachDistance(const GateSpec &gate,
+                            const PhysicsSandboxStateView &state) {
+    return ApproachDistance(gate, GateHeading(gate), state);
+}
+
+forevervalidator::experimental::PhysicsSandboxCudaGateEntryEvaluator BuildCudaGateEntryEvaluator(
+        const OptionSettings &settings) {
+    std::string error;
+    const auto config = ParseConfig(settings, &error);
+    if (!config) throw std::invalid_argument(error);
+    forevervalidator::experimental::PhysicsSandboxCudaGateEntryEvaluator result;
+    result.soft = config->soft;
+    result.yawWeight = config->scoring.yawWeight;
+    result.speedWeight = config->scoring.speedWeight;
+    for (std::size_t index = 0u; index < config->gates.size(); ++index) {
+        const GateSpec &gate = config->gates[index];
+        forevervalidator::experimental::gate_entry::Gate made;
+        made.x = gate.x, made.y = gate.y, made.z = gate.z;
+        made.directionX = config->headings[index].dx, made.directionZ = config->headings[index].dz;
+        made.lateralMin = gate.lateralMin, made.lateralMax = gate.lateralMax;
+        made.heightMin = gate.heightMin, made.heightMax = gate.heightMax;
+        made.speedMinKmh = gate.speedMinKmh, made.speedMaxKmh = gate.speedMaxKmh;
+        if (gate.yawMinDeg && gate.yawMaxDeg) {
+            made.yawMinDeg = *gate.yawMinDeg;
+            made.yawWidthDeg = Wrap360(*gate.yawMaxDeg - *gate.yawMinDeg);
+        }
+        made.minimumWheels = gate.minimumWheels;
+        result.gates.push_back(made);
+    }
+    return result;
 }
 
 OptionSettings DefaultGateEntryOptionSettings() {

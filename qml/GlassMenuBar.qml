@@ -21,6 +21,14 @@ MenuBar {
         leftPadding: 10
         rightPadding: 10
         font.pixelSize: 13
+        // A long dropdown starts below the bar rather than sliding up over
+        // its title (and the stationary pointer that just opened it).
+        Binding {
+            target: item.menu
+            property: "topMargin"
+            value: bar.height + 2 // (zoomed with it, like the bar)
+            when: item.menu !== null
+        }
         // (its title's mnemonic: Alt and the underlined letter open it)
         contentItem: IconLabel {
             text: item.text

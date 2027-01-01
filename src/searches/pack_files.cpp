@@ -1,5 +1,7 @@
 #include "searches/pack_files.h"
 
+#include "ascii_case.h"
+
 #include <forevervalidator/native.h>
 
 #include <algorithm>
@@ -52,7 +54,7 @@ std::vector<HandedPackFile> ReadHandedPackFiles() {
 
 bool SameName(std::string_view a, std::string_view b) {
     return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
-               return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
+               return AsciiToLower(x) == AsciiToLower(y);
            });
 }
 

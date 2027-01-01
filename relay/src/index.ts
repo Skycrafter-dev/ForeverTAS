@@ -19,7 +19,7 @@ export interface Env {
   GROUPS: DurableObjectNamespace;
   SHARDS: DurableObjectNamespace;
   TOGETHER: DurableObjectNamespace;
-  // per address: new groups and memberships, connections
+  // per address: new rooms, groups, sessions and memberships; connections
   LIMIT_NEW: RateLimit;
   LIMIT_CONNECT: RateLimit;
 }
@@ -61,6 +61,7 @@ export default {
       return new Response("ForeverTAS relay: rooms where a ForeverTAS client and its workers meet.\n");
     }
     if (url.pathname === "/rooms" && request.method === "POST") {
+      if (await limited(env.LIMIT_NEW, request)) return json({ error: "too many new rooms from here: wait a minute" }, 429);
       for (let attempt = 0; attempt < 5; ++attempt) {
         const code = randomCode();
         const secret = randomSecret();
@@ -130,6 +131,7 @@ export default {
       if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
         return json({ error: "a room is joined with a WebSocket" }, 426);
       }
+      if (await limited(env.LIMIT_CONNECT, request)) return json({ error: "too many connections from here" }, 429);
       return env.ROOMS.get(env.ROOMS.idFromName(match[1])).fetch(request);
     }
     return json({ error: "not found" }, 404);
@@ -142,7 +144,10 @@ interface Attachment {
 }
 
 export class Room implements DurableObject {
-  constructor(private readonly state: DurableObjectState, private readonly env: Env) {}
+  constructor(private readonly state: DurableObjectState, private readonly env: Env) {
+    // (both sides ask whether the connection still lives; answered without waking the room)
+    this.state.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+  }
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);

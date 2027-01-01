@@ -26,10 +26,11 @@ done
 
 failed_installed="${temporary}/Failed.AppImage"
 failed_download="${temporary}/Failed.AppImage.download"
-printf '#!/bin/sh\nprintf intact\n' > "${failed_installed}"
+again="${temporary}/again"
+printf '#!/bin/sh\nprintf "%%s" "$*" > "$FOREVERTAS_UPDATE_TEST_MARKER"\n' > "${failed_installed}"
 printf 'not executable\n' > "${failed_download}"
 chmod +x "${failed_installed}"
-if APPIMAGE="${failed_download}" "${app}" \
+if APPIMAGE="${failed_download}" FOREVERTAS_UPDATE_TEST_MARKER="${again}" "${app}" \
         --apply-update "${failed_installed}" 999999999 2>/dev/null; then
     echo "Updater unexpectedly launched a non-executable download" >&2
     exit 1
@@ -38,6 +39,12 @@ else
 fi
 [[ -f "${failed_installed}" && -f "${failed_download}" ]]
 [[ ! -e "${failed_installed}.previous" ]]
+# the installed version comes back, and is told why
+for _ in {1..50}; do
+    [[ -s "${again}" ]] && break
+    sleep 0.1
+done
+[[ "$(<"${again}")" == '--update-failed start' ]]
 
 backup_blocked="${temporary}/BackupBlocked.AppImage"
 backup_blocked_download="${backup_blocked}.download"

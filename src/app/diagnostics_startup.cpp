@@ -11,6 +11,7 @@
 #include <QQmlContext>
 #include <QQmlApplicationEngine>
 #include <QImage>
+#include <QLockFile>
 #include <QOpenGLContext>
 #include <QOpenGLFunctions>
 #include <QQuickWindow>
@@ -27,10 +28,13 @@
 #endif
 
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <new>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -44,9 +48,12 @@
 #include <dxgi.h>
 #include <psapi.h>
 #else
-#include <csignal>
+#include <cerrno>
+#include <dlfcn.h>
 #include <execinfo.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #endif
 
@@ -62,6 +69,8 @@ constexpr char kCrashMarker[] = "=== CRASH";
 QString logsFolder;
 QString previousLog;
 bool previousCrashed = false;
+// Held while this session runs: its log has no closing line yet.
+std::unique_ptr<QLockFile> sessionLock;
 QtMessageHandler previousMessageHandler = nullptr;
 
 void QtMessage(QtMsgType type, const QMessageLogContext &context, const QString &message) {
@@ -73,6 +82,14 @@ void QtMessage(QtMsgType type, const QMessageLogContext &context, const QString 
     if (previousMessageHandler != nullptr) previousMessageHandler(type, context, message);
 }
 
+// Whether the ForeverTAS that holds this lock still runs.
+bool SessionOpen(const QString &lockPath) {
+    if (!QFileInfo::exists(lockPath)) return false;
+    QLockFile lock(lockPath);
+    lock.setStaleLockTime(0);   // (stale only when its process is gone)
+    return !lock.tryLock(0) && lock.error() == QLockFile::LockFailedError;
+}
+
 // The newest logs stay; older ones and all but the newest crash dumps go.
 void PruneLogs(const QDir &folder, const QString &prefix) {
     const QFileInfoList logs = folder.entryInfoList({prefix + QStringLiteral("-*.log")},
@@ -82,6 +99,10 @@ void PruneLogs(const QDir &folder, const QString &prefix) {
     }
     const QFileInfoList dumps = folder.entryInfoList({prefix + QStringLiteral("-*.dmp")},
                                                      QDir::Files, QDir::Name | QDir::Reversed);
+    // (the lock of a session that ended without removing it)
+    for (const QFileInfo &lock : folder.entryInfoList({prefix + QStringLiteral("-*.lock")}, QDir::Files | QDir::Hidden)) {
+        if (!SessionOpen(lock.absoluteFilePath())) QFile::remove(lock.absoluteFilePath());
+    }
     for (qsizetype index = kKeptCrashDumps; index < dumps.size(); ++index) {
         QFile::remove(dumps[index].absoluteFilePath());
     }
@@ -92,6 +113,8 @@ void InspectPreviousLog(const QDir &folder) {
     const QFileInfoList logs = folder.entryInfoList({QStringLiteral("ForeverTAS-*.log")},
                                                     QDir::Files, QDir::Name | QDir::Reversed);
     if (logs.isEmpty()) return;
+    // another window, open now: it is not a session that ended
+    if (SessionOpen(folder.filePath(logs.first().completeBaseName() + QStringLiteral(".lock")))) return;
     QFile file(logs.first().absoluteFilePath());
     if (!file.open(QIODevice::ReadOnly)) return;
     const QByteArray contents = file.readAll();
@@ -111,6 +134,7 @@ void LogEnvironment(const char *const *names) {
 #if defined(_WIN32)
 
 std::wstring dumpPath;
+std::string dumpPathShown;
 
 std::string Narrow(const std::wstring &text) {
     if (text.empty()) return {};
@@ -120,6 +144,17 @@ std::string Narrow(const std::wstring &text) {
     WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), result.data(),
                         size, nullptr, nullptr);
     return result;
+}
+
+// The same without memory of its own, for the crash handler. Not printf's %ls:
+// that stops at a letter outside Latin-1 and loses the whole line.
+template <std::size_t Size>
+const char *Narrow(const wchar_t *text, char (&out)[Size]) {
+    if (WideCharToMultiByte(CP_UTF8, 0, text, -1, out, static_cast<int>(Size), nullptr, nullptr) <= 0) {
+        out[0] = '?';
+        out[1] = '\0';
+    }
+    return out;
 }
 
 std::string FileVersion(const std::wstring &file) {
@@ -261,18 +296,17 @@ void DescribeAddress(DWORD64 address, char *out, std::size_t size) {
         for (const wchar_t *at = name; *at; ++at) {
             if (*at == L'\\' || *at == L'/') base = at + 1;
         }
-        std::snprintf(out, size, "%ls+0x%llx", base,
+        char shown[MAX_PATH * 3];
+        std::snprintf(out, size, "%s+0x%llx", Narrow(base, shown),
                       static_cast<unsigned long long>(address - reinterpret_cast<DWORD64>(module)));
     } else {
         std::snprintf(out, size, "0x%llx (no module)", static_cast<unsigned long long>(address));
     }
 }
 
-// The crash: what, where (module and offset), the stack, the loaded modules,
-// and a minidump next to the log.
-LONG WINAPI Crash(EXCEPTION_POINTERS *pointers) {
-    static volatile LONG entered = 0;
-    if (InterlockedExchange(&entered, 1) != 0) return EXCEPTION_CONTINUE_SEARCH;
+// The crash of the thread `crashed`: what, where (module and offset), the
+// stack, the loaded modules, and a minidump next to the log.
+void ReportCrash(EXCEPTION_POINTERS *pointers, DWORD crashed, HANDLE thread) {
     const EXCEPTION_RECORD &record = *pointers->ExceptionRecord;
     char where[512];
     DescribeAddress(reinterpret_cast<DWORD64>(record.ExceptionAddress), where, sizeof where);
@@ -280,7 +314,7 @@ LONG WINAPI Crash(EXCEPTION_POINTERS *pointers) {
     std::snprintf(line, sizeof line, "\n%s: %s (0x%08lx) at %s, thread %lu ===\n", kCrashMarker,
                   ExceptionName(record.ExceptionCode),
                   static_cast<unsigned long>(record.ExceptionCode), where,
-                  static_cast<unsigned long>(GetCurrentThreadId()));
+                  static_cast<unsigned long>(crashed));
     diagnostics::LogRaw(line);
     if ((record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION ||
          record.ExceptionCode == EXCEPTION_IN_PAGE_ERROR) &&
@@ -294,7 +328,6 @@ LONG WINAPI Crash(EXCEPTION_POINTERS *pointers) {
     // The stack: module+offset always (symbolized later against the build's
     // symbols), names where symbols are at hand.
     const HANDLE process = GetCurrentProcess();
-    const HANDLE thread = GetCurrentThread();
     SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES | SYMOPT_FAIL_CRITICAL_ERRORS);
     SymInitializeW(process, nullptr, TRUE);
     CONTEXT context = *pointers->ContextRecord;
@@ -326,12 +359,13 @@ LONG WINAPI Crash(EXCEPTION_POINTERS *pointers) {
     DWORD needed = 0;
     if (EnumProcessModules(process, modules, sizeof modules, &needed)) {
         for (DWORD index = 0; index < needed / sizeof(HMODULE) && index < 512; ++index) {
-            wchar_t name[MAX_PATH];
+            wchar_t name[MAX_PATH] = L"?";
             GetModuleFileNameW(modules[index], name, MAX_PATH);
+            char shown[MAX_PATH * 3];
             MODULEINFO info{};
             GetModuleInformation(process, modules[index], &info, sizeof info);
-            std::snprintf(line, sizeof line, "  module %p %8lx %ls %s\n", info.lpBaseOfDll,
-                          static_cast<unsigned long>(info.SizeOfImage), name,
+            std::snprintf(line, sizeof line, "  module %p %8lx %s %s\n", info.lpBaseOfDll,
+                          static_cast<unsigned long>(info.SizeOfImage), Narrow(name, shown),
                           FileVersion(name).c_str());
             diagnostics::LogRaw(line);
         }
@@ -339,19 +373,79 @@ LONG WINAPI Crash(EXCEPTION_POINTERS *pointers) {
     const HANDLE dump = CreateFileW(dumpPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                                     FILE_ATTRIBUTE_NORMAL, nullptr);
     if (dump != INVALID_HANDLE_VALUE) {
-        MINIDUMP_EXCEPTION_INFORMATION exception{GetCurrentThreadId(), pointers, FALSE};
+        MINIDUMP_EXCEPTION_INFORMATION exception{crashed, pointers, FALSE};
         const BOOL written = MiniDumpWriteDump(
                 process, GetCurrentProcessId(), dump,
                 static_cast<MINIDUMP_TYPE>(MiniDumpWithIndirectlyReferencedMemory |
                                            MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules),
                 &exception, nullptr, nullptr);
         CloseHandle(dump);
-        std::snprintf(line, sizeof line, "crash dump %s: %ls\n", written ? "written" : "FAILED",
-                      dumpPath.c_str());
+        std::snprintf(line, sizeof line, "crash dump %s: %s\n", written ? "written" : "FAILED",
+                      dumpPathShown.c_str());
         diagnostics::LogRaw(line);
+    }
+}
+
+// A stack overflow leaves its thread no room for the report: another thread,
+// waiting since the start, writes it.
+HANDLE overflowed = nullptr;
+HANDLE overflowReported = nullptr;
+EXCEPTION_POINTERS *overflow = nullptr;
+DWORD overflowThread = 0;
+
+DWORD WINAPI WaitForOverflow(void *) {
+    if (WaitForSingleObject(overflowed, INFINITE) != WAIT_OBJECT_0) return 0;
+    const HANDLE thread = OpenThread(THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION | THREAD_SUSPEND_RESUME, FALSE,
+                                     overflowThread);
+    ReportCrash(overflow, overflowThread, thread);
+    SetEvent(overflowReported);
+    return 0;
+}
+
+LONG WINAPI Crash(EXCEPTION_POINTERS *pointers) {
+    static volatile LONG entered = 0;
+    if (InterlockedExchange(&entered, 1) != 0) return EXCEPTION_CONTINUE_SEARCH;
+    // (any other crash is reported on its own thread, which may hold the lock
+    // the report needs to name a module)
+    if (pointers->ExceptionRecord->ExceptionCode != EXCEPTION_STACK_OVERFLOW || overflowReported == nullptr) {
+        ReportCrash(pointers, GetCurrentThreadId(), GetCurrentThread());
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    overflow = pointers;
+    overflowThread = GetCurrentThreadId();
+    SetEvent(overflowed);
+    if (WaitForSingleObject(overflowReported, 60000) != WAIT_OBJECT_0) {
+        diagnostics::LogRaw("\n");
+        diagnostics::LogRaw(kCrashMarker);
+        diagnostics::LogRaw(": stack overflow, its report did not finish ===\n");
     }
     return EXCEPTION_CONTINUE_SEARCH;
 }
+
+void StartOverflowReporter() {
+    overflowed = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    const HANDLE reported = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (overflowed == nullptr || reported == nullptr) return;
+    const HANDLE thread = CreateThread(nullptr, 0, WaitForOverflow, nullptr, 0, nullptr);
+    if (thread == nullptr) return;
+    CloseHandle(thread);
+    overflowReported = reported;
+}
+
+#if defined(_MSC_VER)
+// Windows calls this at the start of every thread of the process, whoever
+// makes it (see the end of this file): the handler of its stack overflow gets
+// 64 KB. (Not on a stack so small that its thread would miss them.)
+void NTAPI KeepStackForCrash(PVOID, DWORD reason, PVOID) {
+    if (reason != DLL_PROCESS_ATTACH && reason != DLL_THREAD_ATTACH) return;
+    ULONG_PTR low = 0;
+    ULONG_PTR high = 0;
+    GetCurrentThreadStackLimits(&low, &high);
+    if (high - low < 512u * 1024u) return;
+    ULONG kept = 64u * 1024u;
+    SetThreadStackGuarantee(&kept);
+}
+#endif
 
 #else
 
@@ -414,6 +508,44 @@ void Crash(int signal, siginfo_t *info, void *) {
     }
     ::signal(signal, SIG_DFL);
     ::raise(signal);
+}
+
+constexpr std::size_t kCrashStackBytes = 64u * 1024u;
+
+void DropCrashStack(void *memory) {
+    stack_t current{};
+    if (sigaltstack(nullptr, &current) == 0 && current.ss_sp == memory) {
+        stack_t none{};
+        none.ss_flags = SS_DISABLE;
+        sigaltstack(&none, nullptr);
+    }
+    munmap(memory, kCrashStackBytes);
+}
+
+// A stack of its own for this thread's crash handler, so a stack overflow is
+// reported too: each thread needs one. It goes when the thread ends.
+void KeepStackForCrash() {
+    static pthread_key_t key;
+    static const bool ready = pthread_key_create(&key, DropCrashStack) == 0;
+    if (!ready) return;
+    void *const memory = mmap(nullptr, kCrashStackBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (memory == MAP_FAILED) return;
+    stack_t stack{};
+    stack.ss_sp = memory;
+    stack.ss_size = kCrashStackBytes;
+    if (sigaltstack(&stack, nullptr) != 0 || pthread_setspecific(key, memory) != 0) DropCrashStack(memory);
+}
+
+struct ThreadBody {
+    void *(*run)(void *);
+    void *argument;
+};
+
+void *RunWithCrashStack(void *raw) {
+    const ThreadBody body = *static_cast<ThreadBody *>(raw);
+    delete static_cast<ThreadBody *>(raw);
+    KeepStackForCrash();
+    return body.run(body.argument);
 }
 
 // Logging out or shutting down closes ForeverTAS with SIGTERM: not a crash.
@@ -493,6 +625,16 @@ void Terminated() {
     std::abort();
 }
 
+#if defined(_WIN32)
+// abort(), whoever calls it: a library, a check that failed, or
+// std::terminate on another thread (the C runtime's terminate handler is each
+// thread's own: ours is only the main one's). It ended the app without a
+// word; the crash record is written for it as for any crash.
+void Aborted(int) {
+    Terminated();
+}
+#endif
+
 }  // namespace
 
 bool StartDiagnostics(const QString &prefix) {
@@ -512,17 +654,22 @@ bool StartDiagnostics(const QString &prefix) {
                                       .toStdString())) {
         return false;
     }
+    sessionLock = std::make_unique<QLockFile>(folder.filePath(stem + QStringLiteral(".lock")));
+    sessionLock->setStaleLockTime(0);
+    if (!sessionLock->tryLock(0)) sessionLock.reset();
 #if defined(_WIN32)
     dumpPath = QDir::toNativeSeparators(folder.filePath(stem + QStringLiteral(".dmp"))).toStdWString();
+    dumpPathShown = Narrow(dumpPath);
+    StartOverflowReporter();
     SetUnhandledExceptionFilter(Crash);
+    std::signal(SIGABRT, Aborted);
+#if defined(_MSC_VER)
+    // (no message box nor report of the C runtime's own)
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+#endif
 #else
-    // A stack of its own, so a stack overflow is reported too; backtrace()
-    // once now, so the crash handler does not load its library.
-    static std::vector<char> alternateStack(64 * 1024);
-    stack_t stack{};
-    stack.ss_sp = alternateStack.data();
-    stack.ss_size = alternateStack.size();
-    sigaltstack(&stack, nullptr);
+    KeepStackForCrash();
+    // backtrace() once now, so the crash handler does not load its library
     void *frames[4];
     backtrace(frames, 4);
     struct sigaction action{};
@@ -701,6 +848,7 @@ void WatchWindow(QQuickWindow *window) {
 
 void FinishDiagnostics() {
     diagnostics::LogCleanExit();
+    sessionLock.reset();
 }
 
 DiagnosticsLogs::DiagnosticsLogs(QObject *parent)
@@ -731,3 +879,33 @@ void DiagnosticsLogs::note(const QString &text) const {
 }
 
 }  // namespace forevertas::app
+
+#if defined(_WIN32) && defined(_MSC_VER)
+// KeepStackForCrash among the program's thread-start callbacks (the .CRT$XL
+// table the linker makes; the names keep the linker from dropping it).
+#pragma comment(linker, "/INCLUDE:_tls_used")
+#pragma comment(linker, "/INCLUDE:forevertasKeepStackForCrash")
+#pragma const_seg(".CRT$XLB")
+extern "C" {
+extern const PIMAGE_TLS_CALLBACK forevertasKeepStackForCrash;
+const PIMAGE_TLS_CALLBACK forevertasKeepStackForCrash = &forevertas::app::KeepStackForCrash;
+}
+#pragma const_seg()
+#endif
+
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+// Every thread of the process starts through here, whoever makes it (Qt, the
+// C++ library, a driver): the program's own function comes before the C
+// library's, which it calls.
+extern "C" __attribute__((visibility("default"))) int pthread_create(
+        pthread_t *thread, const pthread_attr_t *attributes, void *(*run)(void *), void *argument) noexcept {
+    using Create = int (*)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+    static const Create create = reinterpret_cast<Create>(dlsym(RTLD_NEXT, "pthread_create"));
+    if (create == nullptr) return EAGAIN;
+    auto *const body = new (std::nothrow) forevertas::app::ThreadBody{run, argument};
+    if (body == nullptr) return create(thread, attributes, run, argument);
+    const int error = create(thread, attributes, &forevertas::app::RunWithCrashStack, body);
+    if (error != 0) delete body;
+    return error;
+}
+#endif

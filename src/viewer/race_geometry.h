@@ -10,6 +10,18 @@
 
 namespace forevertas::viewer {
 
+// Position, optional layer color, and a UV attribute carrying race seconds.
+struct TrajectoryVertex {
+    float x, y, z;
+    float r, g, b, a;
+    float seconds, reserved = 0.0f;
+};
+
+struct TrajectoryMeshBuffers {
+    QByteArray vertices, indices;
+    QVector3D boundsMin{}, boundsMax{};
+};
+
 class RaceGeometry final : public QQuick3DGeometry {
     Q_OBJECT
 
@@ -40,6 +52,7 @@ public:
                          QByteArray indexData,
                          const QVector3D &boundsMin,
                          const QVector3D &boundsMax);
+    void setTrajectoryMesh(TrajectoryMeshBuffers mesh, PrimitiveType primitiveType);
     void clearMesh();
 
 protected:

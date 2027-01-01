@@ -1,0 +1,29 @@
+{
+    "baseRevision": 1,
+    "createdUtc": "2026-12-31T12:13:05.295Z",
+    "defaultSetup": {
+        "composition/modifiers": "[{\"enabled\":true,\"id\":\"input-deletion\",\"settings\":{\"accelerateEnabled\":\"false\",\"accelerateMaxCount\":\"1\",\"brakeEnabled\":\"false\",\"brakeMaxCount\":\"1\",\"maxTimeMode\":\"fixed\",\"maxTimeMs\":\"5990\",\"minTimeMs\":\"1000\",\"seed\":\"111\",\"steerEnabled\":\"true\",\"steerMaxCount\":\"2\"}}]",
+        "physics/approximate": true,
+        "physics/approximateTolerance": 5,
+        "search/simulationHorizonMs": "7000",
+        "targets/cuboids": "{\"selectedId\":\"abb268f1-fa8d-460c-bfa0-4c075074636c\",\"version\":1}",
+        "targets/customVolumes": "{\"selectedId\":\"e80f365f-993b-499b-95b1-8605c0da00b0\",\"version\":1}",
+        "targets/poses": "{\"selectedId\":\"d5430f4a-6a1e-4c46-8662-5bf20dbc4988\",\"version\":2}"
+    },
+    "id": "7dced1a7-383f-4493-801e-ad68efd7f9d4",
+    "lineage": [
+        {
+            "kind": "start",
+            "revision": 1,
+            "utc": "2026-12-31T12:13:05.296Z"
+        }
+    ],
+    "mapKey": "00112233445566778899aabbccddeeff",
+    "mapName": "Test map",
+    "name": "Main",
+    "origin": {
+    },
+    "scenarioPath": "/maps/test.Challenge.Gbx",
+    "searchedRevision": -1,
+    "validationSeed": -1
+}

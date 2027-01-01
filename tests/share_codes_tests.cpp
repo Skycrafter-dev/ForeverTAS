@@ -26,6 +26,7 @@
 #include "share/share_coder.h"
 #include "share/share_run.h"
 #include "viewer/race_viewer_controller.h"
+#include "thread_latch.h"
 
 #include <forevervalidator/experimental/challenge_content.h>
 
@@ -35,10 +36,14 @@
 #include <QEventLoop>
 #include <QFile>
 #include <QGuiApplication>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QRegularExpression>
 #include <QSignalSpy>
 #include <QStandardPaths>
 #include <QTemporaryDir>
+#include <QThreadPool>
 #include <QTimer>
 #include <QUrl>
 
@@ -78,6 +83,107 @@ ShareCodes &Codes(TabManager &tabs) { return *qobject_cast<ShareCodes *>(tabs.sh
 bool Read(ShareCodes &codes, bool started) {
     WaitFor([&codes] { return !codes.reading(); }, 10000);
     return started;
+}
+
+// The map a setup's place belongs to stays with it, whatever tab it is edited beside.
+void TestSetupPlaceMap() {
+    TasLibrary library;
+    TabManager tabs(library);
+    tabs.restore();
+    auto *const setups = qobject_cast<SetupLibrary *>(tabs.setups());
+    share::ShareSettings settings;
+    settings.target = OptionConfiguration{"point-target", {{"x", "120"}, {"y", "20"}, {"z", "300"}, {"maxTimeMs", "9000"}}};
+    settings.simulationHorizonMs = 9000u;
+    settings.mapKey = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    settings.mapName = "First Map";
+    const auto pasted = [setups](const share::ShareSettings &from) {
+        return setups->paste(QString::fromStdString(share::EncodeSettingsCode(from).text));
+    };
+    const QString id = pasted(settings);
+    settings.mapKey.clear();
+    settings.mapName.clear();
+    const QString anywhere = pasted(settings);
+    const auto rowOf = [setups](const QString &setup) {
+        for (const QVariant &row : setups->own())
+            if (row.toMap().value(QStringLiteral("id")).toString() == setup) return row.toMap();
+        return QVariantMap{};
+    };
+    const auto end = [&](const QString &setup) {
+        return rowOf(setup).value(QStringLiteral("summaries")).toMap().value(QStringLiteral("end")).toString();
+    };
+    tabs.tabAt(0)->tas()->setMap(QStringLiteral("/nowhere/second.Challenge.Gbx"),
+                                 QStringLiteral("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"), QStringLiteral("Second Map"));
+    Check(rowOf(id).value(QStringLiteral("mapName")) == QStringLiteral("First Map") &&
+                  rowOf(anywhere).value(QStringLiteral("mapName")).toString().isEmpty(),
+          "a setup says the map its place was made on");
+    for (const QString &setup : {id, anywhere}) {
+        const QString map = rowOf(setup).value(QStringLiteral("mapName")).toString();
+        setups->edit(setup, 0);
+        auto *const editor = qobject_cast<SearchController *>(setups->editor());
+        editor->setSimulationHorizonMs(QStringLiteral("8000"));
+        editor->setEvaluationTargetSetting(QStringLiteral("maxTimeMs"), QStringLiteral("8000"));
+        setups->stopEditing();
+        Check(end(setup) == QStringLiteral("8.00 s") && rowOf(setup).value(QStringLiteral("mapName")) == map,
+              "its times edited on another map, its place stays on its own (or on any)");
+        setups->edit(setup, 0);
+        qobject_cast<SearchController *>(setups->editor())
+                ->setEvaluationTargetSetting(QStringLiteral("x"), QStringLiteral("50"));
+        setups->stopEditing();
+        Check(rowOf(setup).value(QStringLiteral("mapName")) == QStringLiteral("Second Map"),
+              "a place set beside another map is on that map");
+        setups->remove(setup);
+    }
+}
+
+// Setups this version cannot read, or whose settings cannot be saved, are never written over.
+void TestSetupsNeverLost() {
+    const QString key = QStringLiteral("setups/own");
+    const auto savedSetups = [&key] {
+        return QJsonDocument::fromJson(AppSettings::Instance().value(key).toString().toUtf8()).array();
+    };
+    share::ShareSettings settings;
+    settings.conditionScript = "car.cps >= 1";
+    const QString code = QString::fromStdString(share::EncodeSettingsCode(settings).text);
+    const auto saved = [](const char *id, const QString &with) {
+        return QJsonObject{{QStringLiteral("id"), QLatin1String(id)}, {QStringLiteral("name"), QLatin1String(id)},
+                           {QStringLiteral("code"), with}};
+    };
+    QJsonObject newer = saved("newer", QStringLiteral("FT-a-later-version"));
+    newer.insert(QStringLiteral("later"), QStringLiteral("something new"));
+    AppSettings::Instance().setValue(key, QString::fromUtf8(QJsonDocument(QJsonArray{
+            saved("one", code), newer, saved("two", code)}).toJson()));
+    {
+        TasLibrary library;
+        TabManager tabs(library);
+        tabs.restore();
+        auto *const setups = qobject_cast<SetupLibrary *>(tabs.setups());
+        QSignalSpy refused(setups, &SetupLibrary::refused);
+        Check(setups->own().size() == 2, "a setup of a later version is not shown");
+        setups->setName(QStringLiteral("one"), QStringLiteral("One"));
+        Check(savedSetups().size() == 3 && savedSetups().at(1).toObject() == newer,
+              "and is saved again as it was, in its place");
+        setups->remove(QStringLiteral("one"));
+        Check(savedSetups().size() == 2 && savedSetups().contains(newer), "also when others go");
+        // settings no code can hold
+        const QString tooLong(300 * 1024, QLatin1Char(' '));
+        tabs.tabAt(0)->controller()->setConditionScript(tooLong);
+        Check(setups->createFromTab(0, QStringLiteral("Too long")).isEmpty() && refused.size() == 1 && savedSetups().size() == 2,
+              "a setup that can't be saved is refused, not made");
+        tabs.tabAt(0)->controller()->setConditionScript({});
+        setups->edit(QStringLiteral("two"), 0);
+        qobject_cast<SearchController *>(setups->editor())->setConditionScript(tooLong);
+        setups->stopEditing();
+        Check(refused.size() == 2 && savedSetups().last().toObject().value(QStringLiteral("code")).toString().startsWith(QStringLiteral("FT")),
+              "an edit that can't be saved is said, what was saved stays");
+    }
+    {
+        TasLibrary library;
+        TabManager tabs(library);
+        auto *const setups = qobject_cast<SetupLibrary *>(tabs.setups());
+        Check(setups->own().size() == 1, "the setup is there at the next start");
+        setups->remove(QStringLiteral("two"));
+    }
+    AppSettings::Instance().remove(key);
 }
 
 void TestSettingsCodes(const QString &root) {
@@ -401,7 +507,11 @@ QString State(ShareCodes &codes) {
     return codes.pending().value(QStringLiteral("check")).toMap().value(QStringLiteral("state")).toString();
 }
 
-void TestRunCodes(const QString &packs, const QString &replay) {
+// What a run code does until its run is open in a tab, and what the searches and
+// the viewer of that tab make of it.
+enum class RunCodeChecks { All, UntilOpened, Opened };
+
+void TestRunCodes(const QString &packs, const QString &replay, RunCodeChecks checks) {
     AppPreferences::Instance().setPacksDirectory(packs);
     TasLibrary library;
     TabManager tabs(library);
@@ -458,19 +568,21 @@ void TestRunCodes(const QString &packs, const QString &replay) {
     Check(offered.size() == 1 && offered.first().toMap().value(QStringLiteral("sameStart")).toBool(),
           "the replay's TAS is offered: it starts from the same seed");
     // a TAS of the map that starts from another seed is no base to replace
-    Tas *const otherStart = tabs.findTas(tabs.newTasFromStart(replayTas->id(), QStringLiteral("Other start"), false));
-    otherStart->setValidationSeed(seed + 1u);
-    Read(codes, codes.pasteClipboard());
-    WaitFor([&] { return State(codes) != QStringLiteral("checking"); }, 30000);
-    QSignalSpy refused(&codes, &ShareCodes::pasteRefused);
-    Check(codes.openRun(otherStart->id(), false) < 0 && refused.size() == 1 && otherStart->lineage().size() == 1,
-          "a TAS of another seed is refused as the base to replace");
+    if (checks != RunCodeChecks::Opened) {
+        Tas *const otherStart = tabs.findTas(tabs.newTasFromStart(replayTas->id(), QStringLiteral("Other start"), false));
+        otherStart->setValidationSeed(seed + 1u);
+        Read(codes, codes.pasteClipboard());
+        WaitFor([&] { return State(codes) != QStringLiteral("checking"); }, 30000);
+        QSignalSpy refused(&codes, &ShareCodes::pasteRefused);
+        Check(codes.openRun(otherStart->id(), false) < 0 && refused.size() == 1 && otherStart->lineage().size() == 1,
+              "a TAS of another seed is refused as the base to replace");
 
-    // canceling a check
-    Read(codes, codes.pasteClipboard());
-    codes.cancelPaste();
-    Check(codes.pending().isEmpty(), "a check is canceled");
-    WaitFor([] { return false; }, 300);
+        // canceling a check
+        Read(codes, codes.pasteClipboard());
+        codes.cancelPaste();
+        Check(codes.pending().isEmpty(), "a check is canceled");
+        WaitFor([] { return false; }, 300);
+    }
 
     Read(codes, codes.pasteClipboard());
     WaitFor([&] { return State(codes) != QStringLiteral("checking"); }, 30000);
@@ -485,14 +597,17 @@ void TestRunCodes(const QString &packs, const QString &replay) {
     Check(codeTab->controller()->validationSeed() == seed, "the tab's searches get the seed");
 
     // pasting the same code again offers that TAS, now of the same start
-    Read(codes, codes.pasteClipboard());
-    WaitFor([&] { return State(codes) != QStringLiteral("checking"); }, 30000);
-    bool sameOffered = false;
-    for (const QVariant &tas : codes.pending().value(QStringLiteral("tases")).toList())
-        sameOffered |= tas.toMap().value(QStringLiteral("id")) == codeTab->tas()->id() &&
-                tas.toMap().value(QStringLiteral("sameStart")).toBool();
-    Check(sameOffered, "the code's own TAS is offered as a base to replace");
-    codes.cancelPaste();
+    if (checks != RunCodeChecks::Opened) {
+        Read(codes, codes.pasteClipboard());
+        WaitFor([&] { return State(codes) != QStringLiteral("checking"); }, 30000);
+        bool sameOffered = false;
+        for (const QVariant &tas : codes.pending().value(QStringLiteral("tases")).toList())
+            sameOffered |= tas.toMap().value(QStringLiteral("id")) == codeTab->tas()->id() &&
+                    tas.toMap().value(QStringLiteral("sameStart")).toBool();
+        Check(sameOffered, "the code's own TAS is offered as a base to replace");
+        codes.cancelPaste();
+    }
+    if (checks == RunCodeChecks::UntilOpened) return;
 
     // a search's judgment of the base
     const QString horizon = QString::number((seeded.timeMs / 10u + 100u) * 10u);
@@ -531,8 +646,7 @@ void TestRunCodes(const QString &packs, const QString &replay) {
     Check(seededMs == seeded.timeMs, "the tab's viewer plays the run to the code's finish");
     Check(unseededMs != seededMs, "without the seed the viewer plays another run");
 
-    // FT_SEARCH_BACKEND=cuda (or hip, multi-threaded-cpu; FT_SEARCH_APPROXIMATE=1
-    // for approximate physics): a search on that
+    // FT_SEARCH_BACKEND=cuda (or hip, multi-threaded-cpu): a search on that
     // backend for the most speed at 3 s from steering before 2.5 s; its best,
     // judged again on the CPU from the TAS's seed, scores what the search
     // said. A search without the seed does not.
@@ -540,8 +654,6 @@ void TestRunCodes(const QString &packs, const QString &replay) {
         const auto searchBest = [&](std::optional<std::uint32_t> withSeed, QString *inputs) {
             codeTab->tas()->setValidationSeed(withSeed);
             search->setSimulationBackendId(backend);
-            // FT_SEARCH_APPROXIMATE=1: approximate physics (its bests rebuilt on exact physics)
-            search->setApproximatePhysics(qEnvironmentVariableIntValue("FT_SEARCH_APPROXIMATE") == 1);
             search->setEvaluationTargetId(QStringLiteral("velocity"));
             search->setEvaluationTargetSetting(QStringLiteral("minTimeMs"), QStringLiteral("3000"));
             search->setEvaluationTargetSetting(QStringLiteral("maxTimeMs"), QStringLiteral("3000"));
@@ -588,6 +700,43 @@ void TestRunCodes(const QString &packs, const QString &replay) {
         Check(unseededScore > 0.0 && std::abs(unseededCpu - unseededScore) > 1e-9 * unseededScore,
               "a search there without the seed finds runs that end otherwise from it");
     }
+}
+
+// The app closed while a run is simulated to make its code, and another to
+// check a pasted one: both end, instead of being simulated to their end.
+void TestCloseWhileSimulating(const QString &packs, const QString &replay) {
+    AppPreferences::Instance().setPacksDirectory(packs);
+    TasLibrary library;
+    TabManager tabs(library);
+    tabs.restore();
+    ShareCodes &codes = Codes(tabs);
+    QVariantMap plan;
+    QObject::connect(&tabs, &TabManager::openReady, [&plan](const QVariantMap &value) { plan = value; });
+    tabs.prepareOpen(replay);
+    WaitFor([&] { return !plan.isEmpty(); }, 30000);
+    const QString tas = tabs.tabAt(tabs.openPrepared(plan, QStringLiteral("new"), false))->tas()->id();
+    QSignalSpy made(&codes, &ShareCodes::runCodeReady);
+    codes.runCodeOfTas(tas);
+    WaitFor([&] { return !made.isEmpty(); }, 30000);
+    const QString code = made.isEmpty() ? QString() : made.first().at(1).toString();
+    Check(!code.isEmpty(), "a run code to paste");
+    if (code.isEmpty()) return;
+
+    if (QThreadPool::globalInstance()->maxThreadCount() < 4) QThreadPool::globalInstance()->setMaxThreadCount(4);
+    forevertas::tests::ThreadLatch latch({"making a run code", "checking a run code"}, 60000);
+    QSignalSpy failed(&codes, &ShareCodes::copyFailed);
+    Check(codes.copyRunCodeOfTas(tas) > 0 && Read(codes, codes.readText(code)), "a code being made, another read");
+    if (State(codes) == QStringLiteral("large")) codes.checkRun();
+    Check(WaitFor([&] { return latch.reached("making a run code") && latch.reached("checking a run code"); }, 30000),
+          "both runs are about to be simulated");
+    tabs.requestShutdown();
+    latch.release();
+    Check(WaitFor([&] {
+              return latch.reached("a run code canceled") && latch.reached("a run code's check canceled");
+          }, 30000) && !latch.reached("a run code made") && !latch.reached("a run code checked"),
+          "closing the app ends both");
+    Check(WaitFor([&] { return codes.making() == 0; }, 10000) && failed.isEmpty(), "without a message about it");
+    Check(QThreadPool::globalInstance()->waitForDone(30000), "no background task is left to wait for");
 }
 
 // A map that differs from a TAS's only in a race rule (a lap race of two
@@ -689,7 +838,22 @@ int main(int argc, char **argv) {
         std::printf("%s\n", failures == 0 ? "PASS" : "FAILED");
         return failures == 0 ? 0 : 1;
     }
-    TestSettingsCodes(root.path());
+    // PACKS REPLAY... [until-opened|opened]: the run code of a map; a last word for half of its checks
+    RunCodeChecks checks = RunCodeChecks::All;
+    if (const std::string last = argv[argc - 1]; argc >= 4 && (last == "until-opened" || last == "opened")) {
+        checks = last == "opened" ? RunCodeChecks::Opened : RunCodeChecks::UntilOpened;
+        --argc;
+    }
+    // (folders of their own: the tabs one leaves would open in the next)
+    if (checks != RunCodeChecks::Opened) {
+        for (const auto test : {TestSetupsNeverLost, TestSetupPlaceMap}) {
+            QTemporaryDir own;
+            qputenv("FOREVERTAS_AUTORESTARTS_ROOT", own.path().toUtf8());
+            test();
+        }
+        qputenv("FOREVERTAS_AUTORESTARTS_ROOT", root.path().toUtf8());
+        TestSettingsCodes(root.path());
+    }
     if (argc >= 3) {
         // a replay whose race starts from a seed of its own
         QString replay;
@@ -705,7 +869,11 @@ int main(int argc, char **argv) {
         if (replay.isEmpty()) replay = QString::fromLocal8Bit(argv[2]);
         QTemporaryDir mapRoot;
         qputenv("FOREVERTAS_AUTORESTARTS_ROOT", mapRoot.path().toUtf8());
-        if (!replay.isEmpty()) TestRunCodes(QString::fromLocal8Bit(argv[1]), replay);
+        if (!replay.isEmpty()) TestRunCodes(QString::fromLocal8Bit(argv[1]), replay, checks);
+        QTemporaryDir closeRoot;
+        qputenv("FOREVERTAS_AUTORESTARTS_ROOT", closeRoot.path().toUtf8());
+        if (!replay.isEmpty() && checks != RunCodeChecks::Opened)
+            TestCloseWhileSimulating(QString::fromLocal8Bit(argv[1]), replay);
     }
     std::printf("%s\n", failures == 0 ? "PASS" : "FAILED");
     return failures == 0 ? 0 : 1;

@@ -135,7 +135,8 @@ int main(int argc, char **argv) {
     // go on meanwhile.
     viewer.setSelectedRunId(QStringLiteral("preview"));
     const int shortTicks = viewer.tickCount();
-    constexpr qint64 longExtentMs = 1800000;
+    // (long enough that it takes several updates on a fast processor)
+    constexpr qint64 longExtentMs = 7200000;
     viewer.setSimulationHorizonMs(longExtentMs);
     std::set<int> lengths;
     QElapsedTimer sinceEvents;

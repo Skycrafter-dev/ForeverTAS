@@ -1,22 +1,34 @@
+#include "searches/window_clock_evidence.h"
 #include "searches/basic_brute_force_search.h"
+#include "searches/attempt_collections.h"
 #include "searches/compute_turns.h"
 #include "diagnostics/diagnostics_log.h"
 #include "searches/gpu_segment_escalation.h"
 
+#include "evaluators/distance_target_evaluator.h"
 #include "evaluators/evaluator_utils.h"
+#include "evaluators/pose_target_evaluator.h"
+#include "evaluators/velocity_evaluator.h"
 #include "mutations/input_event_formatter.h"
 #include "mutations/input_event_utils.h"
 #include "physics_backend.h"
 #include "searches/cuda_batch_calibrator.h"
 #include "searches/gpu_recovery.h"
 #include "searches/search_runner.h"
+#include "searches/segment_attempts.h"
+#include "searches/known_attempts.h"
+#include "searches/finish_times_sought.h"
+#include "searches/missed_ticks.h"
+#include "searches/unchanged_run.h"
 #include "searches/cuda_calibration_safety.h"
 #if FOREVERVALIDATOR_HAS_HIP
 #include "searches/hip_calibration_limits.h"
 #endif
 #include "searches/option_settings_utils.h"
+#include "searches/parity_score.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
@@ -30,17 +42,6 @@
 
 #if FOREVERVALIDATOR_HAS_CUDA
 #include <cuda_runtime_api.h>
-#endif
-#if FOREVERVALIDATOR_HAS_TWIN
-#include <forevervalidator/experimental/twin.h>
-
-#include <condition_variable>
-#include <exception>
-#include <fstream>
-#include <memory>
-#include <map>
-#include <mutex>
-#include <thread>
 #endif
 
 namespace forevertas {
@@ -97,6 +98,7 @@ bool SameState(const PhysicsSandboxStateView &left,
            left.completedLaps == right.completedLaps &&
            left.totalLaps == right.totalLaps &&
            left.raceCompleted == right.raceCompleted &&
+           left.raceGivenUp == right.raceGivenUp &&
            left.finishTimeMs == right.finishTimeMs &&
            left.finishTime == right.finishTime &&
            left.respawnCount == right.respawnCount &&
@@ -138,8 +140,7 @@ void ReportProgress(const SearchRunControl *control,
     }
 }
 
-#if FOREVERVALIDATOR_HAS_CUDA || FOREVERVALIDATOR_HAS_HIP || \
-        FOREVERVALIDATOR_HAS_TWIN
+#if FOREVERVALIDATOR_HAS_CUDA || FOREVERVALIDATOR_HAS_HIP
 void ReportCudaBatchSize(const SearchRunControl *control,
                          std::uint32_t batchSize) {
     if (control != nullptr && control->cudaBatchSizeChanged) {
@@ -169,29 +170,9 @@ bool CudaBatchProfilingEnabled() {
     return enabled;
 }
 
-#if FOREVERVALIDATOR_HAS_TWIN
-// FOREVERTAS_APPROXIMATE_DUMP=DIR: each approximate rebuild's twin inputs saved
-// as DIR/rebuild-N.txt (for tools/twin/twin_bridge api --inputs).
-std::string ApproximateDumpDirectory() {
-#if defined(_WIN32)
-    char *value = nullptr;
-    std::size_t valueSize = 0u;
-    if (_dupenv_s(&value, &valueSize, "FOREVERTAS_APPROXIMATE_DUMP") != 0 ||
-        value == nullptr) {
-        return {};
-    }
-    std::string directory(value);
-    std::free(value);
-    return directory;
-#else
-    const char *value = std::getenv("FOREVERTAS_APPROXIMATE_DUMP");
-    return value != nullptr ? std::string(value) : std::string();
-#endif
-}
-#endif
-
 // The log gets a search's first GPU batches, then one every 30 s.
 thread_local std::uint32_t loggedGpuBatches = 0u;
+thread_local double loggedLongestLaunch = 0.0;
 thread_local std::chrono::steady_clock::time_point lastLoggedGpuBatch{};
 
 void ReportCudaBatchProfile(
@@ -206,15 +187,20 @@ void ReportCudaBatchProfile(
         ++loggedGpuBatches;
         lastLoggedGpuBatch = now;
         diagnostics::Log("gpu batch (%s) at candidate %llu: %u candidates, %.1f ms (kernels %.1f ms, "
-                         "%u launches, the longest %.1f ms), %.0f MiB on the device%s%s",
+                         "%u launches, the longest %.1f ms: %s), %.0f MiB on the device%s%s",
                          phase, static_cast<unsigned long long>(batch.firstCandidateId),
                          batch.candidateCount,
                          std::chrono::duration<double, std::milli>(wallElapsed).count(),
                          batch.metrics.kernelMilliseconds,
                          batch.metrics.simulationLaunches,
-                         batch.metrics.longestLaunchMilliseconds,
+                         batch.metrics.longestLaunchMilliseconds, batch.metrics.longestLaunch.c_str(),
                          static_cast<double>(batch.metrics.residentDeviceBytes) / (1024.0 * 1024.0),
                          batch.bestChanged ? ", new best" : "", batch.cancelled ? ", cancelled" : "");
+    }
+    // (every one that is the longest so far and well over a slice's 30 ms: that is seldom, and the line above comes twice a minute)
+    if (diagnostics::LogOpen() && batch.metrics.longestLaunchMilliseconds > std::max(45.0, 1.2 * loggedLongestLaunch)) {
+        loggedLongestLaunch = batch.metrics.longestLaunchMilliseconds;
+        diagnostics::Log("gpu: a launch took %.1f ms: %s", loggedLongestLaunch, batch.metrics.longestLaunch.c_str());
     }
     if (!CudaBatchProfilingEnabled()) {
         return;
@@ -253,6 +239,7 @@ void ReportCudaBatchProfile(
               << batch.metrics.simulationKernelMilliseconds
               << " simulation_launches=" << batch.metrics.simulationLaunches
               << " longest_launch_ms=" << batch.metrics.longestLaunchMilliseconds
+              << " longest_launch=\"" << batch.metrics.longestLaunch << '"'
               << " finish_refinement_ms="
               << batch.metrics.finishRefinementKernelMilliseconds
               << " winner_capture_ms="
@@ -270,7 +257,6 @@ void ReportCudaBatchProfile(
 
 CudaCalibrationDeviceLimits QueryGpuCalibrationDeviceLimits(
         forevervalidator::SimulationBackend backend) {
-    static_cast<void>(backend);   // (a build without CUDA or HIP: the twin's CPU threads only)
 #if FOREVERVALIDATOR_HAS_HIP
     if (backend == forevervalidator::SimulationBackend::Hip) {
         return QueryHipCalibrationDeviceLimits();
@@ -340,6 +326,11 @@ CudaCalibrationBatchProfile CudaCalibrationProfile(
     profile.residentDeviceBytes =
             batch.metrics.residentDeviceBytes;
     profile.reservationBytesPerCandidate = batch.metrics.reservationBytesPerCandidate;
+    profile.bytesPerCandidate = batch.metrics.bytesPerCandidate;
+    profile.bytesPerLane = batch.metrics.bytesPerLane;
+    profile.sessionBytes = batch.metrics.sessionBytes;
+    profile.lanes = batch.metrics.lanes;
+    profile.mostLanes = batch.metrics.mostLanes;
     // the longest GPU launch (FV runs the timelines in slices, launches of
     // about kLaunchMilliseconds)
     profile.kernelMilliseconds = batch.metrics.longestLaunchMilliseconds;
@@ -443,17 +434,24 @@ PhysicsSandboxStateView AdvanceWatching(PhysicsSandbox &sandbox,
                                         std::uint64_t targetTimeMs,
                                         const SearchRunControl *control,
                                         const ConditionProgram &condition,
-                                        ConditionWindowState &windows) {
+                                        ConditionWindowState &windows,
+                                        const std::function<ConditionExecutionContext(std::uint32_t)> &atTick = {}) {
     while (previous.timeMs < targetTimeMs) {
         CheckCancellation(control);
         const PhysicsSandboxStateView state = Require(sandbox.AdvanceTicks(1u), "advancing sandbox");
-        condition.Tick(previous, state, {}, windows);
+        if (state.raceGivenUp) return state;  // this tick and all later ones count for nothing
+        condition.Tick(previous, state, atTick ? atTick(state.timeMs) : ConditionExecutionContext{}, windows);
+        if (atTick && (windows.failed || state.raceCompleted)) return state;
         previous = state;
     }
     return previous;
 }
 
+// Ticks that run back to back before somebody looks at them.
+constexpr std::uint64_t kTicksAtOnce = 64u;
+
 struct BestIteration {
+    std::shared_ptr<const WindowClockEvidence> clock;
     std::optional<EvaluationSample> evaluation;
     SearchWinnerSource source = SearchWinnerSource::Baseline;
     std::optional<std::uint64_t> iterationIndex;
@@ -464,22 +462,6 @@ struct BestIteration {
     PhysicsSandboxStateView view;
     std::optional<PhysicsSandboxState> snapshot;
     std::vector<PhysicsSandboxInputEvent> inputs;
-    // Approximate physics: the fields above stay the twin's best, which the
-    // search goes on from; what is reported is its newest rebuild on exact
-    // physics.
-    struct Exact {
-        EvaluationSample evaluation;
-        SearchWinnerSource source = SearchWinnerSource::Baseline;
-        std::optional<std::uint64_t> iterationIndex;
-        std::size_t mutationCount = 0u;
-        std::uint64_t mutationImprovementCount = 0u;
-        PhysicsSandboxStateView view;
-        PhysicsSandboxState snapshot;
-        std::vector<PhysicsSandboxInputEvent> inputs;
-        ApproximateResult approximate;
-    };
-    bool approximatePhysics = false;
-    std::optional<Exact> exact;
 };
 
 void ReportLive(
@@ -501,32 +483,6 @@ void ReportLive(
     if (!control->liveChanged || !best.evaluation) {
         return;
     }
-    if (best.approximatePhysics) {
-        if (!best.exact) {
-            return;
-        }
-        const BestIteration::Exact &exact = *best.exact;
-        control->liveChanged({
-                exact.source,
-                exact.iterationIndex,
-                exact.mutationCount,
-                exact.evaluation.score,
-                exact.evaluation.timeMs,
-                exact.evaluation.description,
-                exact.view,
-                exact.inputs,
-                iterations,
-                evaluatorCalls,
-                exact.mutationImprovementCount,
-                totalMutationCount,
-                elapsed,
-                lastImprovementElapsed,
-                {},
-                exact.evaluation.objectiveScores,
-                exact.evaluation.metricValues,
-                exact.approximate});
-        return;
-    }
     control->liveChanged({
             best.source,
             best.iterationIndex,
@@ -544,12 +500,10 @@ void ReportLive(
             lastImprovementElapsed,
             {},
             best.evaluation->objectiveScores,
-            best.evaluation->metricValues,
-            std::nullopt});
+            best.evaluation->metricValues});
 }
 
-#if FOREVERVALIDATOR_HAS_CUDA || FOREVERVALIDATOR_HAS_HIP || \
-        FOREVERVALIDATOR_HAS_TWIN
+#if FOREVERVALIDATOR_HAS_CUDA || FOREVERVALIDATOR_HAS_HIP
 std::string CudaEvaluationDescription(
         const forevervalidator::experimental::
                 PhysicsSandboxCudaEvaluator &evaluator,
@@ -563,9 +517,10 @@ std::string CudaEvaluationDescription(
                                       T,
                                       PhysicsSandboxCudaVelocityEvaluator>) {
                     return MetricDescription(
-                            configured.projected
-                                    ? "Projected velocity"
-                                    : "Velocity",
+                            configured.holdTicks > 1u
+                                    ? (configured.projected ? "Sustained projected velocity"
+                                                            : "Sustained velocity")
+                                    : (configured.projected ? "Projected velocity" : "Velocity"),
                             batch.bestScore,
                             "m/s",
                             batch.bestTimeMs);
@@ -580,6 +535,14 @@ std::string CudaEvaluationDescription(
                 } else if constexpr (std::is_same_v<
                                              T,
                                              PhysicsSandboxCudaPoseEvaluator>) {
+                    if (configured.secondaryMode != pose_secondary::Mode::Off) {
+                        const double error = batch.bestScore >= 0.0 ? batch.bestScore
+                                : (1.0 - configured.rotationWeight) * batch.bestDetail0 +
+                                      configured.rotationWeight * batch.bestDetail1;
+                        return DescribePoseEvaluation(batch.bestScore, error, batch.bestDetail0,
+                                                      batch.bestDetail1, batch.bestTimeMs,
+                                                      configured.secondaryMode);
+                    }
                     constexpr double radiansToDegrees =
                             180.0 / 3.14159265358979323846;
                     std::ostringstream description;
@@ -621,15 +584,15 @@ std::string CudaEvaluationDescription(
                             : "checkpoint " +
                                       std::to_string(std::uint64_t{configured.checkpointIndex} + 1u);
                     target += " of lap " + std::to_string(configured.lap);
-                    if (batch.bestScore < 1e12) {
+                    if (batch.bestScore < 5e11) {
                         return "Reached " + target + " at " +
                                FormatRaceTimeMilliseconds(batch.bestTimeMs);
                     }
-                    // 1e12 + 1e6 per checkpoint still before it + metres.
+                    const DistanceTargetMiss miss = DistanceTargetMissOf(batch.bestScore).value_or(DistanceTargetMiss{});
                     return MetricDescription(
-                            ((configured.aroundWalls.empty() ? "Distance to " : "Distance around walls to ") + target).c_str(),
-                            std::fmod(batch.bestScore - 1e12, 1e6), "m",
-                            batch.bestTimeMs);
+                            ((configured.aroundWalls.empty() ? "Distance to " : "Distance around walls to ") + target +
+                             CheckpointsBeforeText(miss.before)).c_str(),
+                            miss.metres, "m", batch.bestTimeMs);
                 } else if constexpr (std::is_same_v<
                                              T,
                                              PhysicsSandboxCudaCheckpointEvaluator>) {
@@ -660,6 +623,21 @@ std::string CudaEvaluationDescription(
                     return description.str();
                 } else if constexpr (std::is_same_v<
                                              T,
+                                             PhysicsSandboxCudaGateEntryEvaluator>) {
+                    if (batch.bestScore < gate_entry::kMissScoreBase) {
+                        return "Gate entry: " + FormatInterpolatedTimeMilliseconds(batch.bestTimeMs);
+                    }
+                    // kMissScoreBase + 1e6 per gate not passed + 100 x the penalty.
+                    const double miss = batch.bestScore - gate_entry::kMissScoreBase;
+                    const auto remaining = static_cast<std::size_t>(miss / 1e6);
+                    const std::size_t gates = configured.gates.size();
+                    std::ostringstream description;
+                    description.precision(2);
+                    description << std::fixed << "Gate miss: " << gates - std::min(gates, remaining) << "/" << gates
+                                << " passed (penalty " << std::fmod(miss, 1e6) / 100.0 << ")";
+                    return description.str();
+                } else if constexpr (std::is_same_v<
+                                             T,
                                              PhysicsSandboxCudaConditionTimeEvaluator>) {
                     return "Conditions first met at " + FormatRaceTimeMilliseconds(batch.bestTimeMs);
                 } else {
@@ -672,200 +650,17 @@ std::string CudaEvaluationDescription(
             evaluator);
 }
 
-// Approximate physics: one of the twin's bests to rebuild on exact physics.
-struct ApproximateJob {
-    BestIteration twin;
-    std::uint64_t mutationImprovementCount = 0u;
-    std::uint32_t followTicks = 0u;       // the branch to the twin's best tick
-    std::uint32_t bestTick = 0u;          // absolute, as the resolver counts
-    std::uint32_t evaluationEndTick = 0u;
-    std::int64_t evaluationStartTimeMs = 0;
-    ConditionExecutionContext condition;
-};
-
-struct ApproximateRebuilt {
-    ApproximateJob job;
-    std::vector<PhysicsSandboxInputEvent> inputs;
-    SearchExecutionContext::ResolvedCudaWinner exact;
-    double driftMeters = 0.0;
-};
-
-using ApproximateResolver = std::function<SearchExecutionContext::ResolvedCudaWinner(
-        const std::vector<PhysicsSandboxInputEvent> &,
-        std::int64_t,
-        std::uint32_t,
-        const ConditionExecutionContext &)>;
-
-#if FOREVERVALIDATOR_HAS_TWIN
-// The twin's new bests rebuilt on exact physics on the CPU while the GPU
-// searches on. One rebuild runs at a time; a best that arrives meanwhile
-// replaces the waiting one, so only the newest is rebuilt.
-class ApproximateRebuilder final {
-public:
-    using Job = ApproximateJob;
-    using Rebuilt = ApproximateRebuilt;
-
-    ApproximateRebuilder(PhysicsSandbox branch, ApproximateResolver resolve)
-        : branch_(std::move(branch)), resolve_(std::move(resolve)) {
-        worker_ = std::thread([this]() { Run(); });
-    }
-
-    ~ApproximateRebuilder() {
-        {
-            std::lock_guard<std::mutex> guard(mutex_);
-            stop_ = true;
-        }
-        changed_.notify_all();
-        worker_.join();
-    }
-
-    void Submit(Job job) {
-        {
-            std::lock_guard<std::mutex> guard(mutex_);
-            waiting_ = std::move(job);
-        }
-        changed_.notify_all();
-    }
-
-    // The newest rebuild not taken yet; rethrows a failed rebuild.
-    std::optional<Rebuilt> Take() {
-        std::lock_guard<std::mutex> guard(mutex_);
-        if (failure_) std::rethrow_exception(failure_);
-        std::optional<Rebuilt> taken = std::move(finished_);
-        finished_.reset();
-        return taken;
-    }
-
-    // Waits until the waiting and running rebuilds are done.
-    void Drain() {
-        std::unique_lock<std::mutex> lock(mutex_);
-        changed_.wait(lock, [this]() {
-            return failure_ || (!waiting_ && !running_);
-        });
-    }
-
-private:
-    void Run() noexcept {
-        // the twin world compiles while the GPU session starts
-        try {
-            bridge_ = Require(
-                    forevervalidator::experimental::twin::CreateTwinBridge(branch_),
-                    "preparing the exact rebuild");
-        } catch (...) {
-            std::lock_guard<std::mutex> guard(mutex_);
-            failure_ = std::current_exception();
-        }
-        for (;;) {
-            Job job;
-            {
-                std::unique_lock<std::mutex> lock(mutex_);
-                changed_.wait(lock, [this]() { return stop_ || waiting_; });
-                if (stop_) return;
-                job = std::move(*waiting_);
-                waiting_.reset();
-                running_ = true;
-            }
-            try {
-                std::optional<Rebuilt> rebuilt = Rebuild(std::move(job));
-                std::lock_guard<std::mutex> guard(mutex_);
-                if (rebuilt) finished_ = std::move(rebuilt);
-                running_ = false;
-            } catch (...) {
-                std::lock_guard<std::mutex> guard(mutex_);
-                if (!stop_) failure_ = std::current_exception();
-                running_ = false;
-            }
-            changed_.notify_all();
-        }
-    }
-
-    std::optional<Rebuilt> Rebuild(Job job) {
-        namespace twin = forevervalidator::experimental::twin;
-        if (!bridge_) throw std::runtime_error("the exact rebuild is unavailable");
-        twin::TwinBridgeOptions options;
-        options.threads = std::clamp(
-                std::thread::hardware_concurrency() / 4u, 1u, 4u);
-        options.cancelled = [this]() {
-            std::lock_guard<std::mutex> guard(mutex_);
-            return stop_;
-        };
-        if (const std::string dump = ApproximateDumpDirectory(); !dump.empty()) {
-            std::ofstream out(dump + "/rebuild-" + std::to_string(++dumped_) + ".txt");
-            out << "# follow " << job.followTicks << " ticks\n";
-            for (const PhysicsSandboxInputEvent &e : job.twin.inputs) {
-                out << e.timeMs << ' ' << static_cast<int>(e.action) << ' '
-                    << static_cast<int>(e.value.kind) << ' '
-                    << static_cast<int>(e.value.switchState) << ' '
-                    << e.value.analog << '\n';
-            }
-        }
-        const auto started = std::chrono::steady_clock::now();
-        twin::TwinBridgeResult bridged = Require(
-                bridge_->Run(job.twin.inputs, job.followTicks, options),
-                "rebuilding the best on exact physics");
-        const double bridgeSeconds = std::chrono::duration<double>(
-                std::chrono::steady_clock::now() - started).count();
-        // Scored like a CUDA winner: through the twin's best tick, or to the
-        // end of the evaluation when the exact run has no result by then.
-        SearchExecutionContext::ResolvedCudaWinner exact = resolve_(
-                bridged.inputs, job.evaluationStartTimeMs, job.bestTick,
-                job.condition);
-        if (!exact.evaluation && job.evaluationEndTick > job.bestTick) {
-            exact = resolve_(bridged.inputs, job.evaluationStartTimeMs,
-                             job.evaluationEndTick, job.condition);
-        }
-        if (CudaBatchProfilingEnabled()) {
-            std::cerr << "approximate rebuild: " << bridged.ticks << " ticks in "
-                      << bridgeSeconds << " s, pass 1 max "
-                      << bridged.passOneMaxDriftMeters * 1000.0 << " mm, result max "
-                      << bridged.maxDriftMeters * 1000.0 << " mm, final "
-                      << bridged.finalDriftMeters * 1000.0 << " mm ("
-                      << (bridged.solved ? "solved" : "pass 1 kept") << ", "
-                      << bridged.steerEdits << " steer edits, "
-                      << bridged.steerShifts << " steer shifts, "
-                      << bridged.pedalShifts << " pedal shifts); approximate "
-                      << job.twin.evaluation->score << ", exact "
-                      << (exact.evaluation ? std::to_string(exact.evaluation->score)
-                                           : std::string("none"))
-                      << '\n' << std::flush;
-        }
-        if (!exact.evaluation) return std::nullopt;
-        Rebuilt rebuilt{std::move(job), std::move(bridged.inputs),
-                        std::move(exact), bridged.maxDriftMeters};
-        return rebuilt;
-    }
-
-    PhysicsSandbox branch_;
-    ApproximateResolver resolve_;
-    std::unique_ptr<forevervalidator::experimental::twin::TwinBridge> bridge_;
-    std::mutex mutex_;
-    std::condition_variable changed_;
-    std::optional<Job> waiting_;
-    std::optional<Rebuilt> finished_;
-    std::exception_ptr failure_;
-    bool running_ = false;
-    bool stop_ = false;
-    std::uint32_t dumped_ = 0u;
-    std::thread worker_;
-};
-#else
-class ApproximateRebuilder final {
-public:
-    ApproximateRebuilder(PhysicsSandbox, ApproximateResolver) {
-        throw std::invalid_argument(
-                "this build has no approximate physics");
-    }
-    void Submit(ApproximateJob) {}
-    std::optional<ApproximateRebuilt> Take() { return std::nullopt; }
-    void Drain() {}
-};
-#endif
-
 // The batch size calibration chose, per device and setup
 // (SearchExecutionContext::calibrationKey): a search started again on them
 // starts at it, without measuring.
 std::mutex rememberedBatchLock;
 std::map<std::string, std::uint32_t> rememberedBatchSizes;
+// The best size so far of a calibration that its search ended before: the next one begins there.
+std::map<std::string, std::uint32_t> rememberedBatchStarts;
+
+// Whether a search of this run of the program has driven attempts on an NVIDIA card: the driver keeps the stacks that its kernels got
+// (400 to 850 MiB on an RTX 5060), and the next search runs on them.
+std::atomic<bool> cudaStacksTaken{false};
 
 // A GPU call that failed for want of the card's memory.
 bool IsOutOfMemory(const forevervalidator::experimental::PhysicsSandboxError &error) {
@@ -889,6 +684,19 @@ void RememberBatchSize(const std::string &key, std::optional<std::uint32_t> size
     std::lock_guard<std::mutex> guard(rememberedBatchLock);
     if (size) rememberedBatchSizes[key] = *size;
     else rememberedBatchSizes.erase(key);
+    rememberedBatchStarts.erase(key);
+}
+
+std::uint32_t RememberedBatchStart(const std::string &key) {   // (none: 0)
+    std::lock_guard<std::mutex> guard(rememberedBatchLock);
+    const auto found = rememberedBatchStarts.find(key);
+    return found == rememberedBatchStarts.end() ? 0u : found->second;
+}
+
+void RememberBatchStart(const std::string &key, std::uint32_t size) {
+    if (key.empty()) return;
+    std::lock_guard<std::mutex> guard(rememberedBatchLock);
+    rememberedBatchStarts[key] = size;
 }
 
 SearchResult RunGpuBasicBruteForce(
@@ -899,6 +707,7 @@ SearchResult RunGpuBasicBruteForce(
         const std::vector<PhysicsSandboxInputEvent>
                 &originalBaselineInputs,
         bool autoPromoteBest,
+        AttemptCollections collections,
         const TreeSearchSettings *treeSettings,
         std::chrono::steady_clock::time_point started,
         std::uint32_t windowsMetBefore) {
@@ -913,28 +722,51 @@ SearchResult RunGpuBasicBruteForce(
 
     constexpr std::uint32_t calibrationInitialBatchSize = 1u;
     const std::uint32_t initialBatchSize = calibrationInitialBatchSize;
+    // Fewer attempts at once than that are no search on a card: it says that the memory is too little, or waits for more and says so.
+    constexpr std::uint32_t kLeastAtOnce = 64u;
+    std::uint64_t freeAtStart = 0u;
     const auto queryLimits = [&]() {
         return QueryGpuCalibrationDeviceLimits(CandidateBackend(context));
     };
-    if (context.approximateCpuThreads == 0u) {
-        const auto initialLimits = queryLimits();
+    {
+        auto initialLimits = queryLimits();
         // (as the batch sizing's own margin: smaller batches fit what is left)
         const auto headroom = std::max<std::uint64_t>(512ull * 1024 * 1024,
                 initialLimits.totalMemoryBytes / 100 * 6);
         if (initialLimits.freeMemoryBytes <= headroom) {
+            // the maps kept loaded for later searches go first (their memory
+            // comes back to the card's count a moment later on AMD)
+            DropCachedGpuSandboxes(PhysicsBackend::Cuda);
+            DropCachedGpuSandboxes(PhysicsBackend::Hip);
+            const auto dropped = std::chrono::steady_clock::now();
+            initialLimits = queryLimits();
+            while (CandidateBackend(context) == forevervalidator::SimulationBackend::Hip &&
+                   initialLimits.freeMemoryBytes <= headroom &&
+                   std::chrono::steady_clock::now() - dropped < std::chrono::milliseconds(250)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                initialLimits = queryLimits();
+            }
+            diagnostics::Log("gpu: little memory free, maps kept for later searches dropped: %llu MiB free now",
+                             static_cast<unsigned long long>(initialLimits.freeMemoryBytes >> 20));
+        }
+        // (with the stacks taken, what is free is all for the attempts: whether it is enough shows behind the baseline)
+        const std::uint64_t needed = CandidateBackend(context) == forevervalidator::SimulationBackend::Cuda && cudaStacksTaken
+                ? std::uint64_t{64u} << 20u : headroom;
+        if (initialLimits.freeMemoryBytes <= needed) {
             constexpr std::uint64_t mib = 1024ull * 1024ull;
             throw std::runtime_error(
                     "GPU search rejected before probe: insufficient memory headroom (" +
                     std::to_string(initialLimits.freeMemoryBytes / mib) + " MiB free of " +
                     std::to_string(initialLimits.totalMemoryBytes / mib) + " MiB, " +
-                    std::to_string(headroom / mib) + " MiB kept free); reduce GPU memory use or search on the CPU");
+                    std::to_string(needed / mib) + " MiB kept free); reduce GPU memory use or search on the CPU");
         }
+        freeAtStart = initialLimits.freeMemoryBytes;
     }
     // A card with the display watchdog (Windows ends a GPU run of ~2 s on a
     // card that shows the desktop, resetting the whole driver): every GPU
     // launch is kept under kWatchdogBudgetMs. FV runs the candidates'
     // timelines in launches of about kLaunchMilliseconds; batches get smaller
-    // while one still runs longer (approximate physics' runs whole timelines).
+    // while one still runs longer.
     // (Windows resets the driver after 2 s; Linux's display watchdog waits longer)
 #if defined(_WIN32)
     constexpr double kWatchdogBudgetMs = 1000.0;
@@ -944,40 +776,23 @@ SearchResult RunGpuBasicBruteForce(
     // How long one GPU launch runs, about: a card that shows the desktop
     // draws it between two (AMD on Windows draws nothing during one).
     constexpr double kLaunchMilliseconds = 30.0;
-    // The longest a launch may hold a card with the watchdog. Approximate
-    // physics' launches run whole timelines: on AMD under Windows, which
-    // draws nothing during one, they are kept short as well.
-#if defined(_WIN32)
-    const double launchBudgetMs = context.approximatePhysics &&
-                    CandidateBackend(context) == forevervalidator::SimulationBackend::Hip
-            ? 100.0
-            : kWatchdogBudgetMs;
-#else
+    // The longest a launch may hold a card with the watchdog.
     const double launchBudgetMs = kWatchdogBudgetMs;
-#endif
-    // Approximate physics' batches. (Larger ones run only 5-25% faster, but a
-    // session reserves the card's memory for its largest batch at once, more
-    // for longer runs: 131072 can take a whole 8 GB card on a 6000-tick run.)
-    constexpr std::uint32_t kApproximateBatch = 32768u;
     // (for testing: FOREVERTAS_GPU_WATCHDOG=1 as if the card had it, =0 as if not)
     // (HIP reports none: an AMD card that shows the desktop has one, Windows
     // or Linux)
     const std::optional<std::string> watchdogSwitch = EnvironmentValue("FOREVERTAS_GPU_WATCHDOG");
-    const bool watchdog = context.approximateCpuThreads == 0u &&
-            (watchdogSwitch ? *watchdogSwitch != "0"
-                            : CandidateBackend(context) == forevervalidator::SimulationBackend::Hip ||
-                                      queryLimits().kernelWatchdog);
+    const bool watchdog = watchdogSwitch ? *watchdogSwitch != "0"
+                                         : CandidateBackend(context) == forevervalidator::SimulationBackend::Hip ||
+                                                   queryLimits().kernelWatchdog;
     if (watchdog) {
         diagnostics::Log("gpu: this card has the display watchdog: each GPU launch is kept under %.0f ms",
                          launchBudgetMs);
     }
-    // the largest batch allowed while no calibration measures: under the
-    // watchdog, approximate physics' (it runs whole timelines in one launch:
-    // grows while batches stay well under its budget; exact physics' launches
-    // are slices of any batch), and under what the card's free memory held
-    // (halved when a batch did not fit)
-    std::uint32_t sizeCap = watchdog && context.approximatePhysics ? 1024u
-                                                                   : std::numeric_limits<std::uint32_t>::max();
+    // the largest batch allowed while no calibration measures: what the
+    // watchdog and the card's free memory held (halved when a batch did not
+    // fit)
+    std::uint32_t sizeCap = std::numeric_limits<std::uint32_t>::max();
     // A batch's time is about max(one candidate's whole timeline, size /
     // throughput): below one wave of the card, smaller batches take as long.
     // The last halving (its size before, and how long that took), to stop
@@ -989,20 +804,30 @@ SearchResult RunGpuBasicBruteForce(
     // The batches measured: what a batch takes of the card's memory (and how
     // long its launches run, for calibration).
     CudaCalibrationSafetyPlanner calibrationSafety;
+    // What the session gives up when its batch grows and finds too little (its
+    // table of the map, which only makes it faster): counted as free.
+    std::uint64_t releasableBytes = 0u;
+    // What the session holds on the card (its last batch's count).
+    std::uint64_t sessionBytes = 0u;
+    const auto queryBatchLimits = [&]() {
+        auto limits = queryLimits();
+        limits.freeMemoryBytes = std::min(limits.freeMemoryBytes + releasableBytes, limits.totalMemoryBytes);
+        limits.heldMemoryBytes = sessionBytes > releasableBytes ? sessionBytes - releasableBytes : 0u;
+        return limits;
+    };
     // The largest batch, up to `upTo`, whose session fits in what the card
-    // has free now as FV allocates (it keeps max(512 MiB, 15% of the card)
-    // free: gpu_memory_budget.h); nothing before a batch was measured.
+    // has free now as FV allocates (GpuMemoryKeptFree stays free); nothing
+    // before a batch was measured.
     // `cautious`: with the 15% FV adds to the allocation where the memory
     // runs out on all of the session (surely fits).
     // `growth`: the session grows in place (what it keeps is held already).
-    const auto fittingBatch = [&](std::uint32_t upTo, bool cautious,
-                                  bool growth = false) -> std::optional<std::uint32_t> {
-        // (approximate physics on the processor: no card)
-        if (context.approximateCpuThreads != 0u) return std::nullopt;
-        const auto limits = queryLimits();
+    // `givenBack`: what a session that is still held frees for the new one.
+    const auto fittingBatch = [&](std::uint32_t upTo, bool cautious, bool growth = false,
+                                  std::uint64_t givenBack = 0u) -> std::optional<std::uint32_t> {
+        auto limits = queryBatchLimits();
         if (limits.totalMemoryBytes == 0u) return std::nullopt;
-        const std::uint64_t kept =
-                std::max<std::uint64_t>(512ull * 1024 * 1024, limits.totalMemoryBytes / 100 * 15);
+        limits.freeMemoryBytes = std::min(limits.freeMemoryBytes + givenBack, limits.totalMemoryBytes);
+        const std::uint64_t kept = GpuMemoryKeptFree(limits.totalMemoryBytes, limits.freeMemoryBytes + (givenBack != 0u ? 0u : sessionBytes));
         if (limits.freeMemoryBytes <= kept) return 0u;
         return calibrationSafety.LargestFittingBatch(upTo, limits.freeMemoryBytes - kept, cautious, growth);
     };
@@ -1012,20 +837,30 @@ SearchResult RunGpuBasicBruteForce(
     std::uint32_t memoryCap = std::numeric_limits<std::uint32_t>::max();
     // batches that did not fit since the last one that did
     std::uint32_t refusedInARow = 0u;
+    // The largest session after a batch that ran out of memory while it ran (a
+    // map's scripts asked for more): tried twice as large again a minute later.
+    std::uint32_t runCap = std::numeric_limits<std::uint32_t>::max();
+    std::chrono::steady_clock::time_point runCapUntil;
+    // The session that runs the batches, and the attempts it holds.
+    std::optional<PhysicsSandboxCudaSearchSession> session;
+    std::uint32_t sessionCapacity = 0u;
+    // The size that the calibration did not get memory for (0: none): it goes
+    // on once there is room for that, tried after 2, 4, 8 ... 64 s.
+    std::uint32_t calibrationCut = 0u;
+    std::uint32_t calibrationStart = 1024u;
+    std::uint64_t calibrationFrom = 0u;    // the attempts made before it (went on)
+    std::chrono::seconds calibrationRetry{2};
     // when the memory was last looked at for larger batches
     auto memoryCheckedAt = std::chrono::steady_clock::now();
-    // what the session holds on the card (its last batch's count), and the
-    // card's free memory to wait for once it is closed (its memory comes
-    // back to the card's count a moment later on AMD; 0: none)
-    std::uint64_t sessionBytes = 0u;
+    // the card's free memory to wait for once the session is closed (its
+    // memory comes back to the card's count a moment later on AMD; 0: none)
     std::uint64_t freeAfterClosing = 0u;
     // The card's free memory before a session was made or grown: one the
     // memory did not hold gives back what it took a moment later on AMD,
     // to be waited for before the next size is tried (up to 250 ms).
     std::uint64_t freeBeforeAttempt = 0u;
     // (CUDA counts freed memory at once)
-    const bool freedLate = context.approximateCpuThreads == 0u &&
-                           CandidateBackend(context) == forevervalidator::SimulationBackend::Hip;
+    const bool freedLate = CandidateBackend(context) == forevervalidator::SimulationBackend::Hip;
     const auto attempting = [&]() {
         if (freedLate) freeBeforeAttempt = queryLimits().freeMemoryBytes;
     };
@@ -1036,32 +871,42 @@ SearchResult RunGpuBasicBruteForce(
                std::chrono::steady_clock::now() - started < std::chrono::milliseconds(250))
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
     };
-    // A batch the card's memory did not hold (other programs took some, a
-    // map kept loaded for a later search holds some, a promoted best with
+    // The maps kept loaded for later searches (this one keeps its own) go,
+    // once. True: they went now.
+    const auto dropIdleMaps = [&]() {
+        if (idleMapsDropped) return false;
+        idleMapsDropped = true;
+        const std::uint64_t before = freedLate ? queryLimits().freeMemoryBytes : 0u;
+        DropCachedGpuSandboxes(PhysicsBackend::Cuda);
+        DropCachedGpuSandboxes(PhysicsBackend::Hip);
+        if (freedLate) waitForMemory(before + (128ull << 20));
+        return true;
+    };
+    // A session that the card's memory did not hold (other programs took some,
+    // a map kept loaded for a later search holds some, a promoted best with
     // more inputs needs more per attempt): the maps kept for later go, and
-    // batches as large as fit from now on, instead of the search failing.
-    // `sized`: a session of `size` was being made, and the batches measured
-    // tell what surely fits: 3% fewer at a time down to that (a refusal costs
-    // little: FV refuses before the large allocations); else (or when they
-    // say it fits) 3% fewer, after 10 refusals in a row twice as many each
-    // time (up to half).
-    const auto memoryRanOut = [&](std::uint32_t size, const std::string &diagnostic, bool sized) {
-        if (size <= 1u) return false;
+    // batches as large as fit from now on, instead of the search failing. The
+    // batches measured tell what surely fits: 3% fewer at a time down to that
+    // (a refusal costs little: FV refuses before the large allocations); when
+    // they say it fits, 3% fewer, after 10 refusals in a row twice as many each
+    // time (up to half). A session that is only refused more keeps its size.
+    // False: not even one attempt fits.
+    const auto memoryRanOut = [&](std::uint32_t size, const std::string &diagnostic) {
         // (the failed allocation's error, still pending: else the next
         // launch reports it as its own)
         ClearPassingGpuError(PhysicsBackend::Cuda);
         ClearPassingGpuError(PhysicsBackend::Hip);
-        if (sized) waitForMemory(freeBeforeAttempt);
+        waitForMemory(freeBeforeAttempt);
         freeBeforeAttempt = 0u;
-        bool dropped = false;
-        if (!idleMapsDropped) {
-            // (the maps a later search would have taken; this one keeps its own)
-            DropCachedGpuSandboxes(PhysicsBackend::Cuda);
-            DropCachedGpuSandboxes(PhysicsBackend::Hip);
-            idleMapsDropped = true;
-            dropped = true;
+        releasableBytes = 0u;
+        const bool dropped = dropIdleMaps();
+        if (size <= 1u) {
+            if (dropped)
+                diagnostics::Log("gpu: one attempt did not fit in the card's memory (%s): maps kept for later searches dropped",
+                                 diagnostic.c_str());
+            return dropped;
         }
-        const std::optional<std::uint32_t> surely = sized ? fittingBatch(size, true) : std::nullopt;
+        const std::optional<std::uint32_t> surely = fittingBatch(size, true);
         const bool floor = surely && *surely < size;
         const std::uint32_t percent =
                 floor || refusedInARow < 10u ? 3u : std::min(50u, 3u << std::min(refusedInARow - 9u, 5u));
@@ -1070,6 +915,7 @@ SearchResult RunGpuBasicBruteForce(
             fits = std::max({fits, *surely, 1u});
         else if (dropped)
             fits = size;  // (the maps dropped may have made the room)
+        if (session && size > sessionCapacity) fits = std::max(fits, sessionCapacity);
         ++refusedInARow;
         memoryCap = fits;
         memoryCheckedAt = std::chrono::steady_clock::now();
@@ -1094,7 +940,55 @@ SearchResult RunGpuBasicBruteForce(
     configuration.evaluationEndTimeMs = evaluationPlan.endTimeMs;
     configuration.modifiers = *context.cudaModifiers;
     configuration.evaluator = *context.cudaEvaluator;
+    const bool orderedReference = context.condition && context.condition->UsesLastImprovementState();
+    const bool externallyOrdered = context.control && context.control->leaseOrderedCpuAttempt;
+    if (orderedReference && context.control && context.control->claimIterations) {
+        throw std::invalid_argument("Last-improvement car fields need one authoritative candidate sequence.");
+    }
+    if (externallyOrdered && (!orderedReference || !context.control->attemptCompleted ||
+                              context.calibrateCudaBatchSize)) {
+        throw std::invalid_argument("External ordering needs last-improvement conditions and a fixed batch.");
+    }
+    configuration.orderedAdmission = orderedReference;
+    configuration.candidatesPerBaseline = collections.attempts;
+    if (orderedReference) configuration.scoringReadFields = context.condition->LastImprovementReads();
+    std::shared_ptr<const std::vector<NativeConditionReading>> acceptedReadings;
+    const auto bindReference = [&](const std::vector<NativeConditionReading> *readings) {
+        auto bound = context.condition->BakeLastImprovementReferences(readings);
+        if (!bound) throw std::runtime_error("The accepted engine scoring state is unavailable.");
+        bound->windowsMetBefore = windowsMetBefore;
+        bound->lastImprovementTimeSeconds = configuration.condition
+                ? configuration.condition->lastImprovementTimeSeconds : context.searchStartedTimeSeconds;
+        bound->lastRestartTimeSeconds = configuration.condition
+                ? configuration.condition->lastRestartTimeSeconds : context.searchStartedTimeSeconds;
+        return std::move(*bound);
+    };
+    const auto nativeReadingsOf = [&](const PhysicsSandboxCudaSearchBatch &batch) {
+        std::vector<NativeConditionReading> readings;
+        readings.reserve(batch.bestScoringReadings.size());
+        for (const auto &read : batch.bestScoringReadings)
+            readings.push_back({read.source, {read.x, read.y, read.z, read.vector}});
+        return std::make_shared<const std::vector<NativeConditionReading>>(std::move(readings));
+    };
+    const auto nativeIncumbent = [&](const PhysicsSandboxCudaSearchBatch &batch) {
+        PhysicsSandboxCudaSearchIncumbent result;
+        result.mutation = batch.bestIsMutation;
+        result.candidateId = batch.bestCandidateId;
+        result.mutationCount = batch.bestMutationCount;
+        result.evaluationTick = batch.bestEvaluationTick;
+        result.score = batch.bestScore;
+        result.timeMs = batch.bestTimeMs;
+        result.detail0 = batch.bestDetail0;
+        result.detail1 = batch.bestDetail1;
+        result.preciseFinish = std::holds_alternative<PhysicsSandboxCudaFinishTimeEvaluator>(configuration.evaluator);
+        result.objectiveScores = batch.bestObjectiveScores;
+        result.metricValues = batch.bestMetricValues;
+        return result;
+    };
     std::optional<GpuSegmentEscalation> segmentEscalation;
+    // With the last improvement's car the number of changed segments follows
+    // from the attempt's number, not from the size of the batches.
+    std::optional<SegmentSchedule> segmentSchedule;
     if (treeSettings != nullptr) {
         std::int64_t first = std::numeric_limits<std::int64_t>::max();
         std::int64_t last = 0;
@@ -1113,14 +1007,18 @@ SearchResult RunGpuBasicBruteForce(
         if (configuration.mutationSegments.empty()) {
             throw std::invalid_argument("GPU tree search has no mutable segments");
         }
-        segmentEscalation.emplace(
-                static_cast<std::uint32_t>(configuration.mutationSegments.size()),
-                treeSettings->branchedSegmentCount,
-                treeSettings->escalateAfterTrees);
-        configuration.changedSegmentCount = segmentEscalation->ChangedSegmentCount();
+        const auto segmentCount = static_cast<std::uint32_t>(configuration.mutationSegments.size());
+        if (orderedReference) {
+            segmentSchedule.emplace(segmentCount, *treeSettings);
+            configuration.changedSegmentCount = segmentSchedule->ChangedSegments(0u);
+        } else {
+            segmentEscalation.emplace(segmentCount, treeSettings->branchedSegmentCount,
+                                      treeSettings->escalateAfterTrees);
+            configuration.changedSegmentCount = segmentEscalation->ChangedSegmentCount();
+        }
     }
     if (context.condition != nullptr) {
-        configuration.condition = context.condition->cuda;
+        configuration.condition = orderedReference ? bindReference(nullptr) : context.condition->cuda;
         configuration.condition->windowsMetBefore = windowsMetBefore;
         configuration.condition->lastImprovementTimeSeconds =
                 context.searchStartedTimeSeconds;
@@ -1140,54 +1038,24 @@ SearchResult RunGpuBasicBruteForce(
                 context.searchStartedTimeSeconds;
     }
     configuration.captureBestState = !context.resolveCudaWinner;
-    // Approximate physics: no batch calibration (its measurements and safety
-    // limits are FV CUDA's); a calibrated batch takes a size the twin runs well
     const std::optional<std::uint32_t> remembered =
-            context.calibrateCudaBatchSize && !context.approximatePhysics
+            context.calibrateCudaBatchSize
             ? RememberedBatchSize(context.calibrationKey) : std::nullopt;
     if (remembered) {
         diagnostics::Log("gpu calibration: %u candidates, as calibrated for this setup before", *remembered);
     }
-    std::uint32_t fixedBatchSize =
-            context.approximatePhysics && context.calibrateCudaBatchSize
-            ? kApproximateBatch : remembered ? *remembered : context.cudaBatchSize;
-    std::optional<ApproximateRebuilder> rebuilder;
-    const std::int64_t branchTimeMs = static_cast<std::int64_t>(
-            Require(context.sandbox.ReadState(), "reading the branch").timeMs);
-    if (context.approximatePhysics) {
-        if (!context.resolveCudaWinner) {
-            throw std::invalid_argument(
-                    "approximate physics needs the optimized CPU winner "
-                    "resolver");
-        }
-#if FOREVERVALIDATOR_HAS_TWIN
-        PhysicsSandboxTwinSearchOptions twin;
-        twin.gpu = context.approximateCpuThreads == 0u;
-        twin.verifyWinners = false;
-        twin.threads = context.approximateCpuThreads != 0u
-                ? context.approximateCpuThreads
-                : std::max(1u, std::thread::hardware_concurrency() / 2u);
-        configuration.twin = twin;
-#endif
-        configuration.maximumBatchSize = fixedBatchSize;
-        rebuilder.emplace(
-                Require(ClonePhysicsSandbox(context.sandbox),
-                        "copying the branch for the exact rebuild"),
-                context.resolveCudaWinner);
-    }
-    std::optional<PhysicsSandboxCudaSearchSession> session;
-    diagnostics::Log("gpu session: creating, batches up to %u%s",
-                     configuration.maximumBatchSize,
-                     context.approximatePhysics ? ", approximate physics" : "");
+    std::uint32_t fixedBatchSize = externallyOrdered ? 1u
+            : remembered ? *remembered : context.cudaBatchSize;
+    diagnostics::Log("gpu session: creating, batches up to %u", configuration.maximumBatchSize);
     const auto sessionStarted = std::chrono::steady_clock::now();
     for (;;) {
         attempting();
         auto created = CreatePhysicsSandboxCudaSearchSession(context.sandbox, configuration);
-        // too big for the card's memory (a long run's per-attempt memory,
-        // approximate physics at its 32768): fewer attempts at once
+        // too big for the card's memory (a long run's per-attempt memory):
+        // fewer attempts at once
         if (!created && IsOutOfMemory(created.Error()) &&
-            memoryRanOut(configuration.maximumBatchSize, created.Error().diagnostic, true)) {
-            configuration.maximumBatchSize = std::min(sizeCap, memoryCap);
+            memoryRanOut(configuration.maximumBatchSize, created.Error().diagnostic)) {
+            configuration.maximumBatchSize = std::min({configuration.maximumBatchSize, sizeCap, memoryCap});
             continue;
         }
         session.emplace(Require(std::move(created), "creating resident GPU search session"));
@@ -1195,14 +1063,13 @@ SearchResult RunGpuBasicBruteForce(
         freeBeforeAttempt = 0u;
         break;
     }
-    const std::string setupTimes = session->SetupTimes();
-    diagnostics::Log("gpu session: created in %lld ms%s%s",
+    diagnostics::Log("gpu session: created in %lld ms",
                      static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                             std::chrono::steady_clock::now() - sessionStarted).count()),
-                     setupTimes.empty() ? "" : ": ", setupTimes.c_str());
+                             std::chrono::steady_clock::now() - sessionStarted).count()));
     loggedGpuBatches = 0u;
+    loggedLongestLaunch = 0.0;
     std::optional<CudaBatchCalibrator> calibrator;
-    if (context.calibrateCudaBatchSize && !context.approximatePhysics && !remembered) {
+    if (context.calibrateCudaBatchSize && !remembered) {
         calibrator.emplace(CudaBatchCalibrator::Settings{});
     }
     // Keep calibration from consuming a bounded search before mutations begin.
@@ -1216,33 +1083,53 @@ SearchResult RunGpuBasicBruteForce(
                                       1u,
                                       *context.control->iterationLimit / 10u))
                     : maximumCalibrationCandidates;
-    std::uint32_t sessionCapacity = configuration.maximumBatchSize;
+    sessionCapacity = configuration.maximumBatchSize;
     // The session closed to be made again (its memory to wait for).
     const auto closeSession = [&]() {
-        if (!context.approximatePhysics && session && sessionBytes != 0u)
+        if (session && sessionBytes != 0u)
             freeAfterClosing = queryLimits().freeMemoryBytes + sessionBytes;
         session.reset();
     };
+    std::uint64_t iterations = 0u;
     // A session made again for a new baseline (a promoted best, another
     // device's best), as large as the batches chosen if that fits now (this
-    // search's own session is gone, its memory free: batches grow back after
-    // a shortage), smaller while one does not fit. Approximate physics' keeps
-    // its size (the previous session's memory is taken over).
+    // search's own session is gone, or `previous`, whose memory the new one
+    // takes over: batches grow back after a shortage), smaller while one does
+    // not fit; none when the search was stopped while not one attempt fitted.
     const auto remakeSession = [&](std::optional<PhysicsSandboxCudaSearchSession> previous, const char *what) {
-        std::uint32_t capacity = context.approximatePhysics
-                ? std::min(sessionCapacity, memoryCap)
-                : std::min(calibrator ? (calibrator->Complete() ? calibrator->BestBatchSize()
-                                                                : calibrator->CurrentBatchSize())
-                                      : fixedBatchSize,
-                           sizeCap);
-        if (!context.approximatePhysics) {
+        std::uint32_t capacity =
+                std::min({calibrator ? (calibrator->Complete() ? calibrator->BestBatchSize()
+                                                               : calibrator->CurrentBatchSize())
+                                     : fixedBatchSize,
+                          sizeCap, runCap});
+        // (not one attempt fits beside what other programs hold just now, or so few that it is no search: it waits for them, up to two minutes)
+        constexpr auto kLongestShortage = std::chrono::minutes(2);
+        const auto shortageStarted = std::chrono::steady_clock::now();
+        bool shortage = false;
+        {
             // (the closed session's memory comes back to the card's count a
             // moment later on AMD)
             waitForMemory(freeAfterClosing);
             freeAfterClosing = 0u;
             const std::uint32_t before = memoryCap;
             memoryCap = std::numeric_limits<std::uint32_t>::max();
-            if (const std::optional<std::uint32_t> fits = fittingBatch(capacity, false); fits && *fits < capacity) {
+            const std::uint32_t least = std::min(capacity, kLeastAtOnce);
+            std::optional<std::uint32_t> fits = fittingBatch(capacity, false, false, previous ? sessionBytes : 0u);
+            while (fits && *fits < least && std::chrono::steady_clock::now() - shortageStarted < kLongestShortage) {
+                if (!dropIdleMaps()) {
+                    if (!shortage) {
+                        diagnostics::Log("gpu: %u attempts fit in the card's memory now (%llu MiB free): waiting for other programs", *fits,
+                                         static_cast<unsigned long long>(queryLimits().freeMemoryBytes >> 20));
+                        ReportProgress(context.control, SearchProgressStage::WaitingForGpuMemory, iterations);
+                    }
+                    shortage = true;
+                    if (StopRequested(context.control)) return;   // (no session: the search ends with its best)
+                    CheckCancellation(context.control);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                }
+                fits = fittingBatch(capacity, false, false, previous ? sessionBytes : 0u);
+            }
+            if (fits && *fits < capacity) {
                 capacity = std::max(1u, *fits);
                 memoryCap = capacity;
             }
@@ -1250,19 +1137,46 @@ SearchResult RunGpuBasicBruteForce(
                 diagnostics::Log("gpu: batches of %u fit in the card's memory now (%llu MiB free)", capacity,
                                  static_cast<unsigned long long>(queryLimits().freeMemoryBytes >> 20));
         }
+        const std::uint32_t wanted = capacity;
         configuration.maximumBatchSize = capacity;
         for (;;) {
             attempting();
+            // (a session taken over that does not fit is freed: that memory
+            // too comes back a moment later on AMD)
+            if (freedLate && previous) freeBeforeAttempt += sessionBytes;
             auto made = previous ? PromotePhysicsSandboxCudaSearchSession(
                                            context.sandbox, std::move(*previous), configuration)
                                  : CreatePhysicsSandboxCudaSearchSession(context.sandbox, configuration);
             previous.reset();  // (taken, whatever came of it)
             if (!made && IsOutOfMemory(made.Error()) &&
-                memoryRanOut(configuration.maximumBatchSize, made.Error().diagnostic, true)) {
-                configuration.maximumBatchSize = std::min(sizeCap, memoryCap);
+                memoryRanOut(configuration.maximumBatchSize, made.Error().diagnostic)) {
+                configuration.maximumBatchSize = std::min({configuration.maximumBatchSize, sizeCap, memoryCap});
+                continue;
+            }
+            if (!made && IsOutOfMemory(made.Error()) &&
+                std::chrono::steady_clock::now() - shortageStarted < kLongestShortage) {
+                if (!shortage) {
+                    diagnostics::Log("gpu: not one attempt fits in the card's memory now (%s): waiting for other programs",
+                                     made.Error().diagnostic.c_str());
+                    ReportProgress(context.control, SearchProgressStage::WaitingForGpuMemory, iterations);
+                }
+                shortage = true;
+                const auto retry = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+                std::optional<std::uint32_t> fits;
+                do {
+                    if (StopRequested(context.control)) return;   // (no session: the search ends with its best)
+                    CheckCancellation(context.control);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    fits = fittingBatch(wanted, false);
+                } while (fits.value_or(0u) == 0u && std::chrono::steady_clock::now() < retry);
+                if (fits.value_or(0u) != 0u) {
+                    configuration.maximumBatchSize = *fits;
+                    memoryCap = *fits < wanted ? *fits : std::numeric_limits<std::uint32_t>::max();
+                }
                 continue;
             }
             session.emplace(Require(std::move(made), what));
+            if (shortage) ReportProgress(context.control, SearchProgressStage::Mutations, iterations);
             refusedInARow = 0u;
             freeBeforeAttempt = 0u;
             break;
@@ -1277,8 +1191,7 @@ SearchResult RunGpuBasicBruteForce(
             1u;
 
     BestIteration best;
-    best.approximatePhysics = context.approximatePhysics;
-    std::uint64_t iterations = 0u;
+    std::uint64_t deviceBatches = 0u;
     std::uint64_t evaluatorCalls = 0u;
     std::uint64_t mutationImprovementCount = 0u;
     std::uint64_t totalMutationCount = 0u;
@@ -1322,21 +1235,8 @@ SearchResult RunGpuBasicBruteForce(
                                 *context.cudaEvaluator, batch),
                         batch.bestObjectiveScores,
                         batch.bestMetricValues};
-                const auto absoluteBestTick = [&]() {
-                    const std::uint64_t absoluteTick =
-                            static_cast<std::uint64_t>(
-                                    evaluationPlan.startTimeMs /
-                                    context.tickDurationMs) +
-                            batch.bestEvaluationTick;
-                    if (absoluteTick >
-                        std::numeric_limits<std::uint32_t>::max()) {
-                        throw std::overflow_error(
-                                "GPU winner tick is out of range");
-                    }
-                    return static_cast<std::uint32_t>(absoluteTick);
-                };
                 const auto conditionContext = [&]() {
-                    return ConditionExecutionContext{
+                    ConditionExecutionContext at{
                             batch.bestIsMutation
                                     ? batch.bestCandidateId.value_or(0u) + 1u
                                     : 0u,
@@ -1347,52 +1247,17 @@ SearchResult RunGpuBasicBruteForce(
                                     ? configuration.condition->lastRestartTimeSeconds
                                     : 0.0,
                             batch.evaluationCurrentTimeSeconds};
+                    at.seedLastImprovement = orderedReference && !batch.bestIsMutation;
+                    at.lastImprovementNativeReadings = acceptedReadings;
+                    return at;
                 };
+                if (context.control && context.control->recordWindowClock) {
+                    auto tape=std::make_shared<WindowClockEvidence>(); tape->batch=true;
+                    tape->record(0u,conditionContext()); best.clock=std::move(tape);
+                }
                 if (batch.bestSnapshot) {
                     best.view = batch.bestState;
                     best.snapshot = std::move(*batch.bestSnapshot);
-                } else if (context.approximatePhysics) {
-                    // The twin's best stays the search's; FV scores the
-                    // baseline's inputs as they are and rebuilds the others.
-                    const std::uint32_t tick = absoluteBestTick();
-                    if (!batch.bestIsMutation) {
-                        SearchExecutionContext::ResolvedCudaWinner exact =
-                                context.resolveCudaWinner(
-                                        batch.bestInputs,
-                                        evaluationPlan.startTimeMs,
-                                        tick,
-                                        conditionContext());
-                        if (exact.evaluation) {
-                            best.exact = BestIteration::Exact{
-                                    std::move(*exact.evaluation),
-                                    SearchWinnerSource::Baseline,
-                                    std::nullopt,
-                                    0u,
-                                    0u,
-                                    exact.view,
-                                    std::move(exact.snapshot),
-                                    batch.bestInputs,
-                                    ApproximateResult{
-                                            batch.bestScore,
-                                            best.evaluation->description,
-                                            std::nullopt}};
-                        }
-                    } else {
-                        ApproximateJob job;
-                        job.twin = best;
-                        job.twin.exact.reset();
-                        job.twin.inputs = batch.bestInputs;
-                        job.mutationImprovementCount = mutationImprovementCount;
-                        job.followTicks = static_cast<std::uint32_t>(
-                                tick - branchTimeMs / context.tickDurationMs);
-                        job.bestTick = tick;
-                        job.evaluationEndTick = static_cast<std::uint32_t>(
-                                evaluationPlan.endTimeMs /
-                                context.tickDurationMs);
-                        job.evaluationStartTimeMs = evaluationPlan.startTimeMs;
-                        job.condition = conditionContext();
-                        rebuilder->Submit(std::move(job));
-                    }
                 } else if (context.resolveCudaWinner) {
                     const std::uint64_t absoluteTick =
                             static_cast<std::uint64_t>(
@@ -1409,23 +1274,14 @@ SearchResult RunGpuBasicBruteForce(
                                     batch.bestInputs,
                                     evaluationPlan.startTimeMs,
                                     static_cast<std::uint32_t>(absoluteTick),
-                                    {batch.bestIsMutation
-                                             ? batch.bestCandidateId.value_or(0u) + 1u
-                                             : 0u,
-                                     configuration.condition
-                                             ? configuration.condition->lastImprovementTimeSeconds
-                                             : 0.0,
-                                     configuration.condition
-                                             ? configuration.condition->lastRestartTimeSeconds
-                                             : 0.0,
-                                     batch.evaluationCurrentTimeSeconds});
+                                    conditionContext());
                     best.view = resolved.view;
                     best.snapshot = std::move(resolved.snapshot);
                     const bool preciseFinish = std::holds_alternative<
                                 PhysicsSandboxCudaFinishTimeEvaluator>(
                                 *context.cudaEvaluator);
                     // (what each one got, and the GPU's inputs: not lost)
-                    const auto parityError = [&](const char *what) {
+                    const auto parityError = [&](const std::string &what) {
                         std::ostringstream message;
                         message.precision(17);
                         message << "GPU/optimized CPU parity error: winner " << what << '\n';
@@ -1463,14 +1319,16 @@ SearchResult RunGpuBasicBruteForce(
                     if (!resolved.evaluation) {
                         throw parityError("has no optimized CPU evaluation");
                     }
-                    const auto agrees = [](double cpu, double gpu) {
-                        return std::isfinite(cpu) && std::isfinite(gpu) &&
-                                std::abs(cpu - gpu) <=
-                                        std::max(1e-5, std::abs(gpu) * 1e-5);
-                    };
+                    const auto agrees = ParityAgrees;
+                    const auto scoreAgrees =
+                            std::holds_alternative<PhysicsSandboxCudaDistanceEvaluator>(*context.cudaEvaluator)
+                            ? DistanceParityAgrees
+                            : std::holds_alternative<PhysicsSandboxCudaGateEntryEvaluator>(*context.cudaEvaluator)
+                            ? GateParityAgrees
+                            : ParityAgrees;
                     if (!preciseFinish &&
-                        (!agrees(resolved.evaluation->score,
-                                 batch.bestScore) ||
+                        (!scoreAgrees(resolved.evaluation->score,
+                                      batch.bestScore) ||
                          !agrees(resolved.evaluation->timeMs,
                                  batch.bestTimeMs))) {
                         throw parityError("metric disagrees");
@@ -1492,7 +1350,11 @@ SearchResult RunGpuBasicBruteForce(
                                 !agrees(
                                         resolved.evaluation->metricValues[i],
                                         batch.bestMetricValues[i])) {
-                                throw parityError("scripted objective metric disagrees");
+                                throw parityError("the target's line " + std::to_string(i + 1u) + " disagrees (GPU " +
+                                                  std::to_string(batch.bestObjectiveScores[i]) + " with value " +
+                                                  std::to_string(batch.bestMetricValues[i]) + ", CPU " +
+                                                  std::to_string(resolved.evaluation->objectiveScores[i]) + " with value " +
+                                                  std::to_string(resolved.evaluation->metricValues[i]) + ")");
                             }
                         }
                     }
@@ -1503,36 +1365,6 @@ SearchResult RunGpuBasicBruteForce(
                 }
                 best.inputs = std::move(batch.bestInputs);
             };
-    // Approximate physics: the newest finished rebuild becomes what is
-    // reported, unless exact physics scores it worse than the reported one
-    // (the rebuild could not follow the twin's path closely enough).
-    const auto adoptRebuilt = [&]() {
-        if (!rebuilder) return false;
-        std::optional<ApproximateRebuilt> rebuilt = rebuilder->Take();
-        if (!rebuilt) return false;
-        if (best.exact && context.evaluator.IsBetter(
-                                  best.exact->evaluation,
-                                  *rebuilt->exact.evaluation)) {
-            return false;
-        }
-        const BestIteration &twin = rebuilt->job.twin;
-        const std::size_t changes = EffectiveInputChangeCount(
-                originalBaselineInputs, rebuilt->inputs);
-        best.exact = BestIteration::Exact{
-                std::move(*rebuilt->exact.evaluation),
-                twin.source,
-                twin.iterationIndex,
-                changes,
-                rebuilt->job.mutationImprovementCount,
-                rebuilt->exact.view,
-                std::move(rebuilt->exact.snapshot),
-                std::move(rebuilt->inputs),
-                ApproximateResult{twin.evaluation->score,
-                                  twin.evaluation->description,
-                                  rebuilt->driftMeters}};
-        return true;
-    };
-
     CheckCancellation(context.control);
     ReportProgress(context.control, SearchProgressStage::Baseline, 0u);
     const auto cancelSubmission = [&]() {
@@ -1542,10 +1374,19 @@ SearchResult RunGpuBasicBruteForce(
     // the baseline is a batch on the device too: in the search's turn
     DeviceTurn baselineTurn(context.control, CandidateBackend(context), true);
     const auto baselineStarted = std::chrono::steady_clock::now();
-    PhysicsSandboxCudaSearchBatch baseline = Require(
-            session->EvaluateBaseline(
-                    cancelSubmission),
-            "evaluating GPU baseline");
+    const auto tooLittleMemory = [&](const std::string &why, std::uint64_t needed) {
+        constexpr std::uint64_t mib = 1024ull * 1024ull;
+        return std::runtime_error("The graphics card has too little free memory for this search: " + why +
+                                  (needed > freeAtStart ? " About " + std::to_string(needed / mib) + " MiB have to be free when it starts, and " +
+                                                                  std::to_string(freeAtStart / mib) + " MiB were."
+                                                        : std::string()) +
+                                  " Close other programs that use the card (games, browsers), or search on the CPU.");
+    };
+    PhysicsSandboxResult<PhysicsSandboxCudaSearchBatch> driven = session->EvaluateBaseline(cancelSubmission);
+    if (!driven && IsOutOfMemory(driven.Error()))
+        throw tooLittleMemory(std::to_string(freeAtStart >> 20u) + " MiB are free, less than its programs take by themselves (" + driven.Error().diagnostic + ").", 0u);
+    PhysicsSandboxCudaSearchBatch baseline = Require(std::move(driven), "evaluating GPU baseline");
+    if (CandidateBackend(context) == forevervalidator::SimulationBackend::Cuda) cudaStacksTaken = true;
     const auto baselineDone = std::chrono::steady_clock::now();
     baselineTurn.release();
     ReportCudaBatchProfile(
@@ -1554,11 +1395,24 @@ SearchResult RunGpuBasicBruteForce(
             timelineTickCount,
             baselineDone - baselineStarted);
     const auto baselineElapsed = baselineDone - baselineStarted;
-    diagnostics::Log("gpu baseline%s: %s, score %.9g at %.1f ms",
-                     context.approximatePhysics ? " (approximate)" : "",
+    diagnostics::Log("gpu baseline: %s, score %.9g at %.1f ms",
                      baseline.bestChanged ? "scored" : "no score", baseline.bestScore, baseline.bestTimeMs);
     calibrationSafety.Observe(CudaCalibrationProfile(baseline, sessionCapacity));
     sessionBytes = baseline.metrics.residentDeviceBytes;
+    if (!externallyOrdered && baseline.metrics.bytesPerCandidate != 0u && !baseline.cancelled) {
+        // The kernels' stacks are taken now, and stay: what is free beside them is all that this search gets.
+        std::uint32_t least = std::min(kLeastAtOnce, calibrator ? kLeastAtOnce : fixedBatchSize);
+        if (context.control != nullptr && context.control->iterationLimit)
+            least = static_cast<std::uint32_t>(std::min<std::uint64_t>(least, *context.control->iterationLimit));
+        std::optional<std::uint32_t> fits = fittingBatch(least, true, true);
+        if (fits && *fits < least && dropIdleMaps()) fits = fittingBatch(least, true, true);
+        if (fits && *fits < least) {
+            const std::uint64_t left = queryLimits().freeMemoryBytes + sessionBytes, stacks = freeAtStart > left ? freeAtStart - left : 0u;
+            throw tooLittleMemory("its programs take " + std::to_string(stacks >> 20u) + " MiB by themselves, and " + std::to_string(left >> 20u) +
+                                          " MiB are left for its attempts, room for " + std::to_string(*fits) + " at once.",
+                                  calibrationSafety.BytesToStart(256u, stacks, queryLimits().totalMemoryBytes));
+        }
+    }
     if (calibrator) {
         // From the device's resident threads (one wave), the baseline's single candidate as the latency.
         const CudaCalibrationBatchProfile profile = CudaCalibrationProfile(baseline, sessionCapacity);
@@ -1567,6 +1421,8 @@ SearchResult RunGpuBasicBruteForce(
         std::uint32_t start = 1024u;
         while (start < 65536u && start < resident) start *= 2u;
         if (resident == 0u) start = 4096u;
+        start = std::max(start, RememberedBatchStart(context.calibrationKey));
+        calibrationStart = start;
         CudaBatchCalibrator::Settings settings;
         settings.startBatchSize = start;
         settings.latencySeconds = std::chrono::duration<double>(baselineElapsed).count();
@@ -1576,8 +1432,9 @@ SearchResult RunGpuBasicBruteForce(
         throw SearchCancelled();
     }
     // (calibration too: it starts at the device's resident threads, not at one candidate)
-    if (!context.approximatePhysics &&
-        baseline.metrics.reservationBytesPerCandidate == 0 && (calibrator || fixedBatchSize > 1u) &&
+    if (baseline.metrics.reservationBytesPerCandidate == 0 &&
+        // (FV says what a candidate and a lane take: nothing to measure)
+        baseline.metrics.bytesPerCandidate == 0u && (calibrator || fixedBatchSize > 1u) &&
         (context.control == nullptr || !context.control->iterationLimit ||
          *context.control->iterationLimit > 1u)) {
         // A second bounded measurement separates fixed scene storage from
@@ -1603,69 +1460,37 @@ SearchResult RunGpuBasicBruteForce(
     }
     evaluatorCalls += baseline.evaluatorCalls;
     adoptBest(baseline);
-    if (context.approximatePhysics) {
-        // The twin's score of the base run against exact physics' over the
-        // whole window: the twin cannot follow a run past physics it does not
-        // model (its record of the base ends there), so the base would be
-        // scored on what came before and every attempt ranked against that.
-        Require(context.sandbox.RestoreState(branch), "restoring the branch to score the base");
-        const std::uint64_t start = static_cast<std::uint64_t>(std::max<std::int64_t>(
-                branchTimeMs, evaluationPlan.startTimeMs - static_cast<std::int64_t>(context.tickDurationMs)));
-        // (windowed rules: from the base's verdict up to the branch)
-        const bool windowed = context.condition != nullptr && context.condition->HasWindows();
-        ConditionWindowState windows;
-        windows.met = windowsMetBefore;
-        PhysicsSandboxStateView state = windowed
-                ? AdvanceWatching(context.sandbox, Require(context.sandbox.ReadState(), "reading the branch"), start,
-                                  context.control, *context.condition, windows)
-                : AdvanceTo(context.sandbox, static_cast<std::uint64_t>(branchTimeMs), start,
-                            context.tickDurationMs, context.control);
-        std::optional<PhysicsSandboxStateView> previous = state;
-        std::unique_ptr<IterationEvaluationSession> evaluation = context.evaluator.CreateSession();
-        std::optional<EvaluationSample> exact;
-        const ConditionExecutionContext at{0u, context.searchStartedTimeSeconds, context.searchStartedTimeSeconds,
-                                           context.searchStartedTimeSeconds};
-        const std::int64_t end = windowed ? std::max<std::int64_t>(evaluationPlan.endTimeMs, std::min<std::int64_t>(
-                                                    context.condition->WindowsEndMs(), context.simulationHorizonMs))
-                                          : evaluationPlan.endTimeMs;
-        while ((windowed || !evaluation->IsComplete()) && static_cast<std::int64_t>(state.timeMs) < end && !windows.failed) {
-            CheckCancellation(context.control);
-            state = Require(context.sandbox.AdvanceTicks(1u), "advancing the base run");
-            evaluation->SetExecutionContext(at);
-            const bool eligible = context.condition == nullptr ||
-                    (windowed ? context.condition->Tick(*previous, state, at, windows)
-                              : context.condition->Evaluate(*previous, state, at));
-            const bool scoring = !evaluation->IsComplete() && static_cast<std::int64_t>(state.timeMs) <= evaluationPlan.endTimeMs;
-            const std::optional<EvaluationSample> sample = eligible && scoring ? evaluation->Observe(previous, state) : std::nullopt;
-            previous = state;
-            if (sample && (!exact || context.evaluator.CompareAtEndOnly() ||
-                           context.evaluator.IsBetter(*sample, *exact))) {
-                exact = sample;
-            }
-            if (state.raceCompleted) break;
-        }
-        if (windowed && !context.condition->Met(windows)) exact.reset();
-        Require(context.sandbox.RestoreState(branch), "restoring the branch after scoring the base");
-        const double twin = best.evaluation ? best.evaluation->score : 0.0;
-        diagnostics::Log("approximate base: twin %s %.9g at %.0f ms, exact %s %.9g at %.0f ms",
-                         best.evaluation ? "scored" : "no score", twin, best.evaluation ? best.evaluation->timeMs : 0.0,
-                         exact ? "scored" : "no score", exact ? exact->score : 0.0, exact ? exact->timeMs : 0.0);
-        // (tolerance 0: the user lets it search whatever the difference)
-        const double tolerance = context.approximateTolerancePercent / 100.0;
-        if (exact && !best.evaluation && tolerance > 0.0) {
-            throw std::runtime_error(
-                    "approximate physics misjudges the base run on this setup (approximate: no result, exact " +
-                    std::to_string(exact->score) + "); run this search with exact physics");
-        }
-        const double apart = exact && best.evaluation ? std::abs(twin - exact->score) : 0.0;
-        if (tolerance > 0.0 && !(apart <= std::max(1e-3, std::abs(exact ? exact->score : 0.0) * tolerance))) {
-            const int percent = static_cast<int>(std::lround(100.0 * apart / std::max(1e-9, std::abs(exact->score))));
-            throw std::runtime_error(
-                    "approximate physics misjudges the base run on this setup (approximate " + std::to_string(twin) +
-                    ", exact " + std::to_string(exact->score) + ", " + std::to_string(percent) +
-                    "% apart, tolerance " + std::to_string(context.approximateTolerancePercent) +
-                    "%); run this search with exact physics");
-        }
+    const auto orderedSample = [&](const PhysicsSandboxCudaSearchBatch &batch,
+                                   std::optional<std::uint64_t> candidate) {
+        SearchLiveUpdate row;
+        row.winnerSource = candidate ? SearchWinnerSource::Mutation : SearchWinnerSource::Baseline;
+        row.winningIterationIndex = candidate;
+        row.winningMutationCount = best.mutationCount;
+        row.bestScore = best.evaluation->score;
+        row.bestEvaluationTimeMs = best.evaluation->timeMs;
+        row.bestEvaluationDescription = best.evaluation->description;
+        row.bestState = best.view;
+        row.bestInputs = best.inputs;
+        row.objectiveScores = best.evaluation->objectiveScores;
+        row.metricValues = best.evaluation->metricValues;
+        row.orderedReadings = nativeReadingsOf(batch);
+        return row;
+    };
+    if (externallyOrdered) {
+        if (!baseline.bestValid || !best.evaluation) throw NoEligibleEvaluation();
+        context.control->attemptCompleted(std::nullopt, orderedSample(baseline, std::nullopt));
+    } else if (orderedReference) {
+        if (!baseline.bestValid) throw NoEligibleEvaluation();
+        acceptedReadings = nativeReadingsOf(baseline);
+        configuration.condition = bindReference(acceptedReadings.get());
+        configuration.incumbent = nativeIncumbent(baseline);
+        // The baseline bypassed its reference-dependent rules. The
+        // competitive program has a different shape; set it up once and
+        // keep its constant slots stable across subsequent admissions.
+        const DeviceTurn baselineBindingTurn(context.control, CandidateBackend(context), true);
+        closeSession();
+        Require(context.sandbox.RestoreState(branch), "restoring the branch for reference conditions");
+        remakeSession(std::nullopt, "creating the competitive reference condition program");
     }
     reportLive(true);
     if (calibrator) {
@@ -1681,61 +1506,255 @@ SearchResult RunGpuBasicBruteForce(
 
     // (a machine of a group starts at its own range; GPUs sharing a sequence claim instead)
     std::uint64_t iterationIndex = context.control != nullptr ? context.control->iterationIndexOffset : 0u;
+    const std::uint64_t firstIteration = iterationIndex;
+    bool sizedByCollection = false;
     bool sessionChanged = true;   // the next batch is the first since the session was made or grown
     // What the session mutates: the base run, then each promoted best.
     std::vector<PhysicsSandboxInputEvent> mutationBaseline = originalBaselineInputs;
+    const auto differsFromBase = [&](const std::vector<PhysicsSandboxInputEvent> &inputs) {
+        return !std::equal(inputs.begin(), inputs.end(), mutationBaseline.begin(), mutationBaseline.end(), SameInputEvent);
+    };
+    const auto differsFromOriginal = [&](const std::vector<PhysicsSandboxInputEvent> &inputs) {
+        return !std::equal(inputs.begin(), inputs.end(), originalBaselineInputs.begin(), originalBaselineInputs.end(),
+                           SameInputEvent);
+    };
+    // What the session has to beat, for one made again: this device's best;
+    // while that is another device's run, that run (its baseline, judged again);
+    // ordered: as the session's own judge knows it.
+    bool baselineToBeat = false;
+    std::optional<PhysicsSandboxCudaSearchIncumbent> orderedBest = configuration.incumbent;
+    bool resetOrderedJudge = false;
+    const auto bestIncumbent = [&]() {
+        PhysicsSandboxCudaSearchIncumbent incumbent;
+        incumbent.mutation = best.source == SearchWinnerSource::Mutation;
+        incumbent.candidateId = best.iterationIndex;
+        incumbent.mutationCount = best.mutationCount;
+        incumbent.evaluationTick = best.evaluationTick;
+        incumbent.score = best.evaluation->score;
+        incumbent.timeMs = best.evaluation->timeMs;
+        incumbent.detail0 = best.detail0;
+        incumbent.detail1 = best.detail1;
+        incumbent.preciseFinish = std::holds_alternative<PhysicsSandboxCudaFinishTimeEvaluator>(*context.cudaEvaluator);
+        incumbent.objectiveScores = best.evaluation->objectiveScores;
+        incumbent.metricValues = best.evaluation->metricValues;
+        return incumbent;
+    };
+    // Another device's best becomes what this one mutates and has to beat.
+    const auto adoptShared = [&](std::vector<PhysicsSandboxInputEvent> shared) {
+        std::optional<PhysicsSandboxCudaSearchSession> previous;
+        if (session) previous.emplace(std::move(*session));
+        session.reset();
+        Require(context.sandbox.RestoreState(branch),
+                "restoring GPU branch for a shared best");
+        Require(context.sandbox.ReplaceInputs(shared),
+                "taking another GPU's best as baseline");
+        configuration.incumbent.reset();
+        remakeSession(std::move(previous), "creating GPU search session from a shared best");
+        if (!session) return;
+        DeviceTurn adoptedTurn(context.control, CandidateBackend(context), true);
+        const PhysicsSandboxCudaSearchBatch adopted = Require(
+                session->EvaluateBaseline(cancelSubmission),
+                "evaluating another GPU's best");
+        adoptedTurn.release();
+        if (adopted.cancelled) throw SearchCancelled();
+        evaluatorCalls += adopted.evaluatorCalls;
+        mutationBaseline = std::move(shared);
+        baselineToBeat = true;
+        sessionChanged = true;
+    };
+    // This device's best becomes what it mutates (ordered: as its own judge knows it).
+    const auto promoteBest = [&](const std::optional<PhysicsSandboxCudaSearchIncumbent> &ordered) {
+        const auto promoteStarted = std::chrono::steady_clock::now();
+        // the session leaves its device memory to the one made in its place
+        std::optional<PhysicsSandboxCudaSearchSession> previous;
+        if (session) previous.emplace(std::move(*session));
+        session.reset();
+        const auto sessionClosed = std::chrono::steady_clock::now();
+        Require(context.sandbox.RestoreState(branch),
+                "restoring GPU branch for promoted baseline");
+        Require(context.sandbox.ReplaceInputs(best.inputs),
+                "promoting GPU best inputs to baseline");
+        const auto baselineReplaced = std::chrono::steady_clock::now();
+        mutationBaseline = best.inputs;
+        if (!best.evaluation) {
+            throw std::runtime_error(
+                    "promoted GPU incumbent is unavailable");
+        }
+        baselineToBeat = false;
+        configuration.incumbent = ordered ? *ordered : bestIncumbent();
+        remakeSession(std::move(previous), "recreating promoted GPU search session");
+        sessionChanged = true;
+        if (CudaBatchProfilingEnabled()) {
+            const auto ms = [](auto from, auto to) {
+                return std::chrono::duration<double, std::milli>(to - from).count();
+            };
+            const auto created = std::chrono::steady_clock::now();
+            std::clog << "forevertas_cuda_promote close_ms=" << ms(promoteStarted, sessionClosed)
+                      << " baseline_ms=" << ms(sessionClosed, baselineReplaced)
+                      << " create_ms=" << ms(baselineReplaced, created) << '\n'
+                      << std::flush;
+        }
+    };
+    // A batch ran out of the card's memory while it ran: its session may have
+    // lost a buffer (a map's scripts give theirs back before they ask for
+    // more), so it never runs again. One is made anew, for the same attempts:
+    // as large when the maps kept for later searches made room, else half.
+    // False: one attempt alone does not fit.
+    const auto recoverSession = [&](std::uint32_t size, const std::string &diagnostic) {
+        ClearPassingGpuError(PhysicsBackend::Cuda);
+        ClearPassingGpuError(PhysicsBackend::Hip);
+        if (!dropIdleMaps()) {
+            if (sessionCapacity <= 1u) return false;
+            runCap = sessionCapacity > size ? size : std::max(1u, size - std::max(1u, size / 2u));
+            runCapUntil = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        }
+        diagnostics::Log("gpu: a batch of %u ran out of the card's memory (%s): the session is made again for batches up to %u",
+                         size, diagnostic.c_str(), std::min(runCap, sessionCapacity));
+        closeSession();
+        if (externallyOrdered) return resetOrderedJudge = true;   // (made with the attempt's reference)
+        Require(context.sandbox.RestoreState(branch), "restoring GPU branch after a memory shortage");
+        if (differsFromOriginal(mutationBaseline))
+            Require(context.sandbox.ReplaceInputs(mutationBaseline), "restoring GPU inputs after a memory shortage");
+        configuration.incumbent.reset();
+        if (orderedReference)
+            configuration.incumbent = orderedBest;
+        else if (!baselineToBeat && best.evaluation)
+            configuration.incumbent = bestIncumbent();
+        remakeSession(std::nullopt, "making the GPU search session again after a memory shortage");
+        if (session && !configuration.incumbent) {
+            DeviceTurn turn(context.control, CandidateBackend(context), true);
+            const PhysicsSandboxCudaSearchBatch judged = Require(
+                    session->EvaluateBaseline(cancelSubmission), "evaluating the baseline after a memory shortage");
+            turn.release();
+            if (judged.cancelled) throw SearchCancelled();
+            evaluatorCalls += judged.evaluatorCalls;
+        }
+        sessionChanged = true;
+        return true;
+    };
+    // While improvements are collected (attempt_collections.h): the
+    // collection whose base this is, and whether a better run waits.
+    std::optional<std::uint64_t> collection;
+    bool collectedBetter = false;
+    std::optional<PhysicsSandboxCudaSearchIncumbent> collectedIncumbent;
+    // True: the session was made again.
+    const auto enterCollection = [&](std::uint64_t attempt) {
+        const std::uint64_t now = collections.Of(attempt);
+        if (collection == now) return false;
+        collection = now;
+        if (context.control != nullptr && context.control->promotedBaselineInputs) {
+            std::optional<std::vector<PhysicsSandboxInputEvent>> shared = context.control->promotedBaselineInputs();
+            if (shared) {
+                if (!differsFromBase(*shared)) return false;
+                adoptShared(std::move(*shared));
+                return true;
+            }
+        }
+        if (!collectedBetter) return false;
+        collectedBetter = false;
+        promoteBest(collectedIncumbent);
+        return true;
+    };
+    // A size no larger than a collection, or than what other programs left, says nothing about other searches.
+    const auto rememberCalibrated = [&] {
+        if (!sizedByCollection && calibrationCut == 0u) RememberBatchSize(context.calibrationKey, calibrator->CurrentBatchSize());
+    };
     // Several GPUs: this one's candidates, claimed from the shared sequence a block at a time.
     std::uint64_t claimedNext = 0u;
     std::uint64_t claimedEnd = 0u;
+    // A graphics card takes as long for one attempt as for some thousands (it drives them side by side, tick after
+    // tick), so attempts behind an improvement cost little up to there: the width never goes below it. Known from the
+    // batches so far: the quickest one, and the least that an attempt took in any.
+    constexpr std::uint32_t leastSpeculativeWidth = 2048u;
+    double quickestBatchSeconds = std::numeric_limits<double>::infinity();
+    double leastAttemptSeconds = std::numeric_limits<double>::infinity();
+    std::uint32_t speculativeWidth = leastSpeculativeWidth;
+    std::optional<OrderedCpuAttempt> activeLease;
+    std::optional<std::uint64_t> boundEpoch, boundBaseEpoch;
     while (!StopRequested(context.control) &&
            !IterationLimitReached(context.control, iterations)) {
         CheckCancellation(context.control);
-        // Several GPUs on one search: another GPU's better run becomes what
-        // this one mutates and has to beat. This GPU's own best stays what it
-        // reports, so the run is credited to the GPU that found it.
-        // (approximate physics: the twin's session carries over to the new baseline)
-        if (autoPromoteBest && context.control != nullptr && context.control->promotedBaselineInputs) {
-            std::optional<std::vector<PhysicsSandboxInputEvent>> shared =
-                    context.control->promotedBaselineInputs();
-            if (shared && !std::equal(shared->begin(), shared->end(), mutationBaseline.begin(),
-                                      mutationBaseline.end(), SameInputEvent)) {
-                std::optional<PhysicsSandboxCudaSearchSession> previous;
-                if (context.approximatePhysics) previous = std::move(session);
-                closeSession();
-                Require(context.sandbox.RestoreState(branch),
-                        "restoring GPU branch for a shared best");
-                Require(context.sandbox.ReplaceInputs(*shared),
-                        "taking another GPU's best as baseline");
+        if (externallyOrdered) {
+            if (!activeLease) activeLease = context.control->leaseOrderedCpuAttempt();
+            if (!activeLease) break;
+            iterationIndex = activeLease->id;
+            if (resetOrderedJudge || boundEpoch != activeLease->epoch ||
+                boundBaseEpoch != activeLease->BaseEpoch() || !session) {
+                if (!activeLease->accepted || !activeLease->accepted->orderedReadings)
+                    throw std::runtime_error("ordered device did not receive the accepted reference");
+                acceptedReadings = activeLease->accepted->orderedReadings;
+                configuration.condition = bindReference(acceptedReadings.get());
+                configuration.condition->lastImprovementTimeSeconds = activeLease->acceptedAtSeconds;
+                // The device scores exactly one row. Do not retain or preload
+                // a private device incumbent: Pareto comparisons are made by
+                // the coordinator, and non-promotion must still mutate Base.
                 configuration.incumbent.reset();
-                remakeSession(std::move(previous), "creating GPU search session from a shared best");
-                DeviceTurn adoptedTurn(context.control, CandidateBackend(context), true);
-                const PhysicsSandboxCudaSearchBatch adopted = Require(
-                        session->EvaluateBaseline(cancelSubmission),
-                        "evaluating another GPU's best");
-                adoptedTurn.release();
-                if (adopted.cancelled) throw SearchCancelled();
-                evaluatorCalls += adopted.evaluatorCalls;
-                mutationBaseline = std::move(*shared);
+                const DeviceTurn setupTurn(context.control, CandidateBackend(context), true);
+                closeSession();
+                Require(context.sandbox.RestoreState(branch), "restoring the ordered device branch");
+                const auto &inputs = autoPromoteBest ? activeLease->BaseInputs() : originalBaselineInputs;
+                Require(context.sandbox.ReplaceInputs(inputs), "binding ordered device mutation inputs");
+                mutationBaseline = inputs;
+                configuration.maximumBatchSize = 1u;
+                // The native session must evaluate its baseline before any
+                // mutation dispatch. Prime it with scoring disabled, so the
+                // priming run cannot become a private incumbent (including
+                // an input-count/Pareto tie against the authoritative best).
+                // Flip one ordinary condition constant after initialization;
+                // keep the instruction layout and captured branch intact.
+                using Opcode = PhysicsSandboxCudaConditionOpcode;
+                auto &rules = configuration.condition->instructions;
+                const auto gate = static_cast<std::uint32_t>(rules.size());
+                rules.push_back({Opcode::Constant});
+                rules.push_back({Opcode::LogicalAnd});
+                remakeSession(std::nullopt, "binding ordered device scoring reference");
+                if (!session) break;
+                const auto primed = Require(session->EvaluateBaseline(cancelSubmission),
+                                            "initializing an empty ordered device judge");
+                if (primed.cancelled) throw SearchCancelled();
+                if (primed.bestValid)
+                    throw std::runtime_error("ordered device unexpectedly scored its disabled priming run");
+                Require(session->UpdateConditionConstants({{gate, 1.0, 0.0, 0.0}}),
+                        "enabling ordered candidate scoring");
+                rules[gate].x = 1.0;
+                evaluatorCalls += primed.evaluatorCalls;
+                boundEpoch = activeLease->epoch;
+                boundBaseEpoch = activeLease->BaseEpoch();
+                resetOrderedJudge = false;
                 sessionChanged = true;
             }
         }
+        // Several GPUs on one search: another GPU's better run becomes what
+        // this one mutates and has to beat. This GPU's own best stays what it
+        // reports, so the run is credited to the GPU that found it.
+        if (!externallyOrdered && autoPromoteBest && !collections.On() && context.control != nullptr && context.control->promotedBaselineInputs) {
+            std::optional<std::vector<PhysicsSandboxInputEvent>> shared =
+                    context.control->promotedBaselineInputs();
+            if (shared && differsFromBase(*shared)) adoptShared(std::move(*shared));
+        }
         if (calibrator && !calibrator->Complete() &&
-            iterations >= calibrationCandidateBudget &&
+            iterations - calibrationFrom >= calibrationCandidateBudget &&
             calibrator->CompleteWithBestMeasurement()) {
             ReportCudaBatchSize(context.control,
                                 calibrator->CurrentBatchSize());
             ReportCudaCalibrationSelection(*calibrator);
-            RememberBatchSize(context.calibrationKey, calibrator->CurrentBatchSize());
+            rememberCalibrated();
             ReportProgress(context.control,
                            SearchProgressStage::Mutations, iterations);
         }
+        if (runCap != std::numeric_limits<std::uint32_t>::max() &&
+            std::chrono::steady_clock::now() >= runCapUntil) {
+            runCap = runCap > std::numeric_limits<std::uint32_t>::max() / 2u ? std::numeric_limits<std::uint32_t>::max()
+                                                                            : runCap * 2u;
+            runCapUntil = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        }
         // Memory free again since a batch did not fit: larger batches (the
         // session grows in place; looked at every 2 s at most).
-        if (memoryCap != std::numeric_limits<std::uint32_t>::max() && !context.approximatePhysics &&
+        if (memoryCap != std::numeric_limits<std::uint32_t>::max() &&
             (!calibrator || calibrator->Complete()) &&
             std::chrono::steady_clock::now() - memoryCheckedAt >= std::chrono::seconds(2)) {
             memoryCheckedAt = std::chrono::steady_clock::now();
-            const std::uint32_t chosen = std::min(calibrator ? calibrator->BestBatchSize() : fixedBatchSize, sizeCap);
+            const std::uint32_t chosen = std::min(calibrator ? calibrator->BestBatchSize() : fixedBatchSize, std::min(sizeCap, runCap));
             const std::optional<std::uint32_t> grown = fittingBatch(chosen, false, true);
             if (grown && *grown > memoryCap + memoryCap / 32u) {
                 memoryCap = *grown >= chosen ? std::numeric_limits<std::uint32_t>::max() : *grown;
@@ -1743,19 +1762,62 @@ SearchResult RunGpuBasicBruteForce(
                                  static_cast<unsigned long long>(queryLimits().freeMemoryBytes >> 20));
             }
         }
+        // Memory free again for a size that the calibration was refused.
+        if (calibrationCut != 0u && (!calibrator || calibrator->Complete()) &&
+            std::chrono::steady_clock::now() - memoryCheckedAt >= calibrationRetry) {
+            memoryCheckedAt = std::chrono::steady_clock::now();
+            const std::optional<std::uint32_t> fits = fittingBatch(calibrationCut, true, true);
+            const std::uint32_t present = calibrator ? calibrator->BestBatchSize() : std::min(fixedBatchSize, memoryCap);
+            if (fits && (*fits >= calibrationCut || *fits / 2u >= std::max(present, 1u))) {
+                CudaBatchCalibrator::Settings settings;
+                settings.startBatchSize = std::max(present, std::min({calibrationCut, calibrationStart, *fits}));
+                diagnostics::Log("gpu calibration: room for batches of %u now: goes on from %u", *fits,
+                                 settings.startBatchSize);
+                calibrator.emplace(settings);
+                calibrationCut = 0u;
+                calibrationFrom = iterations;
+                memoryCap = std::numeric_limits<std::uint32_t>::max();
+                calibrationRetry = std::min(calibrationRetry * 2, std::chrono::seconds(64));
+                ReportCudaBatchSize(context.control, calibrator->CurrentBatchSize());
+                ReportProgress(context.control, SearchProgressStage::Calibration, iterations);
+            }
+        }
+        while (collections.On() && calibrator && !calibrator->Complete() &&
+               calibrator->CurrentBatchSize() > collections.attempts) {
+            sizedByCollection = true;
+            calibrator->CapacityUnavailable();
+            ReportCudaBatchSize(context.control, calibrator->CurrentBatchSize());
+            if (calibrator->Complete()) ReportProgress(context.control, SearchProgressStage::Mutations, iterations);
+        }
         std::uint32_t batchSize = calibrator
                 ? calibrator->CurrentBatchSize()
                 : fixedBatchSize;
         if (context.control != nullptr && context.control->iterationLimit)
             batchSize = static_cast<std::uint32_t>(std::min<std::uint64_t>(
                     batchSize, *context.control->iterationLimit - iterations));
-        if (!calibrator || calibrator->Complete()) batchSize = std::min({batchSize, sizeCap, memoryCap});
-        if (!context.approximatePhysics) {
+        if (!calibrator || calibrator->Complete()) batchSize = std::min({batchSize, sizeCap, memoryCap, runCap});
+        if (externallyOrdered) batchSize = 1u;
+        else if (orderedReference) batchSize = std::min(batchSize, speculativeWidth);
+        if (segmentSchedule) {
+            const std::optional<std::uint64_t> improvedAt = externallyOrdered
+                    ? activeLease->accepted->winningIterationIndex
+                    : best.source == SearchWinnerSource::Mutation ? best.iterationIndex : std::nullopt;
+            const std::uint64_t since = AttemptsSinceImprovement(iterationIndex, improvedAt, firstIteration);
+            const std::uint32_t changed = segmentSchedule->ChangedSegments(since);
+            if (changed != configuration.changedSegmentCount) {
+                configuration.changedSegmentCount = changed;
+                Require(session->UpdateChangedSegmentCount(changed), "updating the number of changed segments");
+            }
+            // (a batch changes one number of segments)
+            batchSize = static_cast<std::uint32_t>(
+                    std::min<std::uint64_t>(batchSize, segmentSchedule->AttemptsAtThisCount(since)));
+        }
+        {
             const CudaCalibrationSafetyDecision decision =
                     calibrationSafety.Evaluate(
                             batchSize,
                             sessionCapacity,
-                            queryLimits());
+                            queryBatchLimits());
             if (!decision.safe && remembered && !calibrator) {
                 // (no longer fits, e.g. less memory free: calibrated again)
                 diagnostics::Log("gpu calibration: the size calibrated before no longer fits (%s): calibrating again",
@@ -1765,7 +1827,12 @@ SearchResult RunGpuBasicBruteForce(
                 ReportProgress(context.control, SearchProgressStage::Calibration, iterations);
                 continue;
             }
-            if (!decision.safe && !calibrator && memoryRanOut(batchSize, decision.reason, true)) {
+            if (!decision.safe && (!calibrator || calibrator->Complete()) &&
+                memoryRanOut(batchSize, decision.reason)) {
+                if (calibrator) {
+                    fixedBatchSize = calibrator->CurrentBatchSize();
+                    calibrator.reset();
+                }
                 continue;
             }
             if (!decision.safe) {
@@ -1787,6 +1854,7 @@ SearchResult RunGpuBasicBruteForce(
                             "verified safe limits: " +
                             decision.reason);
                 }
+                calibrationCut = std::max(calibrationCut, batchSize);
                 calibrator->RejectUnsafeCurrent();
                 ReportCudaBatchSize(
                         context.control,
@@ -1794,7 +1862,7 @@ SearchResult RunGpuBasicBruteForce(
                 if (calibrator->Complete()) {
                     ReportCudaCalibrationSelection(
                             *calibrator);
-                    RememberBatchSize(context.calibrationKey, calibrator->CurrentBatchSize());
+                    rememberCalibrated();
                     ReportProgress(
                             context.control,
                             SearchProgressStage::Mutations,
@@ -1817,7 +1885,7 @@ SearchResult RunGpuBasicBruteForce(
             }
             if (!reserved && reserved.Error().code == PhysicsSandboxErrorCode::AllocationFailed &&
                 (!calibrator || calibrator->Complete()) &&
-                memoryRanOut(batchSize, reserved.Error().diagnostic, true)) {
+                memoryRanOut(batchSize, reserved.Error().diagnostic)) {
                 if (calibrator) {
                     fixedBatchSize = calibrator->CurrentBatchSize();
                     calibrator.reset();
@@ -1836,6 +1904,7 @@ SearchResult RunGpuBasicBruteForce(
                     }
                     throw std::runtime_error(std::move(message));
                 }
+                calibrationCut = std::max(calibrationCut, batchSize);
                 calibrator->CapacityUnavailable();
                 ReportCudaBatchSize(
                         context.control,
@@ -1843,7 +1912,7 @@ SearchResult RunGpuBasicBruteForce(
                 if (calibrator->Complete()) {
                     ReportCudaCalibrationSelection(
                             *calibrator);
-                    RememberBatchSize(context.calibrationKey, calibrator->CurrentBatchSize());
+                    rememberCalibrated();
                     ReportProgress(
                             context.control,
                             SearchProgressStage::Mutations,
@@ -1865,9 +1934,8 @@ SearchResult RunGpuBasicBruteForce(
                                     iterations));
         }
         if (context.control != nullptr && context.control->claimIterations) {
-            // a block of batches at a time, taken in order: an approximate session runs the next batch
-            // ahead (the candidates after this batch's) and drops it when the next batch starts elsewhere
-            if (claimedEnd - claimedNext < batchSize) {
+            // a block of batches at a time, taken in order
+            if (collections.On() ? claimedNext == claimedEnd : claimedEnd - claimedNext < batchSize) {
                 constexpr std::uint64_t batchesClaimed = 64u;
                 claimedNext = context.control->claimIterations(
                         static_cast<std::uint32_t>(std::min<std::uint64_t>(
@@ -1877,7 +1945,14 @@ SearchResult RunGpuBasicBruteForce(
                                                                    std::numeric_limits<std::uint32_t>::max());
             }
             iterationIndex = claimedNext;
-            claimedNext += batchSize;
+            if (collections.On())
+                batchSize = static_cast<std::uint32_t>(std::min<std::uint64_t>(batchSize, claimedEnd - claimedNext));
+            else claimedNext += batchSize;
+        }
+        if (collections.On() && !externallyOrdered) {
+            if (enterCollection(iterationIndex)) continue;   // (sized again for the new session)
+            batchSize = static_cast<std::uint32_t>(std::min(std::uint64_t{batchSize}, collections.Left(iterationIndex)));
+            if (context.control != nullptr && context.control->claimIterations) claimedNext += batchSize;
         }
         const bool exhaustsSequence =
                 batchSize != 0u &&
@@ -1896,13 +1971,17 @@ SearchResult RunGpuBasicBruteForce(
         BeginIteration(context.control);
         PhysicsSandboxResult<PhysicsSandboxCudaSearchBatch> ran =
                 session->RunBatch(iterationIndex, batchSize, cancelSubmission);
-        if (!ran && IsOutOfMemory(ran.Error()) && memoryRanOut(batchSize, ran.Error().diagnostic, false)) {
+        if (!ran && IsOutOfMemory(ran.Error())) {
             turn.release();
             if (calibrator) {
                 fixedBatchSize = calibrator->CurrentBatchSize();
                 calibrator.reset();
             }
-            continue;
+            if (recoverSession(batchSize, ran.Error().diagnostic)) {
+                // (attempts claimed from a shared sequence: this batch's again)
+                if (context.control != nullptr && context.control->claimIterations) claimedNext = iterationIndex;
+                continue;
+            }
         }
         PhysicsSandboxCudaSearchBatch batch = Require(std::move(ran), "executing GPU search batch");
         refusedInARow = 0u;
@@ -1930,9 +2009,9 @@ SearchResult RunGpuBasicBruteForce(
                 shrunkFrom = batch.candidateCount;
                 shrunkFromMs = longest;
                 sizeCap = std::max(1u, batch.candidateCount / 2u);
-                diagnostics::Log("gpu: a batch of %u held the card %.0f ms at once (display watchdog): "
+                diagnostics::Log("gpu: a batch of %u held the card %.0f ms at once (display watchdog; %s): "
                                  "batches of %u from now on",
-                                 batch.candidateCount, longest, sizeCap);
+                                 batch.candidateCount, longest, batch.metrics.longestLaunch.c_str(), sizeCap);
             } else if (longest < launchBudgetMs * 0.7 && batch.candidateCount >= sizeCap &&
                        sizeCap <= std::numeric_limits<std::uint32_t>::max() / 2u) {
                 shrunkFrom = 0u;
@@ -1946,24 +2025,60 @@ SearchResult RunGpuBasicBruteForce(
                     CudaCalibrationProfile(
                             batch, sessionCapacity));
             sessionBytes = batch.metrics.residentDeviceBytes;
+            releasableBytes = batch.metrics.releasableBytes;
             if (calibrator && !calibrator->Complete()) {
                 executedCalibrationSafety =
                         calibrationSafety.Evaluate(
                                 batch.candidateCount,
                                 sessionCapacity,
-                                queryLimits());
+                                queryBatchLimits());
             }
         }
         if (batch.cancelled) {
             throw SearchCancelled();
         }
-        iterations += batch.candidateCount;
+        const std::uint32_t admitted = orderedReference ? batch.admittedCandidateCount : batch.candidateCount;
+        if (orderedReference &&
+            (admitted == 0u || admitted > batchSize ||
+             (batch.bestChanged ? batch.bestCandidateId != iterationIndex + admitted - 1u
+                                : admitted != batchSize))) {
+            throw std::runtime_error("The GPU search returned an invalid admission prefix.");
+        }
+        // Physical evaluator work can include the stale suffix; iterations
+        // and IDs count only attempts that were actually admitted.
+        iterations += admitted;
+        if (batch.metrics.simulationLaunches != 0u && batch.metrics.longestLaunchMilliseconds > 0.0) ++deviceBatches;
         evaluatorCalls += batch.evaluatorCalls;
         totalMutationCount += batch.totalMutationCount;
         mutationImprovementCount +=
                 batch.mutationImprovementCount;
+        if (externallyOrdered) {
+            std::optional<SearchLiveUpdate> row;
+            if (batch.bestChanged && batch.bestValid) {
+            baselineToBeat = false;
+            if (orderedReference) orderedBest = nativeIncumbent(batch);
+                if (!batch.bestIsMutation || batch.bestCandidateId != activeLease->id)
+                    throw std::runtime_error("ordered GPU returned a different candidate");
+                adoptBest(batch);
+                best.mutationCount = EffectiveInputChangeCount(originalBaselineInputs, best.inputs);
+                row = orderedSample(batch, activeLease->id);
+                // The native judge retains valid batches as its best. A row
+                // can be valid but never admitted (e.g. incomparable Custom),
+                // so clear that device-level preference before the next row.
+                resetOrderedJudge = true;
+                lastImprovementElapsed = std::chrono::steady_clock::now() - started;
+            }
+            context.control->attemptCompleted(activeLease->id, std::move(row));
+            activeLease.reset();
+            reportLive(false);
+            continue;
+        }
+        if (collections.On() && batch.mutationImprovementCount != 0u && batch.bestValid) {
+            collectedBetter = true;
+            if (orderedReference) collectedIncumbent = nativeIncumbent(batch);
+        }
         const bool promote =
-                autoPromoteBest &&
+                autoPromoteBest && !collections.On() &&
                 batch.mutationImprovementCount != 0u &&
                 batch.bestValid;
         if (segmentEscalation) {
@@ -1978,6 +2093,45 @@ SearchResult RunGpuBasicBruteForce(
             adoptBest(batch);
             best.mutationCount = EffectiveInputChangeCount(
                     originalBaselineInputs, best.inputs);
+            if (orderedReference) {
+                acceptedReadings = nativeReadingsOf(batch);
+                auto bound = bindReference(acceptedReadings.get());
+                using Opcode = PhysicsSandboxCudaConditionOpcode;
+                const auto &old = configuration.condition->instructions;
+                if (bound.instructions.size() != old.size())
+                    throw std::runtime_error("The competitive condition changed its instruction layout.");
+                std::vector<PhysicsSandboxCudaConditionConstantUpdate> updates;
+                for (std::size_t index = 0u; index < old.size(); ++index) {
+                    const auto &a = old[index];
+                    const auto &b = bound.instructions[index];
+                    if (a.opcode != b.opcode || a.value != b.value)
+                        throw std::runtime_error("The competitive condition changed its instruction type.");
+                    if (a.opcode == Opcode::Constant || a.opcode == Opcode::ConstantVector) {
+                        updates.push_back({static_cast<std::uint32_t>(index), b.x, b.y, b.z});
+                    } else if (a.x != b.x || a.y != b.y || a.z != b.z) {
+                        throw std::runtime_error("The competitive condition changed a non-constant instruction.");
+                    }
+                }
+                if (!promote) {
+                    const DeviceTurn updateTurn(context.control, CandidateBackend(context), true);
+                    Require(session->UpdateConditionConstants(updates), "updating accepted car reference");
+                }
+                configuration.condition = std::move(bound);
+            }
+        }
+        if (orderedReference) {
+            // Shorten speculation when the first improvement was early, as far as that saves time;
+            // double it gradually during stretches with no better candidate.
+            const double seconds = std::chrono::duration<double>(batchElapsed).count();
+            quickestBatchSeconds = std::min(quickestBatchSeconds, seconds);
+            leastAttemptSeconds = std::min(leastAttemptSeconds, seconds / batchSize);
+            const std::uint64_t noQuicker = leastAttemptSeconds > 0.0
+                    ? static_cast<std::uint64_t>(std::min(quickestBatchSeconds / leastAttemptSeconds, 1048576.0)) : 0u;
+            const std::uint64_t nextWidth = batch.bestChanged
+                    ? 2ull * admitted : 2ull * speculativeWidth;
+            speculativeWidth = static_cast<std::uint32_t>(
+                    std::clamp<std::uint64_t>(nextWidth, std::max<std::uint64_t>(noQuicker, leastSpeculativeWidth),
+                                              std::numeric_limits<std::uint32_t>::max()));
         }
         if (configuration.condition &&
             batch.mutationImprovementCount != 0u) {
@@ -2002,7 +2156,7 @@ SearchResult RunGpuBasicBruteForce(
             ReportCudaBatchSize(context.control, calibrator->CurrentBatchSize());
             if (calibrator->Complete()) {
                 ReportCudaCalibrationSelection(*calibrator);
-                RememberBatchSize(context.calibrationKey, calibrator->CurrentBatchSize());
+                rememberCalibrated();
                 ReportProgress(context.control, SearchProgressStage::Mutations, iterations);
             }
         } else if (calibrator && !calibrator->Complete()) {
@@ -2034,7 +2188,7 @@ SearchResult RunGpuBasicBruteForce(
                                                              : CudaBatchCalibrator::Disturbance::None);
                 if (calibrator->Confirming()) {   // chosen: the search proper from here
                     ReportCudaCalibrationSelection(*calibrator);
-                    RememberBatchSize(context.calibrationKey, calibrator->CurrentBatchSize());
+                    rememberCalibrated();
                     ReportProgress(context.control, SearchProgressStage::Mutations, iterations);
                 }
             }
@@ -2046,9 +2200,11 @@ SearchResult RunGpuBasicBruteForce(
             }
             ReportCudaBatchSize(
                     context.control, calibrator->CurrentBatchSize());
+            if (!calibrator->Complete() && !calibrator->Confirming() && calibrator->HasReliableMeasurement() && !sizedByCollection && calibrationCut == 0u)
+                RememberBatchStart(context.calibrationKey, calibrator->BestBatchSize());
             if (calibrator->Complete()) {
                 ReportCudaCalibrationSelection(*calibrator);
-                RememberBatchSize(context.calibrationKey, calibrator->CurrentBatchSize());
+                rememberCalibrated();
                 ReportProgress(
                         context.control,
                         SearchProgressStage::Mutations,
@@ -2057,104 +2213,25 @@ SearchResult RunGpuBasicBruteForce(
         }
         sessionChanged = false;
         if (promote) {
-            const auto promoteStarted = std::chrono::steady_clock::now();
-            // an approximate session takes the new baseline in place (its world, threads and device
-            // buffers stay); an exact one is closed before it is made again
-            std::optional<PhysicsSandboxCudaSearchSession> previous;
-            if (context.approximatePhysics) previous.emplace(std::move(*session));
-            closeSession();
-            const auto sessionClosed = std::chrono::steady_clock::now();
-            Require(context.sandbox.RestoreState(branch),
-                    "restoring GPU branch for promoted baseline");
-            Require(context.sandbox.ReplaceInputs(best.inputs),
-                    "promoting GPU best inputs to baseline");
-            const auto baselineReplaced = std::chrono::steady_clock::now();
-            mutationBaseline = best.inputs;
-            if (!best.evaluation) {
-                throw std::runtime_error(
-                        "promoted GPU incumbent is unavailable");
-            }
-            PhysicsSandboxCudaSearchIncumbent incumbent;
-            incumbent.mutation =
-                    best.source == SearchWinnerSource::Mutation;
-            incumbent.candidateId = best.iterationIndex;
-            incumbent.mutationCount = best.mutationCount;
-            incumbent.evaluationTick = best.evaluationTick;
-            incumbent.score = best.evaluation->score;
-            incumbent.timeMs = best.evaluation->timeMs;
-            incumbent.detail0 = best.detail0;
-            incumbent.detail1 = best.detail1;
-            incumbent.preciseFinish = std::holds_alternative<
-                    PhysicsSandboxCudaFinishTimeEvaluator>(
-                    *context.cudaEvaluator);
-            incumbent.objectiveScores =
-                    best.evaluation->objectiveScores;
-            incumbent.metricValues =
-                    best.evaluation->metricValues;
-            configuration.incumbent = incumbent;
-            remakeSession(std::move(previous), "recreating promoted GPU search session");
-            sessionChanged = true;
-            if (CudaBatchProfilingEnabled()) {
-                const auto ms = [](auto from, auto to) {
-                    return std::chrono::duration<double, std::milli>(to - from).count();
-                };
-                const auto created = std::chrono::steady_clock::now();
-                std::clog << "forevertas_cuda_promote close_ms=" << ms(promoteStarted, sessionClosed)
-                          << " baseline_ms=" << ms(sessionClosed, baselineReplaced)
-                          << " create_ms=" << ms(baselineReplaced, created) << '\n'
-                          << std::flush;
-            }
+            promoteBest(orderedReference ? std::optional(nativeIncumbent(batch)) : std::nullopt);
         }
-        const bool rebuilt = adoptRebuilt();
         if (batch.mutationImprovementCount != 0u) {
             lastImprovementElapsed =
                     std::chrono::steady_clock::now() - started;
         }
-        reportLive(batch.mutationImprovementCount != 0u || rebuilt);
-        if (exhaustsSequence) {
+        reportLive(batch.mutationImprovementCount != 0u);
+        if (orderedReference
+                ? admitted > std::numeric_limits<std::uint64_t>::max() - iterationIndex
+                : exhaustsSequence) {
             throw std::overflow_error("iteration sequence exhausted");
         }
-        iterationIndex += batchSize;
+        iterationIndex += orderedReference ? admitted : batchSize;
     }
 
     CheckCancellation(context.control);
-    if (rebuilder) {
-        // the twin's last best, rebuilt before the search reports its result
-        ReportProgress(context.control, SearchProgressStage::ExactRebuild,
-                       iterations);
-        rebuilder->Drain();
-        adoptRebuilt();
-        CheckCancellation(context.control);
-    }
     reportLive(true);
-    if (context.approximatePhysics) {
-        if (!best.exact) {
-            throw NoEligibleEvaluation();
-        }
-        BestIteration::Exact &exact = *best.exact;
-        return SearchResult{
-                exact.source,
-                exact.iterationIndex,
-                exact.mutationCount,
-                exact.evaluation.score,
-                exact.evaluation.timeMs,
-                exact.evaluation.description,
-                exact.view,
-                std::move(exact.inputs),
-                {},
-                iterations,
-                evaluatorCalls,
-                exact.mutationImprovementCount,
-                totalMutationCount,
-                std::chrono::steady_clock::now() - started,
-                lastImprovementElapsed,
-                exact.snapshot,
-                exact.evaluation.objectiveScores,
-                exact.evaluation.metricValues,
-                exact.approximate};
-    }
     if (!best.evaluation || !best.snapshot) {
-        throw NoEligibleEvaluation();
+        throw NoEligibleEvaluation(AttemptWindowCounts{iterations, evaluatorCalls, totalMutationCount});
     }
     if (!SameState(best.snapshot->View(), best.view)) {
         throw std::runtime_error(
@@ -2185,7 +2262,7 @@ SearchResult RunGpuBasicBruteForce(
             *best.snapshot,
             best.evaluation->objectiveScores,
             best.evaluation->metricValues,
-            std::nullopt};
+            best.clock, deviceBatches};
 }
 #endif
 
@@ -2193,7 +2270,7 @@ SearchResult RunGpuBasicBruteForce(
 
 OptionSettings DefaultBasicBruteForceOptionSettings() {
     // each improvement becomes what the search builds on
-    return {{"autoPromoteBest", "true"}};
+    return {{"autoPromoteBest", "true"}, {"collectAttempts", "0"}};
 }
 
 std::optional<std::string> ValidateBasicBruteForceOptionSettings(
@@ -2206,6 +2283,7 @@ std::optional<std::string> ValidateBasicBruteForceOptionSettings(
     if (!ParseBoolean(settings.at("autoPromoteBest"))) {
         return kUnreadableSetting;
     }
+    if (!ParseCollectAttempts(settings)) return CollectAttemptsError();
     if (tickDurationMs == 0u) {
         return "the tick length is 0";
     }
@@ -2220,23 +2298,43 @@ std::unique_ptr<SearchAlgorithm> CreateBasicBruteForceSearch(
         throw std::invalid_argument(*error);
     }
     return std::make_unique<BasicBruteForceSearch>(
-            *ParseBoolean(settings.at("autoPromoteBest")));
+            *ParseBoolean(settings.at("autoPromoteBest")), *ParseCollectAttempts(settings));
 }
 
-BasicBruteForceSearch::BasicBruteForceSearch(bool autoPromoteBest)
-    : autoPromoteBest_(autoPromoteBest) {}
+BasicBruteForceSearch::BasicBruteForceSearch(bool autoPromoteBest, std::uint64_t collectAttempts)
+    : autoPromoteBest_(autoPromoteBest), collectAttempts_(collectAttempts) {}
 
-BasicBruteForceSearch::BasicBruteForceSearch(TreeSearchSettings gpuTreeSettings)
-    : autoPromoteBest_(true), gpuTreeSettings_(std::move(gpuTreeSettings)) {}
+BasicBruteForceSearch::BasicBruteForceSearch(TreeSearchSettings treeSettings)
+    : autoPromoteBest_(true), treeSettings_(std::move(treeSettings)) {}
 
 SearchResult BasicBruteForceSearch::Run(
         const SearchExecutionContext &context) const {
     const auto started = std::chrono::steady_clock::now();
-    if (gpuTreeSettings_ && !context.approximatePhysics &&
+    const bool referenceState = context.condition && context.condition->UsesLastImprovementState();
+    if (referenceState && context.control &&
+        (context.control->claimIterations || context.control->iterationIndexStride != 1u)) {
+        throw std::invalid_argument("Last-improvement car fields need one ordered local candidate sequence.");
+    }
+    if (context.condition && context.condition->WindowsUseAttemptContext() && context.control &&
+        context.control->iterationIndexStride!=1u && !context.control->claimIterations &&
+        (CandidateBackend(context)==forevervalidator::SimulationBackend::Cuda ||
+         CandidateBackend(context)==forevervalidator::SimulationBackend::Hip))
+        throw std::invalid_argument("This GPU needs a contiguous or allocated share for attempt-local windows.");
+    if (treeSettings_ && !referenceState &&
         CandidateBackend(context) != forevervalidator::SimulationBackend::Cuda &&
         CandidateBackend(context) != forevervalidator::SimulationBackend::Hip) {
         throw std::invalid_argument("GPU segment search requires CUDA or HIP");
     }
+    // Segment attempts on a graphics card always start from the best run.
+    // With the last improvement's car every engine must make the same
+    // attempts, so there the setting decides on all of them.
+    const bool autoPromoteBest = treeSettings_ && referenceState
+            ? treeSettings_->autoPromoteBest : autoPromoteBest_;
+    // (only where the setting is on: a graphics card's segment attempts
+    // with it off build on each new best at once, as ever)
+    const AttemptCollections collections{
+            treeSettings_ ? (treeSettings_->autoPromoteBest ? treeSettings_->collectAttempts : 0u)
+                          : (autoPromoteBest_ ? collectAttempts_ : 0u)};
     if (context.tickDurationMs == 0u) {
         throw std::invalid_argument(
                 "tick duration must be greater than zero");
@@ -2284,21 +2382,33 @@ SearchResult BasicBruteForceSearch::Run(
                 std::to_string(context.simulationHorizonMs));
     }
 
-    const std::uint64_t branchTimeMs =
-            static_cast<std::uint64_t>(std::min(
-                    earliestMutationTimeMs, evaluationPlan.startTimeMs)) -
-            context.tickDurationMs;
-    // The conditions' windowed rules (always/once): the base up to the
-    // branch, judged once, every attempt going on from that verdict.
     const bool windowed = context.condition != nullptr && context.condition->HasWindows();
+    const bool temporalCondition = context.condition && context.condition->HasTemporalPredicates();
+    const bool conditionTimeline = windowed || temporalCondition;
+    const bool attemptLocalWindows = windowed && context.condition->WindowsUseAttemptContext();
+    std::int64_t branchStartMs = std::min(earliestMutationTimeMs, evaluationPlan.startTimeMs);
+    if (attemptLocalWindows || temporalCondition) {
+        branchStartMs = std::min(branchStartMs, context.condition->FirstWindowTickMs(context.tickDurationMs));
+    }
+    if (temporalCondition) {
+        branchStartMs = std::min(branchStartMs,
+                context.condition->FirstTemporalScoringTickMs(evaluationPlan.startTimeMs, context.tickDurationMs));
+    }
+    const auto branchTimeMs = static_cast<std::uint64_t>(branchStartMs - context.tickDurationMs);
+    // Only context-independent window verdicts can be judged once and
+    // shared by all attempts. Otherwise start before the first window tick.
     ConditionWindowState prefixWindows;
-    current = windowed ? AdvanceWatching(context.sandbox, current, branchTimeMs, context.control, *context.condition,
-                                         prefixWindows)
-                       : AdvanceTo(context.sandbox,
+    current = windowed && !attemptLocalWindows && !temporalCondition
+            ? AdvanceWatching(context.sandbox, current, branchTimeMs, context.control, *context.condition, prefixWindows)
+            : AdvanceTo(context.sandbox,
                                    current.timeMs,
                                    branchTimeMs,
                                    context.tickDurationMs,
                                    context.control);
+    if (current.raceGivenUp) {
+        throw std::invalid_argument("a script of the map ends the base run before the passes change anything (by " +
+                                    std::to_string(branchTimeMs) + " ms): no attempt can score");
+    }
     if (prefixWindows.failed) {
         throw std::invalid_argument("the base already breaks an always rule of the conditions before the passes change "
                                     "anything (by " + std::to_string(branchTimeMs) + " ms): no attempt can meet it");
@@ -2306,31 +2416,30 @@ SearchResult BasicBruteForceSearch::Run(
 
     const std::vector<PhysicsSandboxInputEvent> baselineInputs = Require(
             context.sandbox.ReadInputs(), "reading baseline inputs");
-    const bool pruneRedundantAnalogInsertions = !current.stuntsScore &&
-            std::none_of(baselineInputs.begin(), baselineInputs.end(), [](const auto &event) {
-                return event.action == PhysicsSandboxInputAction::SteerLeft ||
-                        event.action == PhysicsSandboxInputAction::SteerRight;
-            });
+    const auto mayPrune = [stunts = current.stuntsScore.has_value()](const std::vector<PhysicsSandboxInputEvent> &inputs) {
+        return !stunts && std::none_of(inputs.begin(), inputs.end(), [](const auto &event) {
+            return event.action == PhysicsSandboxInputAction::SteerLeft ||
+                    event.action == PhysicsSandboxInputAction::SteerRight;
+        });
+    };
+    bool pruneRedundantAnalogInsertions = mayPrune(baselineInputs);
     const PhysicsSandboxState branch = Require(
             context.sandbox.CaptureState(), "capturing branch state");
 
-#if FOREVERVALIDATOR_HAS_CUDA || FOREVERVALIDATOR_HAS_HIP || \
-        FOREVERVALIDATOR_HAS_TWIN
-    // Approximate searches run as a session too (the twin's), on the GPU or
-    // on CPU threads.
-    if ((IsGpuSimulationBackend(CandidateBackend(context)) ||
-         context.approximatePhysics) &&
+#if FOREVERVALIDATOR_HAS_CUDA || FOREVERVALIDATOR_HAS_HIP
+    if (IsGpuSimulationBackend(CandidateBackend(context)) &&
         context.cudaEvaluator != nullptr) {
         return RunGpuBasicBruteForce(
                 context,
                 evaluationPlan,
-                // The GPU session starts at the branch even when a custom
-                // target observes the unmodified prefix before the first pass.
-                std::min(earliestMutationTimeMs, evaluationPlan.startTimeMs),
+                // Device-side qualification starts before the first
+                // attempt-dependent window, even on unmodified inputs.
+                branchStartMs,
                 branch,
                 baselineInputs,
-                autoPromoteBest_,
-                gpuTreeSettings_ ? &*gpuTreeSettings_ : nullptr,
+                autoPromoteBest,
+                collections,
+                treeSettings_ ? &*treeSettings_ : nullptr,
                 started,
                 prefixWindows.met);
     }
@@ -2370,75 +2479,407 @@ SearchResult BasicBruteForceSearch::Run(
         lastLiveReport = now;
     };
 
+    // Where the attempt being run starts: the branch, or later on the way
+    // the unchanged inputs share with it (segment attempts).
+    std::uint64_t attemptStartMs = branchTimeMs;
+    const bool leasing = context.control && context.control->leaseOrderedCpuAttempt;
+    std::optional<OrderedCpuAttempt> lease = context.control ? context.control->verifyOrderedAttempt : std::nullopt;
+    // An attempt whose start is the unchanged inputs' run up to attemptStartMs
+    // reads that run's states until there. Its own state is needed at one of
+    // them when it improves there: then it runs again from the branch.
+    std::optional<UnchangedRun> unchangedRun;
+    // Otherwise nothing reads the time but the improvements' own.
+    const bool readsClock = conditionTimeline ||
+            (context.condition != nullptr && context.condition->UsesSearchClock()) ||
+            context.evaluator.UsesSearchClock() ||
+            (context.control != nullptr &&
+             (context.control->recordWindowClock || context.control->verifyWindowClock));
+    const bool compareAtEnd = context.evaluator.CompareAtEndOnly();
+    const bool recordsContactChecks = context.evaluator.ReadsContactChecks();
+    bool sharesUnchangedRun = false;
+    bool needsWholeRun = false;
+    // Most attempts improve nothing. Where that can be told from the car's
+    // drive, their ticks run back to back, many times faster to look at than
+    // a state after each. One that improves runs again in full.
+    const bool mayRunTogether = context.sandbox.Backend() == forevervalidator::SimulationBackend::OptimizedCpu &&
+            !context.evaluator.UsesSearchClock() &&
+            (context.condition == nullptr ||
+             (context.condition->ReadsDriveOnly() && !context.condition->UsesSearchClock())) &&
+            (context.control == nullptr ||
+             ((!context.control->attemptCompleted || context.control->mayBecomeBest) &&
+              !context.control->recordWindowClock && !context.control->verifyWindowClock &&
+              !context.control->verifyOrderedAttempt));
+    const bool mayOnlyDrive = mayRunTogether && context.evaluator.ReadsDriveOnly();
+    // Where contact checks are read, only the ticks that pass without them do.
+    const bool mayPassTogether = mayRunTogether && recordsContactChecks && context.evaluator.PassesOnDriveOnly() &&
+            !windowed && !referenceState && !compareAtEnd;
+    forevervalidator::experimental::PhysicsSandboxTicks drivenTicks;
+    drivenTicks.KeepCarCondition(context.evaluator.ReadsCarCondition() ||
+                                 (context.condition != nullptr && context.condition->ReadsCarCondition()));
+    drivenTicks.KeepWheelShapes(context.evaluator.ReadsWheelShapes() ||
+                                (context.condition != nullptr && context.condition->ReadsWheelShapes()));
+    // The last attempt as attemptCompleted got it, for a repeat of it.
+    bool keepsCompleted = false;
+    MissedTicks missedTicks;
+    std::optional<SearchLiveUpdate> lastCompleted;
     const auto evaluateTimeline = [&](SearchWinnerSource source,
                                       std::optional<std::uint64_t> iterationIndex,
                                       std::size_t mutationCount,
                                       std::size_t inputCount) {
         bool improved = false;
+        const std::uint64_t evaluatorCallsBefore = evaluatorCalls;
+        const auto *const accepted = source == SearchWinnerSource::Mutation && referenceState && !lease
+                ? (best.evaluation ? &best.view : nullptr) : nullptr;
+        const double acceptedAt = lease ? lease->acceptedAtSeconds : lastImprovementTimeSeconds;
+        auto evidence=context.control && context.control->recordWindowClock ?
+            std::make_shared<WindowClockEvidence>() : nullptr;
+        const auto conditionContextAt = [&](std::uint32_t tick,double now) {
+            ConditionExecutionContext at{
+                    source == SearchWinnerSource::Baseline
+                            ? (context.control ? context.control->verifyWindowOrdinal.value_or(0u) : 0u)
+                            : iterationIndex.value_or(0u) + 1u,
+                    referenceState ? acceptedAt : lastImprovementTimeSeconds,
+                    context.searchStartedTimeSeconds, now, accepted,
+                    referenceState && source == SearchWinnerSource::Baseline};
+            if (referenceState && lease) {
+                at.lastImprovementNativeReadings = lease->accepted->orderedReadings;
+                if (!at.lastImprovementNativeReadings)
+                    at.lastImprovementState = &lease->accepted->bestState;
+            }
+            if (context.control && context.control->verifyWindowClock)
+                context.control->verifyWindowClock->apply(tick,at);
+            if (evidence) evidence->record(tick,at);
+            return at;
+        };
+        const auto nowSeconds = [] {
+            return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+        };
+        const std::function<ConditionExecutionContext(std::uint32_t)> attemptClock = attemptLocalWindows
+                ? std::function<ConditionExecutionContext(std::uint32_t)>{[&](auto tick) { return conditionContextAt(tick,nowSeconds()); }}
+                : nullptr;
         // windowed rules: the run's best waits for them to be met (pending),
         // and the run goes on to the last window's end
         ConditionWindowState windows = prefixWindows;
         std::optional<BestIteration> pending;
-        const auto incumbent = [&]() -> const BestIteration & { return pending ? *pending : best; };
-        PhysicsSandboxStateView state = windowed
-                ? AdvanceWatching(context.sandbox, Require(context.sandbox.ReadState(), "reading the branch"),
-                                  preEvaluationTimeMs, context.control, *context.condition, windows)
-                : AdvanceTo(
-                        context.sandbox,
-                        branchTimeMs,
-                        preEvaluationTimeMs,
-                        context.tickDurationMs,
-                        context.control);
-        std::optional<PhysicsSandboxStateView> previous = state;
+        // (of an attempt that has to run again to become the best, only its sample)
+        std::optional<EvaluationSample> pendingSample;
+        const auto incumbent = [&]() -> const std::optional<EvaluationSample> & {
+            return pendingSample ? pendingSample : pending ? pending->evaluation : best.evaluation;
+        };
+        const auto incumbentInputCount = [&] {
+            return pendingSample ? inputCount : pending ? pending->inputs.size() : best.inputs.size();
+        };
+        // The attempt until here, unless it can be shown to end before.
+        const bool needsNoContactChecks = mayRunTogether && recordsContactChecks && !needsWholeRun &&
+                source == SearchWinnerSource::Mutation && best.evaluation && !referenceState && !compareAtEnd &&
+                context.evaluator.ReadsDriveOnlyAgainst(*best.evaluation);
+        const bool onlyDrives = needsNoContactChecks ||
+                (mayOnlyDrive && !needsWholeRun && source == SearchWinnerSource::Mutation &&
+                 best.evaluation.has_value());
+        FinishTimesSought finishTimes(context.sandbox);
+        if (onlyDrives) finishTimes.SeekBetter(context.evaluator, *best.evaluation, !windowed && !referenceState);
+        std::uint64_t drivesUntilMs = static_cast<std::uint64_t>(evaluationPlan.endTimeMs);
+        if (onlyDrives && windowed) {
+            drivesUntilMs = std::max(drivesUntilMs, std::min<std::uint64_t>(
+                    static_cast<std::uint64_t>(context.condition->WindowsEndMs()), context.simulationHorizonMs));
+        } else if ((onlyDrives || (mayPassTogether && source == SearchWinnerSource::Mutation && best.evaluation)) &&
+                   !referenceState) {
+            if (const std::optional<double> latest = context.evaluator.LatestImprovingTimeMs(*best.evaluation)) {
+                const double latestMs = std::ceil(*latest / context.tickDurationMs) * context.tickDurationMs;
+                if (latestMs < static_cast<double>(drivesUntilMs))
+                    drivesUntilMs = static_cast<std::uint64_t>(std::max(latestMs, 0.0));
+            }
+        }
+        std::size_t drivenTick = 0u, drivenTickCount = 0u;
+        // (many attempts fail an always rule early)
+        std::size_t ticksAtOnce = windowed ? kTicksAtOnce / 4u : kTicksAtOnce;
         std::unique_ptr<IterationEvaluationSession> session =
                 context.evaluator.CreateSession();
+        if (onlyDrives) session->SeekBetterThan(*best.evaluation);
+        // The last two ticks' states, of the sandbox or of the shared run.
+        std::optional<PhysicsSandboxStateView> ownStates[2];
+        std::size_t ownState = 0u;
+        const auto isShared = [&](std::uint64_t timeMs) {
+            return sharesUnchangedRun && timeMs <= attemptStartMs;
+        };
+        bool isRecording = false;
+        const auto record = [&](bool on) {
+            if (!recordsContactChecks || needsNoContactChecks || on == isRecording) return;
+            context.sandbox.SetRecordContactChecks(on);
+            isRecording = on;
+        };
+        if (recordsContactChecks) context.sandbox.SetRecordContactChecks(false);
+        const std::uint64_t firstStateMs = conditionTimeline ? branchTimeMs : preEvaluationTimeMs;
+        const std::optional<PhysicsSandboxStateView> *state = nullptr;
+        if (sharesUnchangedRun && firstStateMs < attemptStartMs) {
+            state = &unchangedRun->At(firstStateMs);
+        } else {
+            ownStates[0].emplace(conditionTimeline
+                    ? Require(context.sandbox.ReadState(), "reading the branch")
+                    : AdvanceTo(
+                            context.sandbox,
+                            attemptStartMs,
+                            preEvaluationTimeMs,
+                            context.tickDurationMs,
+                            context.control));
+            state = &ownStates[0];
+        }
+        const std::optional<PhysicsSandboxStateView> *previous = state;
+        // What the session gives of a tick may depend on the ones that passed:
+        // it is given the last few again, and more until it is sure.
+        const bool missesTicks = mayPassTogether && session->MissesTicks();
+        LatelyKept lately;
+        // The sandbox at the state reached again, and that state whole.
+        const auto returnTo = [&](std::uint64_t timeMs, std::size_t view) {
+            const LatelyKept::Kept *const from = lately.Before(timeMs);
+            std::uint64_t fromMs = branchTimeMs;
+            if (from != nullptr) {
+                Require(context.sandbox.RestoreState(*from->state), "restoring attempt state");
+                fromMs = from->timeMs;
+            } else {
+                auto inputs = Require(context.sandbox.ReadInputs(), "reading iteration inputs");
+                Require(context.sandbox.RestoreState(branch), "restoring branch state");
+                Require(context.sandbox.ReplaceInputs(std::move(inputs)), "replacing iteration inputs");
+            }
+            ownStates[view] = AdvanceTo(context.sandbox, fromMs, timeMs, context.tickDurationMs, context.control);
+            drivenTick = drivenTickCount = 0u;
+        };
+        // (the state reached is one of drivenTicks)
+        bool isPassed = false;
+        const auto advance = [&](const char *operation, bool passes = false) {
+            if (mayPassTogether && isPassed && !passes) {
+                if (drivenTick != drivenTickCount) {
+                    returnTo((*state)->timeMs, ownState);
+                    record(true);
+                } else ownStates[ownState] = Require(context.sandbox.ReadState(), "reading the state reached");
+                isPassed = false;
+            }
+            previous = state;
+            const std::uint64_t nextMs = (*state)->timeMs + context.tickDurationMs;
+            if (isShared(nextMs)) {
+                state = &unchangedRun->At(nextMs);
+                return;
+            }
+            ownState ^= 1u;
+            if (!ownStates[ownState]) ownStates[ownState].emplace();
+            if (mayPassTogether && passes) {
+                if (drivenTick == drivenTickCount) {
+                    const std::uint64_t timeMs = nextMs - context.tickDurationMs;
+                    const std::uint64_t left = timeMs < drivesUntilMs
+                            ? (drivesUntilMs - timeMs) / context.tickDurationMs : 1u;
+                    drivenTick = 0u;
+                    drivenTickCount = static_cast<std::size_t>(std::min<std::uint64_t>(
+                            {left, kTicksAtOnce, session->TicksWithoutImprovement(**previous, *best.evaluation)}));
+                    if (missesTicks && lately.Wants(timeMs, context.tickDurationMs))
+                        lately.Keep(Require(context.sandbox.CaptureState(), "capturing attempt state"), timeMs);
+                    // (one alone is as fast as it is)
+                    if (drivenTickCount < 2u) drivenTickCount = 0u;
+                    else Require(context.sandbox.AdvanceTicks(static_cast<std::uint32_t>(drivenTickCount), drivenTicks),
+                                 operation);
+                }
+                if (drivenTick != drivenTickCount) {
+                    drivenTicks.Read(drivenTick++, *ownStates[ownState]);
+                    isPassed = true;
+                    state = &ownStates[ownState];
+                    return;
+                }
+                isPassed = false;
+            }
+            if (onlyDrives) {
+                if (drivenTick == drivenTickCount) {
+                    const std::uint64_t timeMs = nextMs - context.tickDurationMs;
+                    const std::uint64_t left = timeMs < drivesUntilMs
+                            ? (drivesUntilMs - timeMs) / context.tickDurationMs : 1u;
+                    drivenTickCount = static_cast<std::size_t>(std::clamp<std::uint64_t>(left, 1u, ticksAtOnce));
+                    ticksAtOnce = std::min<std::size_t>(ticksAtOnce * 2u, kTicksAtOnce);
+                    Require(context.sandbox.AdvanceTicks(static_cast<std::uint32_t>(drivenTickCount), drivenTicks),
+                            operation);
+                    drivenTick = 0u;
+                }
+                drivenTicks.Read(drivenTick++, *ownStates[ownState]);
+            } else {
+                Require(context.sandbox.AdvanceTicks(1u, *ownStates[ownState]), operation);
+            }
+            state = &ownStates[ownState];
+        };
+        // As AdvanceWatching.
+        while (conditionTimeline && (*state)->timeMs < preEvaluationTimeMs) {
+            CheckCancellation(context.control);
+            advance("advancing sandbox");
+            if ((*state)->raceGivenUp) break;  // this tick and all later ones count for nothing
+            context.condition->Tick(**previous, **state,
+                                    attemptClock ? attemptClock((*state)->timeMs) : ConditionExecutionContext{},
+                                    windows);
+            if (attemptClock && (windows.failed || (*state)->raceCompleted)) break;
+        }
+        // The sandbox is not at the state reached, or there is only some of it.
+        const auto isBehindSandbox = [&] {
+            return onlyDrives || (sharesUnchangedRun && (*state)->timeMs < attemptStartMs);
+        };
+        const auto runWhole = [&] {
+            evaluatorCalls = evaluatorCallsBefore;
+            needsWholeRun = true;
+            return false;
+        };
         std::optional<EvaluationSample> cumulativeSample;
-        PhysicsSandboxStateView cumulativeView;
+        PhysicsSandboxStateView cumulativeView{};
+        bool accumulated = false;
+        bool passed = false;
+        ConditionExecutionContext conditionContext;
+        if (!readsClock) {
+            conditionContext = conditionContextAt(0u, 0.0);
+            session->SetExecutionContext(conditionContext);
+        }
+        // Improvements are all that is wanted of an attempt: its other ticks
+        // can go without contact checks.
+        const bool mayPassTicks = recordsContactChecks && !needsNoContactChecks && source == SearchWinnerSource::Mutation &&
+                best.evaluation && !windowed && !referenceState && !compareAtEnd &&
+                (!session->MissesTicks() || (mayPassTogether && missedTicks.ArePassed()));
+        // Without conditions all that a worse tick leaves is its count.
+        const bool skipsWorseTicks = onlyDrives && !needsNoContactChecks && context.condition == nullptr &&
+                !referenceState && !compareAtEnd;
+        bool hasMissed = false;
+        std::uint64_t firstMissed = 0u;
+        // (none missed since, but the session's memory is still unknown)
+        bool owesMemory = false;
+        std::vector<bool> wereEligible;
+        const auto observeAgain = [&](std::uint64_t tick) {
+            const std::uint64_t reachedMs = (*state)->timeMs;
+            const auto beforeMs = [&](std::uint64_t which) {
+                return reachedMs - (tick - which + 1u) * context.tickDurationMs;
+            };
+            std::optional<EvaluationSample> sample;
+            if (!owesMemory) session->KeepMemory();
+            for (std::uint64_t count = 4u;; count *= 8u) {
+                const std::uint64_t first = tick > firstMissed + count ? tick - count : firstMissed;
+                if (first == firstMissed) session->RecallMemory();
+                else session->ForgetMemory();
+                const bool wasShared = isShared(reachedMs);
+                if (!wasShared) {
+                    returnTo(beforeMs(first), ownState);
+                    record(true);
+                }
+                for (std::uint64_t which = first; which <= tick; ++which) {
+                    if (wasShared) {
+                        previous = &unchangedRun->At(beforeMs(which));
+                        state = &unchangedRun->At(beforeMs(which + 1u));
+                    } else {
+                        previous = &ownStates[ownState];
+                        ownState ^= 1u;
+                        if (!ownStates[ownState]) ownStates[ownState].emplace();
+                        Require(context.sandbox.AdvanceTicks(1u, *ownStates[ownState]), "advancing evaluation tick");
+                        state = &ownStates[ownState];
+                    }
+                    if (wereEligible[static_cast<std::size_t>(which)])
+                        sample = session->ObserveForImprovement(*previous, **state, *incumbent());
+                }
+                missedTicks.repeated += tick - first + 1u;
+                if (first == firstMissed || !session->IsUnsure()) break;
+            }
+            hasMissed = isPassed = false;
+            owesMemory = session->IsMemoryUnknown();
+            return sample;
+        };
         for (std::uint64_t tick = 0u;
-             tick < evaluationTicks && !session->IsComplete() && !windows.failed; ++tick) {
+             tick < evaluationTicks && !session->IsComplete() && !windows.failed && !(*state)->raceGivenUp &&
+             (!attemptLocalWindows || !(*state)->raceCompleted); ++tick) {
             // Targets whose samples only get worse with time cannot improve
             // past the incumbent's sample tick, so the attempt ends there
             // with exactly the result a full evaluation would give.
-            if (source == SearchWinnerSource::Mutation && best.evaluation && !windowed) {
+            if (source == SearchWinnerSource::Mutation && best.evaluation && !windowed && !referenceState) {
                 if (const std::optional<double> latest =
                             context.evaluator.LatestImprovingTimeMs(
                                     *best.evaluation)) {
                     const double ticks =
                             std::ceil(*latest / context.tickDurationMs);
-                    if (static_cast<double>(state.timeMs) >=
+                    if (static_cast<double>((*state)->timeMs) >=
                         ticks * context.tickDurationMs) {
                         break;
                     }
                 }
             }
-            CheckCancellation(context.control);
-            state = Require(context.sandbox.AdvanceTicks(1u),
-                            "advancing evaluation tick");
-            const double currentTimeSeconds =
-                    std::chrono::duration<double>(
-                            std::chrono::system_clock::now().time_since_epoch())
-                            .count();
-            const std::uint64_t conditionIterations =
-                    source == SearchWinnerSource::Baseline
-                    ? 0u
-                    : iterationIndex.value_or(0u) + 1u;
-            session->SetExecutionContext(
-                    {conditionIterations,
-                     lastImprovementTimeSeconds,
-                     context.searchStartedTimeSeconds,
-                     currentTimeSeconds});
-            const ConditionExecutionContext conditionContext{conditionIterations, lastImprovementTimeSeconds,
-                                                              context.searchStartedTimeSeconds, currentTimeSeconds};
+            // (asked for under a lock that all threads share)
+            if (tick % 32u == 0u) CheckCancellation(context.control);
+            // (the last tick of the batch has the checks after it)
+            if (skipsWorseTicks && drivenTick + 1u < drivenTickCount) {
+                const std::size_t worse = session->WorseTicks(
+                        drivenTicks, drivenTick, drivenTickCount - 1u, *best.evaluation);
+                if (worse != 0u) {
+                    drivenTick += worse;
+                    drivenTicks.Read(drivenTick - 1u, *ownStates[ownState]);
+                    previous = state = &ownStates[ownState];
+                    evaluatorCalls += worse;
+                    if (tick % 32u + worse >= 32u) CheckCancellation(context.control);
+                    tick += worse;
+                }
+            }
+            const bool passes = mayPassTicks &&
+                    (hasMissed || !session->MayImproveNext(**state, *best.evaluation));
+            if (!passes && drivenTick == drivenTickCount) record(true);
+            else record(false);
+            advance("advancing evaluation tick", passes);
+            passed = passes && ((*state)->raceGivenUp ||
+                                !session->MissedImprovement(**previous, **state, *best.evaluation));
+            if (passes && !passed && !hasMissed && !isShared((*state)->timeMs)) {
+                // The tick again, with its contact checks.
+                const std::size_t before = ownState ^ 1u;
+                std::optional<PhysicsSandboxStateView> shared;
+                const bool isOwn = previous == &ownStates[before];
+                if (!isOwn) shared = ownStates[before];
+                returnTo((*previous)->timeMs, before);
+                if (!isOwn) ownStates[before] = std::move(shared);
+                isPassed = false;
+                record(true);
+                Require(context.sandbox.AdvanceTicks(1u, *ownStates[ownState]), "advancing evaluation tick");
+            }
+            if ((*state)->raceGivenUp) break;
+            if (readsClock) {
+                conditionContext = conditionContextAt((*state)->timeMs,nowSeconds());
+                session->SetExecutionContext(conditionContext);
+            }
             const bool eligible = context.condition == nullptr ||
-                    (windowed ? context.condition->Tick(*previous, state, conditionContext, windows)
-                              : context.condition->Evaluate(*previous, state, conditionContext));
-            const std::optional<EvaluationSample> sample = eligible
-                    ? session->Observe(previous, state)
-                    : std::nullopt;
-            previous = state;
+                    (conditionTimeline ? context.condition->Tick(**previous, **state, conditionContext, windows)
+                                       : context.condition->Evaluate(**previous, **state, conditionContext));
+            if (!eligible) session->ObserveRejectedTick(**previous, **state);
             if (eligible) ++evaluatorCalls;
+            if (mayPassTicks && session->MissesTicks()) wereEligible.push_back(eligible);
+            if (passed) {
+                if (eligible && session->MissesTicks()) {
+                    if (!hasMissed && !owesMemory) firstMissed = tick;
+                    hasMissed = true;
+                    ++missedTicks.passed;
+                }
+                if ((*state)->raceCompleted) break;
+                continue;
+            }
+            if (compareAtEnd) {
+                const std::optional<double> sampleMs = eligible
+                        ? session->Accumulate(*previous, **state)
+                        : std::nullopt;
+                if (sampleMs) {
+                    // the state where the best was reached
+                    if (!onlyDrives && (!accumulated || *sampleMs == static_cast<double>((*state)->timeMs))) {
+                        cumulativeView = **state;
+                    }
+                    accumulated = true;
+                }
+                if ((*state)->raceCompleted) break;
+                continue;
+            }
+            const bool owedMemory = owesMemory && !hasMissed && eligible;
+            std::optional<EvaluationSample> sample = !eligible
+                    ? std::nullopt
+                    : hasMissed
+                    ? observeAgain(tick)
+                    : !referenceState && incumbent()
+                    ? session->ObserveForImprovement(*previous, **state, *incumbent())
+                    : session->Observe(*previous, **state);
+            if (owedMemory) {
+                if (session->IsUnsure()) sample = observeAgain(tick);
+                else owesMemory = session->IsMemoryUnknown();
+            }
             if (!sample) {
-                if (state.raceCompleted) break;
+                if ((*state)->raceCompleted) break;
                 continue;
             }
             if (!std::isfinite(sample->score) ||
@@ -2446,38 +2887,48 @@ SearchResult BasicBruteForceSearch::Run(
                 throw std::runtime_error(
                         "iteration evaluator returned a non-finite result");
             }
-            if (context.evaluator.CompareAtEndOnly()) {
-                // the state where the best was reached
-                if (sample->timeMs == static_cast<double>(state.timeMs)) {
-                    cumulativeView = state;
+            if (referenceState) {
+                // In this mode a candidate cannot change its own reference
+                // while it is still running. Rank its samples independently
+                // and compare only after all temporal conditions qualify it.
+                if (!cumulativeSample || ImprovesSearchResult(
+                            context.evaluator, *sample, inputCount, *cumulativeSample, inputCount)) {
+                    cumulativeSample = sample;
+                    if (!onlyDrives) cumulativeView = **state;
                 }
-                cumulativeSample = sample;
-                if (state.raceCompleted) break;
+                if ((*state)->raceCompleted) break;
                 continue;
             }
-            if (incumbent().evaluation &&
+            if (incumbent() &&
                 !ImprovesSearchResult(
                         context.evaluator,
                         *sample,
                         inputCount,
-                        *incumbent().evaluation,
-                        incumbent().inputs.size())) {
-                if (state.raceCompleted) break;
+                        *incumbent(),
+                        incumbentInputCount())) {
+                if ((*state)->raceCompleted) break;
                 continue;
             }
 
+            if (isBehindSandbox()) {
+                if (!windowed) return runWhole();
+                pendingSample = sample;
+                if ((*state)->raceCompleted) break;
+                continue;
+            }
+            pendingSample.reset();
             BestIteration &into = windowed ? (pending ? *pending : pending.emplace()) : best;
             into.evaluation = sample;
             into.source = source;
             into.iterationIndex = iterationIndex;
             into.mutationCount = mutationCount;
-            into.view = state;
+            into.view = **state;
             into.snapshot = Require(context.sandbox.CaptureState(),
                                     "capturing improved state");
             into.inputs = Require(context.sandbox.ReadInputs(),
                                   "reading improved inputs");
             if (windowed) {
-                if (state.raceCompleted) break;
+                if ((*state)->raceCompleted) break;
                 continue;
             }
             improved = true;
@@ -2485,29 +2936,44 @@ SearchResult BasicBruteForceSearch::Run(
                 ++mutationImprovementCount;
                 lastImprovementElapsed =
                         std::chrono::steady_clock::now() - started;
-                lastImprovementTimeSeconds = currentTimeSeconds;
+                lastImprovementTimeSeconds = readsClock ? conditionContext.currentTimeSeconds : nowSeconds();
                 reportLive(true);
             } else {
                 reportLive(false);
             }
-            if (state.raceCompleted) break;
+            if ((*state)->raceCompleted) break;
+        }
+        record(true);
+        if (needsNoContactChecks) context.sandbox.SetRecordContactChecks(true);
+        if (accumulated) {
+            cumulativeSample = session->Accumulated();
+            if (!std::isfinite(cumulativeSample->score) || !std::isfinite(cumulativeSample->timeMs)) {
+                throw std::runtime_error("iteration evaluator returned a non-finite result");
+            }
         }
         if (windowed) {
             // the rest of the windows, past the target's
             const std::uint64_t windowsEnd = std::min<std::uint64_t>(
                     static_cast<std::uint64_t>(context.condition->WindowsEndMs()), context.simulationHorizonMs);
-            while (!windows.failed && !state.raceCompleted && state.timeMs < windowsEnd) {
+            while (!windows.failed && !(*state)->raceCompleted && !(*state)->raceGivenUp &&
+                   (*state)->timeMs < windowsEnd) {
                 CheckCancellation(context.control);
-                const PhysicsSandboxStateView next = Require(context.sandbox.AdvanceTicks(1u), "advancing evaluation tick");
-                context.condition->Tick(state, next, {}, windows);
-                state = next;
+                advance("advancing evaluation tick");
+                if ((*state)->raceGivenUp) break;
+                const ConditionExecutionContext tailContext = referenceState || attemptLocalWindows
+                        ? conditionContextAt((*state)->timeMs,nowSeconds())
+                        : ConditionExecutionContext{};
+                context.condition->Tick(**previous, **state, tailContext, windows);
             }
             if (!context.condition->Met(windows)) {
                 pending.reset();
+                pendingSample.reset();
                 cumulativeSample.reset();
             }
+            if (pendingSample) return runWhole();
             if (pending) {
                 best = std::move(*pending);
+                best.clock = evidence;
                 improved = true;
                 if (source == SearchWinnerSource::Mutation) {
                     ++mutationImprovementCount;
@@ -2520,19 +2986,45 @@ SearchResult BasicBruteForceSearch::Run(
                 }
             }
         }
-        if (cumulativeSample &&
+        if (cumulativeSample && (!lease || (context.control && context.control->verifyOrderedAttempt)) &&
             (!best.evaluation || ImprovesSearchResult(
                     context.evaluator, *cumulativeSample, inputCount,
                     *best.evaluation, best.inputs.size()))) {
+            if (isBehindSandbox()) return runWhole();
+            auto inputs = Require(context.sandbox.ReadInputs(),
+                                  "reading improved inputs");
+            auto snapshot = Require(context.sandbox.CaptureState(),
+                                    "capturing improved state");
+            if (cumulativeView.timeMs != (*state)->timeMs) {
+                // Scripted targets retain the tick at which the first
+                // objective was best. Qualification may not finish until much
+                // later. Rebuild only a qualified winner, using its full,
+                // final input timeline, and leave the attempt at its end.
+                const auto initial = Require(context.sandbox.RestoreState(branch),
+                                             "restoring qualified attempt's branch");
+                Require(context.sandbox.ReplaceInputs(inputs),
+                        "applying qualified attempt's inputs");
+                const auto scored = AdvanceTo(context.sandbox, initial.timeMs,
+                                              cumulativeView.timeMs, context.tickDurationMs,
+                                              context.control);
+                if (!SameState(scored, cumulativeView)) {
+                    throw std::runtime_error(
+                            "qualified attempt does not reproduce its scoring tick");
+                }
+                auto scoringSnapshot = Require(context.sandbox.CaptureState(),
+                                               "capturing qualified scoring tick");
+                Require(context.sandbox.RestoreState(snapshot),
+                        "restoring qualified attempt's end");
+                snapshot = std::move(scoringSnapshot);
+            }
+            best.clock = evidence;
             best.evaluation = *cumulativeSample;
             best.source = source;
             best.iterationIndex = iterationIndex;
             best.mutationCount = mutationCount;
-            best.view = state;
-            best.snapshot = Require(context.sandbox.CaptureState(),
-                                    "capturing improved state");
-            best.inputs = Require(context.sandbox.ReadInputs(),
-                                  "reading improved inputs");
+            best.view = cumulativeView;
+            best.snapshot = std::move(snapshot);
+            best.inputs = std::move(inputs);
             improved = true;
             if (source == SearchWinnerSource::Mutation) {
                 ++mutationImprovementCount;
@@ -2550,8 +3042,13 @@ SearchResult BasicBruteForceSearch::Run(
         if (context.control != nullptr &&
             context.control->attemptCompleted) {
             std::optional<SearchLiveUpdate> attempt;
+            if (cumulativeSample && source == SearchWinnerSource::Mutation && context.control->mayBecomeBest &&
+                !context.control->mayBecomeBest(*cumulativeSample, inputCount))
+                cumulativeSample.reset();
+            if (cumulativeSample && onlyDrives) return runWhole();
             if (cumulativeSample) {
                 attempt.emplace();
+                attempt->windowClock = evidence;
                 attempt->winnerSource = source;
                 attempt->winningIterationIndex = iterationIndex;
                 attempt->winningMutationCount = mutationCount;
@@ -2568,7 +3065,11 @@ SearchResult BasicBruteForceSearch::Run(
                         cumulativeSample->objectiveScores;
                 attempt->metricValues =
                         cumulativeSample->metricValues;
+                if (referenceState)
+                    attempt->orderedReadings = std::make_shared<const std::vector<NativeConditionReading>>(
+                            context.condition->ReadLastImprovementState(cumulativeView));
             }
+            if (keepsCompleted) lastCompleted = attempt;
             context.control->attemptCompleted(
                     iterationIndex, std::move(attempt));
         }
@@ -2577,10 +3078,15 @@ SearchResult BasicBruteForceSearch::Run(
 
     ReportProgress(context.control, SearchProgressStage::Baseline, 0u);
     evaluateTimeline(
-            SearchWinnerSource::Baseline,
-            std::nullopt,
+            lease ? SearchWinnerSource::Mutation : SearchWinnerSource::Baseline,
+            lease ? std::optional<std::uint64_t>(lease->id) : std::nullopt,
             0u,
             baselineInputs.size());
+    if (referenceState && !best.evaluation) {
+        if (context.control && context.control->iterationLimit == 0u) throw NoEligibleEvaluation();
+        throw std::invalid_argument("The base run has no score to seed the last improvement's car. "
+                                    "Check the target and the other Conditions lines.");
+    }
     reportLive(true);
     ReportProgress(context.control, SearchProgressStage::Mutations, 0u);
 
@@ -2598,34 +3104,241 @@ SearchResult BasicBruteForceSearch::Run(
     std::vector<PhysicsSandboxInputEvent> mutationBaselineInputs =
             baselineInputs;
     std::uint64_t mutationBaselineGeneration = 0u;
+    const bool mayReuseTrace = current.playMode == forevervalidator::PlayMode::Race &&
+            !current.stuntsScore && context.condition == nullptr &&
+            CanReuseVelocityScore(context.evaluator) &&
+            (context.control == nullptr || !context.control->attemptCompleted);
+    // An attempt's result depends on its inputs and the best to beat alone:
+    // one that repeats an earlier one is known.
+    const bool mayRepeat = !leasing &&
+            !(context.condition != nullptr &&
+              (context.condition->UsesSearchClock() || context.condition->UsesAttemptNumber())) &&
+            !context.evaluator.UsesSearchClock() && !context.evaluator.UsesAttemptNumber() &&
+            (context.control == nullptr ||
+             (!context.control->recordWindowClock && !context.control->verifyWindowClock &&
+              !context.control->verifyOrderedAttempt));
+    KnownAttempts knownAttempts;
+    std::optional<DrivingInputTrace> mutationBaselineTrace;
+    if (mayReuseTrace) mutationBaselineTrace.emplace(mutationBaselineInputs, context.tickDurationMs);
+    const auto originalEvaluation = best.evaluation;
+    auto mutationBaselineEvaluation = originalEvaluation;
+    // Tree and Adaptive with the last improvement's car: each attempt
+    // changes a few segments of the inputs (segment_attempts.h).
+    const std::uint64_t firstIteration = iterationIndex;
+    std::optional<SegmentSchedule> segmentSchedule;
+    std::optional<SegmentAttempts> segmentAttempts;
+    std::vector<MutationTimeRange> segments;
+    if (treeSettings_ && referenceState &&
+        (context.control == nullptr || context.control->iterationLimit != 0u)) {
+        const MutationTimeRange window = context.mutator.AffectedTimeRange();
+        segments = TreeSegmentRanges(window.minimumTimeMs, std::min(window.maximumTimeMs, evaluationPlan.endTimeMs),
+                                     treeSettings_->segmentCount, context.tickDurationMs);
+        segmentAttempts.emplace(context.mutator, segments, context.tickDurationMs, branchStartMs);
+        segmentSchedule.emplace(static_cast<std::uint32_t>(segments.size()), *treeSettings_);
+    }
+    const auto sameInputs = [](const auto &left, const auto &right) {
+        return std::equal(left.begin(), left.end(), right.begin(), right.end(), SameInputEvent);
+    };
+    std::optional<bool> sharedOutsidePatch;
+    if (context.control == nullptr || context.control->iterationLimit != 0u) {
+        const std::uint64_t lastChangeMs = static_cast<std::uint64_t>(std::max<std::int64_t>(
+                0, std::min<std::int64_t>(context.mutator.AffectedTimeRange().maximumTimeMs,
+                                          conditionTimeline ? static_cast<std::int64_t>(context.simulationHorizonMs)
+                                                            : evaluationPlan.endTimeMs)));
+        unchangedRun.emplace(branch, branchTimeMs, conditionTimeline ? branchTimeMs : preEvaluationTimeMs,
+                             lastChangeMs, context.tickDurationMs, recordsContactChecks);
+        unchangedRun->SetInputs(mutationBaselineInputs);
+    }
+    // Brings the sandbox to an attempt's start with its inputs replaced. A
+    // patch replaces the branch's own inputs: where the unchanged ones differ
+    // from those outside of it too, the attempt runs from the branch.
+    const auto beginAttempt = [&](MutationResult &mutation) {
+        const auto before = [](const PhysicsSandboxInputEvent &event, std::int64_t timeMs) {
+            return event.timeMs < timeMs;
+        };
+        const auto after = [](std::int64_t timeMs, const PhysicsSandboxInputEvent &event) {
+            return timeMs < event.timeMs;
+        };
+        sharesUnchangedRun = false;
+        attemptStartMs = branchTimeMs;
+        const std::int64_t horizonMs = context.simulationHorizonMs;
+        if (!mutation.windowPatch) {
+            std::vector<PhysicsSandboxInputEvent> &inputs = mutation.inputs;
+            if (!unchangedRun) {
+                Require(context.sandbox.RestoreState(branch), "restoring branch state");
+                Require(context.sandbox.ReplaceInputs(std::move(inputs)), "replacing iteration inputs");
+                return;
+            }
+            const auto [first, unchangedFirst] = std::mismatch(
+                    inputs.begin(), inputs.end(), mutationBaselineInputs.begin(), mutationBaselineInputs.end(),
+                    SameInputEvent);
+            std::int64_t changedMs = std::numeric_limits<std::int64_t>::max();
+            if (first != inputs.end()) changedMs = first->timeMs;
+            if (unchangedFirst != mutationBaselineInputs.end())
+                changedMs = std::min<std::int64_t>(changedMs, unchangedFirst->timeMs);
+            attemptStartMs = unchangedRun->Start(context.sandbox, changedMs, context.control);
+            sharesUnchangedRun = attemptStartMs != branchTimeMs;
+            // The last event that differs, and a window up to it.
+            const auto [last, unchangedLast] = std::mismatch(
+                    inputs.rbegin(), std::make_reverse_iterator(first), mutationBaselineInputs.rbegin(),
+                    std::make_reverse_iterator(unchangedFirst), SameInputEvent);
+            const std::int64_t startMs = static_cast<std::int64_t>(attemptStartMs);
+            std::int64_t lastMs = startMs;
+            if (last != inputs.rend()) lastMs = std::max<std::int64_t>(lastMs, last->timeMs);
+            if (unchangedLast != mutationBaselineInputs.rend())
+                lastMs = std::max<std::int64_t>(lastMs, unchangedLast->timeMs);
+            lastMs += (context.tickDurationMs - lastMs % context.tickDurationMs) % context.tickDurationMs;
+            if (!unchangedRun->HoldsInputs() || lastMs > horizonMs) {
+                Require(context.sandbox.ReplaceInputs(std::move(inputs)), "replacing iteration inputs");
+                return;
+            }
+            Require(context.sandbox.ReplaceInputWindow(
+                            startMs, lastMs,
+                            {std::lower_bound(inputs.begin(), inputs.end(), startMs, before),
+                             std::upper_bound(inputs.begin(), inputs.end(), lastMs, after)}),
+                    "replacing iteration input window");
+            return;
+        }
+        MutationWindowPatch &patch = *mutation.windowPatch;
+        patch.minimumTimeMs = std::min(patch.minimumTimeMs, horizonMs);
+        patch.maximumTimeMs = std::min(patch.maximumTimeMs, horizonMs);
+        for (PhysicsSandboxInputEvent &event : patch.events) {
+            event.timeMs = std::min<std::int64_t>(event.timeMs, horizonMs);
+        }
+        if (unchangedRun && !sharedOutsidePatch) {
+            sharedOutsidePatch = mutationBaselineInputs.size() == baselineInputs.size() &&
+                    sameInputs(mutationBaselineInputs, baselineInputs);
+            if (!*sharedOutsidePatch) {
+                const auto outside = [&](const std::vector<PhysicsSandboxInputEvent> &inputs) {
+                    auto first = std::lower_bound(inputs.begin(), inputs.end(), patch.minimumTimeMs, before);
+                    std::vector<PhysicsSandboxInputEvent> rest(inputs.begin(), first);
+                    rest.insert(rest.end(), std::upper_bound(first, inputs.end(), patch.maximumTimeMs, after),
+                                inputs.end());
+                    return std::make_pair(static_cast<std::size_t>(first - inputs.begin()), std::move(rest));
+                };
+                const auto unchanged = outside(mutationBaselineInputs), own = outside(baselineInputs);
+                sharedOutsidePatch = unchanged.first == own.first && sameInputs(unchanged.second, own.second);
+            }
+        }
+        if (unchangedRun && *sharedOutsidePatch) {
+            const auto first = std::lower_bound(mutationBaselineInputs.begin(), mutationBaselineInputs.end(),
+                                                patch.minimumTimeMs, before);
+            const auto last = std::upper_bound(first, mutationBaselineInputs.end(), patch.maximumTimeMs, after);
+            const auto differs = std::mismatch(patch.events.begin(), patch.events.end(), first, last, SameInputEvent);
+            std::int64_t changedMs = std::numeric_limits<std::int64_t>::max();
+            if (differs.first != patch.events.end()) changedMs = differs.first->timeMs;
+            if (differs.second != last) changedMs = std::min<std::int64_t>(changedMs, differs.second->timeMs);
+            attemptStartMs = unchangedRun->Start(context.sandbox, changedMs, context.control);
+            sharesUnchangedRun = attemptStartMs != branchTimeMs;
+            if (static_cast<std::int64_t>(attemptStartMs) > patch.minimumTimeMs) {
+                // The inputs before the start are the same and past.
+                patch.minimumTimeMs = std::min(static_cast<std::int64_t>(attemptStartMs), patch.maximumTimeMs);
+                patch.events.erase(patch.events.begin(),
+                                   std::lower_bound(patch.events.begin(), patch.events.end(),
+                                                    patch.minimumTimeMs, before));
+            }
+        } else {
+            Require(context.sandbox.RestoreState(branch), "restoring branch state");
+        }
+        Require(context.sandbox.ReplaceInputWindow(patch.minimumTimeMs, patch.maximumTimeMs, std::move(patch.events)),
+                "replacing iteration input window");
+    };
+    const auto mutationBaselineChanged = [&] {
+        sharedOutsidePatch.reset();
+        knownAttempts.Forget();
+        if (mutationBaselineTrace) mutationBaselineTrace.emplace(mutationBaselineInputs, context.tickDurationMs);
+        if (unchangedRun) unchangedRun->SetInputs(mutationBaselineInputs);
+        if (referenceState) pruneRedundantAnalogInsertions = mayPrune(mutationBaselineInputs);
+    };
     // Several devices on one search (this thread one of a CPU device's): the
     // candidates come from the search's one sequence, a block at a time.
     const bool claiming = context.control != nullptr &&
             static_cast<bool>(context.control->claimIterations);
     std::uint64_t claimedNext = 0u, claimedEnd = 0u;
+    std::optional<std::uint64_t> sharedRevision;
+    // What the attempts change from here on: another thread's best, or this
+    // one's (nullopt).
+    const auto takeBase = [&](std::optional<std::vector<PhysicsSandboxInputEvent>> sharedBaseline) {
+        if (mayReuseTrace) {
+            if (!sharedBaseline || sameInputs(*sharedBaseline, best.inputs))
+                mutationBaselineEvaluation = best.evaluation;
+            else if (sameInputs(*sharedBaseline, baselineInputs))
+                mutationBaselineEvaluation = originalEvaluation;
+            else
+                mutationBaselineEvaluation.reset();
+        }
+        if (sameInputs(sharedBaseline ? *sharedBaseline : best.inputs, mutationBaselineInputs)) return;
+        mutationBaselineInputs = sharedBaseline ? std::move(*sharedBaseline) : best.inputs;
+        ++mutationBaselineGeneration;
+        mutationBaselineChanged();
+    };
+    // While improvements are collected: the attempt's base. False: the
+    // search stopped while this thread waited for the others.
+    std::optional<std::uint64_t> collection;
+    const auto enterCollection = [&](std::uint64_t attempt) {
+        const std::uint64_t now = collections.Of(attempt);
+        if (leasing || !collections.On() || collection == now) return true;
+        collection = now;
+        std::optional<std::vector<PhysicsSandboxInputEvent>> base;
+        if (context.control != nullptr && context.control->collectedBase) {
+            base = context.control->collectedBase(now, CollectedBest(best));
+            if (StopRequested(context.control)) return false;
+        } else {
+            if (context.control != nullptr && context.control->promotedBaselineInputs)
+                base = context.control->promotedBaselineInputs();
+            if (!base && best.source == SearchWinnerSource::Mutation) base = best.inputs;
+        }
+        if (base && !sameInputs(*base, mutationBaselineInputs)) takeBase(std::move(base));
+        return true;
+    };
     while (!StopRequested(context.control) &&
            !IterationLimitReached(context.control, iterations)) {
+        // (before this thread takes its turn: it may wait for the others)
+        if (!claiming && !enterCollection(iterationIndex)) break;
         if (!WaitForCpuTurn(context.control)) break;
+        if (leasing) {
+            lease = context.control->leaseOrderedCpuAttempt();
+            if (!lease) break;
+            iterationIndex = lease->id;
+            if (autoPromoteBest && mutationBaselineGeneration != lease->BaseEpoch()) {
+                mutationBaselineInputs = lease->BaseInputs();
+                mutationBaselineGeneration = lease->BaseEpoch();
+                mutationBaselineChanged();
+            }
+        }
         BeginIteration(context.control);
         if (claiming) {
             if (claimedNext == claimedEnd) {
-                constexpr std::uint32_t kClaimedBlock = 256u;
-                claimedNext = context.control->claimIterations(kClaimedBlock);
-                claimedEnd = claimedNext + kClaimedBlock;
+                // (one that is waited for: the pool ranks attempts in ID order)
+                const std::uint32_t block = context.control->attemptCompleted ? 1u : 256u;
+                claimedNext = context.control->claimIterations(block);
+                claimedEnd = claimedNext + block;
             }
             iterationIndex = claimedNext++;
+            if (!enterCollection(iterationIndex)) break;
         }
-        Require(context.sandbox.RestoreState(branch),
-                "restoring branch state");
-        MutationResult mutation = context.mutator.Mutate(
-                {mutationBaselineInputs,
-                 iterationIndex,
-                 0u,
-                 context.tickDurationMs,
-                 earliestMutationTimeMs,
-                 true,
-                 mutationBaselineGeneration,
-                 pruneRedundantAnalogInsertions});
+        MutationResult mutation;
+        if (segmentAttempts) {
+            const std::optional<std::uint64_t> improvedAt = lease ? lease->accepted->winningIterationIndex
+                    : best.source == SearchWinnerSource::Mutation ? best.iterationIndex : std::nullopt;
+            mutation = segmentAttempts->Draw(
+                    mutationBaselineInputs, iterationIndex,
+                    segmentSchedule->ChangedSegments(
+                            AttemptsSinceImprovement(iterationIndex, improvedAt, firstIteration)),
+                    pruneRedundantAnalogInsertions);
+        } else {
+            MutationRequest draw{mutationBaselineInputs,
+                                 iterationIndex,
+                                 0u,
+                                 context.tickDurationMs,
+                                 referenceState ? branchStartMs : earliestMutationTimeMs,
+                                 !referenceState,
+                                 mutationBaselineGeneration,
+                                 pruneRedundantAnalogInsertions};
+            // (as the other engines draw it)
+            draw.keepInputTimes = referenceState;
+            mutation = context.mutator.Mutate(draw);
+        }
         CheckCancellation(context.control);
         ++iterations;
         bool improved = false;
@@ -2636,41 +3349,82 @@ SearchResult BasicBruteForceSearch::Run(
                               mutationBaselineInputs,
                               *mutation.windowPatch)
                     : mutation.inputs.size();
-            if (mutation.windowPatch) {
-                mutation.windowPatch->minimumTimeMs = std::min(
-                        mutation.windowPatch->minimumTimeMs,
-                        static_cast<std::int64_t>(
-                                context.simulationHorizonMs));
-                mutation.windowPatch->maximumTimeMs = std::min(
-                        mutation.windowPatch->maximumTimeMs,
-                        static_cast<std::int64_t>(
-                                context.simulationHorizonMs));
-                for (PhysicsSandboxInputEvent &event :
-                     mutation.windowPatch->events) {
-                    event.timeMs = std::min<std::int64_t>(
-                            event.timeMs, context.simulationHorizonMs);
-                }
-                Require(context.sandbox.ReplaceInputWindow(
-                                mutation.windowPatch->minimumTimeMs,
-                                mutation.windowPatch->maximumTimeMs,
-                                std::move(mutation.windowPatch->events)),
-                        "replacing iteration input window");
-            } else {
-                Require(context.sandbox.ReplaceInputs(
-                                std::move(mutation.inputs)),
-                        "replacing iteration inputs");
+            // The score is already known when this draw has the same
+            // held controls as the evaluated base. Keep the draw count,
+            // its ID and mutation metrics. A shorter equal-score script
+            // might win on the input count tie-break; run those unchanged.
+            // Equal draws still count, even if an unbounded search keeps
+            // seeing only these until the user stops it.
+            const bool knownCannotWin = mutationBaselineTrace && mutationBaselineEvaluation &&
+                    best.evaluation && !ImprovesSearchResult(
+                            context.evaluator, *mutationBaselineEvaluation, inputCount,
+                            *best.evaluation, best.inputs.size()) &&
+                    (mutation.windowPatch
+                            ? (mutation.windowPatch->maximumTimeMs <= context.simulationHorizonMs &&
+                               mutationBaselineTrace->Same(*mutation.windowPatch))
+                            : mutationBaselineTrace->Same(mutation.inputs));
+            const KnownAttempt *known = nullptr;
+            if (!knownCannotWin && mayRepeat) {
+                known = knownAttempts.Find(mutation);
+                if (known != nullptr && inputCount < known->inputCount) known = nullptr;
             }
-            improved = evaluateTimeline(
-                    SearchWinnerSource::Mutation,
-                    iterationIndex,
-                    mutation.mutationCount,
-                    inputCount);
-            if (improved && autoPromoteBest_) {
-                best.mutationCount = EffectiveInputChangeCount(
-                        baselineInputs, best.inputs);
+            if (known != nullptr) {
+                evaluatorCalls += known->evaluatorCalls;
+                if (context.control != nullptr && context.control->attemptCompleted) {
+                    std::optional<SearchLiveUpdate> completed = known->completed;
+                    if (completed) {
+                        completed->winningIterationIndex = iterationIndex;
+                        completed->winningMutationCount = mutation.mutationCount;
+                        beginAttempt(mutation);
+                        completed->bestInputs = Require(
+                                context.sandbox.ReadInputs(), "reading completed attempt inputs");
+                    }
+                    context.control->attemptCompleted(iterationIndex, std::move(completed));
+                }
+            } else if (!knownCannotWin) {
+                beginAttempt(mutation);
+                keepsCompleted = mayRepeat;
+                const std::uint64_t evaluatorCallsBefore = evaluatorCalls;
+                const auto evaluate = [&] {
+                    improved = evaluateTimeline(
+                            SearchWinnerSource::Mutation,
+                            iterationIndex,
+                            mutation.mutationCount,
+                            inputCount);
+                };
+                evaluate();
+                if (needsWholeRun) {
+                    std::vector<PhysicsSandboxInputEvent> inputs = Require(
+                            context.sandbox.ReadInputs(), "reading iteration inputs");
+                    sharesUnchangedRun = false;
+                    attemptStartMs = branchTimeMs;
+                    Require(context.sandbox.RestoreState(branch), "restoring branch state");
+                    Require(context.sandbox.ReplaceInputs(std::move(inputs)), "replacing iteration inputs");
+                    evaluate();
+                    needsWholeRun = false;
+                }
+                if (improved) {
+                    knownAttempts.Forget();
+                } else if (mayRepeat) {
+                    knownAttempts.Keep({inputCount, evaluatorCalls - evaluatorCallsBefore, std::move(lastCompleted)});
+                }
+                if (improved && autoPromoteBest) {
+                    best.mutationCount = EffectiveInputChangeCount(
+                            baselineInputs, best.inputs);
+                }
             }
         }
-        if (autoPromoteBest_) {
+        // An attempt that changed nothing ran nothing, but its ID is waited for.
+        if (mutation.mutationCount == 0u && context.control != nullptr && context.control->attemptCompleted) {
+            context.control->attemptCompleted(iterationIndex, std::nullopt);
+        }
+        // (the shared best is asked for when there may be another)
+        std::optional<std::uint64_t> revision;
+        if (context.control != nullptr && context.control->promotedBaselineRevision)
+            revision = context.control->promotedBaselineRevision();
+        if (autoPromoteBest && !leasing && !collections.On() &&
+            (improved || !revision || revision != sharedRevision)) {
+            sharedRevision = revision;
             std::optional<std::vector<PhysicsSandboxInputEvent>>
                     sharedBaseline;
             if (context.control != nullptr &&
@@ -2678,17 +3432,10 @@ SearchResult BasicBruteForceSearch::Run(
                 sharedBaseline =
                         context.control->promotedBaselineInputs();
             }
-            if (sharedBaseline) {
-                mutationBaselineInputs =
-                        std::move(*sharedBaseline);
-                ++mutationBaselineGeneration;
-            } else if (improved) {
-                mutationBaselineInputs = best.inputs;
-                ++mutationBaselineGeneration;
-            }
+            if (sharedBaseline || improved) takeBase(std::move(sharedBaseline));
         }
         reportLive(false);
-        if (claiming) continue;
+        if (claiming || leasing) continue;
         if (iterationIndex >
             std::numeric_limits<std::uint64_t>::max() -
                     iterationIndexStride) {
@@ -2698,9 +3445,12 @@ SearchResult BasicBruteForceSearch::Run(
     }
 
     CheckCancellation(context.control);
+    if (context.control != nullptr && context.control->collectedBase)
+        context.control->collectedBase(kNoCollection, CollectedBest(best));
     reportLive(true);
     if (!best.evaluation || !best.snapshot) {
-        throw NoEligibleEvaluation();
+        const AttemptWindowCounts counts{iterations, evaluatorCalls, totalMutationCount};
+        throw NoEligibleEvaluation(counts);
     }
     const PhysicsSandboxStateView restored = Require(
             context.sandbox.RestoreState(*best.snapshot),
@@ -2734,7 +3484,7 @@ SearchResult BasicBruteForceSearch::Run(
             *best.snapshot,
             best.evaluation->objectiveScores,
             best.evaluation->metricValues,
-            std::nullopt};
+            best.clock};
 }
 
 }  // namespace forevertas

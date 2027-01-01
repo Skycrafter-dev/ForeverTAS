@@ -6,6 +6,8 @@ import ForeverTAS.Viewer 1.0
 // The guided first run over the window (Guide, C++): a ring around the
 // control a step is about, the step's card beside it, and on a first launch
 // the offer to start it. Nothing else here takes the pointer.
+// (in the window's own pixels, as Guide's places are: the cards are drawn
+// at the interface's size)
 Item {
     id: root
     anchors.fill: parent
@@ -59,7 +61,9 @@ Item {
         visible: Guide.active
         width: 390
         height: content.implicitHeight + 36
-        readonly property point at: Guide.cardPosition(Qt.size(width, height), Qt.size(root.width, root.height), Guide.area)
+        scale: AppTheme.zoom
+        transformOrigin: Item.TopLeft
+        readonly property point at: Guide.cardPosition(Qt.size(width * scale, height * scale), Qt.size(root.width, root.height), Guide.area)
         x: at.x
         y: at.y
         Behavior on x { NumberAnimation { duration: 260; easing.type: Easing.OutCubic } }
@@ -209,9 +213,11 @@ Item {
         visible: root.offering
         width: 360
         height: offer.implicitHeight + 36
+        scale: AppTheme.zoom
+        transformOrigin: Item.BottomRight
         anchors.right: parent.right
         anchors.bottom: parent.bottom
-        anchors.margins: 24
+        anchors.margins: 24 * scale
         radius: 14 * AppTheme.cornerScale
         color: AppTheme.overlayStrong
         border.width: 1

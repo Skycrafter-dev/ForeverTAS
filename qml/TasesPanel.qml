@@ -563,6 +563,28 @@ FocusScope {
 
     GlassMenu {
         id: tasMenu
+        objectName: "tasContextMenu"
+        property var comparisonOwner: null
+        property string comparisonContext: ""
+        property string comparisonTasId: ""
+        onAboutToShow: {
+            comparisonOwner = root.viewer
+            comparisonContext = root.viewer.comparisonSourceContext()
+            comparisonTasId = root.selectedId
+        }
+        ThemedMenuItem {
+            objectName: "tasMenuCompare"
+            text: qsTr("Use as comparison car")
+            enabled: !!root.selected && root.selected.id === tasMenu.comparisonTasId &&
+                     tasMenu.comparisonOwner === root.viewer && root.viewer.loaded && !root.viewer.loading &&
+                     !root.viewer.comparisonLoading && root.selected.mapKey === root.viewer.loadedMapKey &&
+                     root.selected.baseScript.length > 0
+            onTriggered: {
+                const tas = root.tabs.findTas(tasMenu.comparisonTasId)
+                if (tas && tasMenu.comparisonOwner === root.viewer && tas.id === root.selectedId)
+                    root.viewer.loadComparisonInputs(tas.baseScript, tas.name, tasMenu.comparisonContext, tas.mapKey)
+            }
+        }
         ThemedMenuItem {
             text: qsTr("Open in this tab")
             enabled: root.selected !== null && !root.controller.running && root.selected !== root.shownTas

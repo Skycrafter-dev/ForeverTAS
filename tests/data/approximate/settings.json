@@ -1,0 +1,10 @@
+{
+    "drive/gamepadDeadzone": "0.12",
+    "setups/hiddenBuiltIns": "",
+    "setups/own": "[{\"autorestart\":{\"attempts\":\"1000\",\"attemptsEnabled\":false,\"duration\":\"00:05:00\",\"fromFirstValid\":false,\"goal\":\"\",\"goalColumn\":0,\"goalEnabled\":false,\"stall\":\"00:01:00\",\"stallEnabled\":false,\"timeEnabled\":false},\"code\":\"FT丽簄堈併尮燨詵订䚡冇幑侶吏坒鉟破䄾咙慔惦一市斶藠熅䘓楬張斕嗠億㤍饖榶躢\",\"description\":\"\",\"id\":\"6c0d4341-2c3d-464f-88b5-cb6a568ca86b\",\"name\":\"Fast try\",\"parts\":[\"passes\",\"target\",\"place\",\"conditions\",\"search\",\"end\",\"autorestart\",\"physics\"],\"physics\":{\"approximate\":true,\"tolerance\":5}}]",
+    "tabs/searchSetupOf03Imported": "true",
+    "triggers/00112233445566778899aabbccddeeff/targets/cuboids": "{\"targets\":[{\"angles\":[0,0,0],\"center\":[0,0,0],\"id\":\"abb268f1-fa8d-460c-bfa0-4c075074636c\",\"name\":\"Box 1\",\"size\":[10,10,10]}],\"version\":1}",
+    "triggers/00112233445566778899aabbccddeeff/targets/customVolumes": "{\"targets\":[{\"depth\":5,\"id\":\"e80f365f-993b-499b-95b1-8605c0da00b0\",\"name\":\"Shape 1\",\"origin\":[0,0,0],\"plane\":\"xz\",\"vertices\":[[-5,-5],[5,-5],[0,5]]}],\"version\":1}",
+    "triggers/00112233445566778899aabbccddeeff/targets/poses": "{\"targets\":[{\"id\":\"d5430f4a-6a1e-4c46-8662-5bf20dbc4988\",\"name\":\"Pose 1\",\"position\":[0,0,0],\"rotation\":[0,0,0]}],\"version\":2}",
+    "viewer/telemetryLanguage": "2"
+}

@@ -18,6 +18,9 @@ std::unique_ptr<IterationEvaluator> CreateVelocityEvaluator(
         const OptionSettings &settings,
         std::uint32_t tickDurationMs);
 
+// This built-in uses only the replay state, never search time or draw ID.
+bool CanReuseVelocityScore(const IterationEvaluator &evaluator);
+
 }  // namespace forevertas
 
 #endif

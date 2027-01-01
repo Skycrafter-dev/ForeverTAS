@@ -86,7 +86,7 @@ QStringList ChoiceVocabulary(const QList<BeamChoice>&choices){
  }
  out.removeDuplicates();return out;
 }
-ChoiceSelection ResolveChoiceAnswer(const QString&raw,const QList<BeamChoice>&choices){
+ChoiceSelection ResolveChoiceAnswer(const QString&raw,const QList<BeamChoice>&choices,bool explicitOptionNumber){
  if(choices.isEmpty()||raw.size()>60||raw.contains('\n')||raw.contains('\r')||raw.contains(QChar::Null))return {};
  auto original=raw.simplified().toLower();
  // A decoder may emit a single trailing punctuation mark. Never drop words,
@@ -98,6 +98,17 @@ ChoiceSelection ResolveChoiceAnswer(const QString&raw,const QList<BeamChoice>&ch
  static const QStringList ord{"first","second","third","fourth","fifth","sixth","seventh","eighth","ninth","tenth","eleventh","twelfth"};
  static const QRegularExpression ordinal(R"(^(?:the |choose |pick |use )?(?:the )?(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|eleventh|twelfth)(?: one| option| choice)?[.!?]?$)");
  if(auto m=ordinal.match(original);m.hasMatch()){const int index=int(ord.indexOf(m.captured(1)));if(index>=0&&index<choices.size())return {ChoiceAnswer::Select,index};return {};}
+ if(explicitOptionNumber){
+     static const QRegularExpression choiceNumber(
+         R"(^(?:choose |pick |use )?(?:the )?(?:option|choice) (1[0-2]|[1-9]|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)$)");
+     if(const auto m=choiceNumber.match(original);m.hasMatch()){
+         static const QStringList words{"one","two","three","four","five","six","seven","eight","nine","ten","eleven","twelve"};
+         bool ok=false;const auto token=m.captured(1);const auto number=token.toInt(&ok);
+         const int index=ok?number-1:int(words.indexOf(token));
+         if(index>=0 && index<choices.size())return {ChoiceAnswer::Select,index};
+         return {};
+     }
+ }
  static const QRegularExpression numeric(R"(^[-+]?[0-9]+(?:\.[0-9]+)?$)");
  if(!numeric.match(s).hasMatch())return {};
  bool ok=false;const double number=s.toDouble(&ok);if(!ok||!std::isfinite(number))return {};

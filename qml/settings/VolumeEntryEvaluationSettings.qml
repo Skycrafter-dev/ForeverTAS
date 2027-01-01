@@ -45,23 +45,6 @@ ColumnLayout {
         : controller.cuboidTargets.selectedIndex
     spacing: 8
 
-    // set once its Loader drops these settings (another target picked, or
-    // undo): a call queued before that must not touch the dropped list
-    property bool dropped: false
-    Component.onDestruction: dropped = true
-
-    // The list follows targetOptions through its binding; a new list resets
-    // its current entry, so the picked one is shown again after the change.
-    function showSelectedTarget() {
-        if (!controller || dropped)
-            return
-        targetSelector.currentIndex = selectedOptionIndex
-    }
-
-    onControllerChanged: Qt.callLater(showSelectedTarget)
-    onTargetOptionsChanged: Qt.callLater(showSelectedTarget)
-    onSelectedOptionIndexChanged: Qt.callLater(showSelectedTarget)
-
     RowLayout {
         Layout.fillWidth: true
         spacing: 6
@@ -73,25 +56,24 @@ ColumnLayout {
             Layout.fillWidth: true
             model: root.targetOptions
             textRole: "name"
-            currentIndex: root.selectedOptionIndex
+            selectedIndex: root.selectedOptionIndex
             enabled: !root.controller.running
                      && !root.controller.customVolumeDrawing
             onActivated: index => {
                 const option = root.targetOptions[index]
-                // Cuboids and polygon volumes are judged the same way.
+                const controller = root.controller
+                // Boxes and shapes are judged the same way: the measure stays
+                // across the switch. (The panel's Loader may replace this item.)
                 const measure = root.measure
                 if (option.kind === "custom") {
-                    root.controller.customVolumeTargets.selectTarget(
-                        option.index)
-                    root.controller.evaluationTargetId =
-                        "custom-volume-entry-time"
+                    controller.customVolumeTargets.selectTarget(option.index)
+                    controller.evaluationTargetId = "custom-volume-entry-time"
                 } else {
-                    root.controller.cuboidTargets.selectTarget(option.index)
-                    root.controller.evaluationTargetId = "volume-entry-time"
+                    controller.cuboidTargets.selectTarget(option.index)
+                    controller.evaluationTargetId = "volume-entry-time"
                 }
-                if (root.measure !== measure)
-                    root.controller.setEvaluationTargetSetting("measure",
-                                                               measure)
+                if (controller.evaluationTargetSettings["measure"] !== measure)
+                    controller.setEvaluationTargetSetting("measure", measure)
             }
         }
         ThemeControls.ThemedButton {
@@ -120,6 +102,7 @@ ColumnLayout {
     ChoiceStrip {
         helpId: "volume-entry.measure"
         stripObjectName: "shapeMeasureCombo"
+        wrapChoices: true
         label: qsTr("Measure")
         options: [
             { label: qsTr("Earliest entry"), value: "time" },

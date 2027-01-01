@@ -22,15 +22,18 @@ std::unique_ptr<SearchAlgorithm> CreateBasicBruteForceSearch(
 
 class BasicBruteForceSearch final : public SearchAlgorithm {
 public:
-    explicit BasicBruteForceSearch(bool autoPromoteBest);
-    // Reuses resident GPU batching for local segment search, never CPU trees.
-    explicit BasicBruteForceSearch(TreeSearchSettings gpuTreeSettings);
+    explicit BasicBruteForceSearch(bool autoPromoteBest, std::uint64_t collectAttempts = 0u);
+    // Tree and Adaptive without trees: attempts that change a few segments.
+    // Every search on a graphics card, and every engine when the conditions
+    // read the last improvement's car.
+    explicit BasicBruteForceSearch(TreeSearchSettings treeSettings);
 
     SearchResult Run(const SearchExecutionContext &context) const override;
 
 private:
     bool autoPromoteBest_ = false;
-    std::optional<TreeSearchSettings> gpuTreeSettings_;
+    std::uint64_t collectAttempts_ = 0u;
+    std::optional<TreeSearchSettings> treeSettings_;
 };
 
 }  // namespace forevertas

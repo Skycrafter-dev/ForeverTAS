@@ -54,14 +54,15 @@ MutationResult CompositeInputMutator::Mutate(
                 request.baselineGeneration,
                 request.pruneRedundantAnalogInsertions,
                 request.anchors,
-                request.segment});
+                request.segment,
+                request.keepInputTimes});
         current = pass.windowPatch
                 ? ApplyInputWindowPatch(current, *pass.windowPatch)
                 : std::move(pass.inputs);
     }
     NormalizeMutableInputEvents(current,
                                 localBaselineCache_.events,
-                                request.tickDurationMs,
+                                request.AlignmentTickMs(),
                                 request.mutableFromTimeMs);
 
     MutationWindowPatch patch;
@@ -97,14 +98,15 @@ MutationResult CompositeInputMutator::MutateFull(
                 request.baselineGeneration,
                 request.pruneRedundantAnalogInsertions,
                 request.anchors,
-                request.segment});
+                request.segment,
+                request.keepInputTimes});
         current = pass.windowPatch
                 ? ApplyInputWindowPatch(current, *pass.windowPatch)
                 : std::move(pass.inputs);
     }
     NormalizeMutableInputEvents(current,
                                 request.baselineInputs,
-                                request.tickDurationMs,
+                                request.AlignmentTickMs(),
                                 request.mutableFromTimeMs);
     return {current,
             EffectiveInputChangeCount(request.baselineInputs, current)};
@@ -124,7 +126,7 @@ void CompositeInputMutator::PrepareLocalBaseline(
     localBaselineCache_.tickDurationMs = request.tickDurationMs;
     if (!affectedTimeRange_ ||
         !InputEventsAreCanonical(
-                request.baselineInputs, request.tickDurationMs)) {
+                request.baselineInputs, request.AlignmentTickMs())) {
         return;
     }
 
@@ -186,6 +188,13 @@ std::int64_t CompositeInputMutator::EarliestMutationTimeMs() const {
 
 MutationTimeRange CompositeInputMutator::AffectedTimeRange() const {
     return affectedTimeRange_.value_or(MutationTimeRange{});
+}
+
+std::vector<const InputMutator *> CompositeInputMutator::Passes() const {
+    std::vector<const InputMutator *> passes;
+    passes.reserve(modifiers_.size());
+    for (const auto &modifier : modifiers_) passes.push_back(modifier.get());
+    return passes;
 }
 
 }  // namespace forevertas

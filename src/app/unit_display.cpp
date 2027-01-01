@@ -1,6 +1,7 @@
 #include "app/unit_display.h"
 
 #include "app/app_settings.h"
+#include "app/numeric_expression.h"
 
 #include <QFont>
 #include <QFontMetricsF>
@@ -91,6 +92,16 @@ QVariantMap DurationDisplay::parse(const QString &text) const {
             {QStringLiteral("error"), QString()}};
 }
 
+double DurationDisplay::expressionMilliseconds(double scalar) const {
+    const double milliseconds = scalar * (unit_ == QStringLiteral("ms") ? 1.0 : 1000.0);
+    const double whole = std::round(milliseconds);
+    // Allow ordinary floating-point calculation noise, but not a fractional
+    // millisecond or a time the typed clock field would refuse.
+    return ExactInteger(whole) && milliseconds >= 0.0 && std::abs(milliseconds - whole) <= 1e-6 &&
+            std::fmod(whole, 10.0) == 0.0
+            ? whole : std::nan("");
+}
+
 QString DurationDisplay::format(const QVariant &milliseconds, const QString &unit) const {
     const QString &shown = unit.isEmpty() ? unit_ : unit;
     const QString raw = TextOf(milliseconds);
@@ -131,6 +142,14 @@ NumberDisplay &NumberDisplay::Instance() {
     static NumberDisplay *display = new NumberDisplay();
     return *display;
 }
+
+QVariantMap NumberDisplay::calculate(const QString &text) const {
+    const auto value = EvaluateNumericExpression(text);
+    return {{QStringLiteral("valid"), value.has_value()},
+            {QStringLiteral("value"), value ? QVariant(*value) : QVariant()}};
+}
+
+QString NumberDisplay::withDecimalPoint(const QString &text) const { return WithDecimalPoint(text); }
 
 QString NumberDisplay::Fit(const QString &text, qreal width,
                            const std::function<qreal(const QString &)> &measure) {

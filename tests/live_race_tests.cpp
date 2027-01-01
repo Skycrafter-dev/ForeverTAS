@@ -5,6 +5,7 @@
 #include "app/input_preview_binding.h"
 #include "app/search_controller.h"
 #include "mutations/replay_input_script.h"
+#include "viewer/race_controls.h"
 #include "viewer/race_viewer_controller.h"
 
 #include <QElapsedTimer>
@@ -267,6 +268,47 @@ int main(int argc, char **argv) {
     Check(v.manualDriving() && v.manualAccelerate() && v.manualBrake(), "a key held before the takeover joins it");
     v.setManualInput(QStringLiteral("brake"), false);
     v.setManualInput(QStringLiteral("accelerate"), false);
+    v.pause();
+
+    // Rewind held while the tab, the window or the race view's keys go: its
+    // release never comes. It stands still, and Play plays again.
+    forevertas::viewer::RaceControls controls;
+    controls.setViewer(&v);
+    const auto key = [&controls](bool pressed) {
+        const QVariantMap binding =
+                controls.bindings().value(QStringLiteral("rewind")).toList().value(0).toMap();
+        QObject event;
+        event.setProperty("key", binding.value(QStringLiteral("key")));
+        event.setProperty("modifiers", binding.value(QStringLiteral("modifiers")));
+        event.setProperty("isAutoRepeat", false);
+        return controls.handle(&event, pressed);
+    };
+    const auto stoodStill = [&v] {
+        const bool still = !v.rewinding() && !v.playing();
+        const qint64 at = v.timeMs();
+        Run(100);
+        const bool stays = v.timeMs() == at;
+        v.play();
+        const bool plays = v.playing();
+        return still && stays && plays;
+    };
+    v.setSelectedRunId(QStringLiteral("preview"));
+    v.setTimeMs(4000);
+    v.play();
+    Check(key(true) && v.rewinding(), "the rewind key rewinds");
+    v.setActive(false);
+    v.setActive(true);
+    Check(stoodStill(), "another tab chosen while rewinding: stands still, then plays");
+    key(false);
+    Check(v.playing(), "a late release changes nothing");
+    Check(key(true) && v.rewinding(), "rewinds again");
+    controls.releaseKeys();
+    Check(stoodStill(), "the keys lost while rewinding: stands still, then plays");
+    v.beginRewind();
+    controls.releaseKeys();
+    Check(v.rewinding(), "a rewind by a button or a gamepad goes on without the keys");
+    v.cancelRewind();
+    Check(stoodStill(), "the window left while rewinding: stands still, then plays");
     v.pause();
     std::printf("%s (%d failed)\n", failures ? "FAILED" : "ALL OK", failures);
     return failures ? 1 : 0;

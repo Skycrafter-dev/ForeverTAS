@@ -986,13 +986,19 @@ int LinkGuest(const QString &packs, const QString &invite) {
            row.value("source").toString().contains(QLatin1String("restart")));
     // the History panel's rows: hers among his, with whose they are and what branches them
     const auto inHistory = [&] {
+        // (as the panel does: shown, her search opened)
         HistoryModel *const history = tabs.history();
+        history->setHistoryShown(true);
+        for (int index = 0; index < history->searches()->count() && history->search().isEmpty(); ++index) {
+            const QVariantMap search = history->searches()->get(index);
+            if (!search.value(QStringLiteral("local")).toBool()) history->setSearch(search.value(QStringLiteral("key")).toString());
+        }
         for (int index = 0; index < history->count(); ++index) {
             const QVariantMap shown = history->get(index);
-            if (!shown.value(QStringLiteral("local")).toBool())
-                return shown.value(QStringLiteral("owner")) == QLatin1String("Alice") &&
-                       shown.value(QStringLiteral("ownerId")) == alice &&
-                       shown.value(QStringLiteral("rowId")) == row.value("rowId");
+            if (shown.value(QStringLiteral("rowId")) == row.value("rowId"))
+                return !shown.value(QStringLiteral("local")).toBool() &&
+                       shown.value(QStringLiteral("owner")) == QLatin1String("Alice") &&
+                       shown.value(QStringLiteral("ownerId")) == alice;
         }
         return false;
     };

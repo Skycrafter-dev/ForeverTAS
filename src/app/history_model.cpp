@@ -2,6 +2,7 @@
 
 #include <QHash>
 
+#include "app/background_threads.h"
 #include "app/result_table.h"
 #include "app/search_controller.h"
 #include "app/search_session_store.h"
@@ -10,6 +11,7 @@
 #include "app/tas.h"
 #include "app/tas_library.h"
 #include "diagnostics/diagnostics_log.h"
+#include "searches/algorithm_registry.h"
 #include "viewer/map_identity.h"
 
 #include <QCoreApplication>
@@ -48,6 +50,10 @@ qint64 Utc(const QString &iso) {
     return when.isValid() ? when.toMSecsSinceEpoch() : 0;
 }
 
+double DistanceRank(const HistorySearch &search) {
+    return Number(search.facts.value(QStringLiteral("distanceRank")));
+}
+
 QString BackendWords(const QString &id) {
     if (id == QLatin1String("optimized-cpu")) return QStringLiteral("CPU");
     if (id == QLatin1String("multi-threaded-cpu")) return QStringLiteral("CPU threads");
@@ -57,7 +63,7 @@ QString BackendWords(const QString &id) {
     return id;
 }
 
-// "Brute force · 2 passes · CPU · Approximate"
+// "Brute force · 2 passes · CPU", and "Approximate" for a search of an older version that ran so
 QString SettingsWords(const QVariantMap &session) {
     QStringList parts;
     const QString search = session.value(QStringLiteral("searchName")).toString();
@@ -96,11 +102,25 @@ HistoryRow RowOf(const QVariantMap &session, const QVariantMap &cycle) {
     const QVariantList columns = cycle.value(QStringLiteral("columns")).toList();
     const QVariantList metrics = cycle.value(QStringLiteral("metrics")).toList();
     if (!columns.isEmpty()) {
-        const QVariantMap first = columns.first().toMap();
-        row.resultLabel = first.value(QStringLiteral("label")).toString();
-        row.resultKind = first.value(QStringLiteral("kind")).toString();
-        row.better = first.value(QStringLiteral("better")).toString();
-        row.result = Number(metrics.value(0));
+        qsizetype resultIndex = 0;
+        const bool distance = row.targetId == QLatin1String(kDistanceTargetEvaluationId);
+        if (distance && !IsValue(Number(metrics.value(0)))) {
+            // A Distance miss has no arrival time, but the result already
+            // stores its distance. Do not compare metres against a time.
+            for (qsizetype i = 1; i < columns.size(); ++i) {
+                if (columns[i].toMap().value(QStringLiteral("kind")).toString() == QLatin1String("distance") &&
+                    IsValue(Number(metrics.value(i)))) {
+                    resultIndex = i;
+                    break;
+                }
+            }
+        }
+        const QVariantMap resultColumn = columns[resultIndex].toMap();
+        row.resultLabel = resultIndex == 0 ? resultColumn.value(QStringLiteral("label")).toString()
+                                           : QStringLiteral("Distance remaining");
+        row.resultKind = resultColumn.value(QStringLiteral("kind")).toString();
+        row.better = resultColumn.value(QStringLiteral("better")).toString();
+        row.result = Number(metrics.value(resultIndex));
         for (qsizetype i = 1; i < columns.size(); ++i) {
             if (columns.at(i).toMap().value(QStringLiteral("label")).toString() == QLatin1String("At"))
                 row.raceAtMs = Number(metrics.value(i));
@@ -108,8 +128,11 @@ HistoryRow RowOf(const QVariantMap &session, const QVariantMap &cycle) {
         // the gain: from the base inputs' own result in this restart
         const QVariantList base = cycle.value(QStringLiteral("base")).toMap()
                                           .value(QStringLiteral("metrics")).toList();
-        const double from = Number(base.value(0));
-        if (IsValue(row.result) && IsValue(from)) {
+        const double from = Number(base.value(resultIndex));
+        // Miss distances are comparable only at the same progress level.
+        const bool sameProgress = !distance || resultIndex == 0 ||
+                (!IsValue(Number(base.value(0))) && Number(metrics.value(1)) == Number(base.value(1)));
+        if (sameProgress && IsValue(row.result) && IsValue(from)) {
             row.change = row.result - from;
             if (row.better == QLatin1String("lower")) row.gain = -row.change;
             else if (row.better == QLatin1String("higher")) row.gain = row.change;
@@ -175,8 +198,17 @@ void Count(HistorySearch &search, const HistoryRow &row) {
         search.resultKind = row.resultKind;
         search.better = row.better;
     }
-    if (row.resultLabel == search.resultLabel && Beats(row.result, search.best, search.better)) {
+    const bool distance = row.targetId == QLatin1String(kDistanceTargetEvaluationId);
+    const double rank = distance ? Number(row.record.value(QStringLiteral("score"))) : HistoryRow::kNone;
+    const bool better = IsValue(rank)
+            ? IsValue(row.result) && Beats(rank, DistanceRank(search), QStringLiteral("lower"))
+            : row.resultLabel == search.resultLabel && Beats(row.result, search.best, search.better);
+    if (better) {
+        search.resultLabel = row.resultLabel;
+        search.resultKind = row.resultKind;
+        search.better = row.better;
         search.best = row.result;
+        if (IsValue(rank)) search.facts.insert(QStringLiteral("distanceRank"), rank);
         search.bestRestart = row.restart;
         search.bestKey = row.key;
         search.bestRunning = row.running;
@@ -214,17 +246,55 @@ void KeyedListModel::show(std::vector<Row> &rows, QStringList &rowKeys, std::vec
         rowKeys.removeAt(row);
         endRemoveRows();
     }
-    // ... rows that came (at the end for now), ...
+    // ... rows that moved and rows that came, each told as such: a list view goes back to its top when a whole new
+    // order is told, and keeps its place otherwise. That is left for a sort, which moves most rows.
+    constexpr int few = 8;
     const QSet<QString> present(rowKeys.cbegin(), rowKeys.cend());
+    QStringList kept;
+    int groups = 0;   // of rows that came, next to each other
     for (qsizetype at = 0; at < keys.size(); ++at) {
-        if (present.contains(keys.at(at))) continue;
-        const int row = static_cast<int>(rows.size());
-        beginInsertRows({}, row, row);
-        rows.push_back(shown[static_cast<std::size_t>(at)]);
-        rowKeys.push_back(keys.at(at));
-        endInsertRows();
+        if (present.contains(keys.at(at))) kept.push_back(keys.at(at));
+        else if (at == 0 || present.contains(keys.at(at - 1))) ++groups;
     }
-    // ... the new order (views keep their place), ...
+    std::vector<std::pair<int, int>> moves;
+    QStringList order = rowKeys;
+    for (int at = 0; at < kept.size() && moves.size() <= few; ++at) {
+        while (order.at(at) != kept.at(at) && moves.size() <= few) {
+            // one row went down, or one came up
+            const bool down = order.at(at + 1) == kept.at(at);
+            const int from = down ? at : static_cast<int>(order.indexOf(kept.at(at), at));
+            const int to = down ? static_cast<int>(kept.indexOf(order.at(at), at)) : at;
+            order.move(from, to);
+            moves.emplace_back(from, to);
+        }
+    }
+    if (moves.size() <= few && groups <= few) {
+        for (const auto &[from, to] : moves) {
+            beginMoveRows({}, from, from, {}, to > from ? to + 1 : to);
+            rowKeys.move(from, to);
+            if (to > from) std::rotate(rows.begin() + from, rows.begin() + from + 1, rows.begin() + to + 1);
+            else std::rotate(rows.begin() + to, rows.begin() + from, rows.begin() + from + 1);
+            endMoveRows();
+        }
+        for (qsizetype at = 0; at < keys.size(); ++at) {
+            if (present.contains(keys.at(at))) continue;
+            qsizetype end = at + 1;
+            while (end < keys.size() && !present.contains(keys.at(end))) ++end;
+            beginInsertRows({}, static_cast<int>(at), static_cast<int>(end - 1));
+            rows.insert(rows.begin() + at, shown.begin() + at, shown.begin() + end);
+            for (; at < end; ++at) rowKeys.insert(at, keys.at(at));
+            endInsertRows();
+        }
+    } else {
+        for (qsizetype at = 0; at < keys.size(); ++at) {
+            if (present.contains(keys.at(at))) continue;
+            const int row = static_cast<int>(rows.size());
+            beginInsertRows({}, row, row);
+            rows.push_back(shown[static_cast<std::size_t>(at)]);
+            rowKeys.push_back(keys.at(at));
+            endInsertRows();
+        }
+    }
     if (rowKeys != keys) {
         emit layoutAboutToBeChanged();
         const QModelIndexList before = persistentIndexList();
@@ -251,15 +321,17 @@ void KeyedListModel::show(std::vector<Row> &rows, QStringList &rowKeys, std::vec
 HistorySearchesModel::HistorySearchesModel(HistoryModel *history) : KeyedListModel(history), history_(history) {}
 
 void HistorySearchesModel::setSortKey(const QString &value) {
-    if (sortKey_ == value) return;
-    sortKey_ = value;
-    emit sortChanged();
-    resort();
+    setSortOrder(value, sortAscending_);
 }
 
 void HistorySearchesModel::setSortAscending(bool value) {
-    if (sortAscending_ == value) return;
-    sortAscending_ = value;
+    setSortOrder(sortKey_, value);
+}
+
+void HistorySearchesModel::setSortOrder(const QString &key, bool ascending) {
+    if (sortKey_ == key && sortAscending_ == ascending) return;
+    sortKey_ = key;
+    sortAscending_ = ascending;
     emit sortChanged();
     resort();
 }
@@ -544,15 +616,17 @@ void HistoryModel::setImprovedOnly(bool value) {
 }
 
 void HistoryModel::setSortKey(const QString &value) {
-    if (sortKey_ == value) return;
-    sortKey_ = value;
-    emit sortChanged();
-    refresh();
+    setSortOrder(value, sortAscending_);
 }
 
 void HistoryModel::setSortAscending(bool value) {
-    if (sortAscending_ == value) return;
-    sortAscending_ = value;
+    setSortOrder(sortKey_, value);
+}
+
+void HistoryModel::setSortOrder(const QString &key, bool ascending) {
+    if (sortKey_ == key && sortAscending_ == ascending) return;
+    sortKey_ = key;
+    sortAscending_ = ascending;
     emit sortChanged();
     refresh();
 }
@@ -608,13 +682,17 @@ std::vector<HistoryRow> HistoryModel::ReadSession(const QVariantMap &session, bo
 }
 
 std::optional<HistorySearch> HistoryModel::ReadSearch(const QString &directory) {
+    SearchSessionStore::RecoverInterrupted(directory);
     const std::vector<std::uint64_t> numbers = SearchSessionStore::RestartNumbers(directory);
     if (numbers.empty()) return std::nullopt;
     const QVariantMap session = SearchSessionStore::Session(directory);
     HistorySearch search = SearchOf(session);
     // what History counted last time (restarts up to upTo), then the restarts saved since
     const QVariantMap summary = SearchSessionStore::Summary(directory);
-    if (!summary.isEmpty()) {
+    const bool distance = search.targetId == QLatin1String(kDistanceTargetEvaluationId);
+    // Older cached summaries only counted arrival times. Re-read just these
+    // sessions once so their existing misses can become the visible result.
+    if (!summary.isEmpty() && (!distance || summary.value(QStringLiteral("distanceDisplayV1")).toBool())) {
         search.restarts = summary.value(QStringLiteral("restarts")).toInt();
         search.lastRestart = summary.value(QStringLiteral("upTo"), -1).toLongLong();
         search.gains = summary.value(QStringLiteral("gains")).toInt();
@@ -622,6 +700,8 @@ std::optional<HistorySearch> HistoryModel::ReadSearch(const QString &directory) 
         search.resultKind = summary.value(QStringLiteral("resultKind")).toString();
         search.better = summary.value(QStringLiteral("better")).toString();
         search.best = Number(summary.value(QStringLiteral("best")));
+        if (summary.contains(QStringLiteral("distanceRank")))
+            search.facts.insert(QStringLiteral("distanceRank"), summary.value(QStringLiteral("distanceRank")));
         search.bestRestart = summary.value(QStringLiteral("bestRestart"), -1).toLongLong();
         if (search.bestRestart >= 0)
             search.bestKey = search.session + QLatin1Char('#') + QString::number(search.bestRestart);
@@ -644,6 +724,10 @@ std::optional<HistorySearch> HistoryModel::ReadSearch(const QString &directory) 
                           {QStringLiteral("bestRestart"), search.bestRestart},
                           {QStringLiteral("last"), search.last}};
         if (IsValue(search.best)) saved.insert(QStringLiteral("best"), search.best);
+        if (distance) {
+            saved.insert(QStringLiteral("distanceDisplayV1"), true);
+            if (IsValue(DistanceRank(search))) saved.insert(QStringLiteral("distanceRank"), DistanceRank(search));
+        }
         SearchSessionStore::SaveSummary(directory, saved);
     }
     return search;
@@ -654,6 +738,7 @@ std::vector<HistorySearch> HistoryModel::ReadSearches(const QString &mapKey) {
     // History saved by 0.3 is filed under its key for the map
     const QString legacyKey = viewer::LegacyMapKey(mapKey);
     for (const QString &directory : SearchSessionStore::SessionDirectories(mapKey)) {
+        if (QThread::currentThread()->isInterruptionRequested()) break;   // (the app closes)
         std::optional<HistorySearch> search = ReadSearch(directory);
         if (!search) continue;
         const QString key = search->facts.value(QStringLiteral("mapKey")).toString();
@@ -674,7 +759,7 @@ void HistoryModel::listSearches() {
         emit loadingChanged();
     }
     QPointer<HistoryModel> self(this);
-    QThread *const thread = QThread::create([self, listing, mapKey] {
+    QThread *const thread = NewBackgroundThread("reading History", [self, listing, mapKey] {
         QElapsedTimer took;
         took.start();
         auto searches = std::make_shared<std::vector<HistorySearch>>(ReadSearches(mapKey));
@@ -691,7 +776,6 @@ void HistoryModel::listSearches() {
             self->finishListing(listing);
         }, Qt::QueuedConnection);
     });
-    connect(thread, &QThread::finished, thread, &QObject::deleteLater);
     thread->start();
 }
 
@@ -708,7 +792,7 @@ void HistoryModel::finishListing(int listing) {
     const auto directories = std::exchange(changedWhileListing_, {});
     const auto map = mapKey_;
     QPointer<HistoryModel> self(this);
-    auto *worker = QThread::create([self, listing, directories, map] {
+    auto *worker = NewBackgroundThread("reading History", [self, listing, directories, map] {
         std::vector<SearchPtr> changed;
         const auto legacy = viewer::LegacyMapKey(map);
         for (const auto &directory : directories) {
@@ -734,7 +818,6 @@ void HistoryModel::finishListing(int listing) {
             self->finishListing(listing);
         },Qt::QueuedConnection);
     });
-    connect(worker,&QThread::finished,worker,&QObject::deleteLater);
     worker->start();
 }
 
@@ -750,7 +833,7 @@ void HistoryModel::readRows() {
     const QVariantMap session = search->facts;
     const bool all = allRestarts_;
     QPointer<HistoryModel> self(this);
-    QThread *const thread = QThread::create([self, reading, session, all] {
+    QThread *const thread = NewBackgroundThread("reading a search's History", [self, reading, session, all] {
         bool truncated = false;
         auto rows = std::make_shared<std::vector<HistoryRow>>(ReadSession(session, all, &truncated));
         QMetaObject::invokeMethod(qApp, [self, reading, rows, truncated] {
@@ -767,7 +850,6 @@ void HistoryModel::readRows() {
             self->refresh();
         }, Qt::QueuedConnection);
     });
-    connect(thread, &QThread::finished, thread, &QObject::deleteLater);
     thread->start();
 }
 
@@ -1059,22 +1141,32 @@ void HistoryModel::derive() {
     // kept: a TAS's lineage entry from a session's restart
     if (library_ != nullptr && !mapKey_.isEmpty()) {
         const QList<Tas *> tases = library_->tasesForMap(mapKey_);
+        QHash<QString, KeptOfTas> read;
         for (int index = 0; index < tases.size(); ++index) {
             const Tas *const tas = tases.at(index);
             tasColors_.insert(tas->id(), index);
-            for (const QVariant &entry : tas->lineage()) {
+            const auto known = keptOfTas_.constFind(tas->id());
+            const bool current = known != keptOfTas_.cend() && known->serial == tas->editSerial();
+            KeptOfTas kept = current ? *known : KeptOfTas{tas->editSerial(), {}};
+            const QVariantList lineage = current ? QVariantList() : tas->lineage();
+            for (const QVariant &entry : lineage) {
                 const QVariantMap change = entry.toMap();
                 const QVariantMap source = change.value(QStringLiteral("source")).toMap();
                 const QString session = source.value(QStringLiteral("session")).toString();
                 if (session.isEmpty() || !source.contains(QStringLiteral("restart"))) continue;
-                kept_[session + QLatin1Char('#') + QString::number(source.value(QStringLiteral("restart")).toLongLong())]
-                        .append(QVariantMap{{QStringLiteral("tasId"), tas->id()},
-                                            {QStringLiteral("tasName"), tas->name()},
-                                            {QStringLiteral("revision"), change.value(QStringLiteral("revision"))},
-                                            {QStringLiteral("kind"), change.value(QStringLiteral("kind"))},
-                                            {QStringLiteral("utc"), change.value(QStringLiteral("utc"))}});
+                kept.rows.append({session + QLatin1Char('#') +
+                                          QString::number(source.value(QStringLiteral("restart")).toLongLong()),
+                                  QVariantMap{{QStringLiteral("tasId"), tas->id()},
+                                              {QStringLiteral("tasName"), tas->name()},
+                                              {QStringLiteral("revision"), change.value(QStringLiteral("revision"))},
+                                              {QStringLiteral("kind"), change.value(QStringLiteral("kind"))},
+                                              {QStringLiteral("utc"), change.value(QStringLiteral("utc"))}}});
             }
+            for (const auto &row : std::as_const(kept.rows)) kept_[row.first].append(row.second);
+            // (a lineage that could not be read is asked for again)
+            if (current || !lineage.isEmpty() || tas->lineageCount() == 0) read.insert(tas->id(), std::move(kept));
         }
+        keptOfTas_ = std::move(read);
     }
     // a search's number among its TAS's searches, oldest first
     std::vector<const HistorySearch *> ours;
@@ -1090,9 +1182,13 @@ void HistoryModel::derive() {
     for (const SearchPtr &search : searchList_) {
         if (!tasColors_.contains(search->tasId)) tasColors_.insert(search->tasId, nextColor++);
         if (!IsValue(search->best) || search->better.isEmpty()) continue;
-        const QString group = search->owner + QLatin1Char('\n') + search->tasId + QLatin1Char('\n') + search->resultLabel;
+        const bool distance = search->local && search->targetId == QLatin1String(kDistanceTargetEvaluationId);
+        const QString group = search->owner + QLatin1Char('\n') + search->tasId + QLatin1Char('\n') +
+                (distance ? search->targetId : search->resultLabel);
         const HistorySearch *&current = best[group];
-        if (current == nullptr || Beats(search->best, current->best, search->better)) current = search.get();
+        if (current == nullptr || (distance && IsValue(DistanceRank(*search))
+                ? Beats(DistanceRank(*search), DistanceRank(*current), QStringLiteral("lower"))
+                : Beats(search->best, current->best, search->better))) current = search.get();
     }
     for (const HistorySearch *search : std::as_const(best)) {
         best_.insert(search->key);
@@ -1375,9 +1471,13 @@ QVariantMap HistoryModel::bestOfTas(const QString &tasId) const {
     }
     if (latest == nullptr) return {};
     const HistorySearch *best = nullptr;
+    const bool distance = latest->targetId == QLatin1String(kDistanceTargetEvaluationId);
     for (const SearchPtr &search : searchList_) {
-        if (search->tasId != tasId || !search->local || search->resultLabel != latest->resultLabel) continue;
-        if (best == nullptr || Beats(search->best, best->best, latest->better)) best = search.get();
+        if (search->tasId != tasId || !search->local || !IsValue(search->best) ||
+            (distance ? search->targetId != latest->targetId : search->resultLabel != latest->resultLabel)) continue;
+        if (best == nullptr || (distance && IsValue(DistanceRank(*search))
+                ? Beats(DistanceRank(*search), DistanceRank(*best), QStringLiteral("lower"))
+                : Beats(search->best, best->best, latest->better))) best = search.get();
     }
     return {{QStringLiteral("key"), best->bestKey},
             {QStringLiteral("result"), best->best},

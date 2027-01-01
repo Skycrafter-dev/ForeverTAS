@@ -5,7 +5,7 @@ import ForeverTAS.Viewer 1.0
 import "settings" as Settings
 
 // The Conditions: the rules typed one per line, and the list of the names
-// they can read (Ctrl+Space completes the word typed). The Target panel's,
+// they can read (Ctrl+Space completes the word typed). The Conditions panel's,
 // and the Setups window's for a setup. Saved conditions show above as chips
 // (each a block of the rules, from `#: Name` to `#:`): a click shows its
 // inputs, × takes it out; "Saved condition" adds one, "Save as a condition"
@@ -19,7 +19,7 @@ ColumnLayout {
     property string pendingVoiceLine: ""
     property alias voiceConditionEditor: rules.editor
     readonly property string displayedVoice: {
-        const existing = root.controller.conditionScript
+        const existing = root.controller.conditionRules
         if (!pendingVoiceLine || existing.split("\n").includes(pendingVoiceLine)) return existing
         return existing && !existing.endsWith("\n") ? existing + "\n" + pendingVoiceLine : existing + pendingVoiceLine
     }
@@ -27,7 +27,7 @@ ColumnLayout {
     Layout.fillWidth: true
     spacing: 10
 
-    readonly property string script: root.controller.conditionScript
+    readonly property string script: root.controller.conditionRules
     readonly property var blocks: ScriptBank.blocks(script)
     property string openBlock: ""
     property int openBlockIndex: -1
@@ -35,9 +35,12 @@ ColumnLayout {
     onBlockOrderChanged: {openBlockIndex=-1;openBlock=""}
     readonly property var openItem: ScriptBank.conditions.find(row => row.name.toLowerCase() === openBlock.toLowerCase()) ?? ({})
     property bool libraryOpen: false
+    function showRules() {
+        rules.editor.text = Qt.binding(() => rules.value)
+    }
     function addCondition(item) {
         if (controller.running || locked) return
-        controller.conditionScript = ScriptBank.withBlock(script, item.name, item.script)
+        controller.conditionRules = ScriptBank.withBlock(script, item.name, item.script)
     }
 
     Flow {
@@ -83,7 +86,7 @@ ColumnLayout {
                         background: Item {}
                         Accessible.name: qsTr("Remove %1 from these rules").arg(usedChip.modelData.name)
                         ToolTip.visible: hovered; ToolTip.text: Accessible.name
-                        onClicked: root.controller.conditionScript = ScriptBank.withoutBlock(
+                        onClicked: root.controller.conditionRules = ScriptBank.withoutBlock(
                                        root.script, usedChip.modelData.fromLine, usedChip.modelData.toLine)
                     }
                 }
@@ -147,7 +150,7 @@ ColumnLayout {
             fromLine: modelData.fromLine
             toLine: modelData.toLine
             running: root.controller.running || root.locked
-            onScriptEdited: script => root.controller.conditionScript = script
+            onScriptEdited: script => root.controller.conditionRules = script
         }
     }
 
@@ -158,8 +161,12 @@ ColumnLayout {
         writable: !root.controller.running && !root.locked
         pendingVoice: root.pendingVoiceLine.length > 0
         onEdited: value => {
-            if (!root.pendingVoiceLine && root.controller.conditionScript !== value)
-                root.controller.conditionScript = value
+            if (!root.pendingVoiceLine && root.controller.conditionRules !== value) {
+                root.controller.conditionRules = value
+                // (an anti-trigger's line pasted here goes to their list)
+                if (root.controller.conditionRules !== value)
+                    Qt.callLater(root.showRules)
+            }
         }
     }
 }

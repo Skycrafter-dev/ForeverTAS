@@ -4,9 +4,18 @@
 //   (unset)       returns 1
 //   crash-after   the file whole, then a crash before returning
 //   crash-during  a crash halfway, the file cut short
+//   no-vulkan     fails at once as the real module does without a Vulkan device
 // FTRM_FAKE_FRAME_MS: time per frame (default 2 ms).
+// FTRM_FAKE_PREPARE_MS: how long a map takes to load (default 0), for the
+// view and for a flat map; a map whose name holds "slow" takes that long, any
+// other none.
+// A flat map whose name holds "moves" is two triangles, the second of a block
+// that is as many metres along X as the race time has seconds (as the clock,
+// when the recording's is known), and turned a quarter around Y.
+// ftrm_fake_count: what was made so far, for the tests that load it.
 #include "viewer/render_module_api.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -23,6 +32,10 @@
 struct FtrmModule {
     int unused = 0;
 };
+struct FtrmFlatMap {
+    bool moves = false;
+    bool sea = false, roofs = false;   // a sea with two roofs over it; the roofs alone
+};
 
 namespace {
 
@@ -38,14 +51,40 @@ void Box(std::FILE *file, const char *type, unsigned size) {
     std::fwrite(header, 1, 8, file);
 }
 
+std::atomic<int> gCreated{0}, gLive{0}, gUploaded{0}, gImagesTried{0}, gFlatMaps{0};
+
+void Prepare(const char *map) {
+    const char *ms = std::getenv("FTRM_FAKE_PREPARE_MS");
+    if (ms != nullptr && map != nullptr && std::strstr(map, "slow") != nullptr)
+        std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(ms)));
+}
+
 }  // namespace
 
 // Draws through ftrm_render, into the host's framebuffer: version 2.
 FAKE_EXPORT int ftrm_api_version(void) { return FTRM_API_VERSION; }
 FAKE_EXPORT const char *ftrm_mode_label(void) { return "Fake"; }
-FAKE_EXPORT FtrmModule *ftrm_create(const char *, const char *, char *, int) { return new FtrmModule; }
-FAKE_EXPORT int ftrm_prepare(FtrmModule *, const char *, int, char *, int) { return 1; }
-FAKE_EXPORT int ftrm_upload(FtrmModule *, char *, int) { return 1; }
+FAKE_EXPORT int ftrm_fake_count(const char *what) {
+    const std::string name = what;
+    if (name == "created") return gCreated;
+    if (name == "live") return gLive;
+    if (name == "uploaded") return gUploaded;
+    if (name == "images") return gImagesTried;
+    return name == "flat" ? gFlatMaps.load() : -1;
+}
+FAKE_EXPORT FtrmModule *ftrm_create(const char *, const char *, char *, int) {
+    ++gCreated;
+    ++gLive;
+    return new FtrmModule;
+}
+FAKE_EXPORT int ftrm_prepare(FtrmModule *, const char *map, int, char *, int) {
+    Prepare(map);
+    return 1;
+}
+FAKE_EXPORT int ftrm_upload(FtrmModule *, char *, int) {
+    ++gUploaded;
+    return 1;
+}
 FAKE_EXPORT void ftrm_set_controls(FtrmModule *, const FtrmControl *, int) {}
 FAKE_EXPORT int ftrm_render(FtrmModule *, const FtrmFrame *, unsigned, int, int, char *, int) { return 1; }
 // A readback entry point exists, but no Vulkan device was initialized.
@@ -55,7 +94,47 @@ FAKE_EXPORT int ftrm_draw_pixels(FtrmModule *, const FtrmFrame *, int, int, unsi
     return 0;
 }
 FAKE_EXPORT void ftrm_release(FtrmModule *) {}
-FAKE_EXPORT void ftrm_destroy(FtrmModule *module) { delete module; }
+FAKE_EXPORT void ftrm_destroy(FtrmModule *module) {
+    --gLive;
+    delete module;
+}
+FAKE_EXPORT FtrmFlatMap *ftrm_flat_map_create(const char *, const char *map, char *, int) {
+    Prepare(map);
+    ++gFlatMaps;
+    const auto named = [map](const char *name) { return std::string(map).find(name) != std::string::npos; };
+    return new FtrmFlatMap{named("moves"), named("sea"), named("roofs")};
+}
+FAKE_EXPORT int ftrm_flat_map_mesh_count(const FtrmFlatMap *map) { return map->moves ? 2 : map->sea || map->roofs ? 1 : 0; }
+FAKE_EXPORT int ftrm_flat_map_mesh(const FtrmFlatMap *map, int, const FtrmFlatVertex **vertices, int *count, int *flags) {
+    static const FtrmFlatVertex triangle[3] = {{{0, 0, 0}, {0, 1, 0}, {90, 90, 90, 255}},
+                                               {{0, 0, 1}, {0, 1, 0}, {90, 90, 90, 255}},
+                                               {{1, 0, 0}, {0, 1, 0}, {90, 90, 90, 255}}};
+#define FLAT(y, size) {{0, y, 0}, {0, 1, 0}, {90, 90, 200, 90}}, {{0, y, size}, {0, 1, 0}, {90, 90, 200, 90}}, \
+                      {{size, y, 0}, {0, 1, 0}, {90, 90, 200, 90}}
+    static const FtrmFlatVertex water[9] = {FLAT(31, 4), FLAT(40.5f, 4), FLAT(17, 1000)};
+#undef FLAT
+    if (map->sea || map->roofs) {
+        *vertices = water;
+        *count = map->sea ? 9 : 6;
+        *flags = FTRM_FLAT_TRANSLUCENT;
+        return 1;
+    }
+    *vertices = triangle;
+    *count = 3;
+    *flags = 0;
+    return map->moves ? 1 : 0;
+}
+FAKE_EXPORT int ftrm_flat_map_mesh_motion(const FtrmFlatMap *map, int index) { return map->moves ? index : 0; }
+FAKE_EXPORT int ftrm_flat_map_motion(const FtrmFlatMap *map, int motion, int raceTimeMs, const FtrmRecordedFrames *frames,
+                                     float transform[12]) {
+    if (!map->moves || motion != 1) return 0;
+    const float moved = static_cast<float>(raceTimeMs +
+            (frames != nullptr && frames->clockKnown ? static_cast<int>(frames->clockAtStartMs) : 0)) / 1000.0f;
+    const float at[12] = {0, 0, -1, 0, 1, 0, 1, 0, 0, moved, 0, 0};
+    std::memcpy(transform, at, sizeof at);
+    return 1;
+}
+FAKE_EXPORT void ftrm_flat_map_destroy(FtrmFlatMap *map) { delete map; }
 FAKE_EXPORT int ftrm_car_state(FtrmModule *, FtrmCarState *) { return 0; }
 // (no device: the window draws with its own, as with no module)
 FAKE_EXPORT int ftrm_vulkan_instance_extensions(const char *const **names, int *count, unsigned int *apiVersion) {
@@ -72,6 +151,7 @@ FAKE_EXPORT int ftrm_vulkan_open(void *, unsigned int, const char *const *, int,
 FAKE_EXPORT void ftrm_vulkan_lock_queue(void) {}
 FAKE_EXPORT void ftrm_vulkan_unlock_queue(void) {}
 FAKE_EXPORT FtrmImage *ftrm_image_create(int, int, unsigned long long *, char *error, int errorSize) {
+    ++gImagesTried;
     Report(error, errorSize, "the fake module has no device");
     return nullptr;
 }
@@ -90,6 +170,12 @@ FAKE_EXPORT int ftrm_export_video(const FtrmVideoSettings *settings, FtrmVideoPr
     std::FILE *file = std::fopen(settings->outputPath, "wb");
     if (file == nullptr) {
         Report(error, errorSize, "the video file could not be created");
+        return 0;
+    }
+    if (ending == "no-vulkan") {
+        std::fclose(file);
+        std::remove(settings->outputPath);
+        Report(error, errorSize, "no usable Vulkan device: Create Vulkan instance failed (VkResult -9)");
         return 0;
     }
     if (ending == "initializing") {

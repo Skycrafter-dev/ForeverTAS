@@ -58,5 +58,42 @@ int main(){
         for(int i=0;i<250;++i)tail.append(voiced);
         (void)tail.take(overflow);require(overflow,"long true overlap was silently truncated");
     }
+    {
+        // Input lost while the app was busy: the end of a sentence whose start is missing opens nothing
+        // ("don't start the search" must not become "start the search"); the next sentence does.
+        VoiceActivityGate g;g.setPauseMs(400);
+        int start=0,end=0;
+        auto consume=[&](E e,const QByteArray &){start+=e==E::Start;end+=e==E::End;return true;};
+        for(int i=0;i<200;++i)g.push(silence,consume);
+        g.missedInput();
+        for(int i=0;i<120;++i)g.push(voiced,consume);
+        for(int i=0;i<39;++i)g.push(silence,consume);
+        for(int i=0;i<30;++i)g.push(voiced,consume);
+        require(start==0,"the rest of a clipped sentence opened a command");
+        for(int i=0;i<60;++i)g.push(silence,consume);
+        for(int i=0;i<30;++i)g.push(voiced,consume);
+        for(int i=0;i<45;++i)g.push(silence,consume);
+        require(start==1&&end==1,"nothing opens any more after lost input");
+        // Lost in silence: the very next command counts.
+        g.missedInput();for(int i=0;i<40;++i)g.push(silence,consume);
+        for(int i=0;i<30;++i)g.push(voiced,consume);
+        require(start==2,"a command after a stall in silence was ignored");
+        // A room that got louder during the stall never pauses: the gate learns it again instead of staying shut.
+        VoiceActivityGate room;room.setPauseMs(400);start=end=0;
+        auto fan=[](int i){QByteArray b(320,0);const int a=900+(i%7-3)*13;for(int k=0;k<160;++k)qToLittleEndian<qint16>(k%16<8?a:-a,b.data()+2*k);return b;};
+        room.missedInput();for(int i=0;i<2200;++i)room.push(fan(i),consume);
+        require(start==0,"a louder room opened a command");
+        for(int i=0;i<30;++i)room.push(voiced,consume);
+        require(start==1,"the gate stayed shut in a louder room");
+    }
+    {
+        using namespace forevertas::app;
+        VoiceOverlapTail tail;bool overflow=true;
+        for(int i=0;i<100;++i)tail.append(silence);
+        tail.missedInput();(void)tail.take(overflow);require(!overflow,"lost silence reported as a lost command");
+        for(int i=0;i<100;++i)tail.append(silence);
+        for(int i=0;i<20;++i)tail.append(voiced);
+        tail.missedInput();(void)tail.take(overflow);require(overflow,"a command lost between two others was not reported");
+    }
     std::cout<<"pass: quiet, transient, onset/pre-roll, fragmentation, endpoints (400/700/1000/2000 ms), mute reset\n";
 }

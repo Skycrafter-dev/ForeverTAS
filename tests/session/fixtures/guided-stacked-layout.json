@@ -1,0 +1,471 @@
+{
+  "area": [
+    10,
+    10,
+    1220,
+    572
+  ],
+  "center": {
+    "h": 480,
+    "w": 514,
+    "x": 318,
+    "y": 102
+  },
+  "closed": [
+    "liveTas",
+    "gearRevs"
+  ],
+  "floating": [
+    {
+      "collapsed": false,
+      "current": "drawings",
+      "id": "g21",
+      "placement": {
+        "area": {
+          "h": 742,
+          "w": 1400,
+          "x": 10,
+          "y": 10
+        },
+        "center": {
+          "h": 650,
+          "w": 694,
+          "x": 318,
+          "y": 102
+        },
+        "rect": {
+          "h": 420,
+          "w": 330,
+          "x": 330,
+          "y": 318
+        }
+      },
+      "rect": {
+        "h": 420,
+        "w": 330,
+        "x": 330,
+        "y": 162
+      },
+      "tabs": [
+        "drawings"
+      ]
+    },
+    {
+      "collapsed": false,
+      "current": "telemetry",
+      "id": "g23",
+      "placement": {
+        "area": {
+          "h": 742,
+          "w": 1400,
+          "x": 10,
+          "y": 10
+        },
+        "center": {
+          "h": 650,
+          "w": 694,
+          "x": 318,
+          "y": 102
+        },
+        "rect": {
+          "h": 78,
+          "w": 300,
+          "x": 700,
+          "y": 234
+        }
+      },
+      "rect": {
+        "h": 78,
+        "w": 300,
+        "x": 520,
+        "y": 234
+      },
+      "tabs": [
+        "telemetry"
+      ]
+    },
+    {
+      "collapsed": false,
+      "current": "manualDrive",
+      "id": "g26",
+      "placement": {
+        "area": {
+          "h": 742,
+          "w": 1400,
+          "x": 10,
+          "y": 10
+        },
+        "center": {
+          "h": 650,
+          "w": 694,
+          "x": 318,
+          "y": 102
+        },
+        "rect": {
+          "h": 68,
+          "w": 260,
+          "x": 535,
+          "y": 574
+        }
+      },
+      "rect": {
+        "h": 68,
+        "w": 260,
+        "x": 445,
+        "y": 404
+      },
+      "tabs": [
+        "manualDrive"
+      ]
+    },
+    {
+      "collapsed": false,
+      "current": "gearRevs",
+      "id": "g28",
+      "placement": {
+        "area": {
+          "h": 742,
+          "w": 1400,
+          "x": 10,
+          "y": 10
+        },
+        "center": {
+          "h": 650,
+          "w": 694,
+          "x": 318,
+          "y": 102
+        },
+        "rect": {
+          "h": 96,
+          "w": 270,
+          "x": 730,
+          "y": 520
+        }
+      },
+      "rect": {
+        "h": 96,
+        "w": 270,
+        "x": 550,
+        "y": 350
+      },
+      "tabs": [
+        "gearRevs"
+      ]
+    },
+    {
+      "collapsed": false,
+      "current": "playback",
+      "id": "g25",
+      "placement": {
+        "area": {
+          "h": 742,
+          "w": 1400,
+          "x": 10,
+          "y": 10
+        },
+        "center": {
+          "h": 650,
+          "w": 694,
+          "x": 318,
+          "y": 102
+        },
+        "rect": {
+          "h": 90,
+          "w": 430,
+          "x": 450,
+          "y": 650
+        }
+      },
+      "rect": {
+        "h": 90,
+        "w": 430,
+        "x": 360,
+        "y": 480
+      },
+      "tabs": [
+        "playback"
+      ]
+    },
+    {
+      "collapsed": false,
+      "current": "whiteboard",
+      "id": "g20",
+      "placement": {
+        "area": {
+          "h": 742,
+          "w": 1400,
+          "x": 10,
+          "y": 10
+        },
+        "center": {
+          "h": 650,
+          "w": 694,
+          "x": 318,
+          "y": 102
+        },
+        "rect": {
+          "h": 78,
+          "w": 402,
+          "x": 330,
+          "y": 114
+        }
+      },
+      "rect": {
+        "h": 78,
+        "w": 402,
+        "x": 330,
+        "y": 114
+      },
+      "tabs": [
+        "whiteboard"
+      ]
+    },
+    {
+      "collapsed": false,
+      "current": "target",
+      "id": "g40",
+      "placement": {
+        "area": {
+          "h": 742,
+          "w": 1400,
+          "x": 10,
+          "y": 10
+        },
+        "center": {
+          "h": 650,
+          "w": 694,
+          "x": 318,
+          "y": 102
+        },
+        "rect": {
+          "h": 192,
+          "w": 390,
+          "x": 318,
+          "y": 450
+        }
+      },
+      "rect": {
+        "h": 192,
+        "w": 390,
+        "x": 318,
+        "y": 280
+      },
+      "tabs": [
+        "target"
+      ]
+    },
+    {
+      "collapsed": false,
+      "current": "camera",
+      "id": "g22",
+      "placement": {
+        "area": {
+          "h": 742,
+          "w": 1400,
+          "x": 10,
+          "y": 10
+        },
+        "center": {
+          "h": 650,
+          "w": 694,
+          "x": 318,
+          "y": 102
+        },
+        "rect": {
+          "h": 112,
+          "w": 260,
+          "x": 548,
+          "y": 143
+        }
+      },
+      "rect": {
+        "h": 112,
+        "w": 260,
+        "x": 458,
+        "y": 143
+      },
+      "tabs": [
+        "camera"
+      ]
+    },
+    {
+      "collapsed": false,
+      "current": "speedometer",
+      "id": "g27",
+      "placement": {
+        "area": {
+          "h": 742,
+          "w": 1400,
+          "x": 10,
+          "y": 10
+        },
+        "center": {
+          "h": 650,
+          "w": 694,
+          "x": 318,
+          "y": 102
+        },
+        "rect": {
+          "h": 116,
+          "w": 230,
+          "x": 770,
+          "y": 624
+        }
+      },
+      "rect": {
+        "h": 116,
+        "w": 230,
+        "x": 590,
+        "y": 454
+      },
+      "tabs": [
+        "speedometer"
+      ]
+    },
+    {
+      "collapsed": false,
+      "current": "splits",
+      "id": "g24",
+      "placement": {
+        "area": {
+          "h": 742,
+          "w": 1400,
+          "x": 10,
+          "y": 10
+        },
+        "center": {
+          "h": 650,
+          "w": 694,
+          "x": 318,
+          "y": 102
+        },
+        "rect": {
+          "h": 262,
+          "w": 230,
+          "x": 770,
+          "y": 320
+        }
+      },
+      "rect": {
+        "h": 262,
+        "w": 230,
+        "x": 590,
+        "y": 235
+      },
+      "tabs": [
+        "splits",
+        "help"
+      ]
+    }
+  ],
+  "nextId": 42,
+  "places": {
+    "help": {
+      "share": 0.19999999999999996,
+      "side": "bottom",
+      "size": 0,
+      "target": "g8"
+    },
+    "target": {
+      "share": 0.5,
+      "side": "bottom",
+      "size": 0,
+      "target": "g8"
+    }
+  },
+  "root": {
+    "a": {
+      "a": {
+        "current": "inputs",
+        "id": "g3",
+        "tabs": [
+          "inputs",
+          "attempts"
+        ],
+        "type": "tabs"
+      },
+      "b": {
+        "current": "graphics",
+        "expanded": [],
+        "id": "g4",
+        "style": "side",
+        "tabs": [
+          "graphics",
+          "tases"
+        ],
+        "type": "tabs"
+      },
+      "dir": "column",
+      "id": "g2",
+      "ratio": 0.5,
+      "size": 0,
+      "type": "split"
+    },
+    "b": {
+      "a": {
+        "a": {
+          "current": "race",
+          "id": "g7",
+          "tabs": [
+            "race"
+          ],
+          "type": "tabs"
+        },
+        "b": {
+          "id": "center",
+          "type": "center"
+        },
+        "dir": "column",
+        "id": "g6",
+        "ratio": 0.11444141689373297,
+        "size": 84,
+        "type": "split"
+      },
+      "b": {
+        "a": {
+          "current": "base",
+          "expanded": [
+            "passes",
+            "search"
+          ],
+          "id": "g8",
+          "style": "stacked",
+          "tabs": [
+            "base",
+            "triggers",
+            "passes",
+            "search",
+            "code",
+            "liveTas"
+          ],
+          "type": "tabs"
+        },
+        "b": {
+          "current": "history",
+          "id": "g10",
+          "tabs": [
+            "results",
+            "history"
+          ],
+          "type": "tabs"
+        },
+        "dir": "column",
+        "id": "g9",
+        "ratio": 0.68,
+        "size": 0,
+        "type": "split"
+      },
+      "dir": "row",
+      "id": "g5",
+      "ratio": 0.6402214022140221,
+      "size": 390,
+      "type": "split"
+    },
+    "dir": "row",
+    "id": "g1",
+    "ratio": 0.21551724137931033,
+    "size": 300,
+    "type": "split"
+  },
+  "version": 1
+}

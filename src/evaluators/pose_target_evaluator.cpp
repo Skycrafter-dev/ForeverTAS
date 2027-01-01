@@ -9,8 +9,12 @@
 #include <sstream>
 #include <stdexcept>
 
+#include <forevervalidator/experimental/search_angle.h>
+
 namespace forevertas {
 namespace {
+
+namespace secondary = forevervalidator::experimental::pose_secondary;
 
 struct Quaternion {
     double x = 0.0;
@@ -61,7 +65,7 @@ EvaluationVector3 RotationErrorVector(
     }
     const double sine = std::sqrt(x * x + y * y + z * z);
     if (sine <= 1e-12) return {};
-    const double angle = 2.0 * std::atan2(sine, w);
+    const double angle = 2.0 * forevervalidator::experimental::SearchAtan2(sine, w);
     return {x / sine * angle, y / sine * angle, z / sine * angle};
 }
 
@@ -80,6 +84,7 @@ struct PoseSettings {
     Quaternion orientation;
     double rotationWeight = 0.5;
     PoseWeights weights;
+    PoseSecondaryOptions secondary;
 };
 
 // Distance and angle with each axis weighted; equal weights of 1 give the
@@ -119,22 +124,55 @@ public:
         const double rotationError = WeightedRotationError(
                 settings_,
                 RotationErrorVector(settings_.orientation, current));
-        const double score = (1.0 - settings_.rotationWeight) * positionError +
+        const double poseError = (1.0 - settings_.rotationWeight) * positionError +
                 settings_.rotationWeight * rotationError;
-        std::ostringstream description;
-        description.precision(8);
-        description << "Pose error: " << score
-                    << " (position " << positionError << " m, rotation "
-                    << rotationError * 180.0 / 3.14159265358979323846
-                    << " deg) at "
-                    << FormatRaceTimeMilliseconds(
-                               static_cast<double>(current.timeMs));
-        return EvaluationSample{score,
-                                static_cast<double>(current.timeMs),
-                                description.str()};
+        const double time = static_cast<double>(current.timeMs);
+        const auto mode = settings_.secondary.mode;
+        double rank = poseError;
+        if (secondary::Qualifies(mode, poseError, settings_.secondary.tolerance)) {
+            const auto velocity = VelocityOf(current);
+            rank = secondary::Rank(mode, secondary::Metric(
+                    mode, time, {velocity.x, velocity.y, velocity.z}));
+        }
+        return EvaluationSample{rank, time, EvaluationDescription::Later(
+                [rank, poseError, positionError, rotationError, time, mode] {
+                    return DescribePoseEvaluation(rank, poseError, positionError, rotationError, time, mode);
+                })};
+    }
+
+    // The position alone makes it worse; the angle takes far longer to work out.
+    bool IsWorse(const forevervalidator::experimental::PhysicsSandboxStateView &current,
+                 const EvaluationSample &incumbent) const override {
+        return PlaceAloneTells() && IsPlaceWorse(PositionOf(current), incumbent) &&
+               std::isfinite(current.car.rotationX + current.car.rotationY +
+                             current.car.rotationZ + current.car.rotationW);
+    }
+
+    // (a rotation that is no number stays so, and the batch's last tick,
+    // which is never counted here, tells of it)
+    std::size_t WorseTicks(const forevervalidator::experimental::PhysicsSandboxTicks &ticks,
+                           std::size_t first, std::size_t last,
+                           const EvaluationSample &incumbent) const override {
+        if (!PlaceAloneTells()) return 0u;
+        return CountWorseTicks(ticks, first, last,
+                               [&](const EvaluationVector3 &position, const EvaluationVector3 &) {
+                                   return IsPlaceWorse(position, incumbent);
+                               });
     }
 
 private:
+    bool PlaceAloneTells() const {
+        const PoseWeights &w = settings_.weights;
+        return settings_.secondary.mode == secondary::Mode::Off &&
+               settings_.rotationWeight >= 0.0 && settings_.rotationWeight <= 1.0 &&
+               w.yaw >= 0.0 && w.pitch >= 0.0 && w.roll >= 0.0;
+    }
+    bool IsPlaceWorse(const EvaluationVector3 &position, const EvaluationSample &incumbent) const {
+        const double error = (1.0 - settings_.rotationWeight) *
+                WeightedPositionError(settings_, position);
+        return error > incumbent.score && std::isfinite(error);
+    }
+
     PoseSettings settings_;
 };
 
@@ -149,6 +187,8 @@ public:
         return {std::max(settings_.minimumTimeMs, earliestMutationTimeMs),
                 settings_.maximumTimeMs};
     }
+    bool ReadsDriveOnly() const override { return true; }
+
     std::unique_ptr<IterationEvaluationSession> CreateSession()
             const override {
         return std::make_unique<PoseSession>(settings_);
@@ -170,8 +210,9 @@ std::optional<PoseSettings> ParseSettings(const OptionSettings &settings) {
     const auto pitch = ReadDoubleSetting(settings, "pitchDegrees");
     const auto roll = ReadDoubleSetting(settings, "rollDegrees");
     const auto weight = ReadDoubleSetting(settings, "rotationWeightPercent");
+    const auto extra = ReadPoseSecondaryOptions(settings);
     if (!minimum || !maximum || !position || !yaw || !pitch || !roll ||
-        !weight || *weight < 0.0 || *weight > 100.0) {
+        !weight || *weight < 0.0 || *weight > 100.0 || !extra) {
         return std::nullopt;
     }
     std::array<double, 6> axes{};
@@ -191,10 +232,66 @@ std::optional<PoseSettings> ParseSettings(const OptionSettings &settings) {
                         {{axes[0], axes[1], axes[2]},
                          axes[3],
                          axes[4],
-                         axes[5]}};
+                         axes[5]},
+                        *extra};
 }
 
 }  // namespace
+
+std::optional<PoseSecondaryOptions> ReadPoseSecondaryOptions(const OptionSettings &settings) {
+    const auto setting = [&](const char *key, const char *fallback) {
+        const auto found = settings.find(key);
+        return found == settings.end() ? std::string(fallback) : found->second;
+    };
+    const auto enabled = ParseBoolean(setting("secondaryEnabled", "false"));
+    if (!enabled) return std::nullopt;
+    PoseSecondaryOptions options;
+    if (!*enabled) return options;
+    const auto mode = setting("secondaryMode", "speed");
+    if (mode == "speed") options.mode = secondary::Mode::Speed;
+    else if (mode == "time") options.mode = secondary::Mode::Time;
+    else return std::nullopt;
+    const auto tolerance = ParseFiniteDouble(setting("poseTolerance", "0.1"));
+    if (!tolerance || *tolerance < 0.0) return std::nullopt;
+    options.tolerance = *tolerance;
+    return options;
+}
+
+std::optional<double> PoseErrorAt(
+        const OptionSettings &settings,
+        const forevervalidator::experimental::PhysicsSandboxStateView &state) {
+    const auto pose = ParseSettings(settings);
+    if (!pose) return std::nullopt;
+    return (1.0 - pose->rotationWeight) * WeightedPositionError(*pose, PositionOf(state)) +
+           pose->rotationWeight * WeightedRotationError(
+                   *pose, RotationErrorVector(pose->orientation, state));
+}
+
+double PoseSecondaryMetricFromRank(secondary::Mode mode, double rank, double timeMs) {
+    return mode == secondary::Mode::Time ? timeMs : -rank - 1.0;
+}
+
+std::string DescribePoseEvaluation(
+        double rank, double poseError, double positionError, double rotationError, double timeMs,
+        secondary::Mode mode) {
+    std::ostringstream description;
+    description.precision(8);
+    if (mode != secondary::Mode::Off && rank < 0.0) {
+        const double value = PoseSecondaryMetricFromRank(mode, rank, timeMs);
+        if (mode == secondary::Mode::Time) {
+            description << "Pose reached at " << FormatRaceTimeMilliseconds(timeMs);
+        } else {
+            description << "Speed in pose: " << value << " m/s";
+        }
+        description << "; ";
+    }
+    description << "Pose error: " << poseError
+                << " (position " << positionError << " m, rotation "
+                << rotationError * 180.0 / 3.14159265358979323846
+                << " deg) at "
+                << FormatRaceTimeMilliseconds(timeMs);
+    return description.str();
+}
 
 OptionSettings DefaultPoseTargetOptionSettings() {
     return {{"minTimeMs", "1000"},
@@ -211,16 +308,22 @@ OptionSettings DefaultPoseTargetOptionSettings() {
             {"weightZ", "100"},
             {"weightYaw", "100"},
             {"weightPitch", "100"},
-            {"weightRoll", "100"}};
+            {"weightRoll", "100"},
+            {"secondaryEnabled", "false"},
+            {"secondaryMode", "speed"},
+            {"poseTolerance", "0.1"}};
 }
 
 std::optional<std::string> ValidatePoseTargetOptionSettings(
         const OptionSettings &settings,
         std::uint32_t tickDurationMs) {
-    if (const auto keyError = ValidateOptionSettingKeys(
-                settings, DefaultPoseTargetOptionSettings())) {
-        return keyError;
+    auto expected = DefaultPoseTargetOptionSettings();
+    for (const char *key : {"secondaryEnabled", "secondaryMode", "poseTolerance"}) {
+        if (settings.find(key) == settings.end()) expected.erase(key);
     }
+    if (const auto keyError = ValidateOptionSettingKeys(settings, expected)) return keyError;
+    if (!ReadPoseSecondaryOptions(settings))
+        return "the secondary pose score needs a goal (speed or time) and a tolerance of at least 0";
     const auto parsed = ParseSettings(settings);
     if (!parsed) {
         return "positions and angles must be numbers, and weights between 0 and 100";

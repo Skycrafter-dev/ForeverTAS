@@ -33,6 +33,9 @@ public:
     MutationResult Mutate(const MutationRequest &request) const override;
     std::int64_t EarliestMutationTimeMs() const override;
     MutationTimeRange AffectedTimeRange() const override;
+    std::uint32_t RandomSeed() const override { return settings_.seed; }
+    std::unique_ptr<InputMutator> WithinTimes(
+            const MutationTimeRange &range) const override;
 
 private:
     RandomSteeringSettings settings_;

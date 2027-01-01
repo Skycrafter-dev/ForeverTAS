@@ -3,12 +3,15 @@
 
 #include "searches/search_runner.h"
 
+#include <QByteArray>
 #include <QJsonObject>
 #include <QString>
 #include <QStringList>
 #include <QVariantList>
 #include <QVariantMap>
+#include <memory>
 #include <optional>
+#include <stdexcept>
 #include <vector>
 
 namespace forevertas::app {
@@ -25,7 +28,7 @@ struct SearchTags {
     QString mapKey;
     QString mapName;
     // the tab's setup as the search started, as one of your setups is kept:
-    // {code (a settings code), autorestart, physics}
+    // {code (a settings code), autorestart}
     QVariantMap setup;
 };
 
@@ -33,6 +36,36 @@ struct SearchSessionLocation {
     QString mapKey;
     QString mapName;
     QString directory;
+};
+
+// A restart's result as it goes to its session's folder: small, so that one
+// that cannot be saved yet can wait.
+struct PreparedCycle {
+    std::uint64_t restart = 0u;
+    double score = 0.0;
+    QString inputStem;       // the inputs' file name, without ".txt"
+    QByteArray inputs;
+    QJsonObject metadata;    // all but the inputs' file name
+};
+
+// The restart has a saved result already, which is never overwritten.
+class CycleExists final : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+// One bounded, atomically written live best for an active session. Disk I/O
+// is off the UI and search threads; the owner lock prevents History from
+// presenting a live checkpoint as a stopped search.
+class SearchRecoveryJournal {
+public:
+    explicit SearchRecoveryJournal(const SearchSessionLocation &session);
+    ~SearchRecoveryJournal();
+    void Publish(std::uint64_t restart, const QVariantMap &liveRow, const QString &inputs);
+    void MarkCommitted(std::uint64_t restart);
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
 };
 
 class SearchSessionStore {
@@ -71,6 +104,9 @@ public:
     // The restarts a session saved, lowest first, from its files' names
     // (none is read).
     static std::vector<std::uint64_t> RestartNumbers(const QString &directory);
+    // History calls this while listing sessions on its background thread.
+    // Repeated reads and concurrent readers must not create duplicates.
+    static void RecoverInterrupted(const QString &directory);
     // What History made of a session's restarts (summary.json), {} when it
     // has none; SaveSummary writes it, quietly when it cannot (History reads
     // the restarts again next time).
@@ -92,6 +128,14 @@ public:
     // not known); base: the base inputs' own result in that restart (saved
     // as "base": {score, metrics, objectiveScores}, what History's gain is
     // from), nullptr when the base had none.
+    static PreparedCycle PrepareCycle(const SearchSessionLocation &session, const SearchRequest &request,
+                                      std::uint64_t restartNumber, const SearchResult &result,
+                                      int baseRevision = -1, const SearchLiveUpdate *base = nullptr);
+    static PreparedCycle PrepareAbortedCycle(const SearchSessionLocation &session, const SearchRequest &request,
+                                             std::uint64_t restartNumber, const SearchLiveUpdate &result,
+                                             int baseRevision = -1, const SearchLiveUpdate *base = nullptr);
+    // Throws when it cannot be saved; it can then be tried again.
+    static void SavePrepared(const QString &directory, const PreparedCycle &cycle);
     static void SaveCycle(const SearchSessionLocation &session,
                           const SearchRequest &request,
                           std::uint64_t restartNumber,

@@ -3,6 +3,7 @@
 
 #include <forevervalidator/experimental/physics_sandbox.h>
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -24,6 +25,12 @@ struct ConditionSymbol {
     // car.prev.NAME of a car or wheel value: NAME as the previous tick left
     // it (the body's have Previous* values of their own).
     bool previous = false;
+    // This same value on the car at the last accepted scoring frame.
+    bool lastImprovement = false;
+    // The run's Stunts total (Stunts maps), on every local engine.
+    bool stuntPoints = false;
+    // A name for a number (surface.ice): this one, never read from the car.
+    std::optional<double> constant = std::nullopt;
 };
 
 struct ConditionFunction {
@@ -37,6 +44,10 @@ struct ConditionFunction {
     bool needsPointTarget = false;
     // conditions and the telemetry, not custom targets (a yes or no, not a value)
     bool notInCustomTargets = false;
+    // (reads the run's earlier ticks: the telemetry has only the shown one)
+    bool notInTelemetry = false;
+    // Custom targets alone
+    bool customTargetsOnly = false;
 };
 
 const std::vector<ConditionSymbol> &ConditionSymbols();

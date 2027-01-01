@@ -68,6 +68,22 @@ ColumnLayout {
     }
 
     SettingTextField {
+        fieldObjectName: "escalationCollectAttemptsField"
+        visible: root.settings["autoPromoteBest"] === "true"
+        label: qsTr("Attempts before building on the best (0 = at once)")
+
+        helpId: "adaptive-escalation.collectAttempts"
+        value: root.settings["collectAttempts"] ?? ""
+        running: root.controller.running
+        minimum: 0
+        maximum: 2000000000
+        dragStep: 100
+        onEdited: value =>
+            root.controller.setSearchAlgorithmSetting(
+                "collectAttempts", value)
+    }
+
+    SettingTextField {
         fieldObjectName: "escalationMigrationSecondsField"
         label: qsTr("Share the best every (s, 0 = at once)")
 

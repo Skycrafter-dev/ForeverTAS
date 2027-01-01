@@ -96,13 +96,19 @@ public:
     bool beginDrawing();
     bool finishDrawing();
     void cancelDrawing();
+    // Another trigger is edited: keeps the outline drawn when it is one, else the one before.
+    void endDrawing();
     void setEditingEnabled(bool enabled);
+    // Which other tab's target a trigger is: that one is not removed.
+    void setUsedElsewhere(TriggerUser user) { usedElsewhere_ = std::move(user); }
 
 signals:
     void targetsChanged();
     void selectedTargetChanged();
     void editedTargetChanged();
     void editingEnabledChanged();
+    // Not removed: the target of that tab uses it.
+    void removalRefused(const QString &name, const QString &tab);
     void drawingChanged();
 
 private:
@@ -134,6 +140,7 @@ private:
     void rebuildGeometry(Target *target);
     void load(const QVariantMap &legacySettings);
     mutable TriggerListStore store_;
+    TriggerUser usedElsewhere_;
     QVariantMap legacySettings_;
     void persist() const;
     void notifyTargetChanged(int index);

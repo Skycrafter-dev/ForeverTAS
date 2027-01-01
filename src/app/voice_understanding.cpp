@@ -1,9 +1,11 @@
 #include "app/voice_understanding.h"
 
+#include "app/background_threads.h"
 #include "app/local_voice_codec.h"
 #include "app/voice_module_check.h"
 #include "app/voice_wasm_host.h"
 
+#include <QCoreApplication>
 #include <QFile>
 #include <QJsonDocument>
 #include <QLoggingCategory>
@@ -14,7 +16,6 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
-#include <thread>
 
 namespace forevertas::app {
 
@@ -30,6 +31,13 @@ VoiceUnderstanding &installed()
 {
     static VoiceUnderstanding understanding;
     return understanding;
+}
+// Counts what was installed (guarded by guard()): a chain that finishes loading after something newer was
+// installed is dropped.
+quint64 &installation()
+{
+    static quint64 n = 0;
+    return n;
 }
 std::atomic<quint64> requests{0};
 // Why nothing answers (no module installed, or none passed its checks); guarded by guard().
@@ -49,8 +57,10 @@ QString AnsweredVoiceVersion(){ return answeredVoiceVersion; }
 
 void SetVoiceUnderstanding(VoiceUnderstanding understanding)
 {
+    // (the previous one is destroyed after the lock: it may own whole modules)
     QMutexLocker lock(&guard());
-    installed() = std::move(understanding);
+    ++installation();
+    installed().swap(understanding);
 }
 
 namespace {
@@ -144,28 +154,69 @@ struct ChainState {
     bool ready = false;
     VoiceModuleChain chain;
 };
+
+VoiceUnderstanding answersFrom(std::shared_ptr<ChainState> state)
+{
+    return [state = std::move(state)](const QJsonObject &request) -> QJsonObject {
+        {
+            std::unique_lock<std::mutex> lock(state->mutex);
+            state->loaded.wait(lock, [&] { return state->ready; });
+        }
+        const VoiceAnswer answer = state->chain.understand(QJsonDocument(request).toJson(QJsonDocument::Compact));
+        if (!answer.error.isEmpty())
+            qCWarning(voiceModules).noquote() << "voice request" << request.value(QLatin1String("id")).toString()
+                                              << (answer.ok() ? "answered by " + answer.module + " after:" : QStringLiteral("not answered:"))
+                                              << answer.error;
+        if(answer.ok()) answeredVoiceVersion=answer.module;
+        // A finished request that is too much for every module: told to the user like a module's own refusal
+        // (a card's reply keeps the card). A live partial just has no preview.
+        if (answer.tooMuch() && request.value(QLatin1String("final")).toBool()) {
+            const bool reply = request.value(QLatin1String("pending")).isObject();
+            return QJsonObject{{"kind", "refuse"}, {"status_hint", reply ? "unrelated" : "blocked"}, {"restore_preview", true},
+                               {"reason", answer.status == VoiceWasmCall::Status::Fuel
+                                    ? QCoreApplication::translate("forevertas::app::LocalControl",
+                                          "That request was too complex. Please say it in shorter steps. Nothing changed.")
+                                    : QCoreApplication::translate("forevertas::app::LocalControl",
+                                          "That was too much at once. Please say it in shorter steps. Nothing changed.")}};
+        }
+        return answer.ok() ? answer.response : QJsonObject{};
+    };
+}
 }  // namespace
 
-void InstallVoiceModuleChain(const QStringList &paths, const QString &appVersion, std::function<void(bool)> ready)
+void InstallVoiceModuleChain(const QList<VoiceModuleFile> &files, const QString &appVersion, std::function<void(bool)> ready)
 {
-    if (paths.isEmpty()) {
+    if (files.isEmpty()) {
         // No module passed its checks: voice is off, it never falls back to the in-app reference.
         qCWarning(voiceModules) << "no voice module passed its checks: voice control is off";
-        { QMutexLocker lock(&guard()); offReason() = kNoModule; installed() = {}; }
+        VoiceUnderstanding before;
+        { QMutexLocker lock(&guard()); ++installation(); offReason() = kNoModule; installed().swap(before); }
         if (ready) ready(false);
         return;
     }
-    {
-        QMutexLocker lock(&guard());
-        offReason() = QStringLiteral("Voice control is not ready yet. Nothing changed.");
-    }
     auto state = std::make_shared<ChainState>();
-    std::thread([state, paths, appVersion, ready=std::move(ready)] {
+    quint64 mine = 0;
+    {
+        // The window asks on its own thread: it must not wait for modules to load while others can answer.
+        QMutexLocker lock(&guard());
+        mine = ++installation();
+        if (!installed()) {
+            offReason() = QStringLiteral("Voice control is not ready yet. Nothing changed.");
+            installed() = answersFrom(state);
+        }
+    }
+    QThread *const loader = NewBackgroundThread("loading the voice module", [state, files, appVersion, mine, ready=std::move(ready)] {
         RegisterLocalVoiceCodec();
         std::vector<VoiceModuleChain::Entry> entries;
-        for (const QString &path : paths) {
+        for (const VoiceModuleFile &file : files) {
+            const QString &path = file.path;
             QFile f(path);
+            if (QThread::currentThread()->isInterruptionRequested()) break;   // (the app closes)
             const QByteArray wasm = f.open(QIODevice::ReadOnly) ? f.read(voice_wasm::kMaxModuleBytes + 1) : QByteArray();
+            if (QString::fromLatin1(sha256Hex(wasm)).compare(file.sha256, Qt::CaseInsensitive) != 0) {
+                qCWarning(voiceModules).noquote() << "voice module" << path << "not used: the file is missing or changed";
+                continue;
+            }
             VoiceModule::LoadResult r;
             // The store ran the self-test on exactly these bytes (its verdict is per SHA-256).
             std::unique_ptr<VoiceModule> m =
@@ -178,40 +229,43 @@ void InstallVoiceModuleChain(const QStringList &paths, const QString &appVersion
                                            << "init fuel" << r.selftest.initFuel;
             entries.push_back({r.info.version, std::shared_ptr<VoiceModule>(m.release())});
         }
+        const bool usable=!entries.empty();
+        if (!usable) qCWarning(voiceModules) << "no voice module could be loaded: voice control is off";
+        state->chain.setEntries(std::move(entries));
+        VoiceUnderstanding before = answersFrom(state);  // destroyed after the lock, with the modules it owned
         {
             QMutexLocker lock(&guard());
-            if (entries.empty()) qCWarning(voiceModules) << "no voice module could be loaded: voice control is off";
-            offReason() = entries.empty() ? kNoModule
-                                          : QStringLiteral("The voice module could not answer. Nothing changed.");
+            if (mine == installation()) {
+                offReason() = usable ? QStringLiteral("The voice module could not answer. Nothing changed.") : kNoModule;
+                installed().swap(before);
+            }
         }
-        const bool usable=!entries.empty();
         {
-            std::lock_guard<std::mutex> lock(state->mutex);
-            state->chain.setEntries(std::move(entries));
+            std::lock_guard<std::mutex> lock(state->mutex);  // (after the reason above: who waited reads it)
             state->ready = true;
         }
         state->loaded.notify_all();
         if (ready) ready(usable);
-    }).detach();
-    SetVoiceUnderstanding([state](const QJsonObject &request) -> QJsonObject {
-        {
-            std::unique_lock<std::mutex> lock(state->mutex);
-            state->loaded.wait(lock, [&] { return state->ready; });
-        }
-        const VoiceAnswer answer = state->chain.understand(QJsonDocument(request).toJson(QJsonDocument::Compact));
-        if (!answer.error.isEmpty())
-            qCWarning(voiceModules).noquote() << "voice request" << request.value(QLatin1String("id")).toString()
-                                              << (answer.ok() ? "answered by " + answer.module + " after:" : QStringLiteral("not answered:"))
-                                              << answer.error;
-        if(answer.ok()) answeredVoiceVersion=answer.module;
-        return answer.ok() ? answer.response : QJsonObject{};
     });
+    loader->start();
 }
 
-std::optional<LocalVoiceDecision> UnderstandVoiceText(const LocalVoiceInput &input, QString *error, const QJsonObject &context)
+QString VoiceTextTooLong()
 {
+    return QCoreApplication::translate("forevertas::app::LocalControl", "Command too long (at most %1 characters). Nothing ran.")
+        .arg(kMaxVoiceText);
+}
+
+std::optional<LocalVoiceDecision> UnderstandVoiceText(const LocalVoiceInput &input, QString *error, const QJsonObject &context,
+                                                     const QJsonArray &alternatives)
+{
+    if (input.text.size() > kMaxVoiceText) {
+        *error = VoiceTextTooLong();
+        return std::nullopt;
+    }
     QJsonObject fields = LocalVoiceRequestFields(input);
     if (!context.isEmpty()) fields.insert(QStringLiteral("context"), context);
+    if (!alternatives.isEmpty()) fields.insert(QStringLiteral("alternatives"), alternatives);
     const QJsonObject answer = AskVoiceUnderstanding(fields, true);
     if (answer.isEmpty()) {
         *error = VoiceUnderstandingProblem();
@@ -226,6 +280,7 @@ std::optional<LocalVoiceDecision> UnderstandVoiceText(const LocalVoiceInput &inp
 
 std::optional<LocalSearchPrefix> UnderstandVoicePrefix(const QString &partial)
 {
+    if (partial.size() > kMaxVoiceText) return std::nullopt;
     const QJsonObject answer =
         AskVoiceUnderstanding(QJsonObject{{"transcript", partial}, {"mode", "speech"}}, false);
     QString why;

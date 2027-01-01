@@ -106,7 +106,7 @@ int main(int argc, char **argv) {
         QCoreApplication::setOrganizationName(QStringLiteral("ForeverTASTests"));
         QCoreApplication::setApplicationName(QStringLiteral("UiCapture"));
         QStandardPaths::setTestModeEnabled(true);
-        std::_Exit(forevertas::viewer::RunRaceDrawingCheck(argc, argv));
+        std::_Exit(forevertas::viewer::RunRaceDrawingCheck(QCoreApplication::arguments()));
     }
     if (argc < 4) {
         std::cerr << "usage: forevertas-ui-capture PACKS REPLAY OUT_DIR [STATE...]\n";
@@ -303,8 +303,7 @@ int main(int argc, char **argv) {
                       << (viewportItem ? viewportItem->property("cuboidDragActive").toBool() : false)
                       << ", pointer captured "
                       << (viewportItem ? viewportItem->property("cuboidPointerCaptured").toBool() : false)
-                      << ", handle visible " << handle->property("visible").toBool() << " pickable "
-                      << handle->property("pickable").toBool() << '\n';
+                      << ", handle visible " << handle->property("visible").toBool() << '\n';
             for (int step = 1; step <= 8; ++step) {
                 Wait(30);
                 send(QEvent::MouseMove, start + QPointF(10.0 * step, 0), Qt::LeftButton);
@@ -929,7 +928,6 @@ int main(int argc, char **argv) {
             FixtureSession b = session(main->id(), mainTab, QStringLiteral("Wall line"), 3600000);
             b.searchName = QStringLiteral("Tree search");
             b.passes = {QStringLiteral("Input perturbation"), QStringLiteral("Steering smoothing")};
-            b.approximate = true;
             b.backend = QStringLiteral("cuda");
             b.restarts = {{0, 142.310577, 141.877065, 2, 48200000, 300000, variant(0.85), 3300000},
                           {1, 141.877065, 141.877065, 2, 47900000, 300000, variant(0.8), 3000000}};

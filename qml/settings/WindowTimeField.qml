@@ -50,12 +50,13 @@ Item {
             const parsed = DurationDisplay.parse(text)
             return parsed.valid ? Number(parsed.milliseconds) : NaN
         }
+        expressionValueParser: value => DurationDisplay.expressionMilliseconds(value)
         valueFormatter: function(value) {
             return DurationDisplay.format(String(Math.round(value / 10) * 10), DurationDisplay.unit)
         }
         Accessible.name: root.label
-        ToolTip.visible: hovered && root.label.length > 0
-        ToolTip.text: root.label
+        ToolTip.visible: validationFailed || (hovered && root.label.length > 0)
+        ToolTip.text: validationFailed ? validationHint : root.label
         onEdited: value => {
             const result = DurationDisplay.parse(value)
             root.edited(result.valid ? result.milliseconds : value)

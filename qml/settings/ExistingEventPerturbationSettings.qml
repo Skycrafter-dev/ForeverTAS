@@ -66,14 +66,16 @@ ColumnLayout {
         visible: (root.settings["steerMode"] ?? "delta") !== "absolute"
         label: qsTr("Change by")
         helpId: "existing-event-perturbation.steerDeltaMin"
+        lowObjectName: "perturbationDeltaMinimumField"
+        highObjectName: "perturbationDeltaMaximumField"
         lowValue: SteeringDisplay.displayValue(root.settings["steerDeltaMin"] ?? "", SteeringDisplay.unit)
         highValue: SteeringDisplay.displayValue(root.settings["steerDeltaMax"] ?? "", SteeringDisplay.unit)
         running: root.running
         integer: SteeringDisplay.nativeUnits
         decimals: SteeringDisplay.nativeUnits ? 0 : 3
         dragStep: SteeringDisplay.nativeUnits ? 1 : 0.01
-        minimum: SteeringDisplay.nativeUnits ? -65536 : -1
-        maximum: SteeringDisplay.nativeUnits ? 65536 : 1
+        minimum: SteeringDisplay.nativeUnits ? -131072 : -2
+        maximum: SteeringDisplay.nativeUnits ? 131072 : 2
         onLowEdited: value => root.updateSetting("steerDeltaMin", SteeringDisplay.storedValue(value, SteeringDisplay.unit))
         onHighEdited: value => root.updateSetting("steerDeltaMax", SteeringDisplay.storedValue(value, SteeringDisplay.unit))
     }

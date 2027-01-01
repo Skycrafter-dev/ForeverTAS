@@ -3,10 +3,12 @@
 
 #include "app/app_preferences.h"
 #include "app/autorestart_options.h"
+#include "app/background_threads.h"
 #include "app/built_in_setups.h"
 #include "app/search_session_store.h"
 #include "app/share_variant.h"
 #include "app/tab_manager.h"
+#include "conditions/anti_trigger_rules.h"
 #include "diagnostics/diagnostics_log.h"
 #include "replay_file_io.h"
 #include "searches/algorithm_registry.h"
@@ -137,16 +139,8 @@ QString PassesText(const std::vector<share::SharePass> &passes) {
     return names.isEmpty() ? QStringLiteral("none") : names.join(QStringLiteral(", "));
 }
 
-int LineCount(const std::string &script) {
-    int count = 0;
-    for (const QString &line : Plain(script).split(QLatin1Char('\n')))
-        if (!line.trimmed().isEmpty()) ++count;
-    return count;
-}
-
 QString ConditionsText(const std::string &script) {
-    const int count = LineCount(script);
-    return count == 0 ? QStringLiteral("none") : count == 1 ? QStringLiteral("1 line") : QStringLiteral("%1 lines").arg(count);
+    return QString::fromStdString(DescribeConditionScript(script));
 }
 
 OptionSettings SearchDefaults(const std::string &id) {
@@ -228,6 +222,12 @@ ShareCodes::ShareCodes(TabManager &tabs, QObject *parent) : QObject(parent), tab
 }
 
 ShareCodes::~ShareCodes() {
+    requestShutdown();
+}
+
+void ShareCodes::requestShutdown() {
+    closing_ = true;
+    makeCancelled_->store(true);
     if (checkCancelled_) checkCancelled_->store(true);
 }
 
@@ -344,10 +344,12 @@ int ShareCodes::makeRunCode(const RunSource &source, bool copy) {
     ++making_;
     emit makingChanged();
     QPointer<ShareCodes> self(this);
-    QThreadPool::globalInstance()->start([self, request, copy, packs, source = run] {
+    QThreadPool::globalInstance()->start([self, request, copy, packs, source = run, cancelled = makeCancelled_] {
+        BackgroundThreadPoint("making a run code");
         const share::MadeRunCode made = share::MakeRunCode(
                 {packs.toStdString(), source.scenarioPath.toStdString(), source.validationSeed},
-                source.inputs.toStdString(), source.horizonMs);
+                source.inputs.toStdString(), source.horizonMs, cancelled.get());
+        BackgroundThreadPoint(made.canceled ? "a run code canceled" : "a run code made");
         QMetaObject::invokeMethod(self.data(), [self, request, copy, made, what = source.what] {
             if (!self) return;
             --self->making_;
@@ -355,7 +357,7 @@ int ShareCodes::makeRunCode(const RunSource &source, bool copy) {
             const QString text = Plain(made.text);
             const QString error = Plain(made.error);
             emit self->runCodeReady(request, text, error);
-            if (!copy) return;
+            if (!copy || made.canceled) return;
             if (!error.isEmpty()) {
                 diagnostics::Log("run code: %s", qUtf8Printable(error));
                 emit self->copyFailed(error);
@@ -619,6 +621,7 @@ void ShareCodes::setCheck(const QVariantMap &check) {
 }
 
 void ShareCodes::startRunCheck() {
+    if (closing_) return;
     const QString packs = AppPreferences::Instance().packsDirectory();
     if (packs.isEmpty()) {
         setCheck({{QStringLiteral("state"), QStringLiteral("failed")},
@@ -632,6 +635,7 @@ void ShareCodes::startRunCheck() {
     QPointer<ShareCodes> self(this);
     QThreadPool::globalInstance()->start([self, generation, packs, code = pendingCode_,
                                           cancelled = checkCancelled_, reached = checkReachedMs_] {
+        BackgroundThreadPoint("checking a run code");
         const share::RunCode &run = *code->run;
         QString mapKey;
         QString mapName;
@@ -643,6 +647,7 @@ void ShareCodes::startRunCheck() {
             if (auto name = sandbox.ReadMapName()) mapName = PlainMapName(QString::fromStdString(name.Value()));
         };
         const share::RunCheck check = share::CheckRun(run, packs.toStdString(), control);
+        BackgroundThreadPoint(check.canceled ? "a run code's check canceled" : "a run code checked");
         QMetaObject::invokeMethod(self.data(), [self, generation, check, mapKey, mapName] {
             if (self)
                 self->finishRunCheck(generation, static_cast<int>(check.status), Plain(check.message), check.canceled,

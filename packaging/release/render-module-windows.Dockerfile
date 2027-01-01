@@ -1,6 +1,6 @@
 # The Windows In-game render module's toolchain: MinGW-w64 (GCC 13, posix
-# threads) and what the module's build script (its repository's
-# forevertas/build-module.sh windows) compiles its dependencies with. The
+# threads) and what the module's build script
+# (src/render_module/build-module.sh windows) compiles its dependencies with. The
 # Linux module builds in linux.Dockerfile instead (the AppImage's glibc);
 # Windows needs a newer MinGW than Ubuntu 22.04's (GCC 10 has no
 # floating-point std::to_chars). release.py tags it by this file's hash.

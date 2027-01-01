@@ -35,8 +35,11 @@ ColumnLayout {
     property string chainKey: ""
     // Its explanation in the Help panel: a pass's window, or the target's.
     property string helpId: "evaluation.window"
+    // An end of 0 means the search's end (the scripted target's window).
+    property bool zeroEndIsSearchEnd: false
+    readonly property bool zeroEnd: zeroEndIsSearchEnd && Number(settings[maximumKey] ?? "0") === 0
 
-    readonly property bool toSearchEnd: (settings.maxTimeMode ?? "fixed") === "horizon"
+    readonly property bool toSearchEnd: (settings.maxTimeMode ?? "fixed") === "horizon" || zeroEnd
     readonly property bool hasRun: !!viewer && viewer.loaded
     readonly property string nowMs: viewer ? String(viewer.currentTick * viewer.tickDurationMs) : ""
     readonly property string runEndMs: viewer
@@ -155,7 +158,15 @@ ColumnLayout {
                     text: qsTr("Until the search's end")
                     showMark: true
                     marked: root.toSearchEnd
-                    onTriggered: root.updateSetting("maxTimeMode", root.toSearchEnd ? "fixed" : "horizon")
+                    enabled: !root.zeroEnd || root.hasRun
+                    onTriggered: {
+                        // (read first: the end set below changes it)
+                        const toFixed = root.toSearchEnd
+                        // (an end of 0 that means it: the run's end instead)
+                        if (root.zeroEnd)
+                            root.updateSetting(root.maximumKey, root.runEndMs)
+                        root.updateSetting("maxTimeMode", toFixed ? "fixed" : "horizon")
+                    }
                 }
             }
         }

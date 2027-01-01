@@ -3,13 +3,12 @@
 #include "mutations/input_event_utils.h"
 #include "mutations/modifier_utils.h"
 
-#include <random>
 #include <stdexcept>
 
 namespace forevertas {
 namespace {
 
-AnalogInputState RandomSteering(std::mt19937 &random) {
+AnalogInputState RandomSteering(ModifierRandomEngine &random) {
     return RandomInteger<AnalogInputState>(
             random, kAnalogInputMinimum, kAnalogInputMaximum);
 }
@@ -85,7 +84,7 @@ MutationResult RandomSteeringMutator::Mutate(
         const MutationRequest &request) const {
     using forevervalidator::experimental::PhysicsSandboxInputValueKind;
 
-    std::mt19937 random = ModifierRandom(
+    ModifierRandomEngine random = ModifierRandom(
             settings_.seed, request.iterationIndex, request.passIndex);
 
     MutationResult result;
@@ -116,11 +115,20 @@ MutationResult RandomSteeringMutator::Mutate(
     }
     NormalizeMutableInputEvents(result.inputs,
                                 request.baselineInputs,
-                                request.tickDurationMs,
+                                request.AlignmentTickMs(),
                                 request.mutableFromTimeMs);
     result.mutationCount = EffectiveInputChangeCount(
             request.baselineInputs, result.inputs);
     return result;
+}
+
+std::unique_ptr<InputMutator> RandomSteeringMutator::WithinTimes(
+        const MutationTimeRange &range) const {
+    RandomSteeringSettings part = settings_;
+    part.minimumTimeMs = std::max(part.minimumTimeMs, range.minimumTimeMs);
+    part.maximumTimeMs = std::min(part.maximumTimeMs, range.maximumTimeMs);
+    if (part.minimumTimeMs > part.maximumTimeMs) return nullptr;
+    return std::make_unique<RandomSteeringMutator>(part);
 }
 
 std::int64_t RandomSteeringMutator::EarliestMutationTimeMs() const {

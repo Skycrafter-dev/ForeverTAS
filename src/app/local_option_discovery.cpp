@@ -86,7 +86,8 @@ LocalOptionValueKind Meaning(const QString &key,LocalOptionOwner owner) {
         (key==QLatin1String("minTimeMs") || key==QLatin1String("maxTimeMs") || key==QLatin1String("targetTimeMs")))
         return LocalOptionValueKind::TargetClockMs;
     if (key==QLatin1String("radiusMs") || key==QLatin1String("maxTimeShiftMs") ||
-        key==QLatin1String("steerMaxHoldMs") || key==QLatin1String("accelerateMaxHoldMs") ||
+        key==QLatin1String("steerMinHoldMs") || key==QLatin1String("steerMaxHoldMs") ||
+        key==QLatin1String("accelerateMaxHoldMs") ||
         key==QLatin1String("brakeMaxHoldMs"))
         return LocalOptionValueKind::MillisecondDuration;
     if (key==QLatin1String("migrationSeconds")) return LocalOptionValueKind::SecondDuration;

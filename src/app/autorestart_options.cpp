@@ -1,5 +1,7 @@
 #include "app/autorestart_options.h"
 
+#include "app/numeric_expression.h"
+
 #include <QJsonObject>
 #include <QRegularExpression>
 #include <QStringList>
@@ -39,7 +41,7 @@ QString PlainMapName(const QString &name) {
 }
 
 std::optional<double> ParseRestartGoal(const QString &kind, const QString &text) {
-    const QString trimmed = text.trimmed();
+    const QString trimmed = WithDecimalPoint(text.trimmed());
     bool okay = false;
     double shown = 0.0;
     const bool times = kind == QLatin1String("time") || kind == QLatin1String("finishTime");
@@ -96,6 +98,12 @@ QString ResultFileStem(const QString &pattern, const QString &mapName, std::uint
     name = name.trimmed();
     while (name.endsWith(QLatin1Char('.'))) name.chop(1);
     name = name.left(120).trimmed();
+    // Windows' device names (CON, NUL, COM1...) name no file, whatever follows the first dot
+    static const QRegularExpression device(
+            QStringLiteral("^(con|prn|aux|nul|conin\\$|conout\\$|(com|lpt)[0-9\\x{b9}\\x{b2}\\x{b3}])\\s*(\\.|$)"),
+            QRegularExpression::CaseInsensitiveOption);
+    if (const QRegularExpressionMatch match = device.match(name); match.hasMatch())
+        name.insert(match.capturedEnd(1), QLatin1Char('_'));
     return name.isEmpty() ? fallback : name;
 }
 

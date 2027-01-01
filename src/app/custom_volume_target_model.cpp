@@ -1,4 +1,5 @@
 #include "app/custom_volume_target_model.h"
+#include "app/map_trigger_polygon.h"
 #include "app/setup_store.h"
 
 #include "viewer/custom_volume_geometry.h"
@@ -132,7 +133,8 @@ QVariantMap CustomVolumeTargetModel::editedTarget() const {
 }
 
 bool CustomVolumeTargetModel::editTarget(int index) {
-    if (index < 0 || index >= count() || editedIndex_ == index) return false;
+    // (an outline being drawn is the edited shape's: finished or cancelled first)
+    if (drawing_ || index < 0 || index >= count() || editedIndex_ == index) return false;
     editedIndex_ = index;
     emit editedTargetChanged();
     return true;
@@ -168,13 +170,17 @@ bool CustomVolumeTargetModel::restoreTargets(const QVariantList &snapshot) {
             selected = static_cast<int>(restored.size());
         restored.push_back(std::move(target));
     }
+    std::vector<std::pair<QString, QString>> kept;
+    if (!KeepUsedTriggers(targets_, restored, static_cast<std::size_t>(kMaximumTargets), usedElsewhere_, kept))
+        return false;
     targets_ = std::move(restored);
     selectedIndex_ = selected;
+    editedIndex_ = selectedIndex_;
     persist();
     emit targetsChanged();
     emit selectedTargetChanged();
-    editedIndex_ = selectedIndex_;
     emit editedTargetChanged();
+    for (const auto &entry : kept) emit removalRefused(entry.first, entry.second);
     return true;
 }
 
@@ -264,21 +270,29 @@ bool CustomVolumeTargetModel::removeTarget(int index) {
         count() <= 1) {
         return false;
     }
+    if (const Target &target = targets_[static_cast<std::size_t>(index)]; usedElsewhere_) {
+        if (const QString tab = usedElsewhere_(target.id); !tab.isEmpty()) {
+            const QString name = target.name;
+            emit removalRefused(name, tab);
+            return false;
+        }
+    }
     const int previous = selectedIndex_;
     targets_.erase(targets_.begin() + index);
     if (selectedIndex_ > index) --selectedIndex_;
     else if (selectedIndex_ == index) {
         selectedIndex_ = std::min(index, count() - 1);
     }
-    persist();
-    emit targetsChanged();
-    if (previous != selectedIndex_ || previous == index) {
-        emit selectedTargetChanged();
-    }
+    // (before any signal: a listener may make another one the edited one)
     if (editedIndex_ > index) {
         --editedIndex_;
     } else if (editedIndex_ == index) {
         editedIndex_ = std::min(index, count() - 1);
+    }
+    persist();
+    emit targetsChanged();
+    if (previous != selectedIndex_ || previous == index) {
+        emit selectedTargetChanged();
     }
     emit editedTargetChanged();
     return true;
@@ -601,11 +615,12 @@ bool CustomVolumeTargetModel::finishDrawing() {
     Target &target =
             targets_[static_cast<std::size_t>(editedIndex_)];
     if (!validPolygon(target.vertices)) return false;
+    const int drawn = editedIndex_;
     drawingBackup_.clear();
     drawing_ = false;
     persist();
     emit drawingChanged();
-    notifyTargetChanged(editedIndex_);
+    notifyTargetChanged(drawn);
     return true;
 }
 
@@ -615,11 +630,16 @@ void CustomVolumeTargetModel::cancelDrawing() {
     }
     Target &target =
             targets_[static_cast<std::size_t>(editedIndex_)];
+    const int drawn = editedIndex_;
     target.vertices = std::move(drawingBackup_);
     drawing_ = false;
     rebuildGeometry(&target);
     emit drawingChanged();
-    notifyTargetChanged(editedIndex_);
+    notifyTargetChanged(drawn);
+}
+
+void CustomVolumeTargetModel::endDrawing() {
+    if (drawing_ && !finishDrawing()) cancelDrawing();
 }
 
 void CustomVolumeTargetModel::setEditingEnabled(bool enabled) {
@@ -717,6 +737,10 @@ bool CustomVolumeTargetModel::validPlane(const QString &plane) {
 
 bool CustomVolumeTargetModel::validPolygon(
         const std::vector<QPointF> &vertices) {
+    return IsValidMapTriggerPolygon(vertices);
+}
+
+bool IsValidMapTriggerPolygon(const std::vector<QPointF> &vertices) {
     if (vertices.size() < 3u ||
         vertices.size() >
                 static_cast<std::size_t>(kMaximumVertices)) {

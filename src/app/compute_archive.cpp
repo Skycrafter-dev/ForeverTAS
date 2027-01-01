@@ -37,6 +37,11 @@ public:
                 size -= take;
                 remaining_ -= take;
                 if (remaining_ == 0 && file_) {
+                    // (the last bytes are only written now: a full disk shows here)
+                    if (!file_->flush()) {
+                        *error = QStringLiteral("cannot write %1").arg(file_->fileName());
+                        return false;
+                    }
                     file_->close();
                     file_.reset();
                 }

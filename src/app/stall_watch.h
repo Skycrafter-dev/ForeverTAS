@@ -1,9 +1,31 @@
 #ifndef FOREVERTAS_APP_STALL_WATCH_H
 #define FOREVERTAS_APP_STALL_WATCH_H
 
+#include <chrono>
+#include <optional>
 #include <string>
 
 namespace forevertas::app {
+
+// Whether the whole app was stopped (the computer suspended, a virtual machine
+// held back) between two rounds of the watch's loop, which come every few
+// milliseconds: over a second without one. Its own long work in a round
+// (every thread's stack, a report) is not such a stop: workDone after it.
+class WholeAppStop {
+public:
+    using Clock = std::chrono::steady_clock;
+    explicit WholeAppStop(Clock::time_point now) : last_(now) {}
+    // A round begins: how long the app was stopped before it, if it was.
+    std::optional<Clock::duration> roundBegins(Clock::time_point now) {
+        const Clock::duration gap = now - last_;
+        last_ = now;
+        return gap > std::chrono::seconds(1) ? std::optional<Clock::duration>(gap) : std::nullopt;
+    }
+    void workDone(Clock::time_point now) { last_ = now; }
+
+private:
+    Clock::time_point last_;
+};
 
 // The UI freeze watch: a thread pings the calling (GUI) thread every 25 ms;
 // while it does not answer for more than 40 ms, the watch samples where it

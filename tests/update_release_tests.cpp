@@ -1,8 +1,17 @@
+#include "app/appimage_replace.h"
 #include "app/update_release.h"
 
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QTemporaryDir>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QDir>
+#include <QFile>
+#include <QTemporaryDir>
+#include <QTimeZone>
 #include <QtTest>
 
 namespace {
@@ -46,6 +55,80 @@ class UpdateReleaseTests final : public QObject {
     Q_OBJECT
 
 private slots:
+    void replacesTheAppImage_data() {
+        QTest::addColumn<bool>("exchanges");
+        QTest::newRow("a file system that exchanges files") << true;
+        QTest::newRow("one that only renames") << false;
+    }
+    void replacesTheAppImage() {
+        using namespace forevertas::app;
+        QFETCH(bool, exchanges);
+        const ExchangeFiles exchange = exchanges ? ExchangeFiles(ExchangeFilesNow)
+                                                 : ExchangeFiles([](const QString &, const QString &) { return false; });
+        QTemporaryDir folder;
+        const QString installed = folder.filePath(QStringLiteral("ForeverTAS.AppImage"));
+        const QString downloaded = installed + QStringLiteral(".download");
+        const QString previous = installed + QStringLiteral(".previous");
+        const auto put = [](const QString &path, const char *text) {
+            QFile file(path);
+            QVERIFY(file.open(QIODevice::WriteOnly) && file.write(text) > 0);
+        };
+        const auto read = [](const QString &path) {
+            QFile file(path);
+            return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+        };
+        put(installed, "old");
+        put(downloaded, "new");
+        put(previous, "older");
+        QCOMPARE(ReplaceAppImage(downloaded, installed, exchange), AppImageReplacement::Done);
+        QCOMPARE(read(installed), QByteArray("new"));
+        QCOMPARE(read(previous), QByteArray("old"));
+        QVERIFY(!QFile::exists(downloaded));
+        // the new one does not start
+        QVERIFY(PutBackAppImage(downloaded, installed, exchange));
+        QCOMPARE(read(installed), QByteArray("old"));
+        QCOMPARE(read(downloaded), QByteArray("new"));
+        QVERIFY(!QFile::exists(previous));
+        // the backup's place is taken
+        QVERIFY(QDir().mkpath(previous + QStringLiteral("/kept")));
+        QCOMPARE(ReplaceAppImage(downloaded, installed, exchange), AppImageReplacement::BackupBlocked);
+        QCOMPARE(read(installed), QByteArray("old"));
+        QCOMPARE(read(downloaded), QByteArray("new"));
+        // the download is gone
+        QVERIFY(QDir(previous).removeRecursively() && QFile::remove(downloaded));
+        QCOMPARE(ReplaceAppImage(downloaded, installed, exchange), AppImageReplacement::NotReplaced);
+        QCOMPARE(read(installed), QByteArray("old"));
+    }
+    void saysThatAnUpdateFailed() {
+        using forevertas::app::UpdateFailedMessage;
+        QVERIFY(UpdateFailedMessage({QStringLiteral("forevertas")}).isEmpty());
+        for (const char *reason : {"replace", "backup", "start", "something newer"})
+            QVERIFY(UpdateFailedMessage({QStringLiteral("forevertas"), QStringLiteral("--update-failed"),
+                                         QLatin1String(reason)}).contains(QStringLiteral("not installed")));
+    }
+
+    void downloadsAModuleThatFailedOnceAWeek() {
+        forevertas::app::ComputeModuleRelease module;
+        module.id = QStringLiteral("cuda-sm86");
+        module.sha256 = QByteArray::fromHex(kDigest.toLatin1());
+        const QDateTime failed(QDate(2026, 12, 1), QTime(12, 0), QTimeZone::UTC);
+        const QString record = forevertas::app::FailedModuleRecord(module, failed);
+        const auto again = [&record](const forevertas::app::ComputeModuleRelease &other, const QDateTime &now) {
+            return forevertas::app::TryModuleAgain(record, other, now);
+        };
+        QVERIFY(!again(module, failed.addSecs(60)));
+        QVERIFY(!again(module, failed.addDays(6)));
+        QVERIFY(again(module, failed.addDays(7)));
+        QVERIFY(again(module, failed.addDays(-30)));   // the clock was set back
+        QVERIFY(forevertas::app::TryModuleAgain({}, module, failed));   // never failed
+        forevertas::app::ComputeModuleRelease other = module;
+        other.id = QStringLiteral("hip");
+        QVERIFY(again(other, failed.addSecs(60)));
+        other = module;
+        other.sha256[0] = 'b';   // another release of it
+        QVERIFY(again(other, failed.addSecs(60)));
+    }
+
     void findsTheAppForThisPlatform() {
         const auto catalog = forevertas::app::ParseUpdateCatalog(
                 releaseJson(QStringLiteral("0.3.0"), QJsonArray{
@@ -140,6 +223,26 @@ private slots:
                 {120, "cuda-sm120"}, {121, "cuda-sm120"}, {130, "cuda-sm120"}};
         for (const auto &[capability, expected] : cards)
             QCOMPARE(pick(capability), QString::fromLatin1(expected));
+    }
+
+    // Every update's installer stayed in the temporary folder
+    void oldInstallersAreRemoved() {
+        QTemporaryDir folder;
+        const auto add = [&](const QString &name, int hoursOld) {
+            QFile file(folder.filePath(name));
+            return file.open(QIODevice::WriteOnly) && file.write("installer") > 0 && file.flush() &&
+                    file.setFileTime(QDateTime::currentDateTime().addSecs(-3600 * hoursOld),
+                                     QFileDevice::FileModificationTime);
+        };
+        QVERIFY(add(QStringLiteral("ForeverTAS-0.5.0.exe"), 700) && add(QStringLiteral("ForeverTAS-0.5.1.exe"), 48) &&
+                add(QStringLiteral("ForeverTAS-0.5.2.exe"), 48) && add(QStringLiteral("ForeverTAS-0.5.3.exe"), 0));
+        forevertas::app::RemoveOldInstallers(folder.path(), QStringLiteral("ForeverTAS-0.5.2.exe"));
+        QCOMPARE(QDir(folder.path()).entryList(QDir::Files, QDir::Name),
+                 QStringList({QStringLiteral("ForeverTAS-0.5.2.exe"), QStringLiteral("ForeverTAS-0.5.3.exe")}));
+        forevertas::app::RemoveOldInstallers(folder.path());
+        QCOMPARE(QDir(folder.path()).entryList(QDir::Files, QDir::Name),
+                 QStringList{QStringLiteral("ForeverTAS-0.5.3.exe")});
+        forevertas::app::RemoveOldInstallers(folder.filePath(QStringLiteral("not there")));
     }
 };
 

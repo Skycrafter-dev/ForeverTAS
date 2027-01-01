@@ -39,6 +39,9 @@ class ScriptEditor : public QQuickItem {
     Q_PROPERTY(QString selectedText READ selectedText NOTIFY selectionChanged)
     Q_PROPERTY(bool canUndo READ canUndo NOTIFY undoChanged)
     Q_PROPERTY(bool canRedo READ canRedo NOTIFY undoChanged)
+    // Changed since its owner loaded it (replaceTextKeepingView) or stored it
+    // (sets this false).
+    Q_PROPERTY(bool modified READ modified WRITE setModified NOTIFY modifiedChanged)
 
 public:
     explicit ScriptEditor(QQuickItem *parent = nullptr);
@@ -46,6 +49,9 @@ public:
     QString text() const;
     // Replaces all of it (cursor at the start, no undo across).
     void setText(const QString &text);
+    // A replacement in the same document. Returns the new scroll origin for
+    // the enclosing Flickable, anchored to the previous first visible row.
+    Q_INVOKABLE QPointF replaceTextKeepingView(const QString &text);
     QFont font() const { return font_; }
     void setFont(const QFont &font);
     QColor color() const { return color_; }
@@ -69,6 +75,8 @@ public:
     QString selectedText() const;
     bool canUndo() const { return !undo_.empty(); }
     bool canRedo() const { return !redo_.empty(); }
+    bool modified() const { return modified_; }
+    void setModified(bool modified);
 
     // The lines of a text, without splitting it.
     Q_INVOKABLE static int countLines(const QString &text);
@@ -94,6 +102,7 @@ signals:
     void lineCountChanged();
     void selectionChanged();
     void undoChanged();
+    void modifiedChanged();
     // The focus left (as a TextArea's editingFinished).
     void editingFinished();
 
@@ -132,6 +141,7 @@ private:
     };
 
     // [from, to) replaced by `text`: the position right after it.
+    void replaceAll(QStringList lines, Position cursor);
     Position replaceRange(Position from, Position to, const QString &text);
     void edit(const QString &text, bool typing);
     void applyUndo(std::vector<Edit> &from, std::vector<Edit> &to, bool forward);
@@ -158,6 +168,7 @@ private:
     QString placeholderText_;
     QColor placeholderTextColor_{Qt::gray};
     bool readOnly_ = false;
+    bool modified_ = false;
     qreal padding_ = 6.0;
     QRectF viewport_;
     Position cursor_;

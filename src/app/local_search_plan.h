@@ -31,7 +31,9 @@ struct LocalSearchPlan {
     std::optional<double> minimumWorldY;
     double improvementKph = 0;
     std::uint64_t attemptsLimit = 0;
-    // v1 only: native maximum total speed + Basic bruteforce + local exact optimized CPU.
+    // The intent is always total speed, Basic, and exact Optimized CPU.
+    // The versioned capability sets this bit natively, never wire args.
+    bool keepBasicStrategy = false;
 
 };
 

@@ -149,6 +149,44 @@ void Replace(QString &s, const char *pattern, const char *with) {
     s.replace(*it, QString::fromUtf8(with));
 }
 
+// Commas between digits. "12,500" is grouped thousands and "2,5" a decimal
+// comma; one comma must never make two numbers out of one ("at 2,5 seconds"
+// is not from 2 to 5 seconds). Where it could mean two things the number is
+// left as a word no command knows (12_500), so nothing runs.
+
+QString ReadCommas(const QString &s) {
+    static const QRegularExpression number(QStringLiteral(R"((?<![\w.,])\d+(?:,\d+)+(?:\.\d+)?)"));
+    static const QRegularExpression grouped(QStringLiteral(R"(^[1-9]\d{0,2}(?:,\d{3})+(?:\.\d+)?$)"));
+    // The unit of the number, or of the range it starts ("2,5 to 3,5 seconds").
+    static const QRegularExpression measured(QStringLiteral(
+        R"(^(?:\s*(?:to|and|until|till|or|-|\x{2013}|\x{2014})\s*\d+(?:[.,]\d+)?)?\s*(milliseconds?|ms|ticks?|seconds?|secs?|s|minutes?|mins?|hours?|hrs?|percent|per cent|%|x|times|met(?:er|re)s?|m|km/h|kmh|kph|mph|kilomet(?:er|re)s?|km|miles?|degrees?)(?![\w]))"));
+    static const QRegularExpression fine(QStringLiteral(R"(^(?:s|sec.*|min.*|h.*|m|met.*)$)"));
+    // "passes 1,2": a list. (Inputs are not numbered: "inputs 2,5" is a time.)
+    static const QRegularExpression listed(QStringLiteral(R"(\b(?!inputs\b)[a-z]+s\s+$)"));
+    QString out;
+    qsizetype last = 0;
+    for (auto it = number.globalMatch(s); it.hasNext();) {
+        const auto m = it.next();
+        QString token = m.captured();
+        const auto commas = token.count(u',');
+        const auto unit = measured.match(s.mid(m.capturedEnd()));
+        out += s.mid(last, m.capturedStart() - last);
+        last = m.capturedEnd();
+        if (grouped.match(token).hasMatch()) {
+            // 12,500 attempts; but 12,500 seconds may be twelve and a half
+            const bool unclear = commas == 1 && !token.contains(u'.') && unit.hasMatch() &&
+                                 fine.match(unit.captured(1)).hasMatch();
+            if (unclear) token.replace(u',', u'_');
+            else token.remove(u',');
+        } else if (commas == 1 && !token.contains(u'.')) {
+            if (unit.hasMatch() || token.startsWith(QLatin1String("0,"))) token.replace(u',', u'.');
+            else if (!listed.match(out).hasMatch()) token.replace(u',', u'_');
+        }
+        out += token;
+    }
+    return out + s.mid(last);
+}
+
 // Words before the shared number normalizer: forms it does not read.
 QString Prepare(const QString &raw, bool keepPunctuation = false) {
     QString s = raw.toLower();
@@ -157,7 +195,7 @@ QString Prepare(const QString &raw, bool keepPunctuation = false) {
     s.replace(u'#', u' ');
     s.replace(QChar(0x2019), u'\'');
     s.replace(QChar(0x2018), u'\'');
-    Replace(s, R"(\b(\d+),(\d{3})\b)", "\\1\\2");
+    if (s.contains(u',')) s = ReadCommas(s);
     // Wake phrases and slang contractions.
     Replace(s, R"(^\s*(?:(?:hey|hi|ok|okay|yo)\s+)?(?:forevertas|forever tas|computer|assistant|tas)\s*[,:!.]?\s+)", "");
     Replace(s, R"(\bgimme\b)", "give me");
@@ -408,7 +446,9 @@ std::optional<Candidate> Try(const Frame &f, const QString &prepared, const Pars
         if (pathLike.match(raw).hasMatch()) return {};
         const auto m = f.name.match(prepared);
         if (!m.hasMatch()) return {};
-        named.name = m.captured(QStringLiteral("name")).simplified();
+        named.name = m.captured(QStringLiteral("name"));
+        if (!raw.contains(u'_')) named.name.replace(u'_', u' ');  // (ReadCommas')
+        named.name = named.name.simplified();
         if (Hesitant(named.name)) return {};
         named.normalized = (prepared.left(m.capturedStart(QStringLiteral("name"))) + QStringLiteral(" #name ") +
                             prepared.mid(m.capturedEnd(QStringLiteral("name")))).simplified();

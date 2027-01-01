@@ -9,6 +9,7 @@
 #include "viewer/race_viewer_controller.h"
 #include "viewer/render_module_library.h"
 #include "viewer/video_export_process.h"
+#include "viewer/viewer_shutdown.h"
 
 #include <QCoreApplication>
 #include <QDesktopServices>
@@ -23,6 +24,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <vector>
+#include <utility>
 
 namespace forevertas::viewer {
 namespace {
@@ -37,12 +40,29 @@ QString TimeLeft(double seconds) {
     return VideoExportController::tr("%1 s").arg(whole);
 }
 
+// What a failed export tells the player: the module's words, unless they are a
+// technical line of its own (the log keeps those).
+QString ExportFailureText(const QString &error) {
+    if (error.startsWith(QLatin1String("no usable Vulkan device")))
+        return VideoExportController::tr("Video export needs Vulkan, which could not start on this computer.");
+    return error;
+}
+
 constexpr char kSettingsGroup[] = "videoExport/";
+
+// How long a stopped exporter has to end by itself when the app closes.
+constexpr int kCloseGraceMs = 3000;
+
+std::vector<VideoExportController *> &Controllers() {
+    static std::vector<VideoExportController *> controllers;
+    return controllers;
+}
 
 }  // namespace
 
 VideoExportController::VideoExportController(QObject *parent)
     : QObject(parent) {
+    Controllers().push_back(this);
     app::AppSettings &settings = app::AppSettings::Instance();
     const QString group = QString::fromLatin1(kSettingsGroup);
     camera_ = std::clamp(settings.value(group + QStringLiteral("camera"), 1).toInt(), 1, 3);
@@ -58,6 +78,11 @@ VideoExportController::VideoExportController(QObject *parent)
     stopGrace_.setInterval(1200);
     connect(&stopGrace_, &QTimer::timeout, this, [this] {
         if (!stopping_ || !process_ || process_->state()==QProcess::NotRunning) return;
+        if (closing_) {
+            diagnostics::Log("video export: the exporter did not stop for the close; ended");
+            process_->kill();
+            return;
+        }
         // Independent of the renderer's frame callbacks. Only our own export child.
         canForceStop_ = true;
         status_ = tr("The exporter has not stopped. You can force stop it.");
@@ -67,14 +92,51 @@ VideoExportController::VideoExportController(QObject *parent)
 }
 
 VideoExportController::~VideoExportController() {
+    auto &controllers = Controllers();
+    controllers.erase(std::remove(controllers.begin(), controllers.end(), this), controllers.end());
     if (process_ != nullptr) {
         // stopped, and given a moment to remove its unfinished file
         disconnect(process_, nullptr, this, nullptr);
         QFile stop(QDir(exchange_->path()).filePath(QStringLiteral("stop")));
         static_cast<void>(stop.open(QIODevice::WriteOnly));
-        if (!process_->waitForFinished(3000)) process_->kill();
+        if (!process_->waitForFinished(kCloseGraceMs)) process_->kill();
         process_->waitForFinished(1000);
     }
+}
+
+bool VideoExportController::AnyRunning() {
+    return std::any_of(Controllers().begin(), Controllers().end(),
+                       [](const VideoExportController *controller) { return controller->running_; });
+}
+
+void VideoExportController::StopAllForClose() {
+    for (VideoExportController *controller : Controllers()) controller->stopForClose();
+}
+
+void VideoExportController::KillAll() {
+    for (VideoExportController *controller : Controllers()) controller->killNow();
+}
+
+void VideoExportController::stopForClose() {
+    if (!running_) return;
+    closing_ = true;
+    abort();   // (stopped by the user already: only the wait below)
+    stopGrace_.start(kCloseGraceMs);
+}
+
+void VideoExportController::killNow() {
+    if (process_ == nullptr) return;
+    // (the process ends right after: no signal reaches the window)
+    disconnect(process_, nullptr, this, nullptr);
+    progressTimer_.stop();
+    stopGrace_.stop();
+    process_->kill();
+    process_->waitForFinished(1000);
+    delete process_;
+    process_ = nullptr;
+    running_ = false;
+    outputStage_.reset();
+    exchange_.reset();
 }
 
 bool VideoExportController::available() const {
@@ -88,17 +150,34 @@ void VideoExportController::setViewer(QObject *viewer) {
     if (viewer_ == controller) {
         return;
     }
+    if (viewer_ != nullptr) disconnect(viewer_, nullptr, this, nullptr);
     viewer_ = controller;
+    if (viewer_ != nullptr) connect(viewer_, &RaceViewerController::stateChanged, this, &VideoExportController::replayMayHaveChanged);
     emit viewerChanged();
+    replayMayHaveChanged();   // (another tab's, loaded already: its viewer has nothing to tell)
+}
+
+QString VideoExportController::replayPath() const { return viewer_ != nullptr ? viewer_->loadedReplayPath() : QString(); }
+
+// A file chosen for one replay is not another's: it is asked again.
+void VideoExportController::replayMayHaveChanged() {
+    if (running_ || outputPath_.isEmpty() || replayPath().isEmpty() || replayPath() == outputReplay_) return;
+    setOutputPath({});
 }
 
 QString VideoExportController::outputPath() const { return outputPath_; }
 
 void VideoExportController::setOutputPath(const QString &path) {
+    const QString replay = replayPath();
+    // (Replace was said for that file and that replay)
+    if (outputPath_ != path || outputReplay_ != replay) mayReplace_.clear();
+    outputReplay_ = replay;
     if (outputPath_ == path) {
         return;
     }
+    if (!path.isEmpty()) outputFolder_ = QFileInfo(path).absolutePath();
     outputPath_ = path;
+    if (std::exchange(asksToReplace_, false)) { status_.clear(); emit stateChanged(); }
     emit settingsChanged();
 }
 
@@ -179,7 +258,15 @@ bool VideoExportController::chooseOutput() {
         selected += QStringLiteral(".mp4");
     }
     setOutputPath(selected);
+    mayReplace_ = selected;   // (the dialog asked when it exists)
+    if (std::exchange(asksToReplace_, false)) { status_.clear(); emit stateChanged(); }
     return true;
+}
+
+bool VideoExportController::replaceAndStart() {
+    if (running_ || !asksToReplace_) return false;
+    mayReplace_ = outputPath_;
+    return start();
 }
 
 bool VideoExportController::start() {
@@ -188,13 +275,22 @@ bool VideoExportController::start() {
     if (!available()) {
         return false;
     }
+    if (outputPath_.isEmpty()) {
+        setOutputPath(defaultOutputPath());
+    }
+    // an earlier export, or any file nobody said may go
+    const bool ask = mayReplace_ != outputPath_ && QFileInfo::exists(outputPath_);
+    if (ask) {
+        asksToReplace_ = true;
+        status_ = tr("%1 already exists. Replace it?").arg(QDir::toNativeSeparators(outputPath_));
+        emit stateChanged();
+        return false;
+    }
+    if (std::exchange(asksToReplace_, false)) { status_.clear(); emit stateChanged(); }
     if (viewer_ == nullptr || !viewer_->loaded()) {
         status_ = tr("Load a replay first.");
         emit stateChanged();
         return false;
-    }
-    if (outputPath_.isEmpty()) {
-        setOutputPath(defaultOutputPath());
     }
     QDir().mkpath(QFileInfo(outputPath_).absolutePath());
 
@@ -205,7 +301,9 @@ bool VideoExportController::start() {
     const QJsonObject request{
             {QStringLiteral("packs"), viewer_->loadedPacksDirectory()},
             {QStringLiteral("cache"), RenderModuleCacheDirectory()},
-            {QStringLiteral("map"), viewer_->loadedReplayPath()},
+            {QStringLiteral("map"), viewer_->mapFile()},
+            {QStringLiteral("mapWorld"), viewer_->mapWorld()},
+            {QStringLiteral("recordedFrames"), viewer_->recordedFrames().toJson()},
             {QStringLiteral("output"), outputPath_},
             {QStringLiteral("durationMs"), static_cast<int>(viewer_->durationMs())},
             {QStringLiteral("camera"), camera_},
@@ -219,7 +317,7 @@ bool VideoExportController::start() {
 }
 
 bool VideoExportController::launch(const QJsonObject &request) {
-    if (running_) {
+    if (running_ || ViewerClosing()) {
         return false;
     }
     if (!finishedPath_.isEmpty()) { finishedPath_.clear(); emit stateChanged(); }
@@ -281,7 +379,8 @@ bool VideoExportController::launch(const QJsonObject &request) {
     // this program again (video_export_process.h)
     const QString program = QCoreApplication::applicationFilePath();
     diagnostics::Log("video export: starting the exporter %s", qUtf8Printable(program));
-    process_->start(program, {QString::fromLatin1(kVideoExportArgument), exchange_->path()});
+    // (it ends with this one: an export nobody can save any more)
+    StartBoundProcess(*process_, program, {QString::fromLatin1(kVideoExportArgument), exchange_->path()});
     progressTimer_.start();
     return true;
 }
@@ -375,7 +474,8 @@ void VideoExportController::exporterFinished(int exitCode, QProcess::ExitStatus 
     process_ = nullptr;
     exchange_.reset();
     if (returned) {
-        finish(succeeded && !stopping_, error);
+        if (!succeeded && !error.isEmpty()) diagnostics::Log("video export: the module says: %s", qUtf8Printable(error));
+        finish(succeeded && !stopping_, ExportFailureText(error));
         return;
     }
     // It stopped inside the module: after the last frame, the file may be whole.
@@ -421,6 +521,7 @@ void VideoExportController::finish(bool succeeded, const QString &error) {
     if (succeeded) {
         progress_ = 1.0;
         finishedPath_ = runningPath_;
+        mayReplace_.clear();   // (this video is not the next one's to replace)
         status_ = tr("Saved %1").arg(QDir::toNativeSeparators(runningPath_));
     } else if (stopping_) {
         status_ = tr("Stopped.");
@@ -431,6 +532,7 @@ void VideoExportController::finish(bool succeeded, const QString &error) {
     diagnostics::Log("video export: %s", qUtf8Printable(status_));
     emit progressChanged();
     emit stateChanged();
+    replayMayHaveChanged();
 }
 
 void VideoExportController::saveSettings() const {
@@ -444,8 +546,9 @@ void VideoExportController::saveSettings() const {
 }
 
 QString VideoExportController::defaultOutputPath() const {
-    QString folder =
-            QStandardPaths::writableLocation(QStandardPaths::MoviesLocation);
+    QString folder = outputFolder_;   // (the last one chosen)
+    if (folder.isEmpty())
+        folder = QStandardPaths::writableLocation(QStandardPaths::MoviesLocation);
     if (folder.isEmpty()) {
         folder = QDir::homePath();
     }

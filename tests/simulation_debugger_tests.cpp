@@ -4,7 +4,10 @@
 #include "viewer/simulation_debugger_model.h"
 
 #include <QElapsedTimer>
+#include <QProcess>
+#include <QProcessEnvironment>
 #include <QEventLoop>
+#include <QFile>
 #include <QGuiApplication>
 #include <QHash>
 #include <QMouseEvent>
@@ -25,11 +28,43 @@ constexpr auto kStableInspectionSource =
         "src/engine/physics/world/physics_step.cpp";
 constexpr auto kRuntimeSource =
         "src/simulation/runtime/replay_simulation_runtime.cpp";
-constexpr int kApplyControlsLine = 31;
-constexpr int kRelocatedBreakpointRequestLine = 34;
-constexpr int kRelocatedBreakpointLine = 37;
-constexpr int kPreparedBodyLine = 200;
 constexpr int kRuntimeIncludeLine = 7;
+
+// Lines of ForeverValidator's replay_vehicle_simulation.cpp, found in the source the test is built with. Each is the first
+// line that starts with `statement` in the function that starts with `function`; 0 if there is none.
+int VehicleSourceLine(const char *function, const char *statement) {
+    QFile file(QStringLiteral(":/simulation-debug/") + QString::fromLatin1(kVehicleSource));
+    if (!file.open(QIODevice::ReadOnly)) return 0;
+    const QList<QByteArray> lines = file.readAll().split('\n');
+    bool inside = false;
+    for (qsizetype line = 0; line < lines.size(); ++line) {
+        inside = inside || lines[line].startsWith(function);
+        if (!inside) continue;
+        if (lines[line].trimmed().startsWith(statement)) return static_cast<int>(line) + 1;
+        if (lines[line].startsWith('}')) return 0;
+    }
+    return 0;
+}
+
+constexpr auto kApplyControlsFunction = "void ReplayVehicleSimulation::ApplyControls(";
+
+// ApplyControls' first line, and its call that gives the car its controls
+int ApplyControlsFunctionLine() {
+    static const int line = VehicleSourceLine(kApplyControlsFunction, kApplyControlsFunction);
+    return line;
+}
+int ApplyControlsLine() {
+    static const int line = VehicleSourceLine(kApplyControlsFunction, "vehicle_->car.ApplyControlInput(");
+    return line;
+}
+// the blank line after that function, and the last line on which the next executable one can be
+int RelocatedBreakpointRequestLine() { return ApplyControlsLine() + 2; }
+int RelocatedBreakpointLine() { return ApplyControlsLine() + 5; }
+int PreparedBodyLine() {
+    static const int line = VehicleSourceLine("void ReplayVehicleSimulation::PrepareStep(",
+                                              "body.InstallPhysicalParameters(");
+    return line;
+}
 
 bool Check(bool condition, const char *message) {
     if (!condition) {
@@ -131,6 +166,15 @@ QString InlineValue(forevertas::viewer::SimulationDebuggerModel &model,
                    : QString();
 }
 
+// No pinned watch still being read (their answers come after the pause; a
+// check that counts the model's changes waits for them first).
+bool WatchesSettled(forevertas::viewer::SimulationDebuggerModel &model) {
+    for (const QVariant &watch : model.watches()) {
+        if (watch.toMap().value(QStringLiteral("status")).toString() == QStringLiteral("Evaluating")) return false;
+    }
+    return true;
+}
+
 bool HasInlineValue(forevertas::viewer::SimulationDebuggerModel &model) {
     const QVariantList lines = model.lines();
     return std::any_of(lines.cbegin(), lines.cend(), [](const QVariant &line) {
@@ -192,6 +236,10 @@ void SendTimelineMouseEvent(
 
 } // namespace
 
+// The test process's exit code when LLDB itself failed (crashed or stopped
+// answering): main runs the test once more.
+constexpr int kLldbFailed = 75;
+
 int main(int argc, char **argv) {
     if (argc != 3) {
         std::cerr << "usage: forevertas-simulation-debugger-tests <Packs> "
@@ -201,6 +249,38 @@ int main(int argc, char **argv) {
 
     QStandardPaths::setTestModeEnabled(true);
     QGuiApplication application(argc, argv);
+    if (ApplyControlsFunctionLine() == 0 || ApplyControlsLine() == 0 || PreparedBodyLine() == 0) {
+        std::cerr << "the lines this test stops at are not in " << kVehicleSource << ": look for their new text\n";
+        return 1;
+    }
+    std::cerr << "stops at lines " << ApplyControlsLine() << " and " << PreparedBodyLine() << " of " << kVehicleSource
+              << '\n';
+    // The test runs in a child process. LLDB itself (lldb-server) can crash
+    // on Windows under a heavily loaded computer (an access violation in
+    // lldb-server, not in ForeverTAS): then the child ends with
+    // kLldbFailed and the test runs once more in a new process; a second
+    // LLDB failure, or any other failure, fails the test.
+    if (!qEnvironmentVariableIsSet("FOREVERTAS_DEBUGGER_TEST_ATTEMPT")) {
+        for (int attempt = 1; attempt <= 2; ++attempt) {
+            QProcess child;
+            QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+            environment.insert(QStringLiteral("FOREVERTAS_DEBUGGER_TEST_ATTEMPT"), QString::number(attempt));
+            child.setProcessEnvironment(environment);
+            child.setProcessChannelMode(QProcess::ForwardedChannels);
+            child.start(QCoreApplication::applicationFilePath(),
+                        {QString::fromLocal8Bit(argv[1]), QString::fromLocal8Bit(argv[2])});
+            if (!child.waitForStarted(30000)) {
+                std::cerr << "the test process did not start: " << child.errorString().toStdString() << '\n';
+                return 1;
+            }
+            child.waitForFinished(-1);
+            const int code = child.exitStatus() == QProcess::NormalExit ? child.exitCode() : 1;
+            if (code != kLldbFailed) return code;
+            std::cerr << "LLDB itself failed in attempt " << attempt
+                      << (attempt == 1 ? ": the test runs once more in a new process\n" : ": twice; failed\n");
+        }
+        return 1;
+    }
     forevertas::app::AppSettings::Instance().clear();
     forevertas::viewer::RaceViewerController viewer;
     auto *const model = viewer.simulationDebugger();
@@ -225,17 +305,17 @@ int main(int argc, char **argv) {
     }
     okay &= Check(preparationPulses > 0,
                   "reference source preparation blocked the UI event loop");
-    const auto originalToolCheckLine = SourceLine(*model, QString::fromLatin1(kVehicleSource), kApplyControlsLine);
+    const auto originalToolCheckLine = SourceLine(*model, QString::fromLatin1(kVehicleSource), ApplyControlsLine());
     const auto editedToolCheckLine = originalToolCheckLine + QStringLiteral(" // preserved during tool discovery");
-    okay &= Check(model->updateLine(kApplyControlsLine, editedToolCheckLine), "could not prepare source edit for runtime refresh");
+    okay &= Check(model->updateLine(ApplyControlsLine(), editedToolCheckLine), "could not prepare source edit for runtime refresh");
     model->configureTools(QStringLiteral("/missing/forevertas-test-lldb"), {});
     static_cast<void>(WaitForPreparation(*model));
     okay &= Check(!model->available() && model->statusText().contains(QStringLiteral("LLDB")) &&
-                          SourceLine(*model, QString::fromLatin1(kVehicleSource), kApplyControlsLine) == editedToolCheckLine,
+                          SourceLine(*model, QString::fromLatin1(kVehicleSource), ApplyControlsLine()) == editedToolCheckLine,
                   "invalid configured tool was ignored or runtime refresh discarded source edits");
     model->configureTools({}, {});
     okay &= Check(WaitForPreparation(*model) && model->hasEdits() &&
-                          SourceLine(*model, QString::fromLatin1(kVehicleSource), kApplyControlsLine) == editedToolCheckLine,
+                          SourceLine(*model, QString::fromLatin1(kVehicleSource), ApplyControlsLine()) == editedToolCheckLine,
                   "PATH runtime discovery failed or overwrote source edits");
     model->resetEdits();
     for (const auto &invalid : {"controls.steering = 1", "controls.steering++", "foo()", "foo; quit", "foo\nquit", "foo[1+2]"})
@@ -250,7 +330,7 @@ int main(int argc, char **argv) {
     okay &= Check(model->watches().size() == 32 && model->pinWatch("overflow").isEmpty(), "watch limit failed");
     for (const auto &id : extraWatches) model->unpinWatch(id);
     okay &= Check(model->toggleBreakpoint(QString::fromLatin1(kVehicleSource),
-                                          kApplyControlsLine),
+                                          ApplyControlsLine()),
                   "persistent breakpoint setup failed");
     {
         forevertas::viewer::SimulationDebuggerModel restored;
@@ -269,7 +349,7 @@ int main(int argc, char **argv) {
         okay &= Check(
                 restored.selectFile(QString::fromLatin1(kVehicleSource)) &&
                         restored.lines()
-                                .at(kApplyControlsLine - 1)
+                                .at(ApplyControlsLine() - 1)
                                 .toMap()
                                 .value(QStringLiteral("breakpoint"))
                                 .toBool() &&
@@ -279,7 +359,7 @@ int main(int argc, char **argv) {
                 "reconstruction");
     }
     okay &= Check(model->toggleBreakpoint(QString::fromLatin1(kVehicleSource),
-                                          kApplyControlsLine),
+                                          ApplyControlsLine()),
                   "persistent breakpoint cleanup failed");
     okay &= Check(!viewer.startSimulationDebugger(),
                   "debugger started without a loaded replay");
@@ -304,6 +384,7 @@ int main(int argc, char **argv) {
         WaitingDeletedTick,
         WaitingPostDeletionBreakpoint,
         WaitingCompileFailure,
+        WaitingPauseBehindCommand,
         WaitingPauseStop,
         WaitingTimelineSeekStability,
         Finished,
@@ -325,6 +406,7 @@ int main(int argc, char **argv) {
     QList<int> insertedActiveLines;
     int selectionChangesWhileRunning = 0;
     int resolvedRuntimeBreakpointLine = -1;
+    QString pauseBehindCommandWatch;
     qint64 timelineSeekTick = -1;
     qint64 timelineSeekFrameCount = -1;
     qint64 timelineSeekExpectedTime = -1;
@@ -358,6 +440,50 @@ int main(int argc, char **argv) {
         lastUiPulse = now;
         ++uiPulseCount;
     });
+
+    // Every phase and status change with the time since the start (stderr):
+    // a time-out then shows whether a phase stood still or the whole run was
+    // slow.
+    QElapsedTimer traceClock;
+    traceClock.start();
+    int tracedPhase = -1;
+    QString tracedStatus;
+    qint64 tracedPhaseSinceMs = 0;
+    qint64 tracedStatusSinceMs = 0;
+    QTimer trace;
+    trace.setInterval(20);
+    QObject::connect(&trace, &QTimer::timeout, &application, [&]() {
+        const int now = static_cast<int>(phase);
+        if (now != tracedPhase) {
+            tracedPhase = now;
+            tracedPhaseSinceMs = traceClock.elapsed();
+            std::cerr << "[" << traceClock.elapsed() << " ms] phase " << now << '\n';
+        }
+        if (model->statusText() != tracedStatus) {
+            tracedStatus = model->statusText();
+            tracedStatusSinceMs = traceClock.elapsed();
+            std::cerr << "[" << traceClock.elapsed() << " ms]   " << tracedStatus.toStdString() << '\n';
+        }
+        if (phase == Phase::Finished) return;
+        // LLDB's own crash (the Code panel says the debugger stopped) ends
+        // the session: named, not waited out until the deadline.
+        if (tracedStatus.startsWith(QStringLiteral("The debugger (LLDB) stopped unexpectedly"))) {
+            std::cerr << "LLDB itself crashed (not ForeverTAS) in phase " << now << '\n';
+            application.exit(kLldbFailed);
+            return;
+        }
+        // Nothing moved for a long while (LLDB stopped answering): the
+        // longest step, LLDB reading the engine's debug information, takes
+        // about a minute, under load less than two.
+        constexpr qint64 kStillMs = 150000;
+        const qint64 still = traceClock.elapsed() - std::max(tracedPhaseSinceMs, tracedStatusSinceMs);
+        if (still > kStillMs) {
+            std::cerr << "LLDB stopped answering: phase " << now << ", '" << tracedStatus.toStdString()
+                      << "' for " << still / 1000 << " s\n";
+            application.exit(kLldbFailed);
+        }
+    });
+    trace.start();
 
     QObject::connect(
             model,
@@ -489,7 +615,7 @@ int main(int argc, char **argv) {
                                   "simulated tick");
                     okay &= Check(model->toggleBreakpoint(
                                           QString::fromLatin1(kVehicleSource),
-                                          kApplyControlsLine),
+                                          ApplyControlsLine()),
                                   "invalid-edit breakpoint was rejected");
                     phase = Phase::WaitingInvalidLine;
                 }
@@ -572,7 +698,7 @@ int main(int argc, char **argv) {
             viewer.play();
         } else if (phase == Phase::WaitingApplyControls && !model->running() &&
             model->activeFilePath() == QString::fromLatin1(kVehicleSource) &&
-            model->activeLine() == kApplyControlsLine &&
+            model->activeLine() == ApplyControlsLine() &&
             Watch(*model, steeringWatch).value("status") == "Ready" &&
             Watch(*model, missingWatch).value("status") == "Out of scope or unreadable") {
             okay &= Check(!Watch(*model, steeringWatch).value("value").toString().isEmpty() &&
@@ -588,17 +714,17 @@ int main(int argc, char **argv) {
             // The line LLDB resolved: 37 with DWARF line tables (Linux), 36 (the next function's opening line,
             // after its prologue) with CodeView (Windows).
             int relocatedLine = -1;
-            for (int line = kRelocatedBreakpointRequestLine + 1; line <= kRelocatedBreakpointLine && relocatedLine < 0;
+            for (int line = RelocatedBreakpointRequestLine() + 1; line <= RelocatedBreakpointLine() && relocatedLine < 0;
                  ++line) {
                 if (model->lines().at(line - 1).toMap().value(QStringLiteral("breakpoint")).toBool())
                     relocatedLine = line;
             }
             okay &= Check(
-                    !model->lines().at(kRelocatedBreakpointRequestLine - 1)
+                    !model->lines().at(RelocatedBreakpointRequestLine() - 1)
                                     .toMap()
                                     .value(QStringLiteral("breakpoint"))
                                     .toBool() &&
-                            relocatedLine > kRelocatedBreakpointRequestLine &&
+                            relocatedLine > RelocatedBreakpointRequestLine() &&
                             model->toggleBreakpoint(
                                     QString::fromLatin1(kVehicleSource),
                                     relocatedLine),
@@ -640,7 +766,7 @@ int main(int argc, char **argv) {
                     "not settle at the next source location");
             okay &= Check(
                     model->toggleBreakpoint(QString::fromLatin1(kVehicleSource),
-                                            kApplyControlsLine),
+                                            ApplyControlsLine()),
                     "initial execution breakpoint could not be removed");
             okay &= Check(model->canStepSource() && model->stepSubstep(),
                           "native substep could not start");
@@ -682,34 +808,34 @@ int main(int argc, char **argv) {
                           "one-tick step did not produce exactly one new tick");
             okay &= Check(
                     model->toggleBreakpoint(QString::fromLatin1(kVehicleSource),
-                                            kPreparedBodyLine),
+                                            PreparedBodyLine()),
                     "future real-source breakpoint was rejected");
             phase = Phase::WaitingPastLine;
             viewer.play();
         } else if (phase == Phase::WaitingPastLine && !model->running() &&
                    model->activeFilePath() ==
                            QString::fromLatin1(kVehicleSource) &&
-                   model->activeLine() == kPreparedBodyLine &&
+                   model->activeLine() == PreparedBodyLine() &&
                    !InlineValue(*model, QString::fromLatin1(kVehicleSource),
-                                kPreparedBodyLine)
+                                PreparedBodyLine())
                             .isEmpty()) {
             okay &= Check(
                     !InlineValue(*model, QString::fromLatin1(kVehicleSource),
-                                 kPreparedBodyLine)
+                                 PreparedBodyLine())
                              .isEmpty(),
                     "in-scope variable value was not shown beside code");
             okay &= Check(
-                    model->updateLine(kApplyControlsLine, originalApplyLine) &&
+                    model->updateLine(ApplyControlsLine(), originalApplyLine) &&
                             !model->hasEdits(),
                     "restoring a past line failed");
             model->toggleBreakpoint(QString::fromLatin1(kVehicleSource),
-                                    kPreparedBodyLine);
+                                    PreparedBodyLine());
             phase = Phase::WaitingDeferredTick;
             viewer.play();
         } else if (phase == Phase::WaitingInvalidLine && !model->running() &&
                    model->activeFilePath() ==
                            QString::fromLatin1(kVehicleSource) &&
-                   model->activeLine() == kApplyControlsLine) {
+                   model->activeLine() == ApplyControlsLine()) {
             firstBreakpointTick = model->executionTick();
             phase = Phase::WaitingRepeatedBreakpoint;
             viewer.play();
@@ -717,14 +843,14 @@ int main(int argc, char **argv) {
                    !model->running() &&
                    model->activeFilePath() ==
                            QString::fromLatin1(kVehicleSource) &&
-                   model->activeLine() == kApplyControlsLine &&
+                   model->activeLine() == ApplyControlsLine() &&
                    model->executionTick() > firstBreakpointTick) {
             okay &= Check(model->executionTick() > firstBreakpointTick,
                           "breakpoint did not stop again on the next tick");
             okay &= Check(
                     model->selectFile(QString::fromLatin1(kVehicleSource)) &&
                             model->updateLine(
-                                    kApplyControlsLine,
+                                    ApplyControlsLine(),
                                     QStringLiteral(
                                             "printf(\"FB16 first=%d "
                                             "@FOREVERTAS_DEBUG_PRINT_BEGIN@ "
@@ -736,7 +862,7 @@ int main(int argc, char **argv) {
         } else if (phase == Phase::WaitingPrintOutput && !model->running() &&
                    model->activeFilePath() ==
                            QString::fromLatin1(kVehicleSource) &&
-                   model->activeLine() == kApplyControlsLine &&
+                   model->activeLine() == ApplyControlsLine() &&
                    model->debugOutput().size() >= 2) {
             const QVariantMap first = model->debugOutput().at(0).toMap();
             const QVariantMap second = model->debugOutput().at(1).toMap();
@@ -760,10 +886,10 @@ int main(int argc, char **argv) {
                             first.value(QStringLiteral("path")).toString() ==
                                     QString::fromLatin1(kVehicleSource) &&
                             first.value(QStringLiteral("line")).toInt() ==
-                                    kApplyControlsLine &&
+                                    ApplyControlsLine() &&
                             first.value(QStringLiteral("location")).toString() ==
-                                    QStringLiteral(
-                                            "replay_vehicle_simulation.cpp:31"),
+                                    QStringLiteral("replay_vehicle_simulation.cpp:%1")
+                                            .arg(ApplyControlsLine()),
                     "printed output was not ordered or correctly contextualized");
             requestedOutputLine = -1;
             okay &= Check(
@@ -772,24 +898,24 @@ int main(int argc, char **argv) {
                             model->openDebugOutput(0) &&
                             model->selectedFilePath() ==
                                     QString::fromLatin1(kVehicleSource) &&
-                            requestedOutputLine == kApplyControlsLine,
+                            requestedOutputLine == ApplyControlsLine(),
                     "printed-output source link did not open the correct code "
                     "location");
             model->clearDebugOutput();
             okay &= Check(model->debugOutput().isEmpty(),
                           "printed debug output did not clear");
             okay &= Check(
-                    model->updateLine(kApplyControlsLine, originalApplyLine),
+                    model->updateLine(ApplyControlsLine(), originalApplyLine),
                     "original statement could not be restored before inserted "
                     "line execution");
             insertedEditTick = model->executionTick();
             const int firstInserted =
-                    model->insertLineAfter(kPreparedBodyLine - 1);
+                    model->insertLineAfter(PreparedBodyLine() - 1);
             const int secondInserted =
                     model->insertLineAfter(firstInserted);
             okay &= Check(
-                    firstInserted == kPreparedBodyLine &&
-                            secondInserted == kPreparedBodyLine + 1 &&
+                    firstInserted == PreparedBodyLine() &&
+                            secondInserted == PreparedBodyLine() + 1 &&
                             model->updateLine(
                                     firstInserted,
                                     QStringLiteral(
@@ -800,9 +926,9 @@ int main(int argc, char **argv) {
                                     QStringLiteral(
                                             "printf(\"FB17 inserted "
                                             "second=%d\\n\", 118);")) &&
-                            model->activeLine() == kApplyControlsLine &&
+                            model->activeLine() == ApplyControlsLine() &&
                             model->lines()
-                                    .at(kApplyControlsLine - 1)
+                                    .at(ApplyControlsLine() - 1)
                                     .toMap()
                                     .value(QStringLiteral("breakpoint"))
                                     .toBool(),
@@ -814,7 +940,7 @@ int main(int argc, char **argv) {
                    !model->running() &&
                    model->activeFilePath() ==
                            QString::fromLatin1(kVehicleSource) &&
-                   model->activeLine() == kApplyControlsLine &&
+                   model->activeLine() == ApplyControlsLine() &&
                    model->debugOutput().size() >= 2) {
             const QVariantMap first = model->debugOutput().at(0).toMap();
             const QVariantMap second = model->debugOutput().at(1).toMap();
@@ -827,14 +953,14 @@ int main(int argc, char **argv) {
                                     QStringLiteral(
                                             "FB17 inserted second=118") &&
                             first.value(QStringLiteral("line")).toInt() ==
-                                    kPreparedBodyLine &&
+                                    PreparedBodyLine() &&
                             second.value(QStringLiteral("line")).toInt() ==
-                                    kPreparedBodyLine + 1 &&
+                                    PreparedBodyLine() + 1 &&
                             first.value(QStringLiteral("tick")).toLongLong() ==
                                     insertedEditTick &&
                             insertedActiveLines ==
-                                    QList<int>{kPreparedBodyLine,
-                                               kPreparedBodyLine + 1} &&
+                                    QList<int>{PreparedBodyLine(),
+                                               PreparedBodyLine() + 1} &&
                             first.value(QStringLiteral("sequence"))
                                             .toULongLong() <
                                     second.value(QStringLiteral("sequence"))
@@ -843,26 +969,26 @@ int main(int argc, char **argv) {
                     "in display order with matching active-line tracking during "
                     "the current tick");
             okay &= Check(
-                    model->deleteLine(kPreparedBodyLine) &&
+                    model->deleteLine(PreparedBodyLine()) &&
                             model->debugOutput()
                                             .at(1)
                                             .toMap()
                                             .value(QStringLiteral("line"))
-                                            .toInt() == kPreparedBodyLine &&
-                            model->activeLine() == kApplyControlsLine,
+                                            .toInt() == PreparedBodyLine() &&
+                            model->activeLine() == ApplyControlsLine(),
                     "line deletion did not remap later output and active "
                     "locations");
             requestedOutputLine = -1;
             okay &= Check(
                     model->openDebugOutput(1) &&
-                            requestedOutputLine == kPreparedBodyLine,
+                            requestedOutputLine == PreparedBodyLine(),
                     "shifted inserted-output link did not follow its stable "
                     "source line");
             okay &= Check(
-                    model->deleteLine(kPreparedBodyLine) &&
-                            model->activeLine() == kApplyControlsLine &&
+                    model->deleteLine(PreparedBodyLine()) &&
+                            model->activeLine() == ApplyControlsLine() &&
                             model->lines()
-                                    .at(kApplyControlsLine - 1)
+                                    .at(ApplyControlsLine() - 1)
                                     .toMap()
                                     .value(QStringLiteral("breakpoint"))
                                     .toBool(),
@@ -872,7 +998,7 @@ int main(int argc, char **argv) {
             deletionTick = model->executionTick();
             framesBeforeDeletion = viewer.tickCount();
             okay &= Check(
-                    model->deleteLine(kApplyControlsLine) &&
+                    model->deleteLine(ApplyControlsLine()) &&
                             model->hasEdits() && model->canStepTick() &&
                             model->stepTick(),
                     "original source-line deletion could not be executed by "
@@ -892,10 +1018,10 @@ int main(int argc, char **argv) {
                             SourceLine(
                                     *model,
                                     QString::fromLatin1(kVehicleSource),
-                                    kApplyControlsLine) == originalApplyLine &&
+                                    ApplyControlsLine()) == originalApplyLine &&
                             model->toggleBreakpoint(
                                     QString::fromLatin1(kVehicleSource),
-                                    kApplyControlsLine),
+                                    ApplyControlsLine()),
                     "reset after executed deletion did not restore source and "
                     "breakpoint mapping");
             phase = Phase::WaitingPostDeletionBreakpoint;
@@ -904,13 +1030,13 @@ int main(int argc, char **argv) {
                    !model->running() &&
                    model->activeFilePath() ==
                            QString::fromLatin1(kVehicleSource) &&
-                   model->activeLine() == kApplyControlsLine) {
+                   model->activeLine() == ApplyControlsLine()) {
             okay &= Check(
                     model->toggleBreakpoint(
                             QString::fromLatin1(kVehicleSource),
-                            kApplyControlsLine) &&
+                            ApplyControlsLine()) &&
                             model->updateLine(
-                                    kApplyControlsLine,
+                                    ApplyControlsLine(),
                                     QStringLiteral("this is not valid C++;")),
                     "invalid native edit could not be staged after insertion "
                     "and deletion");
@@ -924,12 +1050,26 @@ int main(int argc, char **argv) {
             model->resetEdits();
             okay &= Check(!model->hasEdits() && model->editError().isEmpty(),
                           "in-memory source edit reset failed");
+            // Pause asked for while LLDB still answers a command that does
+            // not move the simulation (reading a watch just pinned): the
+            // pause must still settle at the source line.
+            pauseBehindCommandWatch = model->pinWatch(QStringLiteral("controls.accelerate"));
+            okay &= Check(!pauseBehindCommandWatch.isEmpty(), "a watch could not be pinned while paused");
+            phase = Phase::WaitingPauseBehindCommand;
+            viewer.play();
+            viewer.pause();
+        } else if (phase == Phase::WaitingPauseBehindCommand && !model->running() &&
+                   model->activeLine() > 0 &&
+                   model->statusText().startsWith(QStringLiteral("Paused")) &&
+                   HasInlineValue(*model) && WatchesSettled(*model)) {
+            // (the watch stays pinned; LLDB is idle again here: the pause's
+            // variables and every watch were read)
             phase = Phase::WaitingPauseStop;
             viewer.play();
             QTimer::singleShot(2, &application,
                                [&viewer]() { viewer.pause(); });
         } else if (phase == Phase::WaitingPauseStop && !model->running() &&
-                   model->activeLine() > 0 && HasInlineValue(*model) &&
+                   model->activeLine() > 0 && HasInlineValue(*model) && WatchesSettled(*model) &&
                    model->statusText().startsWith(QStringLiteral("Paused"))) {
             okay &= Check(!model->activeFilePath().isEmpty() &&
                                   ActiveLineIsSelectedAndMarked(*model) &&
@@ -1049,21 +1189,21 @@ int main(int argc, char **argv) {
                               "engine");
                 originalApplyLine =
                         SourceLine(*model, QString::fromLatin1(kVehicleSource),
-                                   kApplyControlsLine);
+                                   ApplyControlsLine());
                 okay &= Check(
                         !model->updateLine(
-                                kApplyControlsLine,
+                                ApplyControlsLine(),
                                 originalApplyLine +
                                         QStringLiteral("\ninvalid")) &&
                                 SourceLine(*model,
                                            QString::fromLatin1(kVehicleSource),
-                                           kApplyControlsLine) ==
+                                           ApplyControlsLine()) ==
                                         originalApplyLine,
                         "multi-line input escaped the source-line edit "
                         "boundary");
                 const QString highlight =
                         model->lines()
-                                .at(28)
+                                .at(ApplyControlsFunctionLine() - 1)
                                 .toMap()
                                 .value(QStringLiteral("highlighted"))
                                 .toString();
@@ -1080,28 +1220,28 @@ int main(int argc, char **argv) {
                 const int originalLineCount = model->lines().size();
                 const qulonglong originalApplyId =
                         model->lines()
-                                .at(kApplyControlsLine - 1)
+                                .at(ApplyControlsLine() - 1)
                                 .toMap()
                                 .value(QStringLiteral("lineId"))
                                 .toULongLong();
                 okay &= Check(
                         model->toggleBreakpoint(
                                 QString::fromLatin1(kVehicleSource),
-                                kApplyControlsLine) &&
+                                ApplyControlsLine()) &&
                                 model->insertLineAfter(
-                                        kApplyControlsLine - 1) ==
-                                        kApplyControlsLine &&
+                                        ApplyControlsLine() - 1) ==
+                                        ApplyControlsLine() &&
                                 model->updateLine(
-                                        kApplyControlsLine,
+                                        ApplyControlsLine(),
                                         QStringLiteral(
                                                 "printf(\"FB17 "
                                                 "mapping=%d\\n\", 17);")),
                         "inserted source-line mapping setup failed");
                 const QVariantList insertedLines = model->lines();
                 const QVariantMap inserted =
-                        insertedLines.at(kApplyControlsLine - 1).toMap();
+                        insertedLines.at(ApplyControlsLine() - 1).toMap();
                 const QVariantMap shiftedOriginal =
-                        insertedLines.at(kApplyControlsLine).toMap();
+                        insertedLines.at(ApplyControlsLine()).toMap();
                 okay &= Check(
                         insertedLines.size() == originalLineCount + 1 &&
                                 inserted.value(QStringLiteral("inserted"))
@@ -1127,23 +1267,23 @@ int main(int argc, char **argv) {
                         "insertion did not update highlighting, numbering, "
                         "stable identity, or breakpoint placement");
                 okay &= Check(
-                        model->deleteLine(kApplyControlsLine) &&
+                        model->deleteLine(ApplyControlsLine()) &&
                                 model->lines().size() == originalLineCount &&
                                 model->lines()
-                                                .at(kApplyControlsLine - 1)
+                                                .at(ApplyControlsLine() - 1)
                                                 .toMap()
                                                 .value(QStringLiteral("lineId"))
                                                 .toULongLong() ==
                                         originalApplyId &&
                                 model->lines()
-                                        .at(kApplyControlsLine - 1)
+                                        .at(ApplyControlsLine() - 1)
                                         .toMap()
                                         .value(QStringLiteral("breakpoint"))
                                         .toBool() &&
                                 !model->hasEdits() &&
                                 model->toggleBreakpoint(
                                         QString::fromLatin1(kVehicleSource),
-                                        kApplyControlsLine),
+                                        ApplyControlsLine()),
                         "removing an inserted line did not restore exact "
                         "numbering and stable breakpoint identity");
                 okay &= Check(
@@ -1174,7 +1314,7 @@ int main(int argc, char **argv) {
                         "reset did not restore a deleted non-executable source "
                         "line");
                 okay &= Check(
-                        model->deleteLine(kApplyControlsLine) &&
+                        model->deleteLine(ApplyControlsLine()) &&
                                 model->lines().size() ==
                                         originalLineCount - 1 &&
                                 model->hasEdits(),
@@ -1186,7 +1326,7 @@ int main(int argc, char **argv) {
                                 SourceLine(
                                         *model,
                                         QString::fromLatin1(kVehicleSource),
-                                        kApplyControlsLine) ==
+                                        ApplyControlsLine()) ==
                                         originalApplyLine &&
                                 !model->hasEdits() &&
                                 model->insertLineAfter(originalLineCount) < 0 &&
@@ -1200,20 +1340,20 @@ int main(int argc, char **argv) {
                                         QStringLiteral("<span")) &&
                                 model->toggleBreakpoint(
                                         QString::fromLatin1(kVehicleSource),
-                                        kApplyControlsLine) &&
+                                        ApplyControlsLine()) &&
                                 model->toggleBreakpoint(
                                         QString::fromLatin1(kVehicleSource),
-                                        kRelocatedBreakpointRequestLine) &&
+                                        RelocatedBreakpointRequestLine()) &&
                                 model->updateLine(
-                                        kApplyControlsLine,
+                                        ApplyControlsLine(),
                                         QStringLiteral(
-                                                "  car_.ApplyControlInput("
+                                                "  vehicle_->car.ApplyControlInput("
                                                 "CSceneVehicleCar::"
                                                 "SControlInput{0.0f, 0.0f, "
                                                 "0.0f});")),
                         "future real-engine source edit setup failed");
                 const QVariantMap editedLine =
-                        model->lines().at(kApplyControlsLine - 1).toMap();
+                        model->lines().at(ApplyControlsLine() - 1).toMap();
                 const QVariantMap editedBreakpointEntry =
                         FileEntry(*model, QString::fromLatin1(kVehicleSource));
                 okay &= Check(
@@ -1228,7 +1368,7 @@ int main(int argc, char **argv) {
                                                    QStringLiteral("highlighted"))
                                                 .toString()
                                                 .contains(QStringLiteral(
-                                                        "\">  car_"
+                                                        "\">  vehicle_-&gt;car"
                                                         ".ApplyControlInput")) &&
                                 editedLine.value(QStringLiteral("original"))
                                                 .toString() ==
@@ -1284,7 +1424,8 @@ int main(int argc, char **argv) {
                   << ", file=" << model->activeFilePath().toStdString()
                   << ", line=" << model->activeLine()
                   << ", tick=" << model->executionTick()
-                  << ", frames=" << viewer.tickCount() << '\n';
+                  << ", frames=" << viewer.tickCount()
+                  << ", in this phase for " << (traceClock.elapsed() - tracedPhaseSinceMs) << " ms" << '\n';
         application.exit(1);
     });
 

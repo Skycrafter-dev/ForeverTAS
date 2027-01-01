@@ -94,7 +94,7 @@ const Step kSteps[] = {
                                     "changes what's there, **Removed inputs** removes some. Everything before 15 s stays as "
                                     "it is.\n\nEvery attempt draws new random changes from them."),
          Wait::None, ""},
-        {"results", "startSearchButton", QT_TRANSLATE_NOOP("Guide", "Search"),
+        {"searchControls", "startSearchButton", QT_TRANSLATE_NOOP("Guide", "Search"),
          QT_TRANSLATE_NOOP("Guide", "Press **Start**. Each attempt is simulated exactly, to the finish, and the best is kept."),
          Wait::Running, QT_TRANSLATE_NOOP("Guide", "Press Start")},
         {"results", "iterationsMetricCard", QT_TRANSLATE_NOOP("Guide", "It searches"),
@@ -124,7 +124,7 @@ const Step kSteps[] = {
                                     "its passes change the steering of the first 2 seconds: little wiggles there give "
                                     "more speed."),
          Wait::StartTrick, QT_TRANSLATE_NOOP("Guide", "Apply the Start trick")},
-        {"results", "startSearchButton", QT_TRANSLATE_NOOP("Guide", "Search"),
+        {"searchControls", "startSearchButton", QT_TRANSLATE_NOOP("Guide", "Search"),
          QT_TRANSLATE_NOOP("Guide", "The target and passes now say: the most speed at 2.10 s, from the steering of the first "
                                     "2 seconds. Press **Start**."),
          Wait::Running, QT_TRANSLATE_NOOP("Guide", "Press Start")},
@@ -167,7 +167,7 @@ const Step kSteps[] = {
 // The finish of A12-Speed: the steering of its last 4 s, the finish time.
 share::ShareSettings FinishSetup() {
     share::ShareSettings settings;
-    settings.search = OptionConfiguration{kBasicBruteForceSearchId, {{"autoPromoteBest", "true"}}};
+    settings.search = OptionConfiguration{kBasicBruteForceSearchId, {{"autoPromoteBest", "true"}, {"collectAttempts", "0"}}};
     const auto pass = [](const char *id, std::initializer_list<std::pair<const std::string, std::string>> more) {
         OptionSettings values(more);
         values["minTimeMs"] = "15000";
@@ -273,15 +273,61 @@ void GuidedRun::cancelLocal(quint64 ticket) {
     emit changed();
 }
 
+QString InstalledA12GuideReplay(const QString &packsDirectory) {
+    if (packsDirectory.isEmpty()) return {};
+    const QFileInfo packs(QDir::cleanPath(packsDirectory));
+    if (!packs.isDir()) return {};
+    // Resolve only the installed game's known guide path. Some installs
+    // use different on-disk capitalization: use the actual entry, and
+    // prefer the exact spelling if there is a case-folding collision.
+    const auto child=[](const QString &directory, const QString &name, QDir::Filter type) {
+        if (directory.isEmpty()) return QString{};
+        QString folded;
+        bool ambiguous=false;
+        for (const QFileInfo &entry : QDir(directory).entryInfoList(type | QDir::NoDotAndDotDot)) {
+            if (!entry.isReadable()) continue;
+            const auto leaf=entry.fileName();
+            if (leaf==name) return entry.absoluteFilePath();
+            if (leaf.compare(name,Qt::CaseInsensitive)==0) {
+                if (!folded.isEmpty()) ambiguous=true;
+                folded=entry.absoluteFilePath();
+            }
+        }
+        return ambiguous ? QString{} : folded;
+    };
+    const auto parent=packs.absolutePath();
+    auto directory=QFileInfo(parent).fileName().compare(QLatin1String("GameData"),Qt::CaseInsensitive)==0
+            ? parent : child(parent,QStringLiteral("GameData"),QDir::Dirs);
+    for (const auto *name : {"Tracks","Campaigns","Nations"}) {
+        directory=child(directory,QString::fromLatin1(name),QDir::Dirs);
+        if (directory.isEmpty()) return {};
+    }
+    const auto sample=QStringLiteral("A12-Speed.Replay.gbx");
+    if (const auto standard=child(child(directory,QStringLiteral("White"),QDir::Dirs),sample,QDir::Files);
+        !standard.isEmpty()) return standard;
+    // Some editions put the demo under a translated tier. Keep the
+    // fallback inside Nations, looking only one tier deep for that
+    // exact replay name. Never pick between distinct fallback matches.
+    QString found;
+    for (const QFileInfo &tier : QDir(directory).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+        const auto candidate=child(tier.absoluteFilePath(),sample,QDir::Files);
+        if (candidate.isEmpty()) continue;
+        if (!found.isEmpty() && QFileInfo(found).canonicalFilePath()!=QFileInfo(candidate).canonicalFilePath())
+            return {};
+        found=candidate;
+    }
+    return found;
+}
+
 GuidedRun::LocalOpen GuidedRun::openSample(bool isolated, SourceStillValid valid, Opened done) {
     const QString packs=AppPreferences::Instance().packsDirectory();
     if (packs.isEmpty()) return {0,tr("Set the game's Packs folder first (File > Set packs folder).")};
     // A12-Speed and its demo run are shipped by the installed game: the
     // user cannot select an arbitrary file via this entry point.
-    const QString replay=QDir::cleanPath(QDir(packs).absoluteFilePath(
-            QStringLiteral("../GameData/Tracks/Campaigns/Nations/White/A12-Speed.Replay.gbx")));
-    if (!QFileInfo(replay).isFile())
-        return {0,tr("The installed game is missing the A12-Speed guide replay.")};
+    const auto replay=InstalledA12GuideReplay(packs);
+    if (replay.isEmpty())
+        return {0,tr("A12-Speed’s demo replay wasn't found for the selected Packs folder. "
+                     "Choose the Packs folder from your TrackMania installation (File > Set packs folder).")};
     const QPointer<TabManager> owner=tabs_;
     const auto ticket=++openSerial_;
     opening_=true;

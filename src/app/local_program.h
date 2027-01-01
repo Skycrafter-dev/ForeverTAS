@@ -39,6 +39,14 @@ struct LocalProgram {
 // go back one tab", "i m done here, close this tab"), that command (the result is then empty).
 std::optional<LocalProgram> ParseLocalProgram(const QString &spoken, QString &problem, std::optional<LocalIntent> *single = nullptr);
 
+// ForeverTAS applies a program's setup steps first, then its one changing command, then its views. For steps in the
+// order they were said: why that order would change what the request does (empty when it does not). "Go to 5 seconds,
+// then put a box in front of the car" would place the box at the old position; "clear the conditions and require
+// speed above 200" would clear the new condition too. Such a request is refused, never applied in another order.
+QString LocalProgramOrderProblem(const QList<LocalProgramStep> &said);
+// `problem` (from ParseLocalProgram) is one of those reasons: the parts were all understood, only their order is wrong.
+bool IsLocalProgramOrderProblem(const QString &problem);
+
 // The repaired transcript (stage 1), for tests and tools.
 QString RepairSpoken(const QString &spoken);
 

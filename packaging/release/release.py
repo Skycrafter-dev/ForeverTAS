@@ -19,11 +19,11 @@ once for all generations (modules are split from it by relinking). A release
 that changes no GPU code compiles no GPU code. Modules are named by the hash
 of their content: an unchanged one is not uploaded again.
 
-Every release ships the In-game render mode: a private module (ForeverViewer's
-renderer), never in this repository, built from its own repository at the
-commit packaging/release/release.local.json pins (untracked: see
-docs/RELEASES.md). --without-render-module builds without it, for tests only:
-publish refuses such a build.
+Every release ships the In-game render mode: its module (src/render_module)
+built against ForeverViewer's source at the commit cmake/RenderModule.cmake
+pins, the same as a build from source (docs/RELEASES.md).
+--without-render-module builds without it, for tests only: publish refuses
+such a build.
 
 Checked (release.py check): every file against its hash; every module of a
 platform made for its app (the same interface key); every module unpacked and
@@ -52,7 +52,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 RELEASE = Path(__file__).resolve().parent
 CONFIG = json.loads((RELEASE / "release.json").read_text())
-# This computer's own settings, never committed: the render module's repository and commit.
+# This computer's own settings, never committed: the Windows builder, and a local
+# ForeverViewer repository for builds without the network.
 LOCAL = RELEASE / "release.local.json"
 RENDER_MODULE_SYSTEMS = ("linux", "windows")
 
@@ -84,20 +85,38 @@ def validator_pin() -> str:
     return match.group(1)
 
 
+RENDER_MODULE_CMAKE = ROOT / "cmake" / "RenderModule.cmake"
+
+
+def viewer_pin(text: str | None = None) -> tuple[str, str]:
+    """ForeverViewer's repository and pinned commit, as cmake/RenderModule.cmake
+    has them: the build from source and releases use the same pin."""
+    text = RENDER_MODULE_CMAKE.read_text() if text is None else text
+    declared = re.findall(r"FetchContent_Declare\(\s*ForeverViewer\b(.*?)\)", text, re.S)
+    repository = re.search(r'set\(FOREVERTAS_VIEWER_REPOSITORY\s+"([^"]+)"', text)
+    if len(declared) != 1 or repository is None:
+        raise ValueError(f"{RENDER_MODULE_CMAKE.name} must declare ForeverViewer once, with its repository")
+    tag = re.search(r"\bGIT_TAG\s+(\S+)", declared[0])
+    if tag is None or not re.fullmatch(r"[0-9a-f]{40}", tag.group(1)):
+        raise ValueError(f"{RENDER_MODULE_CMAKE.name} must pin ForeverViewer to a full commit")
+    return repository.group(1), tag.group(1)
+
+
 def dist_dir(args) -> Path:
     return Path(args.dist).resolve() / version()
 
 
 # --- sources -----------------------------------------------------------------
 
-def stage(repository: Path, revision: str, target: Path, leave_out: tuple[str, ...] = ()) -> int:
+def stage(repository: Path, revision: str, target: Path, leave_out: tuple[str, ...] = (),
+          only: tuple[str, ...] = (".",)) -> int:
     """repository at revision, in target, by content: files that did not
     change keep their time, so the build folders rebuild only what did.
-    leave_out: its folders the build never reads."""
+    leave_out: its folders the build never reads; only: the paths staged."""
     incoming = target.with_name(target.name + ".incoming")
     shutil.rmtree(incoming, ignore_errors=True)
     incoming.mkdir(parents=True)
-    archive = subprocess.run(["git", "-C", str(repository), "archive", revision, "--", ".",
+    archive = subprocess.run(["git", "-C", str(repository), "archive", revision, "--", *only,
                               *(f":(exclude){folder}" for folder in leave_out)],
                              check=True, capture_output=True).stdout
     with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
@@ -135,59 +154,102 @@ def prepare_sources(args) -> int:
 
 # --- the In-game render module -------------------------------------------------
 
-def render_module_pin() -> tuple[Path | None, str]:
-    """The render module's repository (on this computer, when it builds the
-    module) and pinned commit, from release.local.json."""
-    settings = json.loads(LOCAL.read_text()).get("render_module") if LOCAL.exists() else None
-    if not settings or not settings.get("commit"):
-        raise SystemExit(f"{LOCAL.name} does not pin the render module (every release ships it): see "
-                         "docs/RELEASES.md, or --without-render-module for a test build")
-    repository = settings.get("repository")
-    return (Path(repository).expanduser() if repository else None), settings["commit"]
+def render_module_pin(settings: dict | None = None) -> tuple[str, str]:
+    """Where ForeverViewer's pinned commit comes from and the commit, which is
+    always cmake/RenderModule.cmake's. release.local.json may name a local
+    ForeverViewer repository for builds without the network:
+    {"viewer": {"repository": "~/path/to/ForeverViewer"}}."""
+    repository, commit = viewer_pin()
+    if settings is None:
+        settings = json.loads(LOCAL.read_text()) if LOCAL.exists() else {}
+    if "render_module" in settings:
+        raise SystemExit(f"{LOCAL.name}: render_module is gone, {RENDER_MODULE_CMAKE.name} pins ForeverViewer; "
+                         f'a local ForeverViewer repository goes in {{"viewer": {{"repository": ...}}}}')
+    local = settings.get("viewer") or {}
+    if local.get("commit") and local["commit"] != commit:
+        raise SystemExit(f"{LOCAL.name} names ForeverViewer {local['commit']}, but "
+                         f"{RENDER_MODULE_CMAKE.name} pins {commit}: releases build the pin")
+    if local.get("repository"):
+        repository = str(Path(local["repository"]).expanduser())
+    return repository, commit
+
+
+def viewer_source(repository: str, commit: str, cache: Path) -> Path:
+    """A bare repository in the cache with ForeverViewer's pinned commit."""
+    bare = cache / "viewer.git"
+    if not (bare / "HEAD").exists():
+        run(["git", "init", "-q", "--bare", str(bare)])
+    if subprocess.run(["git", "-C", str(bare), "cat-file", "-e", f"{commit}^{{commit}}"],
+                      capture_output=True).returncode != 0:
+        if subprocess.run(["git", "-C", str(bare), "fetch", "-q", repository, commit]).returncode != 0:
+            raise SystemExit(f"ForeverViewer's pinned commit {commit} is not in {repository}")
+    return bare
+
+
+def render_module_key(commit: str) -> str:
+    """What the cached module was built from: ForeverViewer's commit and the
+    module's own source at HEAD."""
+    tree = run(["git", "-C", str(ROOT), "rev-parse", "HEAD:src/render_module"]).strip()
+    api = run(["git", "-C", str(ROOT), "rev-parse", "HEAD:src/viewer/render_module_api.h"]).strip()
+    return f"{commit} {tree} {api}"
+
+
+# where the release images see the module's source (build-module.sh's folder)
+RENDER_MODULE_SOURCE = "/host/src/render_module"
 
 
 def render_module(args, systems: list[str]) -> dict[str, Path]:
     """The render module's files per system (and their licenses, in
     licenses/), built in a container (render-module-<system>.Dockerfile)
-    from the pinned commit into the cache (kept there until the pin moves).
-    A computer without Docker or Podman takes them from its cache, copied from
-    one that has."""
+    from ForeverTAS's src/render_module at HEAD and ForeverViewer at its pin,
+    into the cache (kept there until either changes). A computer without
+    Docker or Podman takes them from its cache, copied from one that has."""
     if args.without_render_module:
         log("render module: none (--without-render-module: a test build, not a release)")
         return {}
     repository, commit = render_module_pin()
     cache = Path(args.cache).expanduser() / "render-module"
+    key = render_module_key(commit)
     built = {}
     for system in systems:
         folder = cache / "out" / system
         stamp = cache / f"{system}.commit"
-        if not (stamp.exists() and stamp.read_text().strip() == commit and folder.is_dir()):
+        built_from = cache / f"{system}.source"
+        if not (stamp.exists() and stamp.read_text().strip() == commit and built_from.exists()
+                and built_from.read_text().strip() == key and folder.is_dir()):
             if not shutil.which("docker") and not shutil.which("podman"):
                 raise SystemExit(f"the {system} render module of {commit[:10]} is not in {cache}: build it on a "
                                  f"computer with Docker or Podman (release.py render-module --os {system}) and "
                                  f"copy {cache} here")
-            if repository is None or subprocess.run(
-                    ["git", "-C", str(repository), "cat-file", "-e", f"{commit}^{{commit}}"]).returncode != 0:
-                raise SystemExit(f"the render module's repository ({repository}) does not have {commit}")
-            # without its test oracles (gigabytes)
-            stage(repository, commit, cache / "src", leave_out=("artifacts",))
+            # ForeverViewer without what its build never reads; the module and its interface from HEAD
+            viewer = viewer_source(repository, commit, cache)
+            stage(viewer, commit, cache / "viewer", leave_out=("artifacts",))
+            # (the build date compiled in is the pinned commit's: the same module from the same sources)
+            epoch = run(["git", "-C", str(viewer), "show", "-s", "--format=%ct", commit]).strip()
+            stage(ROOT, "HEAD", cache / "host", only=("src/render_module", "src/viewer/render_module_api.h"))
             container = engine()
             tag = image(container, RELEASE / f"render-module-{system}.Dockerfile",
                         f"forevertas-render-module-{system}")
             shutil.rmtree(folder, ignore_errors=True)
+            # A clean module build folder: nothing of an older build in the module, and the same
+            # sources give the same bytes (ccache keeps it fast; the dependencies stay, build-module.sh)
+            shutil.rmtree(cache / f"build-{system}", ignore_errors=True)
             stamp.unlink(missing_ok=True)
-            log(f"render module: building {system} from {commit[:10]}")
+            built_from.unlink(missing_ok=True)
+            log(f"render module: building {system} with ForeverViewer {commit[:10]}")
             subprocess.run([
                     container, "run", "--rm", "--init", *user_args(container),
-                    "-v", f"{cache / 'src'}:/render:ro", "-v", f"{cache}:/work",
+                    "-v", f"{cache / 'host'}:/host:ro", "-v", f"{cache / 'viewer'}:/viewer:ro",
+                    "-v", f"{cache}:/work", "-e", "FOREVERVIEWER_SOURCE_DIR=/viewer",
                     "-e", "FVM_WORK=/work", "-e", "OUT=/work/out", "-e", f"JOBS={args.jobs}",
-                    "-e", "FVM_LAUNCHER=ccache", "-e", "CCACHE_DIR=/work/ccache",
-                    tag, "bash", "/render/forevertas/build-module.sh", system], check=True)
+                    "-e", "FVM_LAUNCHER=ccache", "-e", "CCACHE_DIR=/work/ccache", "-e", f"SOURCE_DATE_EPOCH={epoch}",
+                    tag, "bash", f"{RENDER_MODULE_SOURCE}/build-module.sh", system], check=True)
             stamp.write_text(commit + "\n")
+            built_from.write_text(key + "\n")
         files = sorted(path.name for path in folder.iterdir() if path.is_file())
         if not files or not any((folder / "licenses").glob("*.txt")):
             raise SystemExit(f"the {system} render module build left no files or no licenses in {folder}")
-        log(f"render module ({system}, {commit[:10]}): {', '.join(files)}")
+        log(f"render module ({system}, ForeverViewer {commit[:10]}): {', '.join(files)}")
         built[system] = folder
     return built
 
@@ -447,11 +509,33 @@ def render_module_shipped(out: Path, platform: str) -> str | None:
     return None if text == "none" else text[:10]
 
 
+def render_module_unpinned(out: Path, platform: str, pin: str) -> list[str]:
+    """A shipped render module must be the one of ForeverViewer's pin."""
+    marker = out / platform / "render-module"
+    shipped = marker.read_text().strip() if marker.exists() else "none"
+    if shipped in ("none", pin):
+        return []
+    return [f"{platform}: the app ships the render module of ForeverViewer {shipped}, "
+            f"not of the pinned {pin} (cmake/RenderModule.cmake)"]
+
+
 def interface_key(out: Path, platform: str) -> str | None:
     header = out / platform / "compute-abi.h"
     if not header.exists():
         return None
     return re.search(r'kComputeAbi\[\] = "([0-9a-f]+)"', header.read_text()).group(1)
+
+
+def missing_modules(platform: str, entries: list[dict], parts: list[str]) -> list[str]:
+    """One module per configured CUDA generation and one HIP module, found by backend and generation: ids name
+    the module's content (compute_modules.content_id), so they are not known in advance."""
+    expected = ({("cuda", sm) for sm in CONFIG["cuda"]["sm"]} if "cuda" in parts else set()) | \
+               ({("hip", 0)} if "hip" in parts else set())
+    present = {(entry.get("backend"), int(entry.get("sm", 0)) if entry.get("backend") == "cuda" else 0)
+               for entry in entries}
+    missing = sorted(expected - present)
+    names = [f"cuda-sm{sm}" if backend == "cuda" else backend for backend, sm in missing]
+    return [f"{platform}: no module for {', '.join(names)}"] if names else []
 
 
 def check_required_render_pin(out: Path, systems: list[str], expected: str) -> list[str]:
@@ -492,11 +576,8 @@ def check(args) -> None:
                 problems.append(f"{entry['file']}: does not match its hash")
             if key and entry["abi"] != key:
                 problems.append(f"{entry['file']}: made for another app (key {entry['abi']}, app {key})")
-        expected = ({f"cuda-sm{sm}" for sm in CONFIG["cuda"]["sm"]} if "cuda" in args.parts else set()) | \
-                   ({"hip"} if "hip" in args.parts else set())
-        missing = expected - {entry["id"] for entry in entries}
-        if missing:
-            problems.append(f"{platform}: no module for {', '.join(sorted(missing))}")
+        problems += missing_modules(platform, entries, args.parts)
+        problems += render_module_unpinned(out, platform, viewer_pin()[1])
         log(f"{platform}: app {'present' if app.exists() else 'MISSING'}, {len(entries)} modules, "
             f"{sum(entry['size'] for entry in entries) / 1e6:.0f} MB of modules, "
             f"render module {render_module_shipped(out, platform) or 'none'}")

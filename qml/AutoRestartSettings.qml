@@ -146,8 +146,8 @@ ColumnLayout {
                 inputMethodHints: Qt.ImhFormattedNumbersOnly
                 validator: RegularExpressionValidator {
                     regularExpression: ["time","finishTime"].includes(restartGoalSettings.column?.kind)
-                        ? /^(?:[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?|[0-9]+:[0-9]+(?:\.[0-9]*)?)$/
-                        : /^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/
+                        ? /^(?:[+-]?(?:[0-9]+(?:[.,][0-9]*)?|[.,][0-9]+)(?:[eE][+-]?[0-9]+)?|[0-9]+:[0-9]+(?:[.,][0-9]*)?)$/
+                        : /^[+-]?(?:[0-9]+(?:[.,][0-9]*)?|[.,][0-9]+)(?:[eE][+-]?[0-9]+)?$/
                 }
                 visible: restartGoalSettings.column !== null
                 Layout.preferredWidth: 78
@@ -155,6 +155,7 @@ ColumnLayout {
                 text: root.controller.autoRestartGoal
                 placeholderText: qsTr("value")
                 onTextEdited: root.controller.autoRestartGoal = text
+                onEditingFinished: root.controller.autoRestartGoal = NumberDisplay.withDecimalPoint(text)
             }
         }
     }
@@ -182,7 +183,7 @@ ColumnLayout {
         Layout.fillWidth: true
         visible: root.controller.autoRestartGoalEnabled && restartGoalSettings.columns.length > 1
         model: restartGoalSettings.columns.map(column => column.label)
-        currentIndex: restartGoalSettings.chosen
+        selectedIndex: restartGoalSettings.chosen
         enabled: !root.controller.running && !root.locked
         onActivated: index =>
             root.controller.autoRestartGoalColumn =
