@@ -6,7 +6,7 @@ import ".." as ThemeControls
 import ForeverTAS.Viewer 1.0
 
 // One end of a time window, typed in the time units chosen (whole ticks),
-// compact for a window's header, with a small clock that sets it to the time
+// compact for a window's header, with a clock button that sets it to the time
 // shown. Text that isn't a time is kept as typed and explained by errorText.
 Item {
     id: root
@@ -19,6 +19,8 @@ Item {
     // the time shown (ms), "" for no clock
     property string nowValue: ""
     property bool nowEnabled: false
+    // the clock button's side: smaller in a low or narrow field, so the time still fits
+    readonly property real nowSize: Math.max(18, Math.min(24, height - 4, width - 57))
     readonly property var parsed: DurationDisplay.parse(value)
     readonly property string parsedMs: parsed.valid ? parsed.milliseconds : "0"
     readonly property string errorText: /^\d+$/.test(value) && parsed.valid
@@ -27,19 +29,19 @@ Item {
 
     implicitWidth: field.implicitWidth
     implicitHeight: field.implicitHeight
-    // narrower when the row is (without its drag arrow below 84 px)
+    // narrower when the row is (without its drag arrow below 92 px)
     Layout.fillWidth: true
-    Layout.preferredWidth: 92
+    Layout.preferredWidth: 104
     Layout.minimumWidth: 70
-    Layout.maximumWidth: 92
+    Layout.maximumWidth: 104
 
     ScrubNumberField {
         id: field
         objectName: root.fieldObjectName
         anchors.fill: parent
-        leftPadding: root.width < 84 ? 6 : 18
-        scrubLabel: root.width < 84 ? "" : "↔"
-        rightPadding: root.nowValue.length > 0 ? 20 : 8
+        leftPadding: root.width < 92 ? 5 : 18
+        scrubLabel: root.width < 92 ? "" : "↔"
+        rightPadding: root.nowValue.length > 0 ? root.nowSize + (root.width < 92 ? 3 : 6) : 8
         value: DurationDisplay.format(root.value, DurationDisplay.unit)
         enabled: !root.running
         dragStep: 10
@@ -65,15 +67,17 @@ Item {
 
     ThemeControls.ThemedIconButton {
         id: nowButton
-        padding: 3
-
         objectName: root.fieldObjectName + "Now"
         visible: root.nowValue.length > 0
         anchors.right: parent.right
-        anchors.rightMargin: 4
+        anchors.rightMargin: 2
         anchors.verticalCenter: parent.verticalCenter
-        width: 18
-        height: 18
+        width: root.nowSize
+        height: root.nowSize
+        leftPadding: Math.round(root.nowSize / 6)
+        rightPadding: leftPadding
+        topPadding: leftPadding
+        bottomPadding: leftPadding
         enabled: root.nowEnabled && !root.running
         hoverEnabled: true
         focusPolicy: Qt.NoFocus
@@ -83,13 +87,9 @@ Item {
         ToolTip.text: Accessible.name
         contentItem: IconImage {
             source: "qrc:/icons/clock.svg"
-            sourceSize: Qt.size(12, 12)
-            color: nowButton.hovered ? ThemeControls.AppTheme.text : ThemeControls.AppTheme.textFaint
+            sourceSize: Qt.size(nowButton.availableWidth, nowButton.availableHeight)
+            color: ThemeControls.AppTheme.text
             opacity: nowButton.enabled ? 1 : 0.4
-        }
-        background: Rectangle {
-            radius: 4
-            color: nowButton.hovered ? ThemeControls.AppTheme.controlHover : "transparent"
         }
         onClicked: root.edited(root.nowValue)
     }

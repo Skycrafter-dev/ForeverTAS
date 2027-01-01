@@ -22,7 +22,7 @@ A window shows as two bars over the run's inputs, with the checkpoints as lines 
 - The thin bar is the whole run. Click beside the window to move it there, or drag it. Its length always stays, so even on a long run this bar never resizes the window by accident.
 - The bar under it shows the window up close, with a little of the run on each side and the times underneath. Drag an end to set it, or the window to move it. After grabbing an end, ← and → move it a tick, Shift+← and Shift+→ ten ticks.
 
-Its start and end can also be typed, in the time units you chose; the small clock in each sets it to the time shown. The **⋯** button sets it in one click: **Full run**, **Now to end**, or **Until the search's end** (the window then ends wherever the search ends).
+Its start and end can also be typed, in the time units you chose; the clock button in each sets it to the time shown. The **⋯** button sets it in one click: **Full run**, **Now to end**, or **Until the search's end** (the window then ends wherever the search ends).
 
 ## Speed {#velocity}
 
