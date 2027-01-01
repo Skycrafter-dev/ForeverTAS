@@ -8,6 +8,9 @@
   results as on the processor. In a plain search on a Stadium map an RTX 5060
   makes about 430,000 attempts a second. Every target, condition and pass gains.
   A search with a simple condition is about as fast as one without.
+- **Exact physics on the processor is much faster too:** a CPU search makes 6 to
+  16 times as many attempts a second as in 0.5.1 in our tests, depending on the
+  search.
 - **Approximate search is gone:** every search now runs on the game's exact
   physics, on the processor and on graphics cards, so what a search finds is
   what the game does. Tabs, setups and searches saved for approximate search
